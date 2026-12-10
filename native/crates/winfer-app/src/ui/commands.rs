@@ -93,6 +93,8 @@ pub enum Command {
     ToggleAgentBar,
     /// Shows (true) or hides the sidebar.
     SetSidebar(bool),
+    /// How dense the sidebar's thread rows are (Comfortable two-line or Compact one-line rows).
+    SetThreadDensity(crate::model::ThreadDensity),
     /// Shows (true) or hides the side panel.
     SetBrowser(bool),
     /// Whether new agents in the active workspace get their own worktree.
@@ -1230,6 +1232,7 @@ impl Root {
                 cx.notify();
             }
             C::SetSidebar(show) => self.update_state(cx, |s| s.sidebar_open = show),
+            C::SetThreadDensity(density) => self.update_state(cx, |s| density.write(s)),
             C::SetBrowser(show) => self.update_state(cx, |s| s.browser_open = show),
             C::SidePanel { panel, show } => self.update_state(cx, |s| {
                 if !show && s.browser_open && s.side_panel() == panel {

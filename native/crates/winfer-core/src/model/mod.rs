@@ -103,6 +103,59 @@ impl ThreadGrouping {
     }
 }
 
+/// Key under `ui.sidebar` for how dense the sidebar's thread rows are (`"comfortable"` | `"compact"`).
+pub const THREAD_DENSITY_KEY: &str = "threadDensity";
+
+/// How much room a sidebar thread row takes (`ui.sidebar.threadDensity`). Defaults to
+/// `Comfortable` (two lines); `Compact` is one line, so about twice as many threads fit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThreadDensity {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl ThreadDensity {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "comfortable" => Some(Self::Comfortable),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Comfortable => "comfortable",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Comfortable => Self::Compact,
+            Self::Compact => Self::Comfortable,
+        }
+    }
+
+    pub fn read(s: &AppState) -> Self {
+        s.rest
+            .get(SIDEBAR_GROUP)
+            .and_then(|g| g.get(THREAD_DENSITY_KEY))
+            .and_then(Value::as_str)
+            .and_then(Self::parse)
+            .unwrap_or_default()
+    }
+
+    pub fn write(self, s: &mut AppState) {
+        let entry = s.rest.entry(SIDEBAR_GROUP.to_string()).or_insert_with(|| Value::Object(Default::default()));
+        if !entry.is_object() {
+            *entry = Value::Object(Default::default());
+        }
+        entry.as_object_mut().expect("object").insert(THREAD_DENSITY_KEY.into(), Value::String(self.name().into()));
+    }
+}
+
 /// `"Task 3 · goal"` (or `"Task · goal"`): a pane started as a task orchestrator.
 pub fn is_task_title(title: &str) -> bool {
     title.strip_prefix("Task ").is_some_and(|rest| rest.contains(" · ") || rest.starts_with("· "))

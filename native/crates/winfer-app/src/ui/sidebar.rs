@@ -17,7 +17,7 @@ use super::model_badge::{ModelBadge, model_badge, pane_mark};
 use super::review::ReviewStatus;
 use super::threads::{self, LifecycleBucket, ThreadItem, ThreadKind, ThreadModel, ThreadStatus};
 use super::*;
-use crate::model::{AppState, NO_PROJECT_WORKSPACE_ID, Overlay, SIDEBAR_GROUP, ThreadGrouping, Workspace};
+use crate::model::{AppState, NO_PROJECT_WORKSPACE_ID, Overlay, SIDEBAR_GROUP, ThreadDensity, ThreadGrouping, Workspace};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use std::collections::HashSet;
@@ -678,6 +678,124 @@ pub(super) fn thread_status_pill(item: &ThreadItem, sectioned: bool, c: Colors) 
     }
 }
 
+/// Sizes of the sidebar's thread list in each [`ThreadDensity`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ListMetrics {
+    /// A thread row's fixed height (`None`: as tall as its two lines).
+    pub row_h: Option<Pixels>,
+    /// Space between rows.
+    pub row_gap: Pixels,
+    /// A section header's height.
+    pub section_h: Pixels,
+    /// Space above a section header that isn't the first.
+    pub section_gap: f32,
+    /// A side-by-side group card's member line.
+    pub member_h: Pixels,
+}
+
+pub(super) fn list_metrics(density: ThreadDensity) -> ListMetrics {
+    match density {
+        ThreadDensity::Comfortable => ListMetrics { row_h: None, row_gap: SP_1, section_h: H_BTN, section_gap: SIDEBAR_LIST_INSET, member_h: px(30.0) },
+        ThreadDensity::Compact => ListMetrics { row_h: Some(H_BTN), row_gap: px(1.0), section_h: H_BTN_SM, section_gap: SIDEBAR_LIST_INSET / 2.0, member_h: H_BTN_SM },
+    }
+}
+
+/// A thread row's element id: the same in both densities (click, hover, tests).
+pub(super) fn thread_row_id(item: &ThreadItem) -> SharedString {
+    SharedString::from(format!("thread-{}", item.id.as_str()))
+}
+
+/// The one status icon at the end of a compact row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompactStatus {
+    None,
+    Working,
+    NeedsYou,
+    Failed,
+    Ready,
+    Merged,
+}
+
+/// What a compact (one-line) row shows besides its title: its provider's mark, its pull request
+/// number, the elapsed time (only when the sidebar leaves the title room) and one status icon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompactSlots {
+    pub mark: Option<String>,
+    pub pr: Option<u64>,
+    pub time: Option<String>,
+    pub status: CompactStatus,
+}
+
+/// Estimated widths of a compact row's parts, to tell whether the time still fits: the list's and
+/// row's padding with the mark, a "#123" link, a character of the time, and the least title.
+const COMPACT_CHROME_W: f32 = 64.0;
+const COMPACT_PR_W: f32 = 50.0;
+const COMPACT_TIME_CHAR_W: f32 = 6.0;
+const COMPACT_TITLE_MIN_W: f32 = 90.0;
+
+/// The status [`thread_status_pill`] shows, as one icon. `sectioned`: its section names it.
+pub(super) fn compact_status(item: &ThreadItem, sectioned: bool) -> CompactStatus {
+    if item.bucket == LifecycleBucket::Settled {
+        return if item.status_label == "merged" { CompactStatus::Merged } else { CompactStatus::None };
+    }
+    if item.is_shell() {
+        return CompactStatus::None;
+    }
+    match item.status {
+        ThreadStatus::NeedsYou if sectioned => CompactStatus::None,
+        ThreadStatus::NeedsYou => CompactStatus::NeedsYou,
+        ThreadStatus::Failed => CompactStatus::Failed,
+        ThreadStatus::Working => CompactStatus::Working,
+        ThreadStatus::Ready if sectioned => CompactStatus::None,
+        ThreadStatus::Ready => CompactStatus::Ready,
+        ThreadStatus::Idle => CompactStatus::None,
+    }
+}
+
+/// The leading mark of a compact row: a shell's terminal, else its first agent's logo.
+pub(super) fn compact_mark(item: &ThreadItem) -> Option<String> {
+    if item.is_shell() {
+        return Some("shell".into());
+    }
+    item.models.first().map(|m| m.mark.clone())
+}
+
+/// Whether a compact row of a `sidebar_width` sidebar has room for the time after the title.
+pub(super) fn compact_time_fits(sidebar_width: f32, time: &str, has_pr: bool, has_status: bool) -> bool {
+    let time_w = time.chars().count() as f32 * COMPACT_TIME_CHAR_W + f32::from(SP_3);
+    let used = COMPACT_CHROME_W + time_w + if has_pr { COMPACT_PR_W } else { 0.0 } + if has_status { f32::from(ICON_SM) + f32::from(SP_3) } else { 0.0 };
+    sidebar_width - used >= COMPACT_TITLE_MIN_W
+}
+
+pub(super) fn compact_row_slots(item: &ThreadItem, sectioned: bool, pr: Option<u64>, sidebar_width: f32) -> CompactSlots {
+    let status = compact_status(item, sectioned);
+    let elapsed = &item.summary.elapsed;
+    let time = match item.status_label {
+        "cancelled" if item.bucket == LifecycleBucket::Settled => Some("Cancelled".to_string()),
+        _ if item.is_shell() || elapsed.is_empty() || elapsed == "live" => None,
+        _ => Some(elapsed.clone()),
+    }
+    .filter(|t| compact_time_fits(sidebar_width, t, pr.is_some(), status != CompactStatus::None));
+    CompactSlots { mark: compact_mark(item), pr, time, status }
+}
+
+/// A compact row's status icon: a spinner while working, a dot when it needs you or failed.
+pub(super) fn compact_status_icon(item: &ThreadItem, status: CompactStatus, c: Colors) -> Option<AnyElement> {
+    let dot = |color: Hsla| div().size(ICON_SM).flex_shrink_0().flex().items_center().justify_center().child(div().size(px(6.0)).rounded_full().bg(color));
+    let icon = |name: IconName, color: Hsla| Icon::new(name).size(ICON_XS).flex_shrink_0().text_color(color).into_any_element();
+    Some(match status {
+        CompactStatus::None => return None,
+        CompactStatus::Working => {
+            let spin_id = SharedString::from(format!("th-sp-{}", item.id.as_str()));
+            super::updates_ui::spinning_icon(IconName::LoaderCircle, f32::from(ICON_XS), Some(c.muted), spin_id).into_any_element()
+        }
+        CompactStatus::NeedsYou => dot(c.warning).into_any_element(),
+        CompactStatus::Failed => dot(c.danger).into_any_element(),
+        CompactStatus::Ready => icon(IconName::Check, c.success),
+        CompactStatus::Merged => icon(IconName::GitMerge, c.muted),
+    })
+}
+
 impl Root {
     /// Once a second: reads the folders' branches off the UI thread, at once for a new folder.
     pub(super) fn tick_heads(&mut self, cx: &mut Context<Self>) {
@@ -1301,7 +1419,15 @@ impl Root {
 
     /// One calm thread row (task or standalone pane). Never expands into pane trees.
     pub(super) fn render_thread_row(&self, item: &ThreadItem, show_workspace: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        self.render_thread_row_with(item, show_workspace, ThreadDensity::Comfortable, c, cx)
+    }
+
+    /// [`Self::render_thread_row`] in `density`: Compact is one line (mark, title, PR, time,
+    /// status) with the same id, tooltip, click, middle-click and menu as the two-line row.
+    pub(super) fn render_thread_row_with(&self, item: &ThreadItem, show_workspace: bool, density: ThreadDensity, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
+        let compact = density == ThreadDensity::Compact;
+        let sidebar_width = s.sidebar_width as f32;
         let active = thread_row_active(item, s.view(), self.home.thread.as_deref(), s.focused_pane_id.as_deref());
         let mono = crate::fonts::mono(cx);
         // Built when the tooltip shows, not on every render of every row.
@@ -1404,13 +1530,10 @@ impl Root {
         let settled_dim = item.bucket == LifecycleBucket::Settled && !active;
 
         let mut row = div()
-            .id(SharedString::from(format!("thread-{}", item.id.as_str())))
+            .id(thread_row_id(item))
             .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(SP_5)
-            .pt(px(7.0))
-            .pb(SP_4)
+            .when(!compact, |d| d.flex_col().gap(px(3.0)).px(SP_5).pt(px(7.0)).pb(SP_4))
+            .when_some(list_metrics(density).row_h.filter(|_| compact), |d, h| d.items_center().gap(SP_3).h(h).px(SP_4))
             .rounded(px(9.0))
             .border_1()
             .cursor_pointer()
@@ -1450,6 +1573,29 @@ impl Root {
                     }
                 }),
             );
+
+        if compact {
+            let slots = compact_row_slots(item, show_workspace, pr.as_ref().map(|p| p.number), sidebar_width);
+            let lead = div()
+                .debug_selector(|| "thread-mark".into())
+                .size(ICON_SM)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .children(slots.mark.as_deref().map(|m| crate::ui::code_pickers::mark(c, m, f32::from(ICON_SM), 1.0)));
+            let pr_chip = pr.map(|pr| pr_chip(item.id.as_str(), pr, c, mono.clone(), cx));
+            let time = slots.time.map(|t| div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(t));
+            let status = compact_status_icon(item, slots.status, c);
+            return row
+                .child(lead)
+                .child(title_el)
+                .children(item.remote_machine.as_deref().map(|machine| remote_icon(item.id.as_str(), machine, c)))
+                .children(pr_chip)
+                .children(time)
+                .children(status)
+                .into_any_element();
+        }
 
         let pr_chip = pr.map(|pr| pr_chip(item.id.as_str(), pr, c, mono.clone(), cx));
         if show_workspace {
@@ -1564,15 +1710,16 @@ impl Root {
         c: Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let m = list_metrics(ThreadDensity::read(self.state.read(cx)));
         div()
             .id(id)
             .flex()
             .items_center()
             .justify_between()
-            .h(px(28.0))
+            .h(m.section_h)
             .pl(SP_5)
             .pr(SP_3)
-            .mt(px(section_header_top_pad(first)))
+            .mt(px(section_header_top_pad(first).min(m.section_gap)))
             .rounded(R_SM)
             .text_size(T_XS)
             .font_weight(FontWeight::SEMIBOLD)
@@ -1585,6 +1732,13 @@ impl Root {
                 }
                 this.update_state(cx, |s| toggle_section(s, persist_key, default_open));
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    let items = this.sidebar_menu(cx);
+                    this.open_menu(e.position, Some("Sidebar".into()), items, cx);
+                }),
+            )
             .child(label)
             .child(
                 div().flex().items_center().gap(SP_2).text_size(T_XS).font_weight(FontWeight::MEDIUM)
@@ -1592,6 +1746,23 @@ impl Root {
                     .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(ICON_XS).opacity(0.7)),
             )
             .into_any_element()
+    }
+
+    /// The sidebar's own menu (right-click on a section header): row density and grouping.
+    fn sidebar_menu(&self, cx: &App) -> Vec<MenuItem> {
+        let s = self.state.read(cx);
+        let compact = ThreadDensity::read(s) == ThreadDensity::Compact;
+        let grouping = ThreadGrouping::read(s);
+        vec![
+            MenuItem::run("Compact threads", move |this, window, cx| {
+                let density = if compact { ThreadDensity::Comfortable } else { ThreadDensity::Compact };
+                this.execute(Command::SetThreadDensity(density), window, cx);
+            })
+            .checked(compact),
+            MenuItem::Separator,
+            MenuItem::run("Group by lifecycle", |this, _, cx| this.update_state(cx, |s| ThreadGrouping::Lifecycle.write(s))).checked(grouping == ThreadGrouping::Lifecycle),
+            MenuItem::run("Group by workspace", |this, _, cx| this.update_state(cx, |s| ThreadGrouping::Workspace.write(s))).checked(grouping == ThreadGrouping::Workspace),
+        ]
     }
 
     fn count_badge(n: usize, c: Colors) -> Div {
@@ -1810,7 +1981,8 @@ impl Root {
 
         // Main list: 100% threads in Lifecycle or Workspace mode.
         self.begin_group_list(threads, cx);
-        let mut body = div().flex().flex_col().gap(px(2.0));
+        let metrics = list_metrics(ThreadDensity::read(self.state.read(cx)));
+        let mut body = div().flex().flex_col().gap(metrics.row_gap);
         let mut has_leading_content = false;
         let expanded_worktrees = expanded_list(s, EXPANDED_WORKTREES);
         let settled_open = searching || section_open(s, "settled", false);
@@ -2063,7 +2235,7 @@ impl Root {
                         .child(hdr);
 
                     if open {
-                        let mut inner = div().flex().flex_col().gap_0p5().p_1();
+                        let mut inner = div().flex().flex_col().gap(metrics.row_gap).p_1();
                         if sec.threads.is_empty() && !searching {
                             if let Some(wid) = sec.workspace_id.clone() {
                                 inner = inner.child(
@@ -2847,5 +3019,119 @@ mod tests {
         assert!(!dock_collapsed_settled(ThreadGrouping::Lifecycle, 3, true));
         assert!(!dock_collapsed_settled(ThreadGrouping::Workspace, 3, false));
         assert!(!dock_collapsed_settled(ThreadGrouping::Workspace, 3, true));
+    }
+
+    fn pane_item(id: &str, provider: &str, status: ThreadStatus, elapsed: &str) -> ThreadItem {
+        ThreadItem {
+            id: ThreadId::Pane(id.into()),
+            kind: ThreadKind::Pane { pane_id: id.into(), provider: provider.into(), is_shell: provider == "shell" },
+            workspace_id: Some("w1".into()),
+            workspace: "winfer".into(),
+            title: "Fix the login flow".into(),
+            branch: None,
+            remote_machine: None,
+            models: vec![ThreadModel::from_spec(provider, None)],
+            status,
+            status_label: "working",
+            bucket: if status == ThreadStatus::Working { LifecycleBucket::Working } else { LifecycleBucket::Ready },
+            settled: None,
+            sub_threads: Vec::new(),
+            subagents: Vec::new(),
+            summary: ThreadSummary { elapsed: elapsed.into(), ..ThreadSummary::default() },
+            updated: 0,
+        }
+    }
+
+    #[test]
+    fn thread_density_defaults_to_comfortable_and_round_trips() {
+        use crate::model::ThreadDensity;
+        let mut s = AppState::new();
+        s.workspaces.push(workspace(vec![]));
+        assert_eq!(ThreadDensity::read(&s), ThreadDensity::Comfortable);
+        // Old settings files (a sidebar group without the key, or a bogus value) load unchanged.
+        s.rest.insert(SIDEBAR_GROUP.into(), json!({ "threadGrouping": "workspace" }));
+        assert_eq!(ThreadDensity::read(&s), ThreadDensity::Comfortable);
+        s.rest.insert(SIDEBAR_GROUP.into(), json!({ "threadGrouping": "workspace", "threadDensity": "tiny" }));
+        assert_eq!(ThreadDensity::read(&s), ThreadDensity::Comfortable);
+        let reset = super::super::settings_resets::find("sidebar.threadDensity").unwrap();
+        assert!(!(reset.changed)(&s));
+
+        ThreadDensity::Compact.write(&mut s);
+        assert_eq!(ThreadDensity::read(&s), ThreadDensity::Compact);
+        assert_eq!(ThreadGrouping::read(&s), ThreadGrouping::Workspace, "the other sidebar settings stay");
+        assert!((reset.changed)(&s));
+        let mut back = AppState::new();
+        back.hydrate(s.snapshot());
+        assert_eq!(ThreadDensity::read(&back), ThreadDensity::Compact);
+        (reset.reset)(&mut back);
+        assert_eq!(ThreadDensity::read(&back), ThreadDensity::Comfortable);
+        assert_eq!(super::super::overlays::sidebar_density_title(ThreadDensity::Comfortable), "Sidebar: Compact threads");
+        assert_eq!(super::super::overlays::sidebar_density_title(ThreadDensity::Compact), "Sidebar: Comfortable threads");
+    }
+
+    #[test]
+    fn compact_rows_are_one_fixed_line_and_lists_tighten() {
+        use super::{list_metrics, section_header_top_pad};
+        use crate::model::ThreadDensity;
+        use crate::theme::{H_BTN, H_BTN_SM};
+        use gpui_kit::px;
+        let comfy = list_metrics(ThreadDensity::Comfortable);
+        let compact = list_metrics(ThreadDensity::Compact);
+        // Comfortable stays as it was: two lines as tall as they are, 28 px headers, 2 px gaps.
+        assert_eq!(comfy.row_h, None);
+        assert_eq!((comfy.section_h, comfy.row_gap, comfy.member_h), (px(28.0), px(2.0), px(30.0)));
+        assert_eq!(section_header_top_pad(false).min(comfy.section_gap), 8.0);
+        // Compact: one 28 px line (the two-line row is ~53 px), everything around it tighter.
+        assert_eq!(compact.row_h, Some(H_BTN));
+        assert_eq!(compact.section_h, H_BTN_SM);
+        assert!(compact.row_gap < comfy.row_gap && compact.member_h < comfy.member_h && compact.section_gap < comfy.section_gap);
+        assert_eq!(section_header_top_pad(true).min(compact.section_gap), 0.0, "the first header keeps no extra gap");
+    }
+
+    #[test]
+    fn compact_row_shows_mark_title_pr_time_and_status() {
+        use super::{CompactStatus, compact_row_slots, compact_time_fits};
+        let working = pane_item("p1", "claude", ThreadStatus::Working, "7m");
+        let slots = compact_row_slots(&working, true, Some(412), 256.0);
+        assert_eq!(slots.mark.as_deref(), Some("claude"));
+        assert_eq!(slots.pr, Some(412));
+        assert_eq!(slots.status, CompactStatus::Working);
+        assert_eq!(slots.time.as_deref(), Some("7m"));
+        // A narrow sidebar drops the time before the title, never the PR or status.
+        let narrow = compact_row_slots(&working, true, Some(412), 200.0);
+        assert_eq!((narrow.time, narrow.pr, narrow.status), (None, Some(412), CompactStatus::Working));
+        assert!(compact_time_fits(200.0, "7m", false, false));
+        assert!(!compact_time_fits(256.0, "Yesterday", true, true), "a long time gives way first");
+        assert!(!compact_time_fits(180.0, "7m", true, true));
+
+        // Needs you / Ready: shown unless its section already says it, like the two-line row.
+        let asks = pane_item("p2", "codex", ThreadStatus::NeedsYou, "live");
+        assert_eq!(compact_row_slots(&asks, false, None, 256.0).status, CompactStatus::NeedsYou);
+        assert_eq!(compact_row_slots(&asks, true, None, 256.0).status, CompactStatus::None);
+        assert_eq!(compact_row_slots(&asks, false, None, 256.0).time, None, "live has no time");
+        let failed = pane_item("p3", "claude", ThreadStatus::Failed, "2h");
+        assert_eq!(compact_row_slots(&failed, true, None, 256.0).status, CompactStatus::Failed);
+        let shell = pane_item("p4", "shell", ThreadStatus::Idle, "3m");
+        let shell_slots = compact_row_slots(&shell, true, None, 256.0);
+        assert_eq!((shell_slots.mark.as_deref(), shell_slots.status, shell_slots.time), (Some("shell"), CompactStatus::None, None));
+        let mut merged = pane_item("p5", "claude", ThreadStatus::Ready, "Yesterday");
+        merged.bucket = LifecycleBucket::Settled;
+        merged.status_label = "merged";
+        assert_eq!(compact_row_slots(&merged, true, None, 256.0).status, CompactStatus::Merged);
+    }
+
+    #[test]
+    fn row_and_drag_ids_are_the_same_in_both_densities() {
+        use super::super::thread_groups::{thread_drag_id, tile_of};
+        use super::thread_row_id;
+        // One code path builds them, density only changes the layout: what a click, drag or drop
+        // finds is the same.
+        let pane = pane_item("p1", "claude", ThreadStatus::Working, "7m");
+        assert_eq!(thread_row_id(&pane).as_ref(), "thread-p1");
+        assert_eq!(thread_drag_id(&tile_of(&pane)).as_ref(), "thread-dnd-p1");
+        let mut task = pane_item("t1", "claude", ThreadStatus::Working, "7m");
+        task.id = ThreadId::Task("t1".into());
+        assert_eq!(thread_row_id(&task).as_ref(), "thread-t1");
+        assert_eq!(thread_drag_id(&tile_of(&task)).as_ref(), "thread-dnd-thread:t1");
     }
 }

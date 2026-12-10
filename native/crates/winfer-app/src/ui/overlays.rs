@@ -155,6 +155,8 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     add("Browser: reload", C::BrowserHistory(0));
     add("Browser: open address…", C::BrowserFocusUrl);
     add("Toggle sidebar", C::ToggleSidebar);
+    let density = crate::model::ThreadDensity::read(s);
+    add(sidebar_density_title(density), C::SetThreadDensity(density.other()));
     add("Toggle browser", C::ToggleBrowser);
     add("Side panel: terminal", C::SidePanel { panel: SidePanel::Terminal, show: true });
     add("Side panel: Android device", C::SidePanel { panel: SidePanel::Device, show: true });
@@ -185,6 +187,14 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
             Entry { title, keys, commands }
         })
         .collect()
+}
+
+/// The palette entry that switches the sidebar's thread rows to the other density.
+pub(super) fn sidebar_density_title(current: crate::model::ThreadDensity) -> &'static str {
+    match current {
+        crate::model::ThreadDensity::Comfortable => "Sidebar: Compact threads",
+        crate::model::ThreadDensity::Compact => "Sidebar: Comfortable threads",
+    }
 }
 
 /// A key cap in the palette's rows and footer.
