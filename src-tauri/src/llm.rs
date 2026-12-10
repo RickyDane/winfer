@@ -119,7 +119,8 @@ fn claude(model: &str, system: &str, user: &str) -> Result<String, String> {
     let dir = scratch_dir()?;
     let result = std::fs::write(dir.join("system.txt"), system).map_err(|e| e.to_string()).and_then(|_| {
         let mut cmd = Command::new(&launcher.program);
-        cmd.args(&launcher.args).args(claude_args(&dir, model)).current_dir(&dir);
+        let (key, value) = crate::env::claude_entrypoint();
+        cmd.args(&launcher.args).args(claude_args(&dir, model)).env(key, value).current_dir(&dir);
         run(cmd, user, "Claude Code")
     });
     let _ = std::fs::remove_dir_all(&dir);

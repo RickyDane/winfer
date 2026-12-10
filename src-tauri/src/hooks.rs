@@ -569,6 +569,7 @@ mod tests {
             let out = Command::new("claude")
                 .args(std::env::var("BG_E2E_PROMPT").ok().map(|p| vec!["--append-system-prompt".to_string(), p]).unwrap_or_default())
                 .args(["-p", "--model", "haiku", "--strict-mcp-config", "--mcp-config", &config.to_string(), "--allowedTools", "mcp__winfer__bg,Bash(curl:*)", "--output-format", "stream-json", "--verbose"])
+                .env(crate::env::CLAUDE_ENTRYPOINT, crate::env::claude_entrypoint().1)
                 .arg("Start the dev server `sh server.sh` (it prints 'ready on :4321' when up) in the background, wait until it is ready, tell me the port, then stop it.")
                 .current_dir(&dir)
                 .output()

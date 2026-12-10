@@ -400,7 +400,8 @@ const ENV: &[(&str, &str)] = &[
 /// definition) doesn't give one of their own.
 /// When Ultracode is on, `CLAUDE_CODE_WORKFLOWS=1` makes dynamic workflows available at startup
 /// (Pro plans default them off, which otherwise forces `ultracodeAvailable: false`).
-/// And the account's config dir.
+/// And the account's config dir. Last, the entrypoint label ([`crate::env::claude_entrypoint`]),
+/// so nothing before it overrides it.
 fn env(opts: &Opts) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     if let Some(m) = &opts.sub_model {
@@ -410,6 +411,9 @@ fn env(opts: &Opts) -> Vec<(String, String)> {
         env.push(("CLAUDE_CODE_WORKFLOWS".into(), "1".into()));
     }
     env.extend(opts.account_env());
+    let (key, value) = crate::env::claude_entrypoint();
+    env.retain(|(k, _)| k != key);
+    env.push((key.into(), value));
     env
 }
 
@@ -2013,6 +2017,22 @@ mod tests {
     }
 
     #[test]
+    fn entrypoint_defaults_to_winfer_and_host_value_wins() {
+        use crate::env::{CLAUDE_ENTRYPOINT, claude_entrypoint_from};
+        assert_eq!(claude_entrypoint_from(None), (CLAUDE_ENTRYPOINT, "winfer".to_string()));
+        assert_eq!(claude_entrypoint_from(Some(String::new())), (CLAUDE_ENTRYPOINT, "winfer".to_string()));
+        assert_eq!(claude_entrypoint_from(Some("my-label".into())), (CLAUDE_ENTRYPOINT, "my-label".to_string()));
+
+        // env(&opts) carries exactly one, last, and it is the host's value when set (this test
+        // may itself run under a Claude Code that sets one), else "winfer".
+        let opts = Opts { ultracode: true, sub_model: Some("haiku".into()), ..super::sleep_tests::test_opts() };
+        let env = env(&opts);
+        let expected = crate::env::env_var(CLAUDE_ENTRYPOINT).unwrap_or_else(|| "winfer".into());
+        assert_eq!(env.iter().filter(|(k, _)| k == CLAUDE_ENTRYPOINT).count(), 1);
+        assert_eq!(env.last(), Some(&(CLAUDE_ENTRYPOINT.to_string(), expected)));
+    }
+
+    #[test]
     fn set_ultracode_enables_workflows_and_survives_effort_changes() {
         let (mut b, _rx) = bridge();
         let (me, lines) = channel();
@@ -2662,7 +2682,7 @@ mod sleep_tests {
     use super::tests::bridge;
     use super::*;
 
-    fn test_opts() -> Opts {
+    pub(super) fn test_opts() -> Opts {
         Opts {
             cwd: std::env::temp_dir(),
             model: String::new(),
