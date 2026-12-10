@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "deploy:staging": "pnpm --dir ../mobile build && wrangler deploy --env staging",
     "types": "wrangler types",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
