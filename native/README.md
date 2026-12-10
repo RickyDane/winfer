@@ -130,6 +130,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_VIEWER_DIFF=inline|split`: the file viewer starts in its diff mode
 - `WINFER_NATIVE_FILE_TREE=1|0`: the Files panel starts with its file tree shown or hidden (else it hides in a narrow panel)
 - `WINFER_NATIVE_THEME=light`: starts in this theme (any theme id)
+- `WINFER_NATIVE_SIDEBAR_DENSITY=compact|comfortable`: starts with these sidebar thread rows
 - `WINFER_NATIVE_DEVICE_DEMO=1` (`menu`: with the start menu open): the Devices panel shows two made-up Android devices, one mirrored with a drawn screen; `WINFER_NATIVE_LAYER=devices` opens it
 - `WINFER_NATIVE_WORKSPACE=<dir>`: opens a workspace for this folder at launch
 - `WINFER_NATIVE_VIEW=start|workspace|overview|home`: starts in this view instead of the start page

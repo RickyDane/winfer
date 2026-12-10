@@ -86,6 +86,13 @@ pub const RESETS: &[Reset] = &[
         reset: |s| crate::model::ThreadGrouping::Lifecycle.write(s),
     },
     Reset {
+        id: "sidebar.threadDensity",
+        page: "theme",
+        label: "Thread rows",
+        changed: |s| crate::model::ThreadDensity::read(s) != crate::model::ThreadDensity::Comfortable,
+        reset: |s| crate::model::ThreadDensity::Comfortable.write(s),
+    },
+    Reset {
         id: "sidebar.subThreadsAsPanes",
         page: "theme",
         label: "Open sub-agents as panes",

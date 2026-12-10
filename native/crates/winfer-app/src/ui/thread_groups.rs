@@ -3,7 +3,7 @@
 //! is the overview narrowed to them, so each keeps its full tile (header, chat, composer).
 
 use super::menu::MenuItem;
-use super::sidebar::{project_badge, thread_status_pill};
+use super::sidebar::{compact_mark, compact_status, compact_status_icon, list_metrics, project_badge, thread_status_pill};
 use super::thread_overview::{overview_tile_ids, parse_thread_tile_id, thread_tile_id};
 use super::threads::{LifecycleBucket, ThreadId, ThreadItem, ThreadList};
 use super::*;
@@ -91,6 +91,11 @@ fn drop_hint(groups: &winfer_core::groups::ThreadGroups, groupable: &HashSet<Str
     })
 }
 
+/// The drag source and drop target around a sidebar thread row: the same in both densities.
+pub(super) fn thread_drag_id(tile: &str) -> SharedString {
+    SharedString::from(format!("thread-dnd-{tile}"))
+}
+
 impl Root {
     /// Called before the sidebar lists its threads.
     pub(super) fn begin_group_list(&mut self, threads: &ThreadList, cx: &App) {
@@ -113,11 +118,12 @@ impl Root {
             }
             return Some(self.render_group_card(&group, threads, c, cx));
         }
-        let row = self.render_thread_row(item, show_workspace, c, cx);
+        let density = crate::model::ThreadDensity::read(self.state.read(cx));
+        let row = self.render_thread_row_with(item, show_workspace, density, c, cx);
         let hint = self.drop_hint_for(&tile, &tile, cx);
         let dragged = self.sidebar.group_drag.dragging.as_deref() == Some(tile.as_str());
         let el = div()
-            .id(SharedString::from(format!("thread-dnd-{tile}")))
+            .id(thread_drag_id(&tile))
             .relative()
             .rounded(px(9.0))
             .when(dragged, |d| d.opacity(0.45))
@@ -276,13 +282,15 @@ impl Root {
         let (open_group, open_tile) = (group_id.to_string(), tile.to_string());
         let menu_tile = tile.to_string();
         let menu_item = item.cloned();
+        let density = crate::model::ThreadDensity::read(self.state.read(cx));
+        let compact = density == crate::model::ThreadDensity::Compact;
         div()
             .id(SharedString::from(format!("group-member-{tile}")))
             .flex()
             .items_center()
             .gap(SP_3)
             .min_w_0()
-            .h(px(30.0))
+            .h(list_metrics(density).member_h)
             .px(SP_3)
             .rounded(px(7.0))
             .cursor_pointer()
@@ -305,7 +313,11 @@ impl Root {
                     this.open_menu(e.position, title, items, cx);
                 }),
             )
-            .children(item.map(|i| project_badge(i, c)))
+            // Compact: the agent's mark and one status icon, like a compact thread row.
+            .when(!compact, |d| d.children(item.map(|i| project_badge(i, c))))
+            .when(compact, |d| {
+                d.children(item.and_then(compact_mark).map(|m| div().size(ICON_SM).flex_shrink_0().flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, &m, f32::from(ICON_SM), 1.0))))
+            })
             .child(
                 div()
                     .flex_1()
@@ -316,7 +328,8 @@ impl Root {
                     .text_color(if focused { c.fg } else if settled { c.muted } else { c.fg })
                     .child(title),
             )
-            .children(item.and_then(|i| thread_status_pill(i, false, c)))
+            .when(!compact, |d| d.children(item.and_then(|i| thread_status_pill(i, false, c))))
+            .when(compact, |d| d.children(item.and_then(|i| compact_status_icon(i, compact_status(i, false), c))))
             .into_any_element()
     }
 

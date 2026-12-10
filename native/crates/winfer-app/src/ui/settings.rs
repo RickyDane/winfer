@@ -856,6 +856,16 @@ impl Root {
             cx,
             |this, g, cx| this.update_state(cx, |s| g.write(s)),
         );
+        use crate::model::ThreadDensity;
+        let density = ThreadDensity::read(self.state.read(cx));
+        let density_picker = self.seg_control_icons(
+            "sidebar-density",
+            vec![(ThreadDensity::Comfortable, IconName::Rows2, "Comfortable"), (ThreadDensity::Compact, IconName::Rows4, "Compact")],
+            density,
+            c,
+            cx,
+            |this, d, cx| this.update_state(cx, |s| d.write(s)),
+        );
         let open_as_panes = self.state.read(cx).open_sub_threads_as_panes();
         let subthreads_toggle = self.toggle("sidebar-sub-threads-as-panes", open_as_panes, c, cx, |this, cx| {
             this.update_state(cx, |s| s.set_open_sub_threads_as_panes(!s.open_sub_threads_as_panes()));
@@ -881,6 +891,7 @@ impl Root {
             .child(sect(c, "Sidebar").child(
                 rows(c)
                     .child(srow(c, "Group threads by").desc("Lifecycle: Ready, Working and Settled sections with workspace filter chips. Workspace: threads grouped under each workspace, with Settled at the bottom.").reset(self.reset_button("sidebar.grouping", c, cx)).control(grouping_picker))
+                    .child(srow(c, "Thread rows").desc("Comfortable: two lines per thread with its branch. Compact: one line each, so about twice as many fit. Also “Sidebar: Compact threads” in the command palette.").reset(self.reset_button("sidebar.threadDensity", c, cx)).control(density_picker))
                     .child(srow(c, "Open sub-agents as panes").desc("Off: task agents start as headless sub-agents inside their task instead of tiling into the workspace. On: open every task sub-agent as a workspace pane.").reset(self.reset_button("sidebar.subThreadsAsPanes", c, cx)).control(subthreads_toggle))
                     .child(srow(c, "Settle idle threads").desc("A thread nobody touched for the time below (no message sent, no work by it or its sub-agents) moves to Settled. Anything working, asking, with a running sub-agent or background process, or open right now stays. Working in it again, or sending a message, brings it back.").reset(self.reset_button("sidebar.autoSettle", c, cx)).control(settle_toggle))
                     .child(srow(c, "Settle after").desc("How long a thread sits untouched first.").reset(self.reset_button("sidebar.autoSettleHours", c, cx)).control(settle_after).disabled(!settle_on, "Turn on “Settle idle threads” to change this")),
