@@ -49,6 +49,20 @@ pub(super) struct MobileBridge {
     home_asks: Vec<HomeAsk>,
     /// The Home question the phones were last told about.
     home_told: Option<HomeAsk>,
+    /// A chat's stats line as last sent, and when: a streaming turn updates it every few seconds, not per token.
+    stats: std::cell::RefCell<HashMap<String, (Instant, Option<Value>)>>,
+}
+
+/// How often a streaming turn's stats reach the phones.
+const STATS_EVERY: Duration = Duration::from_secs(3);
+
+/// An `ask_user` call's questions from the first unanswered one, as `request.form`.
+fn questions_form(p: &agent_api::PendingQuestions) -> Value {
+    let rest = p.questions.iter().skip(p.answers.len()).map(|q| {
+        let options: Vec<(&str, &str)> = q.options.iter().map(|o| (o.label.as_str(), o.description.as_deref().unwrap_or(""))).collect();
+        crate::code::mobile::form_question(q.header.as_deref().unwrap_or(""), &q.question, &options, q.multi)
+    });
+    crate::code::mobile::form_json(&p.call, p.answers.len(), rest.collect())
 }
 
 /// A question one of Home's orchestrators (the conductor's or a task's) waits on.
@@ -425,8 +439,25 @@ impl Root {
             request = Some(AgentRequest { kind: "approval", text: format!("{title}\n\n{text}"), options: None });
             reply = None;
         }
-        let config = self.chat(&pane.id).map(|m| chat_config(&m.read(cx).state));
+        let chat = self.chat(&pane.id);
+        let config = chat.as_ref().map(|m| chat_config(&m.read(cx).state));
         let background = self.mobile_bg_items(&pane.id, cx);
+        // The whole form, when the request is one of its questions (feature `form`).
+        let form = if request.as_ref().is_some_and(|r| r.kind == "question") {
+            match chat.as_ref().and_then(|m| crate::code::mobile::chat_form(&m.read(cx).state, self.chat_answered(&pane.id, cx))) {
+                Some(f) => Some(f),
+                None => self.pane_questions(&pane.id).map(questions_form),
+            }
+        } else {
+            None
+        };
+        let plan = chat.as_ref().and_then(|m| crate::code::mobile::plan_json(&m.read(cx).state.todos));
+        let stats = chat.as_ref().and_then(|m| self.chat_stats_throttled(&pane.id, &m.read(cx).state));
+        let pr = self.pane_pr_json(pane);
+        let mut request = serde_json::to_value(&request).unwrap_or(Value::Null);
+        if let (Some(form), Some(r)) = (form, request.as_object_mut()) {
+            r.insert("form".into(), form);
+        }
         json!({
             "id": pane.id, "title": s.pane_label(pane), "localOnly": pane.local_only,
             "workspace": s.workspaces.iter().find(|w| w.id == pane.workspace_id).map_or("", |w| w.name.as_str()),
@@ -437,7 +468,22 @@ impl Root {
             // Its worktree's branch, else the one checked out in the folder it works in.
             "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
             "head": pane.worktree.is_none().then(|| self.sidebar.heads.get(&pane.cwd).cloned().flatten()).flatten(),
+            "pr": pr, "plan": plan, "stats": stats,
         })
+    }
+
+    /// A chat's stats line, renewed at most every `STATS_EVERY` while its turn streams.
+    fn chat_stats_throttled(&self, id: &str, state: &crate::code::state::CodeState) -> Option<Value> {
+        let mut cache = self.mobile.stats.borrow_mut();
+        if let Some((at, v)) = cache.get(id)
+            && at.elapsed() < STATS_EVERY
+            && (state.busy || v.as_ref().is_some_and(|v| v["live"] == false))
+        {
+            return v.clone();
+        }
+        let v = crate::code::mobile::chat_stats(state, now_ms() as u64);
+        cache.insert(id.to_string(), (Instant::now(), v.clone()));
+        v
     }
 
     pub(super) fn mobile_mirror(&self, cx: &App) -> Value {
@@ -765,6 +811,19 @@ impl Root {
         if kind == "usage.get" {
             return self.mobile_usage_get(&req, reply, cx);
         }
+        if kind == "usage.set" {
+            let Some(on) = req["autoSwitch"].as_bool() else {
+                return reply(json!({ "t": "ack", "ok": false, "error": "Nothing to change." }));
+            };
+            // The accounts file: off the UI thread.
+            std::thread::spawn(move || {
+                reply(match winfer_backend::accounts::set_auto_switch(on) {
+                    Ok(()) => json!({ "t": "ack", "ok": true, "value": on }),
+                    Err(e) => json!({ "t": "ack", "ok": false, "error": e }),
+                })
+            });
+            return;
+        }
         if kind == "models.get" {
             return self.mobile_models_get(&req, reply, cx);
         }
@@ -848,10 +907,14 @@ impl Root {
                 };
                 let (wanted_model, wanted_effort) = (req["model"].as_str().filter(|m| !m.is_empty()), req["effort"].as_str().filter(|e| !e.is_empty()));
                 let wanted_mode = req["mode"].as_str().map(str::trim).and_then(Mode::parse);
+                let wanted_ultra = req["ultracode"].as_bool();
                 let st = { let s = &model.read(cx).state; (s.model.clone(), s.models.clone()) };
                 let spec = wanted_model.map_or(st.0.clone(), str::to_string);
                 if wanted_model.is_some() && !st.1.iter().any(|m| m.spec == spec) {
                     return reply(json!({ "t": "ack", "ok": false, "error": "That model isn't available." }));
+                }
+                if wanted_ultra == Some(true) && !crate::code::names::supports_ultracode(&spec) {
+                    return reply(json!({ "t": "ack", "ok": false, "error": "Ultracode works with Claude Code, Codex and Antigravity models." }));
                 }
                 if let Some(level) = wanted_effort {
                     let offered = effort_levels(match_model(&st.1, &spec).and_then(|i| i.efforts.clone()));
@@ -869,8 +932,12 @@ impl Root {
                     if let Some(mode) = wanted_mode {
                         m.send(Cmd::SetMode(mode), cx);
                     }
+                    if let Some(on) = wanted_ultra {
+                        m.send(Cmd::SetUltracode(on), cx);
+                    }
                 });
-                log(self, format!("Set {} from your phone", [wanted_model.map(|m| model_name(m, None)), wanted_effort.map(|e| format!("{e} effort")), wanted_mode.map(|m| format!("{} mode", m.label()))].into_iter().flatten().collect::<Vec<_>>().join(" · ")), cx);
+                let ultra = wanted_ultra.map(|on| format!("Ultracode {}", if on { "on" } else { "off" }));
+                log(self, format!("Set {} from your phone", [wanted_model.map(|m| model_name(m, None)), wanted_effort.map(|e| format!("{e} effort")), wanted_mode.map(|m| format!("{} mode", m.label())), ultra].into_iter().flatten().collect::<Vec<_>>().join(" · ")), cx);
                 self.mobile_broadcast(&pane.id, true, cx);
                 reply(ok);
             }
@@ -917,6 +984,41 @@ impl Root {
                 log(self, format!("Answered from your phone: {}", short(&text, 80)), cx);
                 reply(ok);
             }
+            "answer" => {
+                let form = req["formId"].as_str().unwrap_or_default();
+                let Some(answers) = crate::code::mobile::form_answers(&req["answers"]) else {
+                    return reply(json!({ "t": "ack", "ok": false, "error": "No answers." }));
+                };
+                // A chat's form: what the phone answered one by one before, then these.
+                if let Some(model) = self.chat(&asker) {
+                    let pending = model.read(cx).state.approvals.first().filter(|a| !a.questions.is_empty()).map(|a| (a.id.clone(), a.questions.len()));
+                    if let Some((aid, total)) = pending.filter(|(aid, _)| aid == form) {
+                        let mut all = self.mobile.answers.remove(&asker).filter(|(a, _)| *a == aid).map(|(_, v)| v).unwrap_or_default();
+                        all.extend(answers);
+                        if all.len() != total {
+                            return reply(json!({ "t": "ack", "ok": false, "error": "That form changed. Look again." }));
+                        }
+                        log(self, format!("Answered {total} question{} from your phone", if total == 1 { "" } else { "s" }), cx);
+                        model.update(cx, |m, cx| m.send(Cmd::Answer { id: aid, answers: all }, cx));
+                        return reply(ok);
+                    }
+                }
+                // An `ask_user` call's questions.
+                if let Some(i) = self.questions.iter().position(|q| q.pane_id == asker && q.call == form) {
+                    let q = &mut self.questions[i];
+                    if q.answers.len() + answers.len() != q.questions.len() {
+                        return reply(json!({ "t": "ack", "ok": false, "error": "That form changed. Look again." }));
+                    }
+                    q.answers.extend(answers);
+                    let done = self.questions.remove(i).unwrap();
+                    agent_api::respond(&done.call, true, agent_api::answers_text(&done.questions, &done.answers));
+                    log(self, format!("Answered {} question{} from your phone", done.questions.len(), if done.questions.len() == 1 { "" } else { "s" }), cx);
+                    self.finish_question(&done.pane_id, i == 0, window, cx);
+                    return reply(ok);
+                }
+                reply(json!({ "t": "ack", "ok": false, "error": "That form is no longer open." }))
+            }
+            "changes.get" | "changes.diff" => self.mobile_changes(&pane, &kind, &req, reply),
             "choose" => {
                 let n = req["option"].as_u64().unwrap_or(0) as usize;
                 if let Some(model) = self.chat(&asker).filter(|m| m.read(cx).state.approvals.first().is_some_and(|a| !a.questions.is_empty())) {
@@ -1136,7 +1238,9 @@ impl Root {
         let mode = chat.then(|| req["mode"].as_str().map(str::trim).and_then(crate::code::protocol::Mode::parse).map(|m| m.id().to_string())).flatten();
         let attachments = if chat { crate::code::state::attachments_from_json(&req["attachments"]) } else { Vec::new() };
         let what = prompt.as_ref().map_or(String::new(), |p| format!(": {}", p.chars().take(80).collect::<String>()));
-        let opts = AddPane { workspace_id: Some(ws.clone()), prompt, attachments, model, effort, mode, ..Default::default() };
+        // `worktree` (feature `start.worktree`): a new worktree or the current branch; else the project's setting.
+        let worktree = req["worktree"].as_bool().or_else(|| s.workspaces.iter().find(|w| w.id == ws).map(|w| w.use_worktrees));
+        let opts = AddPane { workspace_id: Some(ws.clone()), prompt, attachments, model, effort, mode, worktree, ..Default::default() };
         // An agent starts as a thread of the user's own (a shell as a plain pane).
         let id = match self.start_session(&wanted, opts, cx) {
             Ok((_, pane)) => pane,
@@ -1146,6 +1250,48 @@ impl Root {
         // Started right away: the desktop may show another workspace, and a tile only starts when drawn.
         self.start_detached(&id, cx);
         json!({ "t": "ack", "ok": true, "paneId": id })
+    }
+
+    /// `changes.get` / `changes.diff` (feature `changes`): the thread's changed files against its
+    /// base branch, or one file's diff. git runs on a thread of its own.
+    fn mobile_changes(&self, pane: &Pane, kind: &str, req: &Value, reply: impl Fn(Value) + Send + 'static) {
+        let (root, branch, base) = match &pane.worktree {
+            Some(w) => (w.path.clone(), Some(w.branch.clone()), Some(w.base.clone()).filter(|b| !b.is_empty())),
+            None => (pane.cwd.clone(), self.sidebar.heads.get(&pane.cwd).cloned().flatten(), None),
+        };
+        if root.is_empty() {
+            return reply(json!({ "t": "ack", "ok": false, "error": "This thread has no folder." }));
+        }
+        let (pane_id, path, diff) = (pane.id.clone(), req["path"].as_str().unwrap_or_default().to_string(), kind == "changes.diff");
+        std::thread::spawn(move || {
+            use winfer_core::change_summary::{file_patch, phone_changes, worktree_changes};
+            let root_path = winfer_core::folders::expand(&root);
+            let found = match worktree_changes(&root_path, base.as_deref()) {
+                Ok(found) => found,
+                Err(e) => return reply(json!({ "t": "ack", "ok": false, "error": format!("Couldn't read the changes: {e}") })),
+            };
+            if diff {
+                const MAX: usize = 256 << 10;
+                let Some(mut text) = file_patch(&found.1, &path) else {
+                    return reply(json!({ "t": "ack", "ok": false, "error": "That file has no changes." }));
+                };
+                let cut = text.len() > MAX;
+                if cut {
+                    let mut end = MAX;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.truncate(end);
+                }
+                return reply(json!({ "t": "diff", "paneId": pane_id, "path": path, "diff": text, "cut": cut }));
+            }
+            let mut out = phone_changes(&found.0);
+            out["t"] = json!("changes");
+            out["paneId"] = json!(pane_id);
+            out["branch"] = json!(branch);
+            out["base"] = json!(base);
+            reply(out);
+        });
     }
 
     /// The phone's thread: the agent's session when winfer can read it, else the screen.
@@ -1178,7 +1324,8 @@ fn request_pane_id(req: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::agent_api::{Ask, AskOption, PendingQuestions};
-    use super::{HomeAsk, Root, from_task, model_efforts, orchestrator_pane_stub, provider_models_json, question_request, queue_asks, task_json};
+    use super::{HomeAsk, Root, from_task, model_efforts, orchestrator_pane_stub, provider_models_json, question_request, questions_form, queue_asks, task_json};
+    use serde_json::json;
     use crate::code::protocol::ModelInfo;
     use std::time::Instant;
 
@@ -1310,6 +1457,14 @@ mod tests {
         let r = question_request(&p);
         assert_eq!(r.text, "DB (1/2)\nWhich?\n(Several apply? Type them, comma-separated.)");
         assert_eq!(r.options.unwrap()[1].label, "Type something");
+    }
+
+    #[test]
+    fn an_ask_user_form_lists_what_is_left_to_answer() {
+        let ask = |q: &str, d: Option<&str>| Ask { header: Some("DB".into()), question: q.into(), options: vec![AskOption { label: "pg".into(), description: d.map(str::to_string) }], multi: false };
+        let p = PendingQuestions { pane_id: "p".into(), questions: vec![ask("Which?", None), ask("Next?", Some("fast"))], answers: vec!["pg".into()], asked_at: Instant::now(), call: "c1".into() };
+        let f = questions_form(&p);
+        assert_eq!(f, json!({ "id": "c1", "offset": 1, "questions": [{ "header": "DB", "question": "Next?", "options": [{ "label": "pg", "detail": "fast" }], "multi": false }] }));
     }
 
     #[test]

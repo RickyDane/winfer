@@ -70,6 +70,11 @@ pub(super) fn seen(device: &str) {
     PHONES.lock().entry(device.to_string()).or_default().seen = Some(Instant::now());
 }
 
+/// A phone asked for something lately.
+pub(super) fn any_phone() -> bool {
+    PHONES.lock().values().any(alive)
+}
+
 fn alive(p: &Phone) -> bool {
     p.seen.is_some_and(|t| t.elapsed() < LEASE)
 }

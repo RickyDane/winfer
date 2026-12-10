@@ -1081,7 +1081,14 @@ impl Root {
     }
 
     /// Serves `usage.get` for the phone with both plan limits and actual token/cost usage.
-    pub(super) fn mobile_usage_get(&mut self, req: &Value, reply: impl Fn(Value) + 'static, cx: &mut Context<Self>) {
+    pub(super) fn mobile_usage_get(&mut self, req: &Value, reply: impl Fn(Value) + Send + Sync + 'static, cx: &mut Context<Self>) {
+        // Feature `usage.accounts`: which account is in use and the auto-switch setting, read
+        // from the accounts file off the UI thread.
+        let reply = std::sync::Arc::new(reply);
+        let reply = move |usage: Value| {
+            let reply = reply.clone();
+            std::thread::spawn(move || reply(with_accounts(usage)));
+        };
         let range = req["range"].as_str().and_then(Range::parse).unwrap_or(Range::Week);
         let fresh = self.usage_page.rows.is_some()
             && self.usage_page.history_at.is_some_and(|at| now_ms() - at < 60_000.0);
@@ -1512,6 +1519,20 @@ impl Root {
         }
         Some(div().flex().flex_col().gap_4().child(section(c, "Failed calls", note)).child(rows))
     }
+}
+
+/// A `usage` reply with the auto-switch setting and each provider's account in use. Blocks
+/// (reads the accounts file).
+fn with_accounts(mut usage: Value) -> Value {
+    use winfer_backend::accounts;
+    usage["autoSwitch"] = serde_json::json!(accounts::auto_switch());
+    for p in usage["providers"].as_array_mut().into_iter().flatten() {
+        let active = p["id"].as_str().and_then(|id| accounts::pick(id, &[])).map(|a| winfer_core::usage::usage_key(&a));
+        for a in p["accounts"].as_array_mut().into_iter().flatten() {
+            a["active"] = serde_json::json!(active.is_some() && a["key"].as_str() == active.as_deref());
+        }
+    }
+    usage
 }
 
 #[cfg(test)]

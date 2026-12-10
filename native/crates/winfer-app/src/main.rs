@@ -103,6 +103,8 @@ fn main() {
         return;
     };
     telemetry::install_hooks();
+    // The phone protocol's extensions this app answers (docs/mobile/protocol.md, "Features").
+    winfer_backend::mobile::set_features(&winfer_core::code::mobile::PHONE_FEATURES);
     if let Err(err) = backend::start() {
         eprintln!("winfer failed to start: {err}");
         std::process::exit(1);

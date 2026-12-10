@@ -315,10 +315,26 @@ fn gh(root: &str, args: &[&str]) -> Option<String> {
 }
 
 impl Root {
+    /// The pull request a paired phone shows for a pane (`Pane.pr`, feature `pr`).
+    pub(super) fn pane_pr_json(&self, pane: &Pane) -> Option<serde_json::Value> {
+        let pr = match demo_pr(&pane.id) {
+            Some(pr) => pr,
+            None => {
+                let (dir, branch) = pane_target(pane, &self.sidebar.heads)?;
+                self.sidebar.prs.get(&dir, &branch)?.clone()
+            }
+        };
+        Some(serde_json::json!({
+            "number": pr.number, "title": pr.title, "url": pr.url, "state": pr.state.word(),
+            "checks": pr.checks.map(|c| match c { Checks::Passed => "passed", Checks::Running => "running", Checks::Failed => "failed" }),
+        }))
+    }
+
     /// Once a second, while the sidebar shows: finds new folders' checkouts, else asks about the
     /// one repository that is due.
     pub(super) fn tick_prs(&mut self, cx: &mut Context<Self>) {
-        if self.sidebar.prs.busy || !self.state.read(cx).sidebar_open {
+        // A connected phone shows them too (its thread rows and headers).
+        if self.sidebar.prs.busy || !(self.state.read(cx).sidebar_open || super::mobile_panel::any_phone()) {
             return;
         }
         let dirs = wanted_dirs(self.state.read(cx), &self.sidebar.heads);
