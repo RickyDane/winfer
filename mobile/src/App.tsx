@@ -19,6 +19,7 @@ import { Usage } from "./screens/Usage";
 import { Android } from "./screens/Android";
 import { Browser } from "./screens/Browser";
 import { Files } from "./screens/Files";
+import { Changes } from "./screens/Changes";
 import { Overview, Project } from "./screens/Overview";
 // xterm is big: only loaded when a terminal opens.
 const Term = lazy(() => import("./screens/Term").then((m) => ({ default: m.Term })));
@@ -151,6 +152,8 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
       </Suspense>
     ) : route.name === "files" ? (
       <Files key={route.workspaceId + (route.path ?? "")} client={client} workspaceId={route.workspaceId} path={route.path} />
+    ) : route.name === "changes" ? (
+      <Changes key={route.paneId + (route.path ?? "")} client={client} paneId={route.paneId} path={route.path} />
     ) : route.name === "start" ? (
       <Start client={client} workspaceId={route.workspaceId} />
     ) : route.name === "task" ? (

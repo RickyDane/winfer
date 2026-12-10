@@ -1,9 +1,10 @@
+import { useState } from "react";
 import type { DesktopClient } from "../client";
-import { go } from "../hooks";
+import { go, haptic } from "../hooks";
 import type { UsageWindow } from "../protocol";
 import { PMark } from "./icons";
-import { Sheet, SheetX } from "./kit";
-import { limitTone, resetLabel, useUsage, windowName } from "./usage";
+import { Row, Sheet, SheetX, Toggle } from "./kit";
+import { activeAccount, limitTone, resetLabel, useUsage, windowName } from "./usage";
 
 /** One limit: its name, a bar of what's left, the percent left and when it resets. */
 function Lim({ w }: { w: UsageWindow }) {
@@ -23,7 +24,8 @@ function Lim({ w }: { w: UsageWindow }) {
 
 /** The usage sheet: each agent's accounts, numbered, with bars of what's left of each limit. */
 export function UsageSheet({ client, onClose }: { client: DesktopClient; onClose: () => void }) {
-  const { providers } = useUsage(client);
+  const { providers, autoSwitch, setAutoSwitch } = useUsage(client);
+  const [err, setErr] = useState<string | null>(null);
   return (
     <Sheet
       label="Usage"
@@ -53,7 +55,7 @@ export function UsageSheet({ client, onClose }: { client: DesktopClient; onClose
               <small>{p.accounts.length === 1 ? "1 account" : `${p.accounts.length} accounts`}</small>
             </div>
             {p.accounts.map((a, i) => (
-              <div key={a.key} className={`acct${i === 0 ? " on" : ""}`}>
+              <div key={a.key} className={`acct${i === activeAccount(p.accounts) ? " on" : ""}`} aria-current={i === activeAccount(p.accounts) ? "true" : undefined}>
                 <span className="anum">{i + 1}</span>
                 <div className="ab">
                   {a.windows.length ? a.windows.map((w) => <Lim key={w.kind + w.label} w={w} />) : <span className="amail">No limits reported</span>}
@@ -63,6 +65,17 @@ export function UsageSheet({ client, onClose }: { client: DesktopClient; onClose
             ))}
           </div>
         ))}
+        {autoSwitch !== undefined && (
+          <div className="rows" style={{ borderTop: "1px solid var(--line)" }}>
+            <Row
+              i="refresh"
+              l="Auto-switch accounts"
+              d="Move to the next account when one hits a limit"
+              c={<Toggle label="Auto-switch accounts" on={autoSwitch} onChange={(v) => (haptic(8), setErr(null), void setAutoSwitch(v).catch((e: Error) => setErr(e.message)))} />}
+            />
+          </div>
+        )}
+        {err && <div className="err-line">{err}</div>}
         <div style={{ height: 8 }} />
       </div>
     </Sheet>

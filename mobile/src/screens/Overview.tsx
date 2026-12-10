@@ -5,7 +5,8 @@ import type { ClientState, DesktopClient } from "../client";
 import { go, useClient } from "../hooks";
 import { forMachine } from "../multi";
 import { activeIsServer } from "../pairing";
-import type { BgItem, Pane, PanelInfo, Workspace, WorkspaceTabs } from "../protocol";
+import type { BgItem, Pane, PanelInfo, PullRequest, Workspace, WorkspaceTabs } from "../protocol";
+import { prLook } from "../ui/extras";
 import { I, PMark, Spin } from "../ui/icons";
 import { ConnStrip, Empty, Hdr, LT, Row, Sec } from "../ui/kit";
 import { useMarks } from "../ui/marks";
@@ -235,6 +236,14 @@ export function Project({ client, workspaceId }: { client: DesktopClient; worksp
   );
 
   const items = useMemo(() => (ws ? threadItems(all.panes, marks.read, marks.pinned).filter((t) => inProject(t, ws)) : []), [all.panes, marks, ws]);
+  // Feature `pr`: the project's threads' pull requests, open ones first.
+  const prs = useMemo(() => {
+    const seen = new Set<number>();
+    return items
+      .filter((it): it is ThreadItem & { pr: PullRequest } => !!it.pr && !seen.has(it.pr.number) && !!seen.add(it.pr.number))
+      .map((it) => ({ pr: it.pr, it }))
+      .sort((a, b) => Number(a.pr.state === "merged" || a.pr.state === "closed") - Number(b.pr.state === "merged" || b.pr.state === "closed") || b.pr.number - a.pr.number);
+  }, [items]);
   if (!ws)
     return (
       <>
@@ -288,6 +297,29 @@ export function Project({ client, workspaceId }: { client: DesktopClient; worksp
           <div className="rows">
             <Row i="plus" l="Start a thread" chev={false} onClick={() => go(`/start/${encodeURIComponent(ws.id)}`)} />
           </div>
+        )}
+        {prs.length > 0 && (
+          <>
+            <Sec t="Pull requests" n={prs.length} />
+            <div className="rows">
+              {prs.map(({ pr, it }) => {
+                const look = prLook(pr);
+                return (
+                  <Row
+                    key={pr.number}
+                    i={look.icon}
+                    l={`#${pr.number} ${pr.title}`}
+                    d={
+                      <>
+                        <span className={look.tone}>{look.word}</span> · {it.title}
+                      </>
+                    }
+                    onClick={() => go(it.path)}
+                  />
+                );
+              })}
+            </div>
+          </>
         )}
         <div style={{ height: 14 }} />
       </div>

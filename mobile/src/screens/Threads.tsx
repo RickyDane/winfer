@@ -6,6 +6,7 @@ import { I, PMark, Spin } from "../ui/icons";
 import { markRead, togglePin, useMarks } from "../ui/marks";
 import { groupThreads, matchesItem, projectsOf, threadItems, type GroupBy, type ThreadItem } from "../ui/threadList";
 import { usePullToRefresh } from "../ui/pull";
+import { PrChip } from "../ui/ExtraBits";
 
 /** Highlights `q`'s words in `text` (`.hlq`). */
 export function Hl({ text, q }: { text: string; q: string }) {
@@ -128,6 +129,7 @@ export function ThreadRow({ it, client, q = "", acts = true, dim }: { it: Thread
             {it.machine && <i> · {it.machine}</i>}
           </span>
           {it.pinned && <I n="pin" s="xs" style={{ color: "var(--subtle)", width: 11, height: 11 }} />}
+          {it.pr && <PrChip pr={it.pr} />}
           <span className="tm">{ago(it.updatedAt)}</span>
         </div>
         <div className="r2">

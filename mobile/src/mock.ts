@@ -127,6 +127,50 @@ const REMOTE_PANE: Pane = {
   reply: null,
 };
 
+/** The desktop's WinferCode modes, as `config.modes` lists them. */
+const MODES_DESKTOP = [
+  { id: "ask", label: "Ask", hint: "Ask before edits, commands and network" },
+  { id: "auto-edit", label: "Auto-edit", hint: "File edits go through; commands still ask" },
+  { id: "plan", label: "Plan", hint: "Read-only: plan without changing anything" },
+  { id: "yolo-plan", label: "Yolo plan", hint: "Plan; tools run without approval" },
+  { id: "yolo", label: "Yolo", hint: "Nothing asks" },
+];
+
+/** Every protocol extension (`?mock=1&legacy=1`: none, as an older desktop). */
+const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs"];
+const legacy = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("legacy");
+
+/** The demo thread's changed files and a diff per file. */
+const CHANGED = [
+  { path: "native/src/theme.rs", kind: "M" as const, add: 48, del: 3 },
+  { path: "native/src/ui/sidebar.rs", kind: "M" as const, add: 61, del: 74 },
+  { path: "native/src/ui/tokens.rs", kind: "A" as const, add: 112, del: 0 },
+  { path: "native/src/ui/old_colors.rs", kind: "D" as const, add: 0, del: 40 },
+];
+const DIFF = `diff --git a/native/src/theme.rs b/native/src/theme.rs
+--- a/native/src/theme.rs
++++ b/native/src/theme.rs
+@@ -1,6 +1,18 @@
+ use gpui::{rgb, Hsla};
+ 
++/// Type scale: five sizes, one per role.
++pub struct Type {
++    pub xs: f32, pub sm: f32, pub md: f32,
++    pub lg: f32, pub xl: f32,
++}
++
++pub const TYPE: Type = Type { xs: 11.0, sm: 12.0, md: 13.0, lg: 15.0, xl: 20.0 };
++
++pub fn space(n: u8) -> f32 { n as f32 * 4.0 }
++
+ pub struct Colors {
+-    pub radius: f32,
+-    pub radius_lg: f32,
+-    pub gap: f32,
++    pub accent: Hsla,
+ }
+`;
+
 const PANES: Pane[] = [
   {
     id: "p-home",
@@ -153,6 +197,7 @@ const PANES: Pane[] = [
     updatedAt: now - 1 * min,
     request: { kind: "approval", text: "Bash(pnpm test src/features/auth)\nRun the auth test suite" },
     reply: null,
+    pr: { number: 415, title: "Auth store as zustand slices", url: "https://github.com/example/winfer/pull/415", state: "draft", checks: null },
   },
   {
     id: "p-docs",
@@ -165,6 +210,7 @@ const PANES: Pane[] = [
     updatedAt: now - 6 * min,
     request: null,
     reply: "Updated README with the mobile pairing section.",
+    pr: { number: 409, title: "Fix login redirect", url: "https://github.com/example/winfer/pull/409", state: "open", checks: "passed" },
   },
   {
     id: "p-relay",
@@ -201,8 +247,39 @@ const PANES: Pane[] = [
         { n: 3, label: "Mixed", detail: "Reversible for schema, forward-only for data" },
         { n: 4, label: "Type something." },
       ],
+      form: {
+        id: "f-schema",
+        offset: 0,
+        questions: [
+          { header: "Rollback", question: "Should migrations be reversible, or forward-only?", multi: false, options: [{ label: "Reversible", detail: "Every migration ships an up and a down step" }, { label: "Forward-only", detail: "Simpler; roll back by writing a new migration" }, { label: "Mixed", detail: "Reversible for schema, forward-only for data" }] },
+          { header: "Seed data", question: "Seed the dev database on migrate?", multi: false, options: [{ label: "Yes", detail: "Load fixtures after every migrate" }, { label: "No" }] },
+          { header: "Naming", question: "How should migration files be named?", multi: false, options: [{ label: "Timestamp", detail: "20261210_1405_add_usage.sql" }, { label: "Sequence", detail: "0042_add_usage.sql" }] },
+        ],
+      },
     },
     reply: null,
+  },
+  {
+    id: "p-ui",
+    workspaceId: "w-winfer",
+    title: "UI polish · tokens",
+    workspace: "winfer",
+    provider: "winfer",
+    status: "working",
+    message: "Sweeping pane_header.rs",
+    updatedAt: now - 10_000,
+    request: null,
+    reply: null,
+    branch: "task/ui-polish-tokens",
+    config: { model: "claude/sonnet", label: "Sonnet 5.5", effort: "high", efforts: LEVELS, mode: "Auto-edit", modeId: "auto-edit", modes: MODES_DESKTOP, yolo: false, ultracode: false, ultracodeOk: true, cwd: "/Users/me/code/winfer", branch: "task/ui-polish-tokens" },
+    pr: { number: 412, title: "UI polish · tokens", url: "https://github.com/example/winfer/pull/412", state: "open", checks: "running" },
+    plan: [
+      { text: "Add Type, Space and Radius to theme.rs", status: "completed" },
+      { text: "Replace the hex literals with theme colours", status: "completed" },
+      { text: "Sweep sidebar, pane headers and settings", status: "in_progress" },
+      { text: "Screenshot every view against the mockup", status: "pending" },
+    ],
+    stats: { in: 48_200, out: 18_034, cached: 82, tps: 120, ms: 271_000, live: true },
   },
   {
     id: "p-wc",
@@ -215,7 +292,7 @@ const PANES: Pane[] = [
     updatedAt: now - 30 * min,
     request: null,
     reply: null,
-    config: { model: "claude/sonnet", label: "Sonnet 5.5", effort: "high", efforts: LEVELS, mode: "Yolo", yolo: true, cwd: "/Users/me/code/winfer", branch: "main" },
+    config: { model: "claude/sonnet", label: "Sonnet 5.5", effort: "high", efforts: LEVELS, mode: "Yolo", modeId: "yolo", modes: MODES_DESKTOP, yolo: true, ultracode: true, ultracodeOk: true, cwd: "/Users/me/code/winfer", branch: "main" },
   },
   {
     id: "p-idle",
@@ -288,6 +365,15 @@ const m = (id: string, role: Message["role"], text: string, ago: number, tool?: 
 });
 
 const THREADS: Record<string, Message[]> = {
+  "p-ui": [
+    m("u1", "user", "Add a token layer to theme.rs (type, spacing, radius) and sweep the sidebar to use it. Ask before touching icons.", 5),
+    m("u2", "assistant", "The theme has colour tokens but no scale for type, spacing or radius: 9 font sizes and 56 hex literals across `ui/`.", 4.8),
+    { ...m("u3", "tool", "native/src/theme.rs", 4.6, "Edit"), state: "done", ended: now - 4.5 * min },
+    { ...m("u4", "tool", "native/src/ui/sidebar.rs", 4.4, "Edit"), state: "done", ended: now - 4.2 * min },
+    { ...m("u5", "tool", "cargo test -p winfer-app", 4.1, "Bash"), state: "done", ended: now - 3.2 * min },
+    m("u6", "assistant", "Tokens are in and tests pass. Now the pane headers and settings.", 3),
+    { ...m("u7", "tool", "native/src/ui/pane_header.rs", 0.3, "Edit"), state: "running" },
+  ],
   "p-auth": [
     m("1", "user", "Refactor the auth store to use zustand slices and keep the token refresh logic intact.", 14),
     m("2", "assistant", "I'll start by reading the current store and its callers.", 13),
@@ -365,6 +451,8 @@ export class MockClient extends BaseClient {
   private threads: Record<string, Message[]> = structuredClone(THREADS);
   private n = 100;
   private panel = new MockPanel((msg) => this.apply(msg));
+  private pushPrefs: Record<string, boolean> = { needs: true, ready: true, error: true };
+  private autoSwitch = true;
 
   fire(msg: PhoneMsg) {
     this.panel.handle(msg);
@@ -375,9 +463,25 @@ export class MockClient extends BaseClient {
     super();
     this.name = name;
     this.panes = (server ? [...PANES.filter((p) => !p.home), REMOTE_PANE] : PANES).map((p) => structuredClone(p));
+    // An older desktop: none of the protocol extensions' fields.
+    if (legacy())
+      for (const p of this.panes) {
+        delete p.pr;
+        delete p.plan;
+        delete p.stats;
+        if (p.request) delete p.request.form;
+        if (p.config) for (const k of ["modeId", "modes", "ultracode", "ultracodeOk"] as const) delete p.config[k];
+      }
     setTimeout(() => {
       this.set({ socket: "open", desktopOnline: true });
-      this.apply({ t: "welcome", desktop: this.name, version: "mock", vapidPublicKey: "", server });
+      this.apply({
+        t: "welcome",
+        desktop: this.name,
+        version: "mock",
+        vapidPublicKey: "",
+        server,
+        ...(!legacy() && { features: FEATURES, pushCategories: ["needs", "ready", "error"], pushPrefs: { ...this.pushPrefs } }),
+      });
       this.apply(this.mirror());
     }, 150);
     // A live event so the island, FLIP re-order and ring animate in the demo.
@@ -497,20 +601,25 @@ export class MockClient extends BaseClient {
           t: "usage",
           id,
           now,
+          ...(!legacy() && { autoSwitch: this.autoSwitch }),
           providers: [
             {
               id: "claude",
               name: "Claude Code",
               pooled: null,
-              accounts: [{ key: "claude", label: "Default", at: now - 90_000, windows: [win("session", "5-hour", 62, 2.4 * h), win("week", "Weekly", 18, 52 * h, 30 * h)] }],
+              accounts: [
+                { key: "claude", label: "Personal", at: now - 90_000, active: false, windows: [win("session", "5-hour", 0, 0.9 * h), win("week", "Weekly", 40, 52 * h)] },
+                { key: "claude:work", label: "Work", at: now - 90_000, active: true, windows: [win("session", "5-hour", 62, 2.4 * h), win("week", "Weekly", 18, 52 * h, 30 * h)] },
+                { key: "claude:side", label: "Side project", at: now - 4 * 60_000, active: false, windows: [win("session", "5-hour", 88, 3.6 * h), win("week", "Weekly", 92, 120 * h)] },
+              ],
             },
             {
               id: "codex",
               name: "Codex",
               pooled: { at: now - 5 * 60_000, windows: [win("session", "5-hour", 88, 3.9 * h), win("week", "Weekly", 54, 96 * h)] },
               accounts: [
-                { key: "codex", label: "Default", at: now - 5 * 60_000, windows: [win("session", "5-hour", 100, 4.5 * h), win("week", "Weekly", 71, 100 * h)] },
-                { key: "codex:b", label: "Work", at: now - 14 * 60_000, windows: [win("session", "5-hour", 76, 3.3 * h), win("week", "Weekly", 37, 92 * h)] },
+                { key: "codex", label: "Default", at: now - 5 * 60_000, active: true, windows: [win("session", "5-hour", 100, 4.5 * h), win("week", "Weekly", 71, 100 * h)] },
+                { key: "codex:b", label: "Work", at: now - 14 * 60_000, active: false, windows: [win("session", "5-hour", 76, 3.3 * h), win("week", "Weekly", 37, 92 * h)] },
               ],
             },
           ],
@@ -640,6 +749,11 @@ export class MockClient extends BaseClient {
       case "pane.set": {
         const pane = this.panes.find((p) => p.id === msg.paneId);
         const cfg = pane?.config ?? this.findOrchTask(msg.paneId)?.task.orchestratorState?.config;
+        if (cfg && (msg.mode || msg.ultracode !== undefined) && !msg.model && !msg.effort) {
+          const mode = MODES_DESKTOP.find((x) => x.id === msg.mode);
+          this.update(msg.paneId, { config: { ...cfg, ...(mode && { mode: mode.label, modeId: mode.id, yolo: mode.id.startsWith("yolo") }), ...(msg.ultracode !== undefined && { ultracode: msg.ultracode }) } });
+          return { t: "ack", id, ok: true };
+        }
         const model = MODELS.find((m) => m.id === (msg.model ?? cfg?.model));
         if (!cfg || !model) return { t: "ack", id, ok: false, error: "That model isn't available." };
         const effort = msg.effort ?? (model.efforts.includes(cfg.effort) ? cfg.effort : "default");
@@ -650,6 +764,31 @@ export class MockClient extends BaseClient {
       case "push.subscribe":
       case "push.unsubscribe":
         return { t: "ack", id, ok: true };
+    }
+    if (legacy()) return { t: "error", id, error: `unknown request ${msg.t}` };
+    switch (msg.t) {
+      case "answer": {
+        const pane = this.panes.find((p) => p.id === msg.paneId);
+        const form = pane?.request?.form;
+        if (!form || form.id !== msg.formId || msg.answers.length !== form.questions.length) return { t: "ack", id, ok: false, error: "That form is no longer open." };
+        const said = form.questions.map((q, i) => `${q.header}: ${msg.answers[i] || "(skipped)"}`).join("\n");
+        this.push(msg.paneId, { role: "user", text: said });
+        this.update(msg.paneId, { status: "working", message: "Writing the migrations…", request: null });
+        this.finishLater(msg.paneId, `Got it:\n\n${said}`);
+        return { t: "ack", id, ok: true };
+      }
+      case "changes.get": {
+        const files = msg.paneId === "p-ui" ? CHANGED : [];
+        return { t: "changes", id, paneId: msg.paneId, branch: "task/ui-polish-tokens", base: "main", files, add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) };
+      }
+      case "changes.diff":
+        return { t: "diff", id, paneId: msg.paneId, path: msg.path, diff: DIFF.replaceAll("native/src/theme.rs", msg.path) };
+      case "usage.set":
+        this.autoSwitch = msg.autoSwitch;
+        return { t: "ack", id, ok: true, value: msg.autoSwitch };
+      case "push.prefs":
+        Object.assign(this.pushPrefs, msg.prefs);
+        return { t: "ack", id, ok: true, value: { ...this.pushPrefs } };
     }
     return { t: "error", id, error: `unknown request ${msg.t}` };
   }

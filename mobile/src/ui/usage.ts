@@ -3,7 +3,7 @@ import type { DesktopClient } from "../client";
 import type { UsageProvider, UsageWindow } from "../protocol";
 
 /** Plan limits from the primary machine, cached a minute so sheets open with numbers. */
-let cache: { at: number; providers: UsageProvider[] } | null = null;
+let cache: { at: number; providers: UsageProvider[]; autoSwitch?: boolean } | null = null;
 let inflight: Promise<UsageProvider[]> | null = null;
 
 export function fetchUsage(client: DesktopClient, force = false): Promise<UsageProvider[]> {
@@ -13,23 +13,46 @@ export function fetchUsage(client: DesktopClient, force = false): Promise<UsageP
     .request({ t: "usage.get" })
     .then((r) => {
       const providers = r.t === "usage" ? r.providers : [];
-      cache = { at: Date.now(), providers };
+      cache = { at: Date.now(), providers, autoSwitch: r.t === "usage" ? r.autoSwitch : undefined };
       return providers;
     })
     .finally(() => (inflight = null));
   return inflight;
 }
 
-export function useUsage(client: DesktopClient): { providers: UsageProvider[] | null; refresh: () => void } {
+export function useUsage(client: DesktopClient): { providers: UsageProvider[] | null; refresh: () => void; autoSwitch: boolean | undefined; setAutoSwitch: (on: boolean) => Promise<void> } {
   const [providers, setProviders] = useState<UsageProvider[] | null>(cache?.providers ?? null);
+  const [autoSwitch, setAuto] = useState<boolean | undefined>(cache?.autoSwitch);
   const [n, setN] = useState(0);
   useEffect(() => {
     let live = true;
-    fetchUsage(client, n > 0).then((p) => live && setProviders(p), () => live && setProviders((x) => x ?? []));
+    fetchUsage(client, n > 0).then(
+      (p) => live && (setProviders(p), setAuto(cache?.autoSwitch)),
+      () => live && setProviders((x) => x ?? []),
+    );
     return () => void (live = false);
   }, [client, n]);
-  return { providers, refresh: () => setN((x) => x + 1) };
+  // Feature `usage.accounts`: the desktop's "Auto-switch agents at a limit".
+  const setAutoSwitch = async (on: boolean) => {
+    const was = autoSwitch;
+    setAuto(on);
+    try {
+      const r = await client.request({ t: "usage.set", autoSwitch: on });
+      if (r.t === "ack" && !r.ok) throw new Error(r.error || "The machine didn't change it");
+      if (cache) cache.autoSwitch = on;
+    } catch (e) {
+      setAuto(was);
+      throw e;
+    }
+  };
+  return { providers, refresh: () => setN((x) => x + 1), autoSwitch, setAutoSwitch };
 }
+
+/** The account in use: the one the desktop names (feature `usage.accounts`), else the first. */
+export const activeAccount = (accounts: { active?: boolean }[]) => {
+  const i = accounts.findIndex((a) => a.active);
+  return i >= 0 ? i : accounts.some((a) => a.active === false) ? -1 : 0;
+};
 
 /** The shortest window (the 5-hour one) of a provider's first account: "34% left". */
 export function shortWindow(p: UsageProvider | undefined): UsageWindow | null {

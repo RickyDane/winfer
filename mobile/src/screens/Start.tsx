@@ -8,7 +8,8 @@ import { Chip, Composer } from "../ui/Composer";
 import { I, PMark } from "../ui/icons";
 import { ConnStrip, Empty, Row, Sec, Sheet } from "../ui/kit";
 import { useMarks } from "../ui/marks";
-import { ModelSheet } from "../ui/ModelSheet";
+import { DESKTOP_MODES, ModeSheet, ModelSheet, modeIcon } from "../ui/ModelSheet";
+import { has } from "../features";
 import { useSheets } from "../ui/sheets";
 import { UsageSheet } from "../ui/UsageSheet";
 import { defaultWorkspace, projectGroups, startEffort } from "../ui/start";
@@ -31,7 +32,10 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
   const all = useClient(client);
   const marks = useMarks();
   const usage = useUsage(client).providers;
-  const { sheet, open, close } = useSheets<"project" | "model" | "usage">();
+  const { sheet, open, close } = useSheets<"project" | "model" | "usage" | "mode">();
+  // Feature `start.worktree`: null leaves it to the project's setting.
+  const [worktree, setWorktree] = useState<boolean | null>(null);
+  const [mode, setMode] = useState<string | null>(null);
   const [ws, setWs] = useState<string | null>(workspaceId);
   const [provider, setProvider] = useState<string | null>(null);
   const [model, setModel] = useState<string | null>(null);
@@ -81,6 +85,9 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
   const activeEffort = startEffort(effort, efforts, catalog?.defaultEffort ?? null);
   const defaultName = catalog?.defaultModel ? models.find((m) => m.id === catalog.defaultModel)?.name ?? catalog.defaultModel : "The agent's own default";
   const win = shortWindow(usageFor(usage, providerId));
+  const canWorktree = has(all, "start.worktree", null, machine);
+  const canMode = providerId === "winfer" && has(all, "mode", null, machine);
+  const modeEntry = DESKTOP_MODES.find((m) => m.id === mode) ?? null;
 
   // Recent threads to pick up again: working or waiting on you, newest first.
   const recent = useMemo(
@@ -102,6 +109,8 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
         text: first || undefined,
         model: model ?? undefined,
         effort: effort && effort !== "default" && efforts.includes(effort) ? effort : undefined,
+        ...(canWorktree && worktree !== null && { worktree }),
+        ...(canMode && mode && { mode }),
       });
       const id = reply.t === "ack" ? reply.paneId : undefined;
       // The thread replaces this screen in place, showing the first message right away.
@@ -150,7 +159,8 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
               <div style={{ fontSize: 24, fontWeight: 600, letterSpacing: "-.01em", lineHeight: 1.2 }}>What should we build?</div>
               <div style={{ fontSize: 13.5, color: "var(--subtle)", marginTop: 4 }}>
                 A new thread starts on <b style={{ color: "var(--muted)", fontWeight: 500 }}>{chosenWs?.name}</b>
-                {chosenProvider ? ` with ${chosenProvider.name}` : ""}.
+                {chosenProvider ? ` with ${chosenProvider.name}` : ""}
+                {canWorktree && worktree !== null ? (worktree ? " in its own worktree" : " on the current branch") : ""}.
               </div>
             </div>
             <div className="rows">
@@ -197,13 +207,24 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
               <div className="ctop">
                 <Chip cls="pj" label={`Project: ${chosenWs?.name ?? ""}`} onClick={() => open("project")}>
                   <I n="folder" s="s" />
-                  <span className="ell" style={{ maxWidth: 200 }}>{chosenWs?.name ?? "Project"}</span>
+                  <span className="ell" style={{ maxWidth: canWorktree ? 140 : 200 }}>{chosenWs?.name ?? "Project"}</span>
                   <I n="chev" s="xs" className="cx" />
                 </Chip>
+                {canWorktree && (
+                  <Chip label="Work in" onClick={() => open("project")}>
+                    <I n={worktree === false ? "branch" : "wt"} s="s" />
+                    {worktree === null ? "Project default" : worktree ? "New worktree" : "Current branch"}
+                  </Chip>
+                )}
               </div>
             }
             tools={
               <>
+                {canMode && (
+                  <Chip ic label={`Mode: ${modeEntry?.label ?? "default"}`} onClick={() => open("mode")}>
+                    <I n={modeIcon(mode ?? "ask")} s="s" />
+                  </Chip>
+                )}
                 <Chip label="Model and effort" disabled={!chosenProvider} onClick={() => open("model")}>
                   <PMark p={providerId} px={16} />
                   <span className="ell" style={{ maxWidth: 140 }}>
@@ -218,8 +239,10 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
         </>
       )}
       {sheet === "usage" && <UsageSheet client={client} onClose={close} />}
+      {sheet === "mode" && <ModeSheet modes={DESKTOP_MODES} current={mode ?? undefined} onPick={(m) => (setMode(m), close())} onClose={close} />}
       {sheet === "project" && (
         <ProjectSheet
+          worktree={canWorktree ? { on: worktree, set: setWorktree } : null}
           client={client}
           selected={chosenWs?.id ?? null}
           onPick={(w) => {
@@ -266,7 +289,7 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
 }
 
 /** Projects by machine; an offline machine's are shown but can't be picked. */
-function ProjectSheet({ client, selected, onPick, onClose }: { client: DesktopClient; selected: string | null; onPick: (w: Workspace) => void; onClose: () => void }) {
+function ProjectSheet({ client, selected, onPick, onClose, worktree }: { client: DesktopClient; selected: string | null; onPick: (w: Workspace) => void; onClose: () => void; worktree?: { on: boolean | null; set: (v: boolean | null) => void } | null }) {
   const all = useClient(client);
   const [q, setQ] = useState("");
   const here = all.welcome?.desktop ?? (activeIsServer() ? "Server" : "This computer");
@@ -307,6 +330,21 @@ function ProjectSheet({ client, selected, onPick, onClose }: { client: DesktopCl
             </div>
           );
         })}
+        {worktree && (
+          <>
+            <Sec t="Work in" />
+            <div className="seg2" role="radiogroup" aria-label="Work in">
+              {([true, false] as const).map((v) => (
+                <button key={String(v)} role="radio" aria-checked={worktree.on === v} className={worktree.on === v ? "on" : undefined} onClick={() => (haptic(5), worktree.set(worktree.on === v ? null : v))}>
+                  {v ? "New worktree" : "Current branch"}
+                </button>
+              ))}
+            </div>
+            <div className="note" style={{ padding: "0 18px" }}>
+              {worktree.on === null ? "Neither picked: the project's own setting decides." : worktree.on ? "The thread gets a branch and folder of its own." : "The thread works on the branch checked out in the project."}
+            </div>
+          </>
+        )}
         <div style={{ height: 6 }} />
       </div>
     </Sheet>

@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from "react";
 import { haptic } from "../hooks";
-import type { ModelOption } from "../protocol";
+import type { ModeOption, ModelOption } from "../protocol";
 import { effortLabel } from "./models";
 import { ESig, I, PMark, type IconId } from "./icons";
-import { Row, Sheet } from "./kit";
+import { Row, Sheet, Toggle } from "./kit";
 
 /** Bars an effort level fills (of five). */
 export const EFFORT_BARS: Record<string, number> = { default: 0, none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 5, ultra: 5 };
@@ -22,7 +22,7 @@ export interface RailTab {
  * effort as bars under it. The header shows which account answers and how much of its limit is left.
  */
 export function ModelSheet({
-  rail, tab, onTab, models, selected, onSelect, defaultRow, efforts, effort, onEffort, account, busy, err, onClose, note,
+  rail, tab, onTab, models, selected, onSelect, defaultRow, efforts, effort, onEffort, account, busy, err, onClose, note, ultracode,
 }: {
   rail: RailTab[];
   tab: string | null;
@@ -41,6 +41,8 @@ export function ModelSheet({
   err?: string | null;
   onClose: () => void;
   note?: ReactNode;
+  /** Feature `ultracode`: the switch under the efforts, when the model takes it. */
+  ultracode?: { on: boolean; onChange: (on: boolean) => void } | null;
 }) {
   const [q, setQ] = useState("");
   const shown = (models ?? []).filter((m) => !q || `${m.name} ${m.id} ${m.detail ?? ""}`.toLowerCase().includes(q.toLowerCase()));
@@ -117,6 +119,16 @@ export function ModelSheet({
           </div>
         </>
       )}
+      {ultracode && (
+        <div className={`ultra${ultracode.on ? " on" : ""}`} role="button" aria-disabled={busy} onClick={() => !busy && (haptic(8), ultracode.onChange(!ultracode.on))}>
+          <I n="spark" />
+          <div className="tx">
+            <b>Ultracode</b>
+            <small>Plan, implement, then review with a second model</small>
+          </div>
+          <Toggle label="Ultracode" on={ultracode.on} disabled={busy} />
+        </div>
+      )}
       {err && <div className="err-line">{err}</div>}
       {note && <div className="note">{note}</div>}
       <div style={{ height: 8 }} />
@@ -139,8 +151,35 @@ export function modeOf(mode: string | undefined, yolo?: boolean): (typeof MODES)
   return MODES[0];
 }
 
-/** The thread's permission mode. The phone can't change it (the protocol has no field for it): it says so. */
-export function ModeSheet({ mode, yolo, onClose }: { mode?: string; yolo?: boolean; onClose: () => void }) {
+/** The desktop's WinferCode modes (`Mode::ALL`), for a thread started from the phone (feature `mode`). */
+export const DESKTOP_MODES: ModeOption[] = [
+  { id: "ask", label: "Ask", hint: "Ask before edits, commands and network" },
+  { id: "auto-edit", label: "Auto-edit", hint: "File edits go through; commands still ask" },
+  { id: "plan", label: "Plan", hint: "Read-only: plan without changing anything" },
+  { id: "yolo-plan", label: "Yolo plan", hint: "Plan; tools run without approval" },
+  { id: "yolo", label: "Yolo", hint: "Nothing asks" },
+];
+
+/** The mockup's icon for one of the desktop's modes (`ask`, `auto-edit`, `plan`, `yolo-plan`, `yolo`). */
+export const modeIcon = (id: string) => modeOf(id.replace("auto-edit", "edit"), /^yolo$/.test(id)).id;
+
+/**
+ * The thread's permission mode. With feature `mode` (`modes`, `onPick`) the desktop's modes are
+ * picked here; older desktops only show it, and the sheet says where to change it.
+ */
+export function ModeSheet({ mode, yolo, modes, current, onPick, busy, err, onClose }: { mode?: string; yolo?: boolean; modes?: ModeOption[] | null; current?: string; onPick?: (id: string) => void; busy?: boolean; err?: string | null; onClose: () => void }) {
+  if (modes?.length && onPick)
+    return (
+      <Sheet label="Mode" title="Mode" onClose={onClose}>
+        <div className="rows">
+          {modes.map((m) => (
+            <Row key={m.id} i={modeIcon(m.id)} l={m.label} d={m.hint} chev={false} disabled={busy} c={m.id === current ? <I n="check" className="acc" /> : undefined} onClick={() => m.id !== current && (haptic(6), onPick(m.id))} />
+          ))}
+        </div>
+        {err && <div className="err-line">{err}</div>}
+        <div style={{ height: 8 }} />
+      </Sheet>
+    );
   const cur = modeOf(mode, yolo);
   return (
     <Sheet label="Mode" title="Mode" onClose={onClose}>

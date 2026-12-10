@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { DesktopClient } from "../client";
 import { ago, firstMessages, go, goBack, haptic, useClient, useTick } from "../hooks";
-import type { BgItem, Message, ModelOption, Pane } from "../protocol";
+import type { BgItem, Changes, Message, ModelOption, Pane } from "../protocol";
 import { forMachine } from "../multi";
 import { activeIsServer } from "../pairing";
 import { tooBig, uploadFiles } from "../upload";
@@ -23,6 +23,10 @@ import { backendOf, effortLabel } from "../ui/models";
 import { hasPanel, paneWorkspace } from "./Overview";
 import { findTaskOrchestratorPane } from "./tasks";
 import { VizReport } from "./Viz";
+import { has } from "../features";
+import { FormTakeover } from "../ui/FormTakeover";
+import { PlanBlock, PrChip } from "../ui/ExtraBits";
+import { formAnswer, prLook, statsLine } from "../ui/extras";
 
 type ToolState = "running" | "done" | "failed" | "stopped" | "unknown";
 
@@ -363,6 +367,8 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
 
   const req = pane?.request ?? null;
   const qv = req?.kind === "question" ? questionView(req) : null;
+  // Feature `form`: the whole form, answered on the phone step by step and sent at once.
+  const form = req?.kind === "question" && req.form?.questions.length && has(state, "form", pane) ? req.form : null;
   // A new question clears the last pick and anything typed for it.
   useEffect(() => {
     setPicked(null);
@@ -471,6 +477,22 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
     }
   }
 
+  async function submitForm(list: string[]) {
+    if (!form || busy) return;
+    setBusy("choose");
+    setErr(null);
+    try {
+      const r = await client.request(formAnswer(paneId, form, list));
+      if (r.t === "ack" && !r.ok) throw new Error(r.error || "The machine didn't take the answers");
+      list.forEach((a) => recordAnswer(paneId, a.trim() || "Skipped", messages.length));
+      stick.current = true;
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const working = pane?.status === "working";
   const active = working || pane?.status === "needs-input";
   const compactTools = useCompactTools(state.compactTools);
@@ -480,6 +502,20 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
   const background = pane?.background ?? [];
   const current = working ? ([...messages].reverse().find((m) => m.role === "tool" && !m.background && m.state === "running") ?? null) : null;
   const cfg = pane?.config ?? null;
+  const plan = pane?.plan?.length && has(state, "plan", pane) ? pane.plan : null;
+  const prShown = !!pane?.pr && has(state, "pr", pane);
+  const changesOk = !!pane && !pane.home && has(state, "changes", pane);
+  // The thread sheet's "Changes" row: its totals, read when the sheet opens.
+  const [changes, setChanges] = useState<Changes | null>(null);
+  useEffect(() => {
+    if (sheet !== "thread" || !changesOk || !pane) return;
+    let live = true;
+    client
+      .request({ t: "changes.get", paneId: pane.id })
+      .then((r) => live && r.t === "changes" && setChanges(r))
+      .catch(() => {});
+    return () => void (live = false);
+  }, [sheet, changesOk, pane?.id, client]);
   const backend = cfg ? backendOf(cfg.model) : null;
   const info = providerInfo(pane?.provider ?? null);
   const first = messages.length === 0 && !pane?.reply ? (firstMessages.get(paneId) ?? null) : null;
@@ -519,12 +555,13 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
   }, [sheet, pane, models, client]);
   const backendIds = [...new Set((models ?? []).map((m) => (m.id.includes("/") ? m.id.split("/")[0] : "")).filter(Boolean))];
   const tab = railTab ?? backend?.id ?? backendIds[0] ?? null;
-  const setModel = async (change: { model?: string; effort?: string }) => {
+  const setModel = async (change: { model?: string; effort?: string; mode?: string; ultracode?: boolean }) => {
     if (!pane || busy) return;
     setBusy("set");
     setErr(null);
     try {
-      await client.request({ t: "pane.set", paneId: pane.id, ...change });
+      const r = await client.request({ t: "pane.set", paneId: pane.id, ...change });
+      if (r.t === "ack" && !r.ok) throw new Error(r.error || "The machine didn't change it");
     } catch (e) {
       setErr((e as Error).message);
     } finally {
@@ -732,6 +769,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
         </div>
       )}
       {feed}
+      {plan && <PlanBlock plan={plan} />}
       {subs.length > 0 && <SubThreads subs={subs} />}
       {queue.map((o) => (
         <div key={o.id} style={{ display: "contents" }}>
@@ -850,6 +888,19 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
         </div>
       </div>
     );
+  } else if (form) {
+    dock = (
+      <FormTakeover
+        key={`${form.id}:${form.offset}`}
+        form={form}
+        who={`${info?.name ?? "The agent"} asks`}
+        provider={backend?.id ?? pane?.provider}
+        ready={ready}
+        busy={busy === "choose"}
+        err={err}
+        onSubmit={(a) => void submitForm(a)}
+      />
+    );
   } else if (qv && qv.options.length) {
     const can = !!own.trim() || picked !== null;
     const last = !(qv.step && qv.total && qv.step < qv.total);
@@ -937,7 +988,8 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
       />
     );
 
-  const statsLeft = working && lastUser?.ts ? `${clock(Date.now() - lastUser.ts)}${cfg?.label ? ` · ${cfg.label}` : ""}` : null;
+  const turnStats = pane?.stats && has(state, "stats", pane) ? statsLine(pane.stats) : null;
+  const statsLeft = turnStats ? turnStats : working && lastUser?.ts ? `${clock(Date.now() - lastUser.ts)}${cfg?.label ? ` · ${cfg.label}` : ""}` : null;
 
   return (
     <>
@@ -947,9 +999,16 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
         s={subtitle}
         r={
           pane && (
-            <button className="ib" aria-label="More" onClick={() => (haptic(5), setConfirm(false), openSheet("thread"))}>
-              <I n="more" />
-            </button>
+            <>
+              {pane.pr && has(state, "pr", pane) && (
+                <button className="ib" style={{ width: "auto", padding: "0 6px" }} aria-label={`Pull request #${pane.pr.number}`} onClick={() => (haptic(5), setConfirm(false), openSheet("thread"))}>
+                  <PrChip pr={pane.pr} />
+                </button>
+              )}
+              <button className="ib" aria-label="More" onClick={() => (haptic(5), setConfirm(false), openSheet("thread"))}>
+                <I n="more" />
+              </button>
+            </>
           )
         }
       />
@@ -1018,7 +1077,18 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
           <div style={{ height: 6 }} />
         </Sheet>
       )}
-      {sheet === "mode" && <ModeSheet mode={cfg?.mode} yolo={cfg?.yolo} onClose={closeSheet} />}
+      {sheet === "mode" && (
+        <ModeSheet
+          mode={cfg?.mode}
+          yolo={cfg?.yolo}
+          modes={has(state, "mode", pane) ? cfg?.modes : null}
+          current={cfg?.modeId}
+          onPick={(mode) => void setModel({ mode }).then(closeSheet)}
+          busy={!ready || busy === "set"}
+          err={err}
+          onClose={closeSheet}
+        />
+      )}
       {sheet === "model" && cfg && (
         <ModelSheet
           rail={backendIds.map((b) => ({ id: b, provider: b, label: backendOf(`${b}/x`)?.name ?? b }))}
@@ -1035,6 +1105,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
             if (e !== cfg.effort) void setModel({ effort: e });
           }}
           account={win ? { n: 1, left: `${Math.round(win.left)}% left` } : null}
+          ultracode={has(state, "ultracode", pane) && cfg.ultracodeOk ? { on: !!cfg.ultracode, onChange: (on) => void setModel({ ultracode: on }) } : null}
           busy={!ready || busy === "set"}
           err={err}
           onClose={closeSheet}
@@ -1073,6 +1144,36 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
                     l="Effort"
                     v={effortLabel(cfg.effort)}
                     onClick={() => pushSheet("model")}
+                  />
+                )}
+              </div>
+            )}
+            {(changesOk || prShown) && (
+              <div className="rows" style={cfg ? { marginTop: 10 } : undefined}>
+                {changesOk && (
+                  <Row
+                    i="diff"
+                    l="Changes"
+                    v={
+                      changes ? (
+                        changes.files.length ? (
+                          <>
+                            <span className="add">+{changes.add}</span> <span className="del">−{changes.del}</span>
+                          </>
+                        ) : (
+                          "None"
+                        )
+                      ) : undefined
+                    }
+                    onClick={() => (closeAll(), go(`/changes/${encodeURIComponent(pane.id)}`))}
+                  />
+                )}
+                {prShown && pane.pr && (
+                  <Row
+                    i={pane.pr.state === "merged" ? "merge" : pane.pr.state === "draft" ? "prd" : "pr"}
+                    l={`Pull request #${pane.pr.number}`}
+                    v={<span className={prLook(pane.pr).tone}>{prLook(pane.pr).word}</span>}
+                    onClick={() => window.open(pane.pr!.url, "_blank", "noopener")}
                   />
                 )}
               </div>

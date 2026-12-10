@@ -8,7 +8,8 @@ import { forMachine } from "../multi";
 import { activeIsServer, activePairing, loadPairings, removePairing, setActive, type Pairing } from "../pairing";
 import type { Route } from "../routes";
 import { appearance, setAppearance, subscribeAppearance, type Appearance } from "../theme";
-import { I } from "../ui/icons";
+import { I, type IconId } from "../ui/icons";
+import { has, welcomeFor } from "../features";
 import { Empty, Hdr, LT, Row, Sec, Seg, Toggle } from "../ui/kit";
 import { setPref, usePref } from "../ui/prefs";
 import { UsageSheet } from "../ui/UsageSheet";
@@ -174,6 +175,13 @@ function SettingsMain({ client, mock, onChanged }: { client: DesktopClient; mock
   );
 }
 
+/** The push kinds a machine offers (`welcome.pushCategories`), as the mockup words them. */
+const PUSH_KINDS: Record<string, { i: IconId; l: string; d?: string }> = {
+  needs: { i: "hand", l: "A thread needs me", d: "Approvals and questions" },
+  ready: { i: "check", l: "A thread is ready", d: "Finished its work" },
+  error: { i: "alert", l: "A thread stops with an error" },
+};
+
 function Notifications({ client, mock }: { client: DesktopClient; mock: boolean }) {
   const state = useClient(client);
   const { push, err, enable, disable } = usePush(client);
@@ -181,6 +189,28 @@ function Notifications({ client, mock }: { client: DesktopClient; mock: boolean 
   const on = push === "on";
   const canToggle = (push === "on" || push === "off") && !mock;
   const target = state.welcome?.desktop ?? activePairing()?.name ?? "your computer";
+  const primaryId = state.machines.find((m) => m.primary)?.id;
+  // Feature `push.prefs`: which kinds of push this phone wants, kept by the machine that sends them.
+  const kinds = has(state, "push.prefs", null, primaryId) ? (welcomeFor(state, null, primaryId)?.pushCategories ?? []) : [];
+  const [prefs, setPrefs] = useState<Record<string, boolean>>(() => welcomeFor(state, null, primaryId)?.pushPrefs ?? {});
+  const [prefBusy, setPrefBusy] = useState(false);
+  const [prefErr, setPrefErr] = useState<string | null>(null);
+  const setKind = async (k: string, v: boolean) => {
+    const was = prefs;
+    setPrefs({ ...prefs, [k]: v });
+    setPrefBusy(true);
+    setPrefErr(null);
+    try {
+      const r = await client.request({ t: "push.prefs", prefs: { [k]: v } }, primaryId);
+      if (r.t === "ack" && !r.ok) throw new Error(r.error || "The machine didn't save it");
+      if (r.t === "ack" && r.value && typeof r.value === "object") setPrefs(r.value as Record<string, boolean>);
+    } catch (e) {
+      setPrefs(was);
+      setPrefErr((e as Error).message);
+    } finally {
+      setPrefBusy(false);
+    }
+  };
 
   return (
     <>
@@ -241,6 +271,27 @@ function Notifications({ client, mock }: { client: DesktopClient; mock: boolean 
               : "When a thread needs you, is ready or stops with an error, even with this app closed. Sent only while you're away from your computer."}
             {state.machines.length > 1 && ` Push comes from ${target}; pick another machine under Settings → Machines.`}
           </div>
+        )}
+        {kinds.length > 0 && (
+          <>
+            <Sec t="Notify me when" />
+            <div className="rows">
+              {kinds.map((k) => {
+                const look = PUSH_KINDS[k] ?? { i: "bell" as const, l: k };
+                return (
+                  <Row
+                    key={k}
+                    i={look.i}
+                    l={look.l}
+                    d={look.d}
+                    cls={on ? undefined : "dis"}
+                    c={<Toggle label={look.l} on={prefs[k] !== false} disabled={mock || prefBusy} onChange={(v) => (haptic(8), void setKind(k, v))} />}
+                  />
+                );
+              })}
+            </div>
+            {prefErr && <div className="err-line">{prefErr}</div>}
+          </>
         )}
         <Sec t="While the app is open" />
         <div className="rows">

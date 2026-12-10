@@ -53,3 +53,12 @@ export function fileDelta(f: ChangedFile): string {
   if (f.binary) return "binary";
   return [f.add ? `+${f.add}` : null, f.del ? `−${f.del}` : null].filter(Boolean).join(" ") || "±0";
 }
+
+/** A diff line's look: added, removed, a hunk header or file header, else context. */
+export function diffLineKind(line: string): "add" | "del" | "hunk" | "meta" | "" {
+  if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("index ") || line.startsWith("new file") || line.startsWith("deleted file")) return "meta";
+  if (line.startsWith("@@")) return "hunk";
+  if (line.startsWith("+")) return "add";
+  if (line.startsWith("-")) return "del";
+  return "";
+}

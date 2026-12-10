@@ -1,4 +1,4 @@
-import type { HomeTask, Pane, PaneRequest } from "../protocol";
+import type { HomeTask, Pane, PaneRequest, PullRequest } from "../protocol";
 import { STAGE_LABEL, taskAgents, taskOrchestratorPane, taskTitle } from "../screens/tasks";
 
 /** The Threads list's sections, as the mockup names them. */
@@ -32,6 +32,8 @@ export interface ThreadItem {
   path: string;
   /** Sub-threads (a task's agents). */
   subs: number;
+  /** The pull request of its branch (feature `pr`): a task's first agent's that has one. */
+  pr?: PullRequest | null;
 }
 
 /** "Bash(pnpm test src/auth)\nRun the tests" → tool "Bash", command "pnpm test src/auth", note "Run the tests". */
@@ -122,6 +124,7 @@ export function threadItems(panes: Pane[], read: ReadMarks = {}, pinned: Readonl
         ...(section === "need" && leadLine ? leadLine : { line: clean(t.summary) || STAGE_LABEL[t.stage], bad: failed }),
         path: `/task/${encodeURIComponent(t.id)}`,
         subs: agents.length + (orch ? 1 : 0) - 1,
+        pr: [orch, ...agents].find((p) => p?.pr)?.pr ?? null,
       });
     }
   }
@@ -140,6 +143,7 @@ export function threadItems(panes: Pane[], read: ReadMarks = {}, pinned: Readonl
       ...paneLine(p),
       path: `/pane/${encodeURIComponent(p.id)}`,
       subs: 0,
+      pr: p.pr ?? null,
     });
   }
   for (const it of items) {

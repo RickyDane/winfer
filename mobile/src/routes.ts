@@ -13,13 +13,16 @@ export type Route =
   | { name: "browser"; workspaceId: string }
   | { name: "android"; workspaceId: string | null }
   | { name: "terminal"; workspaceId: string; paneId: string }
-  | { name: "files"; workspaceId: string; path?: string };
+  | { name: "files"; workspaceId: string; path?: string }
+  | { name: "changes"; paneId: string; path?: string };
 
 const dec = decodeURIComponent;
 
 /** `#/…` → a screen. Old links (`#/home`, `#/new`, `#/panel`) land on their new places. */
 export function parseRoute(hash: string): Route {
   const h = hash.replace(/^#/, "");
+  const changes = h.match(/^\/changes\/([^/]+)(?:\/(.+))?$/);
+  if (changes) return { name: "changes", paneId: dec(changes[1]), path: changes[2] ? dec(changes[2]) : undefined };
   const pane = h.match(/^\/pane\/(.+)$/);
   if (pane) return { name: "pane", id: dec(pane[1]) };
   const task = h.match(/^\/task\/([^/]+)(?:\/(.+))?$/);
@@ -65,9 +68,9 @@ export function tabOf(r: Route): Tab | null {
 export const DEPTH: Record<Route["name"], number> = {
   threads: 0, start: 0, overview: 0, settings: 0, pair: 0,
   pane: 1, task: 1, project: 1, usage: 1, machine: 2,
-  browser: 2, android: 2, terminal: 2, files: 2,
+  browser: 2, android: 2, terminal: 2, files: 2, changes: 2,
 };
-export const depthOf = (r: Route) => DEPTH[r.name] + (r.name === "settings" && r.page !== "main" ? 1 : 0);
+export const depthOf = (r: Route) => DEPTH[r.name] + (r.name === "settings" && r.page !== "main" ? 1 : 0) + (r.name === "changes" && r.path ? 1 : 0);
 /** Pure: the trail after moving to `next` (a step back pops, anything else pushes). */
 export function stepTrail(t: string[], next: string): string[] {
   if (t.length > 1 && t[t.length - 2] === next) return t.slice(0, -1);

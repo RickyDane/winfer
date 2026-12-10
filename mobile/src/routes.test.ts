@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseRoute, stepTrail, tabOf } from "./routes";
+import { depthOf, parseRoute, stepTrail, tabOf } from "./routes";
 
 describe("parseRoute", () => {
   it("maps the four tabs", () => {
@@ -53,5 +53,13 @@ describe("stepTrail", () => {
     t = stepTrail(t, "#/pane/a");
     expect(t).toEqual(["#/", "#/pane/a"]);
     expect(stepTrail(t, "#/pane/a")).toBe(t);
+  });
+});
+
+describe("changes routes", () => {
+  it("opens a thread's changes and one file's diff", () => {
+    expect(parseRoute("#/changes/p1")).toEqual({ name: "changes", paneId: "p1", path: undefined });
+    expect(parseRoute(`#/changes/p1/${encodeURIComponent("src/a b.rs")}`)).toEqual({ name: "changes", paneId: "p1", path: "src/a b.rs" });
+    expect(depthOf(parseRoute("#/changes/p1/x"))).toBe(depthOf(parseRoute("#/changes/p1")) + 1);
   });
 });
