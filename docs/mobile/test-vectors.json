@@ -5,5 +5,27 @@
   "encKey": "-SEy6dEvvoWpKBGlBBR01En5OmDxdoo07UdsXV4aJMQ",
   "nonce": "AgICAgICAgICAgIC",
   "plaintext": "{\"t\":\"hello\",\"id\":\"1\",\"device\":\"test\",\"ua\":\"vector\"}",
-  "frame": "AgICAgICAgICAgICvYR6WpVUMyUkIFbIWnYztab3uXYCBQw4o6fxTJCW4oJHsEHBWqvZYRvjK7K575pvdXriJdmCV3ppLrURiaXZu8mJDas"
+  "frame": "AgICAgICAgICAgICvYR6WpVUMyUkIFbIWnYztab3uXYCBQw4o6fxTJCW4oJHsEHBWqvZYRvjK7K575pvdXriJdmCV3ppLrURiaXZu8mJDas",
+  "marks": [
+    {"provider": "winfer", "model": "claude/haiku", "mark": "claude"},
+    {"provider": "winfer", "model": "claude/claude-haiku-5-5", "mark": "claude"},
+    {"provider": "winfer", "model": "codex/gpt-6.1-sol", "mark": "openai"},
+    {"provider": "winfer", "model": "chatgpt/gpt-6", "mark": "openai"},
+    {"provider": "winfer", "model": "codex", "mark": "openai"},
+    {"provider": "winfer", "model": "agy/gemini-4-pro", "mark": "agy"},
+    {"provider": "winfer", "model": "agy/claude-opus-4-6-thinking", "mark": "claude"},
+    {"provider": "winfer", "model": "local/qwen3.8-27b", "mark": "local"},
+    {"provider": "winfer", "model": "local/@openrouter/minimax/minimax-m4", "mark": "minimax"},
+    {"provider": "winfer", "model": "opencode/anthropic/claude-sonnet", "mark": "claude"},
+    {"provider": "winfer", "model": "opencode/big-pickle", "mark": "opencode"},
+    {"provider": "winfer", "model": "cursor/auto", "mark": "cursor"},
+    {"provider": "winfer", "model": "muse/spark", "mark": "muse"},
+    {"provider": "winfer", "model": "mystery-model", "mark": "winfer"},
+    {"provider": "winfer", "mark": "winfer"},
+    {"provider": "winfer", "model": "default", "mark": "winfer"},
+    {"provider": "claude", "model": "claude/opus", "mark": "claude"},
+    {"provider": "claude", "mark": "claude"},
+    {"provider": "codex", "model": "gpt-6.1", "mark": "codex"},
+    {"provider": "shell", "mark": "shell"}
+  ]
 }

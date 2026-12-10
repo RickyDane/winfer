@@ -133,6 +133,11 @@ pub fn asks_question(pane: &str) -> bool {
     CHATS.lock().get(pane).and_then(|c| c.state.approvals.first()).is_some_and(|a| !a.questions.is_empty())
 }
 
+/// The model spec the chat runs on right now, for its logo.
+pub fn running_model(pane: &str) -> Option<String> {
+    CHATS.lock().get(pane)?.state.running_model()
+}
+
 /// The chat's questions still open.
 pub fn questions(pane: &str) -> Option<Vec<Asked>> {
     let chats = CHATS.lock();

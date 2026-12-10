@@ -315,7 +315,7 @@ impl Root {
         self.show_handed_plan(id, cx);
         let Some(pane) = self.state.read(cx).pane(id).cloned() else { return };
         // The sidebar's model badge follows the chat's model.
-        let model = self.chat(id).map(|m| m.read(cx).state.model.clone()).filter(|m| !m.is_empty());
+        let model = self.chat(id).and_then(|m| m.read(cx).state.running_model());
         if model.is_some() && model != pane.current_model {
             self.update_state(cx, |s| {
                 if let Some(p) = s.pane_mut(id) {
@@ -427,7 +427,10 @@ impl Root {
         }
         let config = self.chat(&pane.id).map(|m| chat_config(&m.read(cx).state));
         let background = self.mobile_bg_items(&pane.id, cx);
+        // What it runs on now, for its logo.
+        let running = self.chat(&pane.id).and_then(|m| m.read(cx).state.running_model()).or_else(|| pane.current_model.clone()).or_else(|| pane.model.clone());
         json!({
+            "model": running,
             "id": pane.id, "title": s.pane_label(pane), "localOnly": pane.local_only,
             "workspace": s.workspaces.iter().find(|w| w.id == pane.workspace_id).map_or("", |w| w.name.as_str()),
             "workspaceId": pane.workspace_id, "archived": pane.archived, "cwd": pane.cwd,
@@ -523,7 +526,7 @@ impl Root {
         };
         let mut snap = json!({
             "id": CONDUCTOR, "title": "Home", "workspace": "All workspaces", "workspaceId": "", "archived": false, "cwd": "",
-            "provider": "winfer", "status": status, "message": message, "updatedAt": self.home.touched_ms, "request": request, "reply": reply,
+            "provider": "winfer", "model": self.home_model(CONDUCTOR).and_then(|m| m.read(cx).state.running_model()), "status": status, "message": message, "updatedAt": self.home.touched_ms, "request": request, "reply": reply,
             "config": null, "background": [], "home": true,
         });
         // Not before the saved ones are read: an empty list would say there are none.
