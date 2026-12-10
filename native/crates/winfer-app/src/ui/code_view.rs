@@ -3876,7 +3876,7 @@ impl CodeView {
         let model_pop = (open_sheet == Some(Sheet::Model)).then(|| self.model_popover(c, cx));
         let effort_pop = (open_sheet == Some(Sheet::Effort)).then(|| self.effort_popover(c, cx));
         let mode_pop = (open_sheet == Some(Sheet::Mode)).then(|| self.mode_popover(c, cx));
-        let mode_color = if matches!(mode, Mode::Yolo | Mode::YoloPlan) { c.warning } else { c.fg };
+        let mode_color = if matches!(mode, Mode::Autopilot | Mode::AutopilotPlan) { c.warning } else { c.fg };
 
         let lay = composer_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
         let pill_h = if lay.ultra_v { 22.0 } else if lay.compact_v { 24.0 } else { 26.0 };

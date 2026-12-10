@@ -655,8 +655,8 @@ mod tests {
     fn typed_slash_commands_run() {
         let mut s = CodeState::default();
         let mut draft = String::new();
-        type_into(&mut s, &mut draft, "/mode yolo\r");
-        assert_eq!(s.mode, Mode::Yolo);
+        type_into(&mut s, &mut draft, "/mode autopilot\r");
+        assert_eq!(s.mode, Mode::Autopilot);
     }
 
     #[test]

@@ -102,10 +102,10 @@ enum Cap {
 /// reading files, editing files and running commands are allowed, ask first or are blocked.
 const MODES: [(&str, &str, &str, &str, [Cap; 3]); 5] = [
     ("plan", "Plan", "read-only", "Plans without changing anything; read-only commands run, others ask.", [Cap::Allow, Cap::Block, Cap::Asks]),
-    ("yolo-plan", "Yolo plan", "read-only, no asking", "Plans without changing anything; its tools run without approval.", [Cap::Allow, Cap::Block, Cap::Allow]),
+    ("yolo-plan", "Autopilot plan", "read-only, no asking", "Plans without changing anything; its tools run without approval.", [Cap::Allow, Cap::Block, Cap::Allow]),
     ("ask", "Ask", "asks first", "Asks before edits, commands and network access.", [Cap::Allow, Cap::Asks, Cap::Asks]),
     ("auto-edit", "Auto-edit", "commands ask", "File edits go through; commands still ask.", [Cap::Allow, Cap::Allow, Cap::Asks]),
-    ("yolo", "Yolo", "nothing asks", "Nothing asks before editing files or running commands. Use it where mistakes are cheap.", [Cap::Allow, Cap::Allow, Cap::Allow]),
+    ("yolo", "Autopilot", "nothing asks", "Nothing asks before editing files or running commands. Use it where mistakes are cheap.", [Cap::Allow, Cap::Allow, Cap::Allow]),
 ];
 
 const EFFORTS: [(&str, &str); 7] = [("", "Default"), ("minimal", "Min"), ("low", "Low"), ("medium", "Med"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max")];
@@ -1069,7 +1069,16 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{CodeTab, backend_of, tab_for_label};
+    use super::{CodeTab, MODES, backend_of, tab_for_label};
+
+    #[test]
+    fn settings_mode_names_match_the_composer_and_never_say_yolo() {
+        for (id, label, line, desc, _) in MODES {
+            let mode = crate::code::protocol::Mode::parse(id).expect(id);
+            assert_eq!(label, mode.label(), "{id}");
+            assert!(![label, line, desc].iter().any(|t| t.to_lowercase().contains("yolo")), "{id}");
+        }
+    }
 
     #[test]
     fn search_hits_open_the_right_tab() {

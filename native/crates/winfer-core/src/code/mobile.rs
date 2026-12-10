@@ -228,7 +228,8 @@ pub fn chat_config(state: &CodeState) -> Value {
         "mode": state.mode.label(),
         "modeId": state.mode.id(),
         "modes": modes_json(),
-        "yolo": matches!(state.mode, super::protocol::Mode::Yolo | super::protocol::Mode::YoloPlan),
+        // "yolo" is the wire field name older phones read; it means Autopilot.
+        "yolo": matches!(state.mode, super::protocol::Mode::Autopilot | super::protocol::Mode::AutopilotPlan),
         "ultracode": state.ultracode && super::names::supports_ultracode(&state.model),
         "ultracodeOk": super::names::supports_ultracode(&state.model),
         "cwd": state.cwd,
@@ -276,6 +277,27 @@ mod tests {
         assert_eq!(v["paneSet"]["mode"].as_str().and_then(crate::code::protocol::Mode::parse), Some(crate::code::protocol::Mode::Plan));
         assert_eq!(v["paneNew"]["mode"].as_str().and_then(crate::code::protocol::Mode::parse), Some(crate::code::protocol::Mode::AutoEdit));
         assert!(v["welcome"]["features"] == v["features"]);
+    }
+
+    #[test]
+    fn mode_vectors_keep_the_old_ids_and_show_autopilot() {
+        use crate::code::protocol::Mode;
+        let v = vectors();
+        // The list a desktop sends: old ids, new labels.
+        assert_eq!(json!(modes_json()), v["modes"]);
+        // Old and new spellings both resolve to the same (old) wire id.
+        for (alias, id) in v["modeAliases"].as_object().unwrap() {
+            assert_eq!(Mode::parse(alias).map(Mode::id), id.as_str(), "{alias}");
+        }
+        // The `yolo` field older phones read is still true for both Autopilot modes.
+        for (mode, on) in [(Mode::Autopilot, true), (Mode::AutopilotPlan, true), (Mode::Plan, false), (Mode::Ask, false)] {
+            let mut state = CodeState::default();
+            state.mode = mode;
+            let cfg = chat_config(&state);
+            assert_eq!(cfg["yolo"], on);
+            assert_eq!(cfg["modeId"], mode.id());
+            assert!(!cfg["mode"].as_str().unwrap().to_lowercase().contains("yolo"));
+        }
     }
 
     #[test]

@@ -172,6 +172,24 @@
       "mode": "auto-edit",
       "worktree": true
     },
+    "modes": [
+      { "id": "ask", "label": "Ask", "hint": "Ask before edits, commands and network" },
+      { "id": "auto-edit", "label": "Auto-edit", "hint": "File edits go through; commands still ask" },
+      { "id": "plan", "label": "Plan", "hint": "Read-only: plan without changing anything" },
+      { "id": "yolo-plan", "label": "Autopilot plan", "hint": "Plan; tools run without approval" },
+      { "id": "yolo", "label": "Autopilot", "hint": "Nothing asks" }
+    ],
+    "modeAliases": {
+      "autopilot": "yolo",
+      "autopilot-plan": "yolo-plan",
+      "Autopilot plan": "yolo-plan",
+      "Yolo": "yolo",
+      "yolo plan": "yolo-plan"
+    },
+    "legacyModeLabels": {
+      "Yolo": "Autopilot",
+      "Yolo plan": "Autopilot plan"
+    },
     "changesGet": {
       "t": "changes.get",
       "id": "7",

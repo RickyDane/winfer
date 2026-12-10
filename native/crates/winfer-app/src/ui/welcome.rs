@@ -901,7 +901,7 @@ impl Root {
 
         let is_winfer = selected_provider == "winfer";
         let mode = self.welcome_mode(cx);
-        let mode_color = if matches!(mode, Mode::Yolo | Mode::YoloPlan) { c.warning } else { c.muted };
+        let mode_color = if matches!(mode, Mode::Autopilot | Mode::AutopilotPlan) { c.warning } else { c.muted };
         let mode_popover = (open == Some(WelcomePicker::Mode) && is_winfer).then(|| {
             let mut list = div().p_2().flex().flex_col().gap_0p5();
             for (i, m) in Mode::ALL.into_iter().enumerate() {
@@ -1215,8 +1215,8 @@ mod tests {
     fn a_remote_welcome_thread_starts_in_the_picked_mode_else_ask() {
         let far = RemoteTarget { peer: "p".into(), machine: "mac".into(), workspace_id: "w".into(), workspace_name: "core".into() };
         let target = TargetChoice::Remote(far);
-        assert_eq!(welcome_mode_for(&target, None, Some(Mode::Yolo)), Mode::Ask, "this machine's default stays here");
-        assert_eq!(welcome_mode_for(&target, Some((Mode::Plan, false)), Some(Mode::Yolo)), Mode::Plan);
+        assert_eq!(welcome_mode_for(&target, None, Some(Mode::Autopilot)), Mode::Ask, "this machine's default stays here");
+        assert_eq!(welcome_mode_for(&target, Some((Mode::Plan, false)), Some(Mode::Autopilot)), Mode::Plan);
     }
 
     #[test]
@@ -1244,15 +1244,15 @@ mod tests {
     }
 
     #[test]
-    fn no_project_never_inherits_a_default_or_a_projects_yolo() {
+    fn no_project_never_inherits_a_default_or_a_projects_autopilot() {
         let project = TargetChoice::Workspace("a".into());
-        let yolo = Some(Mode::Yolo);
-        assert_eq!(welcome_mode_for(&TargetChoice::NoProject, None, yolo), Mode::Ask);
-        assert_eq!(welcome_mode_for(&TargetChoice::NoProject, Some((Mode::Yolo, false)), yolo), Mode::Ask);
-        assert_eq!(welcome_mode_for(&TargetChoice::NoProject, Some((Mode::Yolo, true)), None), Mode::Yolo, "picked for it");
-        assert_eq!(welcome_mode_for(&project, None, yolo), Mode::Yolo);
-        assert_eq!(welcome_mode_for(&project, Some((Mode::Ask, true)), yolo), Mode::Yolo);
-        assert_eq!(welcome_mode_for(&project, Some((Mode::Ask, false)), yolo), Mode::Ask);
+        let autopilot = Some(Mode::Autopilot);
+        assert_eq!(welcome_mode_for(&TargetChoice::NoProject, None, autopilot), Mode::Ask);
+        assert_eq!(welcome_mode_for(&TargetChoice::NoProject, Some((Mode::Autopilot, false)), autopilot), Mode::Ask);
+        assert_eq!(welcome_mode_for(&TargetChoice::NoProject, Some((Mode::Autopilot, true)), None), Mode::Autopilot, "picked for it");
+        assert_eq!(welcome_mode_for(&project, None, autopilot), Mode::Autopilot);
+        assert_eq!(welcome_mode_for(&project, Some((Mode::Ask, true)), autopilot), Mode::Autopilot);
+        assert_eq!(welcome_mode_for(&project, Some((Mode::Ask, false)), autopilot), Mode::Ask);
     }
 
     #[test]

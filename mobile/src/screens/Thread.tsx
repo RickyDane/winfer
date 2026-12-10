@@ -8,7 +8,7 @@ import { tooBig, uploadFiles } from "../upload";
 import { Chip, Composer } from "../ui/Composer";
 import { ESig, I, PMark, Spin, type IconId } from "../ui/icons";
 import { Hdr, Row, Sec, Sheet } from "../ui/kit";
-import { ModeSheet, ModelSheet, effortBars, modeOf } from "../ui/ModelSheet";
+import { ModeSheet, ModelSheet, effortBars, modeName, modeOf } from "../ui/ModelSheet";
 import { newOutgoing, nextToSend, outbox, useOutbox } from "../ui/outbox";
 import { answeredLine, answerMsg, answersFor, questionView, recordAnswer } from "../ui/questions";
 import { useSheets } from "../ui/sheets";
@@ -581,7 +581,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
         <I n="plus" s="s" />
       </Chip>
       {mode && (
-        <Chip ic label={`Mode: ${cfg?.mode ?? mode.label}`} onClick={() => openSheet("mode")}>
+        <Chip ic label={`Mode: ${modeName(cfg?.mode) || mode.label}`} onClick={() => openSheet("mode")}>
           <I n={mode.id} s="s" />
         </Chip>
       )}
@@ -762,7 +762,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
       {empty && (
         <div>
           <div style={{ fontSize: 22, fontWeight: 600, letterSpacing: "-.01em" }}>What should we build?</div>
-          <div style={{ fontSize: 13.5, color: "var(--subtle)", marginTop: 4 }}>{[cfg?.label || info?.name, cfg?.mode, cfg?.cwd ? homePath(cfg.cwd) : pane?.workspace].filter(Boolean).join(" · ")}</div>
+          <div style={{ fontSize: 13.5, color: "var(--subtle)", marginTop: 4 }}>{[cfg?.label || info?.name, modeName(cfg?.mode), cfg?.cwd ? homePath(cfg.cwd) : pane?.workspace].filter(Boolean).join(" · ")}</div>
           {!req && (
             <div className="rows" style={{ margin: "8px -18px 0" }}>
               {SUGGESTIONS.map((s) => (
@@ -1137,7 +1137,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
                 <b style={{ display: "block" }} className="ell">
                   {title ?? pane.title}
                 </b>
-                <small>{[pane.home ? "Home" : pane.workspace, cfg?.label ?? info?.name, cfg && cfg.efforts.length > 1 ? effortLabel(cfg.effort) : null, cfg?.mode].filter(Boolean).join(" · ")}</small>
+                <small>{[pane.home ? "Home" : pane.workspace, cfg?.label ?? info?.name, cfg && cfg.efforts.length > 1 ? effortLabel(cfg.effort) : null, modeName(cfg?.mode)].filter(Boolean).join(" · ")}</small>
               </div>
               <button className="ib" aria-label="Close" onClick={closeSheet}>
                 <I n="x" />
