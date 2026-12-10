@@ -1,4 +1,3 @@
-import type { CSSProperties } from "react";
 import {
   ArrowDown, ArrowUp, Bell, Bot, Brain, Bug, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleDashed, CircleQuestionMark, Compass, Copy, Ellipsis,
   FilePen, FileText, Gauge, FlaskConical, Folder, FolderSearch, Globe, GitBranch, Hand, Info, Laptop, Lightbulb, Link, Minus, Pencil, Plus, RefreshCw, Search, Settings,
@@ -9,9 +8,7 @@ import {
 import type { ClientState } from "../client";
 // Official marks, shared with the desktop's ProviderIcon.
 import { PROVIDER_LOGOS } from "../../../src/features/providers/logos";
-import { vtName } from "../hooks";
-import { activeIsServer } from "../pairing";
-import type { AgentStatus, Pane } from "../protocol";
+import type { AgentStatus } from "../protocol";
 
 export const STATUS_LABEL: Record<AgentStatus, string> = {
   "needs-input": "Needs you",
@@ -127,90 +124,12 @@ export function ProviderMark({ provider, size = 20 }: { provider: string | null;
   );
 }
 
-/** A neutral tile with the agent's mark; a dot in the corner says what it's doing. */
-export function Avatar({ pane, small, morph }: { pane: Pane; small?: boolean; morph?: boolean }) {
-  const info = providerInfo(pane.provider);
-  const style = { color: info?.mark, viewTransitionName: morph ? vtName("av", pane.id) : undefined } as CSSProperties;
-  return (
-    <span className="avatar" data-small={small || undefined} data-status={pane.status} style={style} aria-hidden>
-      <ProviderMark provider={pane.provider} size={small ? 13 : 17} />
-      {pane.status !== "idle" && <span className="avatar-dot" />}
-    </span>
-  );
-}
-
 export type Link = "online" | "away" | "connecting" | "offline";
 export function linkState(state: ClientState): Link {
   if (state.socket === "open" && state.desktopOnline) return "online";
   if (state.socket === "open" && state.desktopOnline === false) return "away";
   if (state.socket === "connecting" || state.desktopOnline === null) return "connecting";
   return "offline";
-}
-
-/** Inline card for connection trouble; nothing when all is well. */
-export function ConnNotice({ state, onRetry }: { state: ClientState; onRetry: () => void }) {
-  const link = linkState(state);
-  if (state.error)
-    return (
-      <div className="notice" data-tone="danger" role="status">
-        <Icon name="x" />
-        <p>{state.error}</p>
-        {state.socket === "closed" && (
-          <button className="btn sm" onClick={onRetry}>
-            Retry
-          </button>
-        )}
-      </div>
-    );
-  if (link === "away")
-    return (
-      <div className="notice" data-tone="warn" role="status">
-        <Icon name="laptop" />
-        <p>
-          {state.welcome?.server ?? activeIsServer()
-            ? `${state.welcome?.desktop ?? "The server"} isn't answering. Check that winferd runs there (winferd status); this reconnects by itself.`
-            : "Your desktop is offline. Open winfer on your computer and this reconnects by itself."}
-        </p>
-      </div>
-    );
-  if (link === "offline")
-    return (
-      <div className="notice" role="status">
-        <Icon name="refresh" />
-        <p>Offline. Reconnecting…</p>
-        <button className="btn sm" onClick={onRetry}>
-          Retry
-        </button>
-      </div>
-    );
-  return null;
-}
-
-/** A tool's icon and tint, as the desktop's chat shows them. */
-export function toolIcon(tool: string | undefined): IconName {
-  const t = tool ?? "";
-  if (t === "Read") return "file";
-  if (t === "Grep") return "search";
-  if (t === "Glob") return "folderSearch";
-  if (t === "Edit" || t === "Write") return "edit";
-  if (t === "Agent" || t === "Task") return "bot";
-  const l = t.toLowerCase();
-  if (/bash|shell|exec|command|terminal/.test(l)) return "terminal";
-  if (/edit|write|patch|replace|create/.test(l)) return "edit";
-  if (/read|view|cat|open/.test(l)) return "file";
-  if (/grep|glob|search|find|ls|list/.test(l)) return "search";
-  if (/web|fetch|browser|url|http/.test(l)) return "globe";
-  if (/task|agent|spawn/.test(l)) return "bot";
-  return "wrench";
-}
-
-export function toolTint(tool: string | undefined): string {
-  const t = tool ?? "";
-  if (/^(Read|Grep|Glob|WebFetch|WebSearch)$/.test(t)) return "var(--accent)";
-  if (/^(Edit|Write)$/.test(t)) return "var(--ok)";
-  if (/bash|shell|exec|command/i.test(t)) return "var(--warn)";
-  if (/^(Agent|Task)$/.test(t)) return "var(--claude)";
-  return "var(--muted)";
 }
 
 /** Drop a repeated tool name ("Bash pnpm test" → "pnpm test"). */

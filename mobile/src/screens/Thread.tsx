@@ -19,7 +19,7 @@ import { providerInfo, toolText } from "./common";
 import { buildDisplayRows, collapseTurns, describeStep, turnLabel, useCompactTools } from "./compactTools";
 import { useShowBgNotes } from "./bgNotes";
 import { Markdown } from "./Markdown";
-import { backendOf, effortLabel } from "./Pickers";
+import { backendOf, effortLabel } from "../ui/models";
 import { hasPanel, paneWorkspace } from "./Overview";
 import { findTaskOrchestratorPane } from "./tasks";
 import { VizReport } from "./Viz";

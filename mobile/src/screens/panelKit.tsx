@@ -21,7 +21,7 @@ export function fromB64(s: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-export function toB64(bytes: Uint8Array): string {
+function toB64(bytes: Uint8Array): string {
   let s = "";
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(s);
@@ -41,7 +41,6 @@ export function withCtrl(data: string): string {
 
 /** The workspace the panel shows, remembered across visits. */
 const WS_KEY = "winfer.panelWorkspace";
-export const savedWorkspace = () => localStorage.getItem(WS_KEY);
 export const saveWorkspace = (id: string) => localStorage.setItem(WS_KEY, id);
 
 /** Runs `fn` now and every `ms` while the page is visible. */

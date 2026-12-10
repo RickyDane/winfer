@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { haptic } from "../hooks";
 import type { ModelOption } from "../protocol";
-import { effortLabel } from "../screens/Pickers";
+import { effortLabel } from "./models";
 import { ESig, I, PMark, type IconId } from "./icons";
 import { Row, Sheet } from "./kit";
 

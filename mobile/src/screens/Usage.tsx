@@ -5,7 +5,7 @@ import type { UsageAccount, UsageModelTotal, UsageProvider, UsageRange, UsageTok
 import { Icon, ProviderMark, providerInfo } from "./common";
 import { I } from "../ui/icons";
 import { Hdr } from "../ui/kit";
-import { usePullToRefresh } from "./widgets";
+import { usePullToRefresh } from "../ui/pull";
 
 const STALE_MS = 600_000;
 const RANGES: { id: UsageRange; label: string; title: string }[] = [

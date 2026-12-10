@@ -15,7 +15,7 @@ import { defaultWorkspace, projectGroups, startEffort } from "../ui/start";
 import { threadItems } from "../ui/threadList";
 import { shortWindow, usageFor, useUsage } from "../ui/usage";
 import { linkState } from "./common";
-import { effortLabel } from "./Pickers";
+import { effortLabel } from "../ui/models";
 import { SUGGESTIONS } from "./Thread";
 
 interface Catalog {

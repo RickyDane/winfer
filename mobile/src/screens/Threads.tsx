@@ -5,7 +5,7 @@ import { ConnStrip, Empty, LT, Row, Sec, Seg, Sheet } from "../ui/kit";
 import { I, PMark, Spin } from "../ui/icons";
 import { markRead, togglePin, useMarks } from "../ui/marks";
 import { groupThreads, matchesItem, projectsOf, threadItems, type GroupBy, type ThreadItem } from "../ui/threadList";
-import { usePullToRefresh } from "./widgets";
+import { usePullToRefresh } from "../ui/pull";
 
 /** Highlights `q`'s words in `text` (`.hlq`). */
 export function Hl({ text, q }: { text: string; q: string }) {
