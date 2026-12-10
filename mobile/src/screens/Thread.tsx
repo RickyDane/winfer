@@ -1,313 +1,150 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { DesktopClient } from "../client";
-import { ago, firstMessages, fromTask, go, haptic, useClient, useTick, vtName } from "../hooks";
-import { isFreeText, type BgItem, type Message, type Pane, type RequestOption } from "../protocol";
-import { Composer, Pill, PillIcon } from "./Composer";
-import { activeIsServer } from "../pairing";
+import { ago, firstMessages, go, goBack, haptic, useClient, useTick } from "../hooks";
+import type { BgItem, Message, ModelOption, Pane } from "../protocol";
 import { forMachine } from "../multi";
-import { Avatar, ConnNotice, Icon, ProviderMark, STATUS_LABEL, providerInfo, toolIcon, toolText, toolTint, type IconName } from "./common";
-import { VizReport } from "./Viz";
-import { buildDisplayRows, collapseTurns, describeStep, turnLabel, useCompactTools, workGroupSummary } from "./compactTools";
+import { activeIsServer } from "../pairing";
+import { tooBig, uploadFiles } from "../upload";
+import { Chip, Composer } from "../ui/Composer";
+import { ESig, I, PMark, Spin, type IconId } from "../ui/icons";
+import { Hdr, Row, Sec, Sheet } from "../ui/kit";
+import { ModeSheet, ModelSheet, effortBars, modeOf } from "../ui/ModelSheet";
+import { newOutgoing, nextToSend, outbox, useOutbox } from "../ui/outbox";
+import { answeredLine, answerMsg, answersFor, questionView, recordAnswer } from "../ui/questions";
+import { useSheets } from "../ui/sheets";
+import { parseApproval } from "../ui/threadList";
+import { openTool } from "../ui/tools";
+import { shortWindow, usageFor, useUsage } from "../ui/usage";
+import { providerInfo, toolText } from "./common";
+import { buildDisplayRows, collapseTurns, describeStep, turnLabel, useCompactTools } from "./compactTools";
 import { useShowBgNotes } from "./bgNotes";
 import { Markdown } from "./Markdown";
-import { EffortIcon, EffortPicker, ModelPicker, Sheet, backendOf, effortLabel } from "./Pickers";
-import { PanelSheet, hasPanel } from "./Panel";
-import { Sky } from "./Sky";
+import { backendOf, effortLabel } from "../ui/models";
+import { hasPanel, paneWorkspace } from "./Overview";
 import { findTaskOrchestratorPane } from "./tasks";
-import { tooBig, uploadFiles } from "../upload";
-
-export type ThreadPicker = "model" | "effort" | "menu" | "bg" | "panel" | null;
+import { VizReport } from "./Viz";
 
 type ToolState = "running" | "done" | "failed" | "stopped" | "unknown";
 
-/**
- * A tool call's state as the phone should show it. Calls still "running" in a session that is no
- * longer active were cut off (the agent was interrupted); background work outlives its turn.
- */
+/** Calls still "running" in a session that is no longer active were cut off; background work outlives its turn. */
 function toolState(m: Message, active: boolean): ToolState {
   if (m.state === "running") return m.background || active ? "running" : "stopped";
   return m.state ?? "unknown";
 }
 
-/** Runs longer than this fold their earlier steps behind one row. */
-const FOLD = 5;
-
-const clock = (ms: number) => {
+export const clock = (ms: number) => {
   const s = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(s / 60);
   return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
 };
-
-/** Consecutive tool calls as the desktop's chat shows them: cards whose icons a line joins. */
-/** A finished background task: one line; tap for its command and output. */
-function BgRow({ msg, fresh }: { msg: Message; fresh: boolean }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className={`bg-row${fresh ? " fresh" : ""}`} data-state={msg.state ?? "done"} data-open={open}>
-      <button onClick={() => setOpen(!open)} aria-expanded={open}>
-        <span className="bg-dot" />
-        <span className="bg-title">{msg.text}</span>
-        <Icon name="right" size={14} className="bg-chev" />
-      </button>
-      {open && msg.detail && <pre className="bg-detail">{msg.detail}</pre>}
-    </div>
-  );
-}
-
-const NOTICE_ICON: Record<NonNullable<Message["kind"]>, IconName> = { compact: "layers", microcompact: "minus", account: "refresh", event: "info" };
-
+const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 const SILENT = /^\s*\[silent\]\.?\s*$/i;
 
-const EVENT_ICON: Record<NonNullable<Message["event"]>, IconName> = { finished: "check", "needs-input": "question", error: "alert", report: "file", bg: "terminal", prompt: "info", info: "info" };
-
-/** One of Home's app events: a compact line; tap to read its question, error or report. */
-function EventRow({ msg, fresh }: { msg: Message; fresh: boolean }) {
-  const [open, setOpen] = useState(false);
-  const ev = msg.event ?? "info";
-  const more = !!msg.detail && msg.detail !== msg.text;
+/** A collapsible transcript line (`.x`): chevron, label, a muted summary; its rows (`.xl`) below when open. */
+function X({ label, p, icon, run, children, initial = false, onToggle }: { label: ReactNode; p?: ReactNode; icon?: ReactNode; run?: boolean; children?: ReactNode; initial?: boolean; onToggle?: () => void }) {
+  const [open, setOpen] = useState(initial);
+  const has = !!children || !!onToggle;
   return (
-    <div className={`event-row${fresh ? " fresh" : ""}`} data-event={ev} data-open={open}>
-      <button onClick={() => more && setOpen(!open)} aria-expanded={more ? open : undefined}>
-        <span className="event-icon"><Icon name={EVENT_ICON[ev] ?? "info"} size={11} /></span>
-        <span className="event-text">{msg.text}</span>
-        {msg.ts && <span className="time">{ago(msg.ts)}</span>}
-        {more && <Icon name="right" size={14} className="bg-chev" />}
-      </button>
-      {open && more && (ev === "report" ? <div className="event-detail"><Markdown text={msg.detail!} /></div> : <pre className="bg-detail">{msg.detail}</pre>)}
-    </div>
-  );
-}
-
-/** A session note the desktop shows too: compaction, micro-compaction, an account change. */
-function NoticeRow({ msg, fresh }: { msg: Message; fresh: boolean }) {
-  return (
-    <div className={`thread-notice${fresh ? " fresh" : ""}`} data-kind={msg.kind} role="note">
-      <span>
-        <Icon name={NOTICE_ICON[msg.kind ?? "compact"] ?? "info"} size={12} />
-        {msg.text}
-      </span>
-    </div>
-  );
-}
-
-function Steps({ msgs, active, legacyLive, fresh }: { msgs: Message[]; active: boolean; legacyLive: boolean; fresh: boolean }) {
-  // Sessions that don't report states: the last call of the last group runs while the agent works.
-  const states = msgs.map((m, i) => (m.state ? toolState(m, active) : legacyLive && i === msgs.length - 1 ? "running" : "unknown"));
-  const [all, setAll] = useState(false);
-  // Fold by count, not by state, so a run doesn't jump when its last step finishes.
-  const hidden = !all && msgs.length > FOLD + 1 ? msgs.length - FOLD : 0;
-  const names = [...new Set(msgs.slice(0, hidden).map((m) => m.tool ?? "tool"))];
-  const rows = msgs.slice(hidden);
-  return (
-    <div className={`tools${fresh ? " fresh" : ""}`}>
-      {hidden > 0 && (
-        <div className="tool-wrap" data-down>
-          <button className="tool more" onClick={() => (haptic(5), setAll(true))}>
-            <span className="tool-badge">
-              <Icon name="chevron" size={13} />
-            </span>
-            <span className="tool-name">{hidden} earlier steps</span>
-            <span className="tool-title">{names.slice(0, 3).join(", ")}</span>
-          </button>
-        </div>
-      )}
-      {rows.map((m, i) => (
-        <ToolRow key={m.id} m={m} state={states[hidden + i]} up={hidden > 0 || i > 0} down={i < rows.length - 1} />
-      ))}
-    </div>
-  );
-}
-
-/** Compacted run of tool calls — mirrors native-gpui's `work_group_row` & `WorkGroupScroll`. */
-function WorkGroup({
-  msgs,
-  active,
-  thinking,
-  sessionActive,
-  legacyLive,
-  fresh,
-}: {
-  msgs: Message[];
-  active: boolean;
-  thinking: boolean;
-  sessionActive: boolean;
-  legacyLive: boolean;
-  fresh: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const [fades, setFades] = useState({ top: 0, bot: 0 });
-
-  const syncFades = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const max = el.scrollHeight - el.clientHeight;
-    if (max <= 1) {
-      setFades((f) => (f.top === 0 && f.bot === 0 ? f : { top: 0, bot: 0 }));
-      return;
-    }
-    const top = Math.min(1, Math.max(0, el.scrollTop / 24));
-    const bot = Math.min(1, Math.max(0, (max - el.scrollTop) / 24));
-    setFades((f) => (Math.abs(f.top - top) < 0.02 && Math.abs(f.bot - bot) < 0.02 ? f : { top, bot }));
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    syncFades();
-    const el = scrollRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(syncFades);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [open, msgs.length, syncFades]);
-
-  const states = msgs.map((m, i) => (m.state ? toolState(m, sessionActive) : legacyLive && i === msgs.length - 1 ? "running" : "unknown"));
-  const lastStep = msgs[msgs.length - 1] ?? null;
-
-  return (
-    <div className={`wg${fresh ? " fresh" : ""}`} data-open={open} data-active={active || undefined}>
-      <button
-        className="wg-head"
-        aria-expanded={open}
+    <>
+      <div
+        className={`x${run ? " run" : ""}${open ? " open" : ""}`}
+        role={has ? "button" : undefined}
+        aria-expanded={has ? open : undefined}
         onClick={() => {
+          if (!has) return;
           haptic(5);
-          setOpen((v) => !v);
+          if (onToggle) onToggle();
+          else setOpen(!open);
         }}
       >
-        {active && <span className="wg-spinner" aria-hidden />}
-        <span className={active ? "wg-label wg-live" : "wg-label"}>{active ? describeStep(lastStep, thinking) : workGroupSummary(msgs)}</span>
-        <Icon name="right" size={13} className="wg-chev" />
-      </button>
-      {open && (
-        <div className="wg-body-wrap">
-          <div className="wg-scroll" ref={scrollRef} onScroll={syncFades}>
-            <div className="tools">
-              {msgs.map((m, i) => (
-                <ToolRow key={m.id} m={m} state={states[i]} up={i > 0} down={i < msgs.length - 1} />
-              ))}
-            </div>
-          </div>
-          <div className="wg-fade wg-fade-top" style={{ opacity: fades.top }} aria-hidden />
-          <div className="wg-fade wg-fade-bot" style={{ opacity: fades.bot }} aria-hidden />
-        </div>
-      )}
-    </div>
+        {icon ?? (has ? <I n={open ? "chev" : "right"} /> : null)}
+        {label}
+        {p !== undefined && <span className="p">{p}</span>}
+      </div>
+      {open && children && <div className="xl">{children}</div>}
+    </>
   );
 }
 
-/** One tool call: its tinted icon, name and argument, time and outcome; tap for the whole argument. */
-function ToolRow({ m, state, up, down }: { m: Message; state: ToolState; up: boolean; down: boolean }) {
+/** One tool call (`.xi`): state, tool name, its argument, time or outcome; tap for the whole argument. */
+function ToolItem({ m, state }: { m: Message; state: ToolState }) {
   const [open, setOpen] = useState(false);
   const running = state === "running";
   useTick(running ? 1000 : 0);
-  const tint = state === "failed" ? "var(--danger)" : toolTint(m.tool);
   const text = toolText(m.tool, m.text);
   return (
-    <div className="tool-wrap" data-up={(up && !open) || undefined} data-down={(down && !open) || undefined}>
-      <div className="tool-card" data-open={open} data-state={state}>
-        <button className="tool" aria-expanded={open} onClick={() => setOpen(!open)}>
-          <span className="tool-badge" style={{ "--tint": tint } as CSSProperties}>
-            <Icon name={toolIcon(m.tool)} size={13} />
-          </span>
-          <span className="tool-name">{m.tool ?? "Tool"}</span>
-          <span className="tool-title">{text}</span>
-          {m.background && <span className="tool-tag">bg</span>}
-          {running && m.ts && <span className="tool-time">{clock(Date.now() - m.ts)}</span>}
-          <span className="tool-status" aria-label={state}>
-            {running ? <span className="spinner" /> : state === "done" ? <Icon name="check" size={13} /> : state === "failed" ? <Icon name="x" size={13} /> : state === "stopped" ? <Icon name="minus" size={13} /> : null}
-          </span>
-          <Icon name="right" size={12} className="tool-chev" />
-        </button>
-        {open && <pre className="tool-body">{text || "No details for this call."}</pre>}
+    <>
+      <div className="xi" role="button" onClick={() => setOpen(!open)}>
+        {running ? <Spin px={13} /> : state === "done" ? <I n="check" className="okc" /> : state === "failed" ? <I n="x" className="badc" /> : state === "stopped" ? <I n="minus" /> : <I n="check" style={{ opacity: 0.4 }} />}
+        <span className="k">{m.tool ?? "Tool"}</span>
+        <code>{text}</code>
+        <span className="r">{m.background ? "background" : running && m.ts ? clock(Date.now() - m.ts) : state === "failed" ? <span className="badc">failed</span> : ""}</span>
       </div>
-    </div>
+      {open && <pre className="xi-body sel">{text || "No details for this call."}</pre>}
+    </>
   );
 }
 
-/** The desktop's working row: a spinner, "Working" (or "Thinking"), the time and the call in flight. */
-function WorkingRow({ pane, current, thinking }: { pane: Pane; current: Message | null; thinking: boolean }) {
-  useTick(1000);
-  const what = current ? `${current.tool ?? "Tool"} ${toolText(current.tool, current.text)}` : pane.message;
+const fileish = (s: string) => {
+  const w = s.trim().split(/\s+/)[0] ?? "";
+  return w.length > 28 ? `…${w.slice(-26)}` : w;
+};
+const toolNames = (msgs: Message[]) => [...new Set(msgs.map((m) => `${m.tool ?? "Tool"} ${fileish(toolText(m.tool, m.text))}`.trim()))].slice(0, 3).join(" · ");
+
+/** A run of tool calls: one expandable line; while it runs, what it does now with a spinner. */
+function ToolGroup({ msgs, live, thinking, sessionActive, legacyLive }: { msgs: Message[]; live: boolean; thinking: boolean; sessionActive: boolean; legacyLive: boolean }) {
+  const states = msgs.map((m, i) => (m.state ? toolState(m, sessionActive) : legacyLive && i === msgs.length - 1 ? "running" : "unknown"));
+  const items = msgs.map((m, i) => <ToolItem key={m.id} m={m} state={states[i]} />);
+  if (live)
+    return (
+      <X run icon={<Spin />} label={describeStep(msgs[msgs.length - 1] ?? null, thinking)} p={plural(msgs.length, "tool call")}>
+        {items}
+      </X>
+    );
   return (
-    <div className="working" role="status">
-      <span className="orb" aria-hidden />
-      <span className="shimmer">{thinking ? "Thinking" : "Working"}</span>
-      <span className="num">{clock(Date.now() - (current?.ts ?? pane.updatedAt))}</span>
-      {what && <span className="working-what">{what}</span>}
-    </div>
+    <X label={plural(msgs.length, "tool call")} p={toolNames(msgs)}>
+      {items}
+    </X>
   );
 }
 
-/** Background shells and subagents still running, whatever the turn is doing. */
-function Background({ items }: { items: Message[] }) {
-  useTick(1000);
+const EVENT_ICON: Record<NonNullable<Message["event"]>, IconId> = { finished: "check", "needs-input": "hand", error: "alert", report: "file", bg: "term", prompt: "info", info: "info" };
+const NOTICE_ICON: Record<NonNullable<Message["kind"]>, IconId> = { compact: "layers", microcompact: "minus", account: "refresh", event: "info" };
+
+function EventRow({ msg }: { msg: Message }) {
+  const ev = msg.event ?? "info";
+  const more = !!msg.detail && msg.detail !== msg.text;
   return (
-    <div className="bg-card" role="status">
-      <div className="bg-head">
-        <span className="spinner" aria-hidden />
-        <b>Background</b>
-        <span>{items.length} running</span>
-      </div>
-      <ul>
-        {items.map((m) => (
-          <li key={m.id}>
-            <span className="tool-badge sm" style={{ "--tint": toolTint(m.tool) } as CSSProperties}>
-              <Icon name={toolIcon(m.tool)} size={11} />
-            </span>
-            <b>{m.tool ?? "Task"}</b>
-            <span className="bg-text">{toolText(m.tool, m.text)}</span>
-            {m.ts && <span className="num">{clock(Date.now() - m.ts)}</span>}
-          </li>
-        ))}
-      </ul>
-    </div>
+    <X icon={<I n={EVENT_ICON[ev] ?? "info"} className={ev === "error" ? "badc" : ev === "finished" ? "okc" : undefined} />} label={msg.text} p={msg.ts ? ago(msg.ts) : undefined}>
+      {more ? (
+        ev === "report" ? (
+          <div className="a">
+            <Markdown text={msg.detail!} />
+          </div>
+        ) : (
+          <pre className="xi-body sel">{msg.detail}</pre>
+        )
+      ) : undefined}
+    </X>
   );
 }
 
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
-
-/** The desktop header's pill: how many subagents and background shells are running; tap for the list. */
-export function BgChip({ items, open, onOpen }: { items: BgItem[]; open: boolean; onOpen: () => void }) {
-  const agents = items.filter((t) => t.kind === "agent").length;
-  const shells = items.length - agents;
-  const label = [agents && plural(agents, "subagent"), shells && plural(shells, "background shell")].filter(Boolean).join(" · ");
-  return (
-    <button className="bg-chip" data-open={open || undefined} aria-label={`${label} running`} onClick={() => (haptic(5), onOpen())}>
-      <span className="bg-chip-pulse" aria-hidden />
-      {agents > 0 && (
-        <span className="bg-chip-part">
-          <Icon name="bot" size={12} />
-          <b className="num">{agents}</b>
-          <span className="bg-chip-word">{agents === 1 ? "agent" : "agents"}</span>
-        </span>
-      )}
-      {agents > 0 && shells > 0 && <span className="bg-chip-dot" aria-hidden />}
-      {shells > 0 && (
-        <span className="bg-chip-part">
-          <Icon name="terminal" size={12} />
-          <b className="num">{shells}</b>
-          <span className="bg-chip-word">{shells === 1 ? "shell" : "shells"}</span>
-        </span>
-      )}
-    </button>
-  );
-}
-
-/** The desktop's "In the background" popover: each running subagent and shell, with a stop button. */
-function BgSheet({ client, paneId, items, ready, onClose }: { client: DesktopClient; paneId: string; items: BgItem[]; ready: boolean; onClose: () => void }) {
+/** Background tasks still running: the subagents and shells of the pane, with Stop. */
+/** What runs in the background (one thread's, or every thread's with `paneId` on each item), each with Stop. */
+export function BgSheet({ client, paneId, items, ready, onClose }: { client: DesktopClient; paneId: string; items: (BgItem & { paneId?: string })[]; ready: boolean; onClose: () => void }) {
   useTick(1000);
   const [stopping, setStopping] = useState<Set<string>>(new Set());
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     if (!items.length) onClose();
   }, [items.length, onClose]);
-  const stop = async (t: BgItem) => {
+  const stop = async (t: BgItem & { paneId?: string }) => {
     if (stopping.has(t.id)) return;
     haptic([6, 30, 6]);
     setErr(null);
     setStopping((s) => new Set(s).add(t.id));
     try {
-      await client.request({ t: "bg.stop", paneId, taskId: t.id });
+      await client.request({ t: "bg.stop", paneId: t.paneId ?? paneId, taskId: t.id });
     } catch (e) {
       setErr((e as Error).message);
       setStopping((s) => {
@@ -317,147 +154,168 @@ function BgSheet({ client, paneId, items, ready, onClose }: { client: DesktopCli
       });
     }
   };
-  const agents = items.filter((t) => t.kind === "agent").length;
-  const shells = items.length - agents;
-  const sub = [agents && plural(agents, "subagent"), shells && plural(shells, "shell")].filter(Boolean).join(" · ") + " running";
   return (
-    <Sheet label="In the background" title="In the background" sub={sub} onClose={onClose}>
-      <ul className="bg-list">
+    <Sheet label="In the background" title="In the background" sub={`${items.length} running`} onClose={onClose}>
+      <div className="rows scroll">
         {items.map((t) => (
-          <li key={t.id} data-kind={t.kind}>
-            <span className="bg-list-icon" aria-hidden>
-              <Icon name={t.kind === "agent" ? "bot" : "terminal"} size={13} />
-            </span>
-            <div className="bg-list-body">
-              <div className="bg-list-top">
-                <b>{t.title}</b>
-                <span className="num">{clock(Date.now() - t.startedAt)}</span>
+          <div key={t.id} className="row">
+            <I n={t.kind === "agent" ? "agent" : "term"} />
+            <div className="tx">
+              <div className="l mono" style={{ fontSize: 13 }}>
+                {t.title}
               </div>
-              <div className="bg-list-sub">
-                <span className="bg-list-tag">{t.label}</span>
-                <span className="bg-list-detail">{t.detail || (t.kind === "agent" ? "starting…" : "running…")}</span>
+              <div className="d">
+                {t.kind === "agent" ? `Sub-agent · ${t.label}` : "Shell"} · {clock(Date.now() - t.startedAt)}
+                {t.detail ? ` · ${t.detail}` : ""}
               </div>
             </div>
-            <button className="bg-stop" disabled={!ready || stopping.has(t.id)} aria-label={`Stop ${t.title}`} onClick={() => stop(t)}>
-              {stopping.has(t.id) ? <span className="spinner" aria-hidden /> : <Icon name="stop" size={10} />} Stop
+            <button className="btn sm line" disabled={!ready || stopping.has(t.id)} aria-label={`Stop ${t.title}`} onClick={() => void stop(t)}>
+              {stopping.has(t.id) ? <span className="spin" /> : "Stop"}
             </button>
-          </li>
+          </div>
         ))}
-      </ul>
-      {err && <p className="inline-error bg-err">{err}</p>}
+      </div>
+      {err && <div className="err-line">{err}</div>}
+      <div style={{ height: 6 }} />
     </Sheet>
   );
 }
 
-/** A turn that stopped with an error, and when. */
-function ErrorMark({ pane }: { pane: Pane }) {
-  useTick(30_000);
-  const when = ago(pane.updatedAt) === "now" ? "just now" : `${ago(pane.updatedAt)} ago`;
-  return (
-    <div className="end-mark">
-      <span>
-        <Icon name="alert" size={11} />
-        Stopped with an error · {when}
-      </span>
-    </div>
-  );
-}
-
 /** The desktop's starter prompts on a fresh session. */
-export const SUGGESTIONS: { icon: IconName; title: string; prompt: string }[] = [
-  { icon: "compass", title: "Explore this codebase", prompt: "Give me a tour of this project: structure, entry points and how it fits together." },
-  { icon: "bug", title: "Find and fix a bug", prompt: "Look for a likely bug in this project and fix it, explaining what was wrong." },
-  { icon: "flask", title: "Write tests", prompt: "Find the least-tested important code here and add good tests for it." },
-  { icon: "bulb", title: "Suggest improvements", prompt: "Review this project and suggest the three most valuable improvements." },
+export const SUGGESTIONS: { icon: IconId; title: string; prompt: string }[] = [
+  { icon: "search", title: "Explore this codebase", prompt: "Give me a tour of this project: structure, entry points and how it fits together." },
+  { icon: "alert", title: "Find and fix a bug", prompt: "Look for a likely bug in this project and fix it, explaining what was wrong." },
+  { icon: "check", title: "Write tests for recent changes", prompt: "Find the least-tested important code here and add good tests for it." },
+  { icon: "pr", title: "Review the open pull requests", prompt: "Review the open pull requests of this project and tell me what needs attention." },
 ];
 
-/** A fresh session: "What should we build?", who answers and where, and four ways to start. */
-export function Welcome({ status, where, onPick, disabled, server }: { status: string; where?: string | null; onPick?: (prompt: string) => void; disabled?: boolean; server?: boolean }) {
-  return (
-    <div className="welcome">
-      <div className="welcome-head">
-        <h1>What should we build?</h1>
-        <p>{status}</p>
-        {where && <code className="welcome-where">{where}</code>}
-      </div>
-      {onPick && (
-        <div className="suggest">
-          {SUGGESTIONS.map((sg, i) => (
-            <button key={sg.title} className="suggest-card" style={{ animationDelay: `${0.22 + i * 0.07}s` }} disabled={disabled} onClick={() => onPick(sg.prompt)}>
-              <span className="suggest-icon">
-                <Icon name={sg.icon} size={14} />
-              </span>
-              <span>{sg.title}</span>
-            </button>
-          ))}
-        </div>
-      )}
-      <p className="welcome-hint">Type a message below, and it's sent to the agent on your {(server ?? activeIsServer()) ? "server" : "desktop"}</p>
-    </div>
-  );
-}
-
-const QUICK_DONE = ["Continue", "Run the tests", "Commit this", "Summarize the changes"];
+const QUICK_DONE = ["Run the tests", "Commit this", "Summarize", "Continue"];
 const QUICK_Q = ["Yes", "No", "You decide", "Explain the options"];
 
 /** `/Users/me/code/app` → `~/code/app`. */
 export const homePath = (p: string) => p.replace(/^\/(Users|home)\/[^/]+/, "~");
 
+/** "2.4 MB", "830 KB". */
+export function fileSize(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+/** A sub-thread row of a task's thread (`.str`). */
+export interface SubThread {
+  id: string;
+  label: string;
+  provider: string | null;
+  model?: string | null;
+  status: Pane["status"];
+  line: ReactNode;
+  ask?: boolean;
+  onOpen: () => void;
+}
+
+export function SubThreads({ subs }: { subs: SubThread[] }) {
+  if (!subs.length) return null;
+  const work = subs.filter((s) => s.status === "working").length;
+  const asks = subs.filter((s) => s.ask).length;
+  const done = subs.filter((s) => s.status === "done").length;
+  const provs = [...new Set(subs.map((s) => s.provider))].slice(0, 3);
+  const parts: ReactNode[] = [];
+  if (work) parts.push(`${work} working`);
+  if (asks)
+    parts.push(
+      <span key="a" className="warnc">
+        {asks} ask{asks === 1 ? "s" : ""}
+      </span>,
+    );
+  if (done) parts.push(`${done} done`);
+  return (
+    <div className="stc">
+      <div className="sth">
+        <span className="stk">
+          {provs.map((p) => (
+            <span key={p ?? "?"}>
+              <PMark p={p} px={12} />
+            </span>
+          ))}
+        </span>
+        <b>{plural(subs.length, "sub-thread")}</b>
+        <span className="tn">{parts.flatMap((x, i) => (i ? [" · ", x] : [x]))}</span>
+      </div>
+      <div className="stb">
+        {subs.map((s) => (
+          <div key={s.id} className="str" role="button" onClick={() => (haptic(5), s.onOpen())}>
+            <span className="sd">
+              {s.status === "working" ? <Spin /> : s.ask ? <span className="dot warn" /> : s.status === "done" ? <I n="check" s="xs" className="okc" /> : s.status === "error" ? <I n="alert" s="xs" className="badc" /> : <span className="dot" />}
+            </span>
+            <div className="b">
+              <div className="l1">
+                <b>{s.label}</b>
+                <span className="md">
+                  <PMark p={s.provider} px={12} />
+                  {s.model}
+                </span>
+              </div>
+              <div className="l2">{s.line}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+type SheetName = "thread" | "bg" | "model" | "mode" | "attach";
+
 export interface ThreadProps {
   client: DesktopClient;
   paneId: string;
-  /** Synthetic pane (e.g. a forked task's orchestrator) when it isn't in `state.panes`. */
+  /** Synthetic pane (a forked task's orchestrator) when it isn't in `state.panes`. */
   paneOverride?: Pane;
-  /** Omit the outer `.screen` and `.pane-head` when embedded inside `TaskView`. */
-  embedded?: boolean;
-  /** Controlled picker state when `TaskView`'s header triggers `bg` / `panel` / `menu`. */
-  picker?: ThreadPicker;
-  onPicker?: (p: ThreadPicker) => void;
-  /** Explicit back destination (e.g. `"/home"` from `TaskView`). */
+  /** Header title and subtitle instead of the pane's (a task's thread). */
+  title?: string;
+  sub?: ReactNode;
+  /** A task's other threads, shown as rows inside this one. */
+  subs?: SubThread[];
+  /** Explicit back destination. */
   backTo?: string;
-  /** True when rendering a task orchestrator (adjusts menu actions). */
+  /** A task's orchestrator: "Stop orchestrator" instead of closing. */
   isTaskOrchestrator?: boolean;
 }
 
-export function Thread({ client, paneId, paneOverride, embedded = false, picker: controlledPicker, onPicker, backTo, isTaskOrchestrator = false }: ThreadProps) {
+export function Thread({ client, paneId, paneOverride, title, sub, subs = [], backTo, isTaskOrchestrator = false }: ThreadProps) {
   const state = useClient(client);
   const pane = paneOverride ?? state.panes.find((p) => p.id === paneId) ?? findTaskOrchestratorPane(state.panes, paneId) ?? undefined;
   const thread = state.threads[paneId];
-  // This pane's own machine's link, when several are paired.
   const link = forMachine(state, pane?.machine);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [unseen, setUnseen] = useState(false);
-  /** The option being answered, while it's picked but not yet sent. */
   const [picked, setPicked] = useState<number | null>(null);
-  /** A "Type something" row the composer answers. */
-  const [typing, setTyping] = useState<number | null>(null);
-  const [ownPicker, setOwnPicker] = useState<ThreadPicker>(null);
-  const picker = onPicker ? (controlledPicker ?? null) : ownPicker;
-  const setPicker = onPicker ?? setOwnPicker;
+  const [own, setOwn] = useState("");
+  const { sheet, open: openSheet, push: pushSheet, close: closeSheet, closeAll } = useSheets<SheetName>();
   const [confirm, setConfirm] = useState(false);
-  /** Files picked for the next message; they stay until it's sent. */
   const [files, setFiles] = useState<File[]>([]);
   const [upload, setUpload] = useState<{ sent: number; total: number } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const camInput = useRef<HTMLInputElement>(null);
+  const imgInput = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const stick = useRef(true);
-  const seen = useRef<Set<string> | null>(null);
   const ready = link.socket === "open" && link.desktopOnline !== false;
+  const machineName = pane?.machineName ?? link.welcome?.desktop ?? (activeIsServer() ? "the server" : "your computer");
+  const allQueued = useOutbox();
+  const queue = allQueued.filter((o) => o.paneId === paneId);
 
   const raw = thread?.messages ?? [];
-  // The desktop ends the thread with a marker while the agent is reasoning.
   const thinking = raw.at(-1)?.role === "thinking";
   const showBgNotes = useShowBgNotes(state.showBgNotes);
-  // An orchestrator's "[silent]" answer isn't a reply (newer desktops leave it out already).
   const unthought = (thinking ? raw.slice(0, -1) : raw).filter((m) => !(m.role === "assistant" && SILENT.test(m.text)));
   const messages = showBgNotes ? unthought : unthought.filter((m) => m.role !== "bg");
   const bgRunning = messages.some((m) => m.background && m.state === "running");
 
-  // Live winfer sessions push updates; reads renew the lease and heal reconnects.
-  // Other providers' session files are polled independently of turn completion.
+  // Live winfer sessions push updates; reads renew the lease and heal reconnects. Others are polled.
   const statusKey = pane ? `${pane.status}:${pane.updatedAt}` : "";
   useEffect(() => {
     if (!ready) return;
@@ -465,271 +323,639 @@ export function Thread({ client, paneId, paneOverride, embedded = false, picker:
     const load = async () => {
       if (loading || document.visibilityState === "hidden") return;
       loading = true;
-      try { await client.request({ t: "thread.get", paneId, limit: 200 }); } catch { /* retry on the next tick */ }
-      finally { loading = false; }
+      try {
+        await client.request({ t: "thread.get", paneId, limit: 200 });
+      } catch {
+        /* retry on the next tick */
+      } finally {
+        loading = false;
+      }
     };
-    load();
+    void load();
     const every = pane?.provider === "winfer" ? 15_000 : pane?.status === "working" || bgRunning ? 1000 : 15_000;
     const t = setInterval(load, every);
-    const visible = () => { if (document.visibilityState === "visible") void load(); };
+    const visible = () => document.visibilityState === "visible" && void load();
     document.addEventListener("visibilitychange", visible);
-    return () => { clearInterval(t); document.removeEventListener("visibilitychange", visible); };
-  }, [client, paneId, ready, statusKey, pane?.status, bgRunning]);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [client, paneId, ready, statusKey, pane?.status, pane?.provider, bgRunning]);
 
-  // Only messages that arrive after the first load animate in.
-  const isFresh = (id: string) => !!seen.current && !seen.current.has(id);
+  // Queued messages go out once the machine answers again, oldest first.
   useEffect(() => {
-    if (!thread) return;
-    const ids = new Set(messages.map((m) => m.id));
-    if (seen.current) for (const id of ids) seen.current.add(id);
-    else seen.current = ids;
-  });
+    if (!ready) return;
+    const next = nextToSend(allQueued, paneId);
+    if (!next) return;
+    outbox({ t: "sending", id: next.id });
+    client.sendMessage(paneId, next.text).then(
+      () => outbox({ t: "sent", id: next.id }),
+      (e: Error) => outbox({ t: "failed", id: next.id, error: e.message }),
+    );
+  }, [ready, allQueued, paneId, client]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    if (stick.current) el.scrollTo({ top: el.scrollHeight, behavior: seen.current ? "smooth" : "auto" });
+    if (stick.current) el.scrollTo({ top: el.scrollHeight });
     else setUnseen(true);
-  }, [messages.length, raw.at(-1)?.id, raw.at(-1)?.text, pane?.request, pane?.status]);
+  }, [messages.length, raw.at(-1)?.id, raw.at(-1)?.text, pane?.request, pane?.status, queue.length]);
+
+  const req = pane?.request ?? null;
+  const qv = req?.kind === "question" ? questionView(req) : null;
+  // A new question clears the last pick and anything typed for it.
+  useEffect(() => {
+    setPicked(null);
+    setOwn("");
+  }, [req?.text]);
 
   function pickFiles(list: FileList | null) {
-    const picked = Array.from(list ?? []);
-    const big = picked.map(tooBig).find(Boolean);
+    const chosen = Array.from(list ?? []);
+    const big = chosen.map(tooBig).find(Boolean);
     if (big) setErr(big);
-    setFiles((current) => [...current, ...picked.filter((f) => !tooBig(f))]);
+    setFiles((current) => [...current, ...chosen.filter((f) => !tooBig(f))]);
   }
 
-  async function act(kind: "send" | "approve" | "decline" | "interrupt", text = draft.trim()) {
+  async function send(text = draft.trim()) {
     if (busy) return;
-    const attached = kind === "send" ? files : [];
-    if (kind === "send" && !text && !attached.length) return;
-    if (attached.length && typing !== null) {
-      setErr("Files go with a message, not with a choice's answer.");
+    const attached = files;
+    if (!text && !attached.length) return;
+    setErr(null);
+    stick.current = true;
+    // Unreachable: the message waits in the outbox and goes once the machine is back.
+    if (!ready && !attached.length) {
+      outbox({ t: "queue", item: newOutgoing(paneId, text) });
+      setDraft("");
+      haptic(8);
       return;
     }
-    setBusy(kind);
-    setErr(null);
-    haptic(kind === "interrupt" ? [6, 30, 6] : 8);
-    stick.current = true;
-    if (kind === "send") {
-      setDraft("");
-      if (input.current) input.current.style.height = "";
-    }
+    setBusy("send");
+    setDraft("");
     try {
-      // Text for a "Type something" row answers through that row.
-      const msg =
-        kind === "send" && typing !== null ? ({ t: "choose", paneId, option: typing, text } as const) : kind === "send" ? ({ t: "send", paneId, text } as const) : ({ t: kind, paneId } as const);
-      if (msg.t === "send" && attached.length) {
-        // The files go to the pane's machine first; the message then names them.
+      if (attached.length) {
         setBusy("upload");
-        const machine = pane?.machineName ?? state.welcome?.desktop;
-        const uploaded = await uploadFiles((m) => client.request(m), paneId, attached, (sent, total) => setUpload({ sent, total }), machine);
+        const uploaded = await uploadFiles((m) => client.request(m), paneId, attached, (sent, total) => setUpload({ sent, total }), pane?.machineName ?? state.welcome?.desktop);
         setUpload(null);
         setBusy("send");
-        if (!pane?.request) await client.sendMessage(paneId, text, uploaded);
-        else await client.request({ ...msg, files: uploaded });
+        if (!req) await client.sendMessage(paneId, text, uploaded);
+        else await client.request({ t: "send", paneId, text, files: uploaded });
         setFiles((current) => current.filter((f) => !attached.includes(f)));
-      } else if (msg.t === "send" && !pane?.request) await client.sendMessage(paneId, text);
-      else await client.request(msg);
-      if (kind === "send") {
-        setTyping(null);
-      }
-      stick.current = true;
+      } else if (!req) await client.sendMessage(paneId, text);
+      else await client.request({ t: "send", paneId, text });
     } catch (e) {
-      // Nothing is lost: the text comes back, the files never left the composer.
-      if (kind === "send") setDraft((current) => current || text);
-      setErr((e as Error).message);
-      throw e;
+      // Text alone stays in the thread as "Not sent" with Retry; with files the draft comes back.
+      if (attached.length) {
+        setDraft((d) => d || text);
+        setErr((e as Error).message);
+      } else {
+        const item = newOutgoing(paneId, text);
+        outbox({ t: "queue", item });
+        outbox({ t: "sending", id: item.id });
+        outbox({ t: "failed", id: item.id, error: (e as Error).message });
+      }
     } finally {
       setUpload(null);
       setBusy(null);
     }
   }
 
-  async function choose(o: RequestOption) {
-    if (busy || picked !== null) return;
-    if (isFreeText(o)) {
-      haptic(5);
-      setTyping(o.n);
-      input.current?.focus();
-      return;
+  async function act(kind: "approve" | "decline" | "interrupt") {
+    if (busy) return;
+    setBusy(kind);
+    setErr(null);
+    haptic(kind === "interrupt" ? [6, 30, 6] : 8);
+    stick.current = true;
+    try {
+      await client.request({ t: kind, paneId });
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(null);
     }
-    setPicked(o.n);
+  }
+
+  async function chooseOption(n: number, label: string) {
+    if (busy) return;
+    setBusy("choose");
     setErr(null);
     haptic([8, 30, 8]);
     try {
-      await client.request({ t: "choose", paneId, option: o.n });
+      await client.request({ t: "choose", paneId, option: n });
+      recordAnswer(paneId, label, messages.length);
       stick.current = true;
     } catch (e) {
       setErr((e as Error).message);
     } finally {
-      // The next request (or status) replaces this sheet; drop the pick after a beat either way.
-      setTimeout(() => setPicked(null), 900);
+      setBusy(null);
     }
   }
 
-  const screen = thread?.source === "screen";
-  const req = pane?.request;
-  const options = req?.options ?? [];
-  // Approve / decline cover the first and the "No" rows; offer the rest ("Yes, and don't ask again").
-  const extra = req?.kind === "approval" ? options.filter((o) => o.n !== 1 && !/^no\b/i.test(o.label)) : [];
-  const typingLabel = typing !== null ? options.find((o) => o.n === typing)?.label : undefined;
+  async function answer() {
+    if (!qv || busy) return;
+    const msg = answerMsg(paneId, qv, picked, own);
+    if (!msg) return;
+    const label = own.trim() || qv.options.find((o) => o.n === picked)?.label || "";
+    setBusy("choose");
+    setErr(null);
+    haptic([8, 30, 8]);
+    try {
+      await client.request(msg);
+      recordAnswer(paneId, label, messages.length);
+      setOwn("");
+      setPicked(null);
+      stick.current = true;
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const working = pane?.status === "working";
-  const info = providerInfo(pane?.provider ?? null);
   const active = working || pane?.status === "needs-input";
   const compactTools = useCompactTools(state.compactTools);
   const built = buildDisplayRows(messages, working, thinking, compactTools);
-  const { hasLiveGroup } = built;
   const [expandedTurns, setExpandedTurns] = useState<ReadonlySet<string>>(() => new Set());
-  // Finished turns fold up, in Home's threads too.
-  const displayRows = collapseTurns(built.rows, active, expandedTurns);
-  const background = messages.filter((m) => m.background && toolState(m, active) === "running");
-  // The foreground call in flight: the newest running one that isn't background work.
+  const rows = collapseTurns(built.rows, active, expandedTurns);
+  const background = pane?.background ?? [];
   const current = working ? ([...messages].reverse().find((m) => m.role === "tool" && !m.background && m.state === "running") ?? null) : null;
-  const quick = !draft && !req && pane?.status === "done" ? QUICK_DONE : !draft && req?.kind === "question" && !options.length ? QUICK_Q : null;
-  const hasContent = !!draft.trim() || files.length > 0;
-  const mode = working && !hasContent ? "stop" : hasContent ? "send" : "idle";
-
-
   const cfg = pane?.config ?? null;
   const backend = cfg ? backendOf(cfg.model) : null;
-  // The message this session was started with, until the thread has it.
+  const info = providerInfo(pane?.provider ?? null);
   const first = messages.length === 0 && !pane?.reply ? (firstMessages.get(paneId) ?? null) : null;
   useEffect(() => {
     if (messages.length > 0) firstMessages.delete(paneId);
   }, [paneId, messages.length]);
-  const empty = !!thread && messages.length === 0 && !pane?.reply && !first;
-  const where = cfg?.cwd ? `${homePath(cfg.cwd)}${cfg.branch ? `  ⎇ ${cfg.branch}` : ""}` : null;
-  const welcomeStatus = [cfg?.label || info?.name, backend?.name !== cfg?.label ? backend?.name : null, cfg?.mode].filter(Boolean).join(" · ") || "Ready";
+  const empty = !!thread && messages.length === 0 && !pane?.reply && !first && !queue.length;
+  const answered = answersFor(paneId);
+  const answeredAt = answered.length && !req ? answered[answered.length - 1].at : -1;
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
+  useTick(working ? 1000 : 0);
 
-  const sendPrompt = (text: string) => {
-    if (!ready || busy) return;
-    haptic(8);
-    stick.current = true;
-    setErr(null);
-    setBusy("send");
-    client
-      .sendMessage(paneId, text)
-      .catch((e: Error) => setErr(e.message))
-      .finally(() => setBusy(null));
-  };
-
-  const closePicker = useCallback(() => setPicker(null), [setPicker]);
-
-  // Back leads to the tab that lists this pane, also after it's gone.
-  const fromHome = useRef(false);
-  if (pane) fromHome.current = !!pane.home;
-  const back = () => go(backTo ?? (fromHome.current || fromTask(paneId) ? "/home" : "/"));
+  const back = () => (backTo ? go(backTo) : goBack("/"));
+  const ws = pane ? paneWorkspace(state, pane) : undefined;
+  const panel = !!pane && hasPanel(state, pane);
+  const ownTerminal = !!pane && pane.provider !== "winfer" && !pane.home;
 
   const closeSession = () => {
     if (!pane) return;
     if (pane.status === "working" && !confirm) return setConfirm(true);
     haptic([10, 30, 10]);
-    setPicker(null);
+    closeAll();
     void client.request({ t: "pane.close", paneId: pane.id }).catch(() => {});
     if (!isTaskOrchestrator) back();
   };
 
-  const attachPill = pane ? <Pill icon={<PillIcon name="attach" />} title="Attach files" disabled={!ready || !!busy} onClick={() => (haptic(5), fileInput.current?.click())} /> : null;
-  const attachments =
+  // Model + effort sheet: a winfer code chat's models, by backend.
+  const [models, setModels] = useState<ModelOption[] | null>(null);
+  const [railTab, setRailTab] = useState<string | null>(null);
+  const { providers: usage } = useUsage(client);
+  useEffect(() => {
+    if (sheet !== "model" || !pane || models) return;
+    client
+      .request({ t: "config.get", paneId: pane.id })
+      .then((r) => setModels(r.t === "config" ? r.models : []))
+      .catch(() => setModels([]));
+  }, [sheet, pane, models, client]);
+  const backendIds = [...new Set((models ?? []).map((m) => (m.id.includes("/") ? m.id.split("/")[0] : "")).filter(Boolean))];
+  const tab = railTab ?? backend?.id ?? backendIds[0] ?? null;
+  const setModel = async (change: { model?: string; effort?: string }) => {
+    if (!pane || busy) return;
+    setBusy("set");
+    setErr(null);
+    try {
+      await client.request({ t: "pane.set", paneId: pane.id, ...change });
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+  const win = shortWindow(usageFor(usage, backend?.id ?? pane?.provider ?? null));
+
+  const mode = cfg ? modeOf(cfg.mode, cfg.yolo) : null;
+  const tools = (
+    <>
+      <Chip ic label="Attach" disabled={!pane} onClick={() => openSheet("attach")}>
+        <I n="plus" s="s" />
+      </Chip>
+      {mode && (
+        <Chip ic label={`Mode: ${cfg?.mode ?? mode.label}`} onClick={() => openSheet("mode")}>
+          <I n={mode.id} s="s" />
+        </Chip>
+      )}
+      {cfg ? (
+        <Chip label="Model and effort" disabled={!ready} onClick={() => openSheet("model")}>
+          <PMark p={backend?.id ?? pane?.provider} px={16} />
+          <span className="ell" style={{ maxWidth: 120 }}>
+            {cfg.label || "Model"}
+          </span>
+          {cfg.efforts.length > 1 && <span className="eff">· {effortLabel(cfg.effort)}</span>}
+        </Chip>
+      ) : (
+        pane && (
+          <span className="chip" style={{ cursor: "default" }}>
+            <PMark p={pane.provider} px={16} />
+            {info?.name}
+          </span>
+        )
+      )}
+    </>
+  );
+
+  const att =
     files.length || upload ? (
-      <div className="attachments">
+      <div className="att">
         {files.map((f, i) => (
-          <span key={`${f.name}-${i}`} className="attachment" title={f.name}>
-            <Icon name="file" size={13} />
-            <span className="attachment-name">{f.name}</span>
-            <span className="attachment-size">{fileSize(f.size)}</span>
+          <span key={`${f.name}-${i}`} title={f.name}>
+            {f.type.startsWith("image/") ? <i /> : <I n="file" s="xs" />}
+            <span className="ell" style={{ maxWidth: 140 }}>
+              {f.name}
+            </span>
+            <small style={{ color: "var(--subtle)" }}>{fileSize(f.size)}</small>
             {!busy && (
-              <button className="attachment-x" aria-label={`Remove ${f.name}`} onClick={() => setFiles((current) => current.filter((_, j) => j !== i))}>
-                <Icon name="x" size={12} />
+              <button aria-label={`Remove ${f.name}`} onClick={() => setFiles((c) => c.filter((_, j) => j !== i))}>
+                <I n="x" />
               </button>
             )}
           </span>
         ))}
-        {upload && (
-          <div className="upload-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={upload.total ? Math.round((upload.sent / upload.total) * 100) : 0}>
-            <span>Sending files… {upload.total ? Math.round((upload.sent / upload.total) * 100) : 0}%</span>
-            <i style={{ width: `${upload.total ? (upload.sent / upload.total) * 100 : 0}%` }} />
-          </div>
-        )}
+        {upload && <span>Sending files… {upload.total ? Math.round((upload.sent / upload.total) * 100) : 0}%</span>}
       </div>
     ) : null;
 
-  const pills = pane ? (
-    cfg ? (
+  const quick = !draft && !req && pane?.status === "done" ? QUICK_DONE : !draft && qv && !qv.options.length ? QUICK_Q : null;
+  const hasContent = !!draft.trim() || files.length > 0;
+  const sendMode = working && !hasContent ? "stop" : hasContent ? "send" : "off";
+  const placeholder = qv ? "Type your answer…" : working ? "Steer the thread…" : "Message the thread…";
+
+  const subtitle =
+    sub ??
+    (pane ? (
       <>
-        {attachPill}
-        {cfg.mode && <Pill icon={<PillIcon name={cfg.yolo ? "bolt" : "shield"} />} label={cfg.mode} tone={cfg.yolo ? "warn" : undefined} title={`Mode: ${cfg.mode}`} />}
-        <Pill
-          icon={backend ? <ProviderMark provider={backend.id} size={14} /> : <PillIcon name="sparkle" />}
-          label={cfg.label || "Model"}
-          title={`Model: ${cfg.label || "default"}`}
-          disabled={!ready}
-          onClick={() => (haptic(5), setPicker("model"))}
-        />
-        {cfg.efforts.length > 1 && (
-          <Pill icon={<EffortIcon effort={cfg.effort} />} label={cfg.effort === "default" ? "default" : cfg.effort} title={`Reasoning effort: ${effortLabel(cfg.effort)}`} disabled={!ready} onClick={() => (haptic(5), setPicker("effort"))} />
+        {[pane.machineName, pane.home ? "Home" : pane.workspace].filter(Boolean).join(" · ")}
+        {cfg?.branch && (
+          <>
+            {" · "}
+            <I n="branch" />
+            {cfg.branch}
+          </>
         )}
-        {cfg.branch && <Pill icon={<PillIcon name="branch" />} label={cfg.branch} title={`Branch: ${cfg.branch}`} />}
       </>
+    ) : state.panes.length ? (
+      "This thread was closed"
     ) : (
-      <>
-        {attachPill}
-        {info && <Pill icon={<span style={{ color: info.mark, display: "grid" }}><ProviderMark provider={pane.provider} size={14} /></span>} label={info.name} />}
-      </>
-    )
-  ) : null;
+      "Loading…"
+    ));
 
+  // ---- transcript ----
+  const feed: ReactNode[] = [];
+  const answeredRow = () => {
+    const a = answeredLine(answered);
+    return (
+      a && (
+        <div key="answered" className="qdone">
+          <I n="check" />
+          {a.title}
+          <span className="p">{a.detail}</span>
+        </div>
+      )
+    );
+  };
+  let msgCount = 0;
+  let answeredShown = false;
+  rows.forEach((b, i) => {
+    if (b.kind === "turn") {
+      const open = expandedTurns.has(b.key);
+      const label = turnLabel(b.ms, b.steps);
+      const [lead, steps] = label.split(" · ");
+      feed.push(
+        <X
+          key={b.key}
+          label={lead}
+          p={steps}
+          icon={<I n={open ? "chev" : "right"} />}
+          onToggle={() => {
+            const next = new Set(expandedTurns);
+            if (!next.delete(b.key)) next.add(b.key);
+            setExpandedTurns(next);
+          }}
+        />,
+      );
+      return;
+    }
+    if (b.kind === "work-group" || b.kind === "tools") {
+      feed.push(<ToolGroup key={b.key} msgs={b.msgs} live={b.kind === "work-group" && b.active} thinking={b.kind === "work-group" && b.thinking} sessionActive={active} legacyLive={working && i === rows.length - 1} />);
+      msgCount += b.msgs.length;
+      return;
+    }
+    const m = b.msg;
+    msgCount++;
+    if (m.report)
+      feed.push(
+        <div key={m.id} className="viz-wrap">
+          <VizReport report={m.report} />
+        </div>,
+      );
+    else if (m.role === "bg")
+      feed.push(
+        <X key={m.id} icon={<I n="term" />} label={m.text} p={m.state === "failed" ? "failed" : undefined}>
+          {m.detail ? <pre className="xi-body sel">{m.detail}</pre> : undefined}
+        </X>,
+      );
+    else if (m.role === "notice" && m.kind === "event") feed.push(<EventRow key={m.id} msg={m} />);
+    else if (m.role === "notice")
+      feed.push(
+        <div key={m.id} className="notice">
+          <I n={NOTICE_ICON[m.kind ?? "compact"] ?? "info"} />
+          {m.text}
+        </div>,
+      );
+    else if (m.role === "user")
+      feed.push(
+        <div key={m.id} className="u sel">
+          {m.text}
+        </div>,
+      );
+    else
+      feed.push(
+        <div key={m.id} className="a sel">
+          {thread?.source === "screen" ? <pre className="screen-text">{m.text}</pre> : <Markdown text={m.text} />}
+        </div>,
+      );
+    if (answeredAt >= 0 && !answeredShown && msgCount >= answeredAt) {
+      answeredShown = true;
+      feed.push(answeredRow());
+    }
+  });
+  if (answeredAt >= 0 && !answeredShown) feed.push(answeredRow());
+
+  const errorOut = !!pane && !working && pane.status === "error";
   const body = (
-    <>
-      {empty && <Sky />}
-      {!embedded && (
-        <header className="pane-head">
-          <button className="icon-btn" aria-label="Back" onClick={back}>
-            <Icon name="back" size={19} />
-          </button>
-          {pane && <Avatar pane={pane} small morph />}
-          <div className="pane-title">
-            <b style={{ viewTransitionName: vtName("tt", paneId) } as CSSProperties}>{pane?.title ?? "Agent"}</b>
-            <span className="pane-meta">
-              {pane ? (
-                <>
-                  {pane.machineName && <span className="meta-item">{pane.machineName}</span>}
-                  <span className="chip-ws">{pane.workspace}</span>
-                  {cfg?.branch ? (
-                    <span className="meta-item">
-                      <Icon name="branch" size={11} /> {cfg.branch}
-                    </span>
-                  ) : (
-                    info && <span className="meta-item">{info.name}</span>
-                  )}
-                  <span className="meta-status" data-status={pane.status}>
-                    {STATUS_LABEL[pane.status]}
-                  </span>
-                </>
-              ) : state.panes.length ? (
-                "This agent's pane was closed"
-              ) : (
-                "Loading…"
-              )}
-            </span>
-          </div>
-          {pane?.background?.length ? <BgChip items={pane.background} open={picker === "bg"} onOpen={() => setPicker("bg")} /> : null}
-          {pane && hasPanel(state, pane) && (
-            <button className="icon-btn panel-btn" aria-label="Side panel" title="Side panel" data-on={picker === "panel" || undefined} onClick={() => (haptic(5), setPicker("panel"))}>
-              <Icon name="panel" size={18} />
-            </button>
-          )}
-          {pane && (
-            <button className="icon-btn" aria-label="More" onClick={() => (haptic(5), setConfirm(false), setPicker("menu"))}>
-              <Icon name="more" size={18} />
-            </button>
-          )}
-        </header>
+    <div className="feed">
+      {!thread && ready && !first && (
+        <div className="load">
+          <span className="spin" /> Loading the thread…
+        </div>
       )}
+      {first && <div className="u">{first}</div>}
+      {first && (
+        <X label="Setup" initial icon={<I n="chev" />}>
+          <div className="xi">
+            <I n="check" className="okc" />
+            <span className="k">Project</span>
+            <code>{pane?.workspace ?? ""}</code>
+          </div>
+          <div className="xi">
+            {pane?.status === "working" ? <I n="check" className="okc" /> : <Spin px={13} />}
+            <span className="k">Start</span>
+            <code>{[info?.name, cfg?.label].filter(Boolean).join(" · ") || "the agent"}</code>
+          </div>
+        </X>
+      )}
+      {thread && messages.length === 0 && pane?.reply && (
+        <div className="a">
+          <Markdown text={pane.reply} />
+        </div>
+      )}
+      {empty && (
+        <div>
+          <div style={{ fontSize: 22, fontWeight: 600, letterSpacing: "-.01em" }}>What should we build?</div>
+          <div style={{ fontSize: 13.5, color: "var(--subtle)", marginTop: 4 }}>{[cfg?.label || info?.name, cfg?.mode, cfg?.cwd ? homePath(cfg.cwd) : pane?.workspace].filter(Boolean).join(" · ")}</div>
+          {!req && (
+            <div className="rows" style={{ margin: "8px -18px 0" }}>
+              {SUGGESTIONS.map((s) => (
+                <Row key={s.title} i={s.icon} l={s.title} chev={false} disabled={!ready || !!busy} onClick={() => void send(s.prompt)} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {feed}
+      {subs.length > 0 && <SubThreads subs={subs} />}
+      {queue.map((o) => (
+        <div key={o.id} style={{ display: "contents" }}>
+          <div className={`u${o.state === "failed" ? " fail" : ""}`} style={o.state === "queued" ? { opacity: 0.8 } : undefined}>
+            {o.text}
+          </div>
+          {o.state === "failed" ? (
+            <div className="ufail">
+              <I n="alert" s="xs" />
+              Not sent · {o.error ?? `${machineName} didn't answer`} ·
+              <button style={{ fontWeight: 500, textDecoration: "underline", color: "inherit", fontSize: 12 }} onClick={() => (haptic(6), outbox({ t: "retry", id: o.id }))}>
+                Retry
+              </button>
+            </div>
+          ) : (
+            <div className="uq">
+              <I n="clock" s="xs" />
+              {o.state === "sending" ? "Sending…" : `Queued · sends when ${machineName} is back`}
+            </div>
+          )}
+        </div>
+      ))}
+      {req?.kind === "approval" && (
+        <div className="qwait">
+          <i />
+          Waiting for approval
+        </div>
+      )}
+      {qv && (
+        <div className="qwait">
+          <i />
+          Waiting for your answer{qv.total ? "s" : ""}…
+          {qv.total && qv.step ? (
+            <span style={{ color: "var(--subtle)", fontSize: 12.5 }}>
+              {qv.step - 1} of {qv.total} answered
+            </span>
+          ) : null}
+        </div>
+      )}
+      {pane && working && !built.hasLiveGroup && (
+        <div className="x run">
+          <Spin />
+          {thinking ? (
+            "Thinking…"
+          ) : current ? (
+            <>
+              {current.tool ?? "Working"} <code>{fileish(toolText(current.tool, current.text))}</code>
+            </>
+          ) : (
+            pane.message || "Working…"
+          )}
+        </div>
+      )}
+      {errorOut && (
+        <div className="errb">
+          <div className="h">
+            <I n="alert" s="s" />
+            Stopped{pane.message ? `: ${pane.message.split("\n")[0]}` : " with an error"}
+          </div>
+          {pane.message?.includes("\n") && <pre className="sel">{pane.message.split("\n").slice(1).join("\n")}</pre>}
+          <div className="acts">
+            {lastUser && (
+              <button className="btn sm line" disabled={!ready || !!busy} onClick={() => void send(lastUser.text)}>
+                <I n="refresh" s="s" />
+                Retry
+              </button>
+            )}
+            {panel && ws && (
+              <button className="btn sm ghost" onClick={() => openTool(ws.id, "terminal", ownTerminal ? pane.id : undefined)}>
+                <I n="term" s="s" />
+                Open terminal
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 
+  // ---- composer, or the approval / question that takes its place ----
+  let dock: ReactNode;
+  if (req?.kind === "approval") {
+    const a = parseApproval(req.text);
+    const extra = (req.options ?? []).filter((o) => o.n !== 1 && !/^no\b/i.test(o.label));
+    dock = (
+      <div className="cwrap">
+        {err && <div className="err-line">{err}</div>}
+        <div className="take q">
+          <div className="tk-h">
+            <PMark p={backend?.id ?? pane?.provider} px={16} />
+            <b>{info?.name ?? "The agent"} wants to run</b>
+            <span className="sp" />
+            {a.tool && <span>{a.tool}</span>}
+          </div>
+          <div className="tk-code sel">{a.command}</div>
+          {a.note && <div className="tk-d">{a.note}</div>}
+          {extra.slice(1).map((o) => (
+            <button key={o.n} className="qo" disabled={!ready || !!busy} onClick={() => void chooseOption(o.n, o.label)}>
+              <span className="k">{o.n}</span>
+              <div className="tx">{o.label}</div>
+            </button>
+          ))}
+          <div className="tk-f">
+            <button className="btn sm line" style={{ flex: 1 }} disabled={!ready || !!busy} onClick={() => void act("decline")}>
+              Deny
+            </button>
+            {extra[0] && (
+              <button className="btn sm line" style={{ flex: 1.3, minWidth: 0 }} disabled={!ready || !!busy} onClick={() => void chooseOption(extra[0].n, extra[0].label)}>
+                <span className="ell">{/^yes,? and don.t ask/i.test(extra[0].label) ? "Always allow" : extra[0].label}</span>
+              </button>
+            )}
+            <button className="btn sm pri" style={{ flex: 1 }} disabled={!ready || !!busy} onClick={() => void act("approve")}>
+              {busy === "approve" ? <span className="spin" /> : "Allow"}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  } else if (qv && qv.options.length) {
+    const can = !!own.trim() || picked !== null;
+    const last = !(qv.step && qv.total && qv.step < qv.total);
+    dock = (
+      <div className="cwrap">
+        {err && <div className="err-line">{err}</div>}
+        <div className="take q">
+          <div className="tk-h">
+            <PMark p={backend?.id ?? pane?.provider} px={16} />
+            <b>{qv.name ?? `${info?.name ?? "The agent"} asks`}</b>
+            <span className="sp" />
+            {qv.step && qv.total ? (
+              <>
+                <span className="tnum">
+                  {qv.step} of {qv.total}
+                </span>
+                <span className="qprog">
+                  {Array.from({ length: qv.total }, (_, k) => (
+                    <i key={k} className={k < qv.step! - 1 ? "f" : k === qv.step! - 1 ? "c" : ""} />
+                  ))}
+                </span>
+              </>
+            ) : null}
+          </div>
+          <div className="tk-q sel">{qv.body}</div>
+          <div className="tk-opts">
+            {qv.options.map((o, k) => (
+              <button key={o.n} className={`qo${picked === o.n ? " sel" : ""}`} disabled={!ready || !!busy} onClick={() => (haptic(5), setPicked(o.n), setOwn(""))}>
+                <span className="k">{k + 1}</span>
+                <div className="tx">
+                  {o.label}
+                  {o.detail && <small>{o.detail}</small>}
+                </div>
+                <I n="check" s="s" className="ck" />
+              </button>
+            ))}
+            <label className="qo own">
+              <span className="k">{qv.options.length + 1}</span>
+              <input
+                value={own}
+                onChange={(e) => {
+                  setOwn(e.target.value);
+                  if (e.target.value) setPicked(null);
+                }}
+                placeholder="Your own answer…"
+                enterKeyHint="send"
+                onKeyDown={(e) => e.key === "Enter" && void answer()}
+              />
+            </label>
+          </div>
+          <div className="tk-f">
+            <span className="sp" />
+            <button className="btn sm pri" style={{ minWidth: 84 }} disabled={!ready || !!busy || !can} onClick={() => void answer()}>
+              {busy === "choose" ? <span className="spin" /> : last ? "Submit" : "Next"}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  } else
+    dock = (
+      <Composer
+        inputRef={input}
+        value={draft}
+        onChange={setDraft}
+        onSend={() => void send()}
+        onStop={() => void act("interrupt")}
+        send={sendMode}
+        disabled={!!busy || (!ready && files.length > 0)}
+        placeholder={placeholder}
+        tools={tools}
+        att={att}
+        err={err}
+        above={
+          quick && ready ? (
+            <div className="quick">
+              {quick.map((q) => (
+                <button key={q} onClick={() => (haptic(5), setDraft(q), input.current?.focus())}>
+                  {q}
+                </button>
+              ))}
+            </div>
+          ) : undefined
+        }
+      />
+    );
+
+  const statsLeft = working && lastUser?.ts ? `${clock(Date.now() - lastUser.ts)}${cfg?.label ? ` · ${cfg.label}` : ""}` : null;
+
+  return (
+    <>
+      <Hdr
+        onBack={back}
+        t={title ?? pane?.title ?? "Thread"}
+        s={subtitle}
+        r={
+          pane && (
+            <button className="ib" aria-label="More" onClick={() => (haptic(5), setConfirm(false), openSheet("thread"))}>
+              <I n="more" />
+            </button>
+          )
+        }
+      />
       <div
         className="scroll"
+        data-bottom
         ref={scroller}
         onScroll={(e) => {
           const el = e.currentTarget;
@@ -737,90 +963,9 @@ export function Thread({ client, paneId, paneOverride, embedded = false, picker:
           if (stick.current) setUnseen(false);
         }}
       >
-        <div className="transcript">
-          <ConnNotice state={link} onRetry={() => client.reconnect()} />
-          {first && (
-            <div className="turn-user">
-              <p>{first}</p>
-            </div>
-          )}
-          {!thread && ready && !first && (
-            <div className="loading" aria-label="Loading">
-              <span className="spinner" /> Loading the thread…
-            </div>
-          )}
-          {thread && messages.length === 0 && pane?.reply && (
-            <div className="turn-assistant">
-              <Markdown text={pane.reply} />
-            </div>
-          )}
-          {empty && <Welcome status={welcomeStatus} where={where} server={link.welcome?.server} disabled={!ready || !!busy} onPick={pane?.request ? undefined : sendPrompt} />}
-          {displayRows.map((b, i) => {
-            if (b.kind === "turn") {
-              const open = expandedTurns.has(b.key);
-              return (
-                <div key={b.key} className="wg" data-open={open}>
-                  <button
-                    className="wg-head"
-                    aria-expanded={open}
-                    onClick={() => {
-                      haptic(5);
-                      const next = new Set(expandedTurns);
-                      if (!next.delete(b.key)) next.add(b.key);
-                      setExpandedTurns(next);
-                    }}
-                  >
-                    <span className="wg-label">{turnLabel(b.ms, b.steps)}</span>
-                    <Icon name="right" size={13} className="wg-chev" />
-                  </button>
-                </div>
-              );
-            }
-            if (b.kind === "work-group")
-              return (
-                <WorkGroup
-                  key={b.key}
-                  msgs={b.msgs}
-                  active={b.active}
-                  thinking={b.thinking}
-                  sessionActive={active}
-                  legacyLive={working && i === displayRows.length - 1}
-                  fresh={isFresh(b.msgs[0].id)}
-                />
-              );
-            if (b.kind === "tools")
-              return <Steps key={b.key} msgs={b.msgs} active={active} legacyLive={working && i === displayRows.length - 1} fresh={isFresh(b.msgs[0].id)} />;
-            const m = b.msg;
-            const fresh = isFresh(m.id) ? " fresh" : "";
-            if (m.report) return <div key={m.id} className={`turn-viz${fresh}`}><VizReport report={m.report} /></div>;
-            if (m.role === "bg") return <BgRow key={m.id} msg={m} fresh={fresh !== ""} />;
-            if (m.role === "notice" && m.kind === "event") return <EventRow key={m.id} msg={m} fresh={fresh !== ""} />;
-            if (m.role === "notice") return <NoticeRow key={m.id} msg={m} fresh={fresh !== ""} />;
-            if (m.role === "user")
-              return (
-                <div key={m.id} className={`turn-user${fresh}`}>
-                  <p>{m.text}</p>
-                  {m.ts && <span className="time">{ago(m.ts)}</span>}
-                </div>
-              );
-            return (
-              <div key={m.id} className={`turn-assistant${fresh}`}>
-                {screen ? <pre className="screen-text">{m.text}</pre> : <Markdown text={m.text} />}
-              </div>
-            );
-          })}
-          {first && !(pane && working) && (
-            <div className="loading" aria-label="Starting">
-              <span className="spinner" /> Starting {info?.name ?? "the agent"}…
-            </div>
-          )}
-          {pane && working && !hasLiveGroup && <WorkingRow pane={pane} current={current} thinking={thinking} />}
-          {pane && background.length > 0 && <Background items={background} />}
-          {pane && !working && pane.status === "error" && messages.length > 0 && <ErrorMark pane={pane} />}
-        </div>
+        {body}
       </div>
-
-      <footer className="dock">
+      <div style={{ position: "relative", flex: "none" }}>
         {unseen && (
           <button
             className="jump"
@@ -831,169 +976,153 @@ export function Thread({ client, paneId, paneOverride, embedded = false, picker:
               scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
             }}
           >
-            <Icon name="down" size={16} />
+            <I n="down" s="s" />
           </button>
         )}
-        {req?.kind === "approval" && (
-          <div className="ask" key={`a-${req.text}`}>
-            <div className="ask-head">
-              <Icon name="shield" size={15} />
-              <span>{info?.name ?? "The agent"} wants to run</span>
-            </div>
-            <div className="ask-scroll">
-              <pre className="ask-code">{req.text}</pre>
-            </div>
-            <div className="ask-actions">
-              <button className="btn primary" disabled={!ready || !!busy || picked !== null} onClick={() => void act("approve").catch(() => {})}>
-                {busy === "approve" && <span className="spinner" />} Allow
+      </div>
+      {(statsLeft || background.length > 0) && !req && (
+        <div className="stats">
+          <span>{statsLeft}</span>
+          <span className="sp" />
+          {background.length > 0 && (
+            <button onClick={() => (haptic(5), openSheet("bg"))} style={{ font: "inherit", color: "inherit", display: "flex", alignItems: "center", gap: 4 }}>
+              <I n="term" s="xs" /> {background.length} running
+            </button>
+          )}
+        </div>
+      )}
+      {dock}
+      <input ref={fileInput} type="file" multiple hidden onChange={(e) => (pickFiles(e.target.files), (e.target.value = ""))} />
+      <input ref={imgInput} type="file" accept="image/*" multiple hidden onChange={(e) => (pickFiles(e.target.files), (e.target.value = ""))} />
+      <input ref={camInput} type="file" accept="image/*" capture="environment" hidden onChange={(e) => (pickFiles(e.target.files), (e.target.value = ""))} />
+
+      {sheet === "attach" && (
+        <Sheet label="Attach" title="Attach" onClose={closeSheet}>
+          <div className="rows">
+            <Row i="camera" l="Take photo" chev={false} onClick={() => (closeSheet(), camInput.current?.click())} />
+            <Row i="image" l="Photo library" chev={false} onClick={() => (closeSheet(), imgInput.current?.click())} />
+            <Row i="file" l="Files" chev={false} onClick={() => (closeSheet(), fileInput.current?.click())} />
+            <Row
+              i="paste"
+              l="Paste from clipboard"
+              chev={false}
+              onClick={() => {
+                closeSheet();
+                void navigator.clipboard
+                  ?.readText()
+                  .then((t) => t && setDraft((d) => (d ? `${d}\n${t}` : t)))
+                  .catch(() => setErr("The clipboard can't be read here. Long-press the message field and paste."));
+              }}
+            />
+          </div>
+          <div style={{ height: 6 }} />
+        </Sheet>
+      )}
+      {sheet === "mode" && <ModeSheet mode={cfg?.mode} yolo={cfg?.yolo} onClose={closeSheet} />}
+      {sheet === "model" && cfg && (
+        <ModelSheet
+          rail={backendIds.map((b) => ({ id: b, provider: b, label: backendOf(`${b}/x`)?.name ?? b }))}
+          tab={tab}
+          onTab={setRailTab}
+          models={models === null ? null : backendIds.length > 1 && tab ? models.filter((m) => m.id.startsWith(`${tab}/`)) : models}
+          selected={cfg.model}
+          onSelect={(id) => {
+            if (id && id !== cfg.model) void setModel({ model: id });
+          }}
+          efforts={cfg.efforts}
+          effort={cfg.effort}
+          onEffort={(e) => {
+            if (e !== cfg.effort) void setModel({ effort: e });
+          }}
+          account={win ? { n: 1, left: `${Math.round(win.left)}% left` } : null}
+          busy={!ready || busy === "set"}
+          err={err}
+          onClose={closeSheet}
+        />
+      )}
+      {sheet === "bg" && pane && <BgSheet client={client} paneId={pane.id} items={background} ready={ready} onClose={closeSheet} />}
+      {sheet === "thread" && pane && (
+        <Sheet
+          label="Thread"
+          onClose={closeSheet}
+          head={
+            <div className="shh">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <b style={{ display: "block" }} className="ell">
+                  {title ?? pane.title}
+                </b>
+                <small>{[pane.home ? "Home" : pane.workspace, cfg?.label ?? info?.name, cfg && cfg.efforts.length > 1 ? effortLabel(cfg.effort) : null, cfg?.mode].filter(Boolean).join(" · ")}</small>
+              </div>
+              <button className="ib" aria-label="Close" onClick={closeSheet}>
+                <I n="x" />
               </button>
-              {extra[0] && (
-                <button className="btn" disabled={!ready || !!busy || picked !== null} onClick={() => void choose(extra[0])}>
-                  {picked === extra[0].n && <span className="spinner" />}
-                  <span className="btn-text">{extra[0].label}</span>
-                </button>
-              )}
-              <button className="btn" disabled={!ready || !!busy || picked !== null} onClick={() => void act("decline").catch(() => {})}>
-                Deny
-              </button>
             </div>
-            {extra.length > 1 && (
-              <div className="ask-more">
-                {extra.slice(1).map((o) => (
-                  <button key={o.n} className="choice" data-picked={picked === o.n} disabled={!ready || picked !== null} onClick={() => void choose(o)}>
-                    <b>{o.label}</b>
-                    {picked === o.n && <span className="spinner" />}
-                  </button>
-                ))}
+          }
+        >
+          <div className="scroll">
+            {cfg && (
+              <div className="rows">
+                <Row icon={<PMark p={backend?.id ?? pane.provider} />} l="Model" v={cfg.label} onClick={() => pushSheet("model")} />
+                {cfg.efforts.length > 1 && (
+                  <Row
+                    icon={
+                      <span style={{ width: 18, display: "grid", placeItems: "center" }}>
+                        <ESig n={effortBars(cfg.effort)} />
+                      </span>
+                    }
+                    l="Effort"
+                    v={effortLabel(cfg.effort)}
+                    onClick={() => pushSheet("model")}
+                  />
+                )}
               </div>
             )}
-          </div>
-        )}
-        {req?.kind === "question" && (
-          <div className="ask" key={`q-${req.text}`}>
-            <div className="ask-head">
-              <Icon name="shield" size={15} />
-              <span>{info?.name ?? "The agent"} is asking</span>
-            </div>
-            <div className="ask-scroll">
-              <QuestionText text={req.text} />
-              {options.length > 0 && (
-                <div className="choices" data-busy={picked !== null}>
-                  {options.filter((o) => !isFreeText(o)).map((o) => (
-                    <button key={o.n} className="choice" data-picked={picked === o.n} disabled={!ready || (picked !== null && picked !== o.n)} onClick={() => void choose(o)}>
-                      <span className="choice-body">
-                        <b>{o.label}</b>
-                        {o.detail && <small>{o.detail}</small>}
-                      </span>
-                      {picked === o.n && <span className="spinner" />}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-            <div className="ask-foot">
-              {options.filter(isFreeText).map((o) => (
-                <button key={o.n} className="choice-free" data-on={typing === o.n} disabled={!ready || picked !== null} onClick={() => void choose(o)}>
-                  <Icon name="pencil" size={12} />
-                  {typing === o.n ? "Type your answer below" : "or type an answer below"}
-                </button>
-              ))}
-              {!options.some(isFreeText) && <span className="ask-hint">or type an answer below</span>}
-            </div>
-          </div>
-        )}
-        {err && <div className="inline-error">{err}</div>}
-        {quick && ready && (
-          <div className="chips">
-            {quick.map((q) => (
-              <button
-                key={q}
-                className="chip"
-                onClick={() => {
-                  setDraft(q);
-                  haptic(5);
-                  input.current?.focus();
-                }}
-              >
-                {q}
-              </button>
-            ))}
-          </div>
-        )}
-        <Composer
-          inputRef={input}
-          value={draft}
-          onChange={setDraft}
-          busy={working}
-          mode={mode}
-          disabled={!ready || !!busy}
-          onSend={() => void act(mode === "stop" ? "interrupt" : "send").catch(() => {})}
-          placeholder={typingLabel ? `${typingLabel.replace(/\.$/, "")}…` : req?.kind === "question" ? "Type your answer…" : working ? "Steer the agent…" : `Message ${info?.name ?? "the agent"}…`}
-          pills={pills}
-          above={attachments}
-        />
-        <input ref={fileInput} type="file" multiple hidden onChange={(e) => (pickFiles(e.target.files), (e.target.value = ""))} />
-      </footer>
-      {picker === "model" && pane && cfg && <ModelPicker client={client} pane={pane} config={cfg} online={ready} onClose={() => setPicker(null)} />}
-      {picker === "effort" && pane && cfg && <EffortPicker client={client} pane={pane} config={cfg} online={ready} onClose={() => setPicker(null)} />}
-      {picker === "bg" && pane && <BgSheet client={client} paneId={pane.id} items={pane.background ?? []} ready={ready} onClose={closePicker} />}
-      {picker === "panel" && pane && <PanelSheet client={client} pane={pane} onClose={() => setPicker(null)} />}
-      {picker === "menu" && pane && (
-        <Sheet label="Agent" title={pane.title} sub={`${pane.workspace} · ${STATUS_LABEL[pane.status]}`} onClose={() => setPicker(null)}>
-          <div className="sheet-body">
-            {cfg && (
+            {panel && ws && (
               <>
-                <button className="menu-item" onClick={() => setPicker("model")}>
-                  {backend ? <ProviderMark provider={backend.id} size={16} /> : <Icon name="sparkle" size={16} />} Model
-                  <span className="menu-value">{cfg.label}</span>
-                </button>
-                {cfg.efforts.length > 1 && (
-                  <button className="menu-item" onClick={() => setPicker("effort")}>
-                    <EffortIcon effort={cfg.effort} size={16} /> Reasoning effort
-                    <span className="menu-value">{effortLabel(cfg.effort)}</span>
-                  </button>
-                )}
+                <Sec t="Tools" />
+                <div className="rows">
+                  <Row i="globe" l="Browser" disabled={!ready} onClick={() => (closeAll(), openTool(ws.id, "browser"))} />
+                  <Row i="term" l="Terminal" v={ownTerminal ? "This agent" : undefined} disabled={!ready} onClick={() => (closeAll(), openTool(ws.id, "terminal", ownTerminal ? pane.id : undefined))} />
+                  <Row i="folder" l="Files" disabled={!ready} onClick={() => (closeAll(), openTool(ws.id, "files"))} />
+                  <Row i="smartphone" l="Devices" disabled={!ready} onClick={() => (closeAll(), openTool(ws.id, "devices"))} />
+                  {background.length > 0 && <Row i="activity" l="In the background" v={`${background.length} running`} onClick={() => pushSheet("bg")} />}
+                </div>
               </>
             )}
-            {hasPanel(state, pane) && (
-              <button className="menu-item" onClick={() => setPicker("panel")}>
-                <Icon name="panel" size={16} /> Side panel
-                <span className="menu-value">Browser, terminal, files</span>
-              </button>
+            {!panel && background.length > 0 && (
+              <div className="rows">
+                <Row i="activity" l="In the background" v={`${background.length} running`} onClick={() => pushSheet("bg")} />
+              </div>
             )}
-            <button className="menu-item danger" disabled={!ready} onClick={closeSession}>
-              <Icon name="x" size={16} />{" "}
-              {isTaskOrchestrator ? (confirm ? "Stop the orchestrator now?" : "Stop orchestrator") : confirm ? "Stop the agent and close?" : "Close session"}
-            </button>
+            <div className="rows" style={{ marginTop: 10 }}>
+              <Row
+                i="copy"
+                l="Copy link to thread"
+                chev={false}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(`${location.origin}${location.pathname}#/pane/${encodeURIComponent(pane.id)}`).catch(() => {});
+                  closeSheet();
+                }}
+              />
+              {!pane.home && !isTaskOrchestrator && (
+                <Row
+                  i="archive"
+                  l={pane.archived ? "Restore from archive" : "Archive"}
+                  chev={false}
+                  disabled={!ready}
+                  onClick={() => {
+                    closeAll();
+                    void client.request({ t: "pane.archive", paneId: pane.id, restore: !!pane.archived }).catch(() => {});
+                  }}
+                />
+              )}
+              {working && <Row i="stop" l={isTaskOrchestrator ? "Stop orchestrator" : "Stop agent"} cls="dang" chev={false} disabled={!ready} onClick={() => (closeAll(), void act("interrupt"))} />}
+              <Row i="x" l={isTaskOrchestrator ? (confirm ? "Stop the orchestrator now?" : "Close orchestrator") : confirm ? "Stop the agent and close?" : "Close thread"} cls="dang" chev={false} disabled={!ready} onClick={closeSession} />
+            </div>
+            <div style={{ height: 6 }} />
           </div>
         </Sheet>
       )}
     </>
-  );
-
-  if (embedded) return body;
-  return (
-    <div className="screen thread" data-empty={empty || undefined}>
-      {body}
-    </div>
-  );
-}
-
-/** "2.4 MB", "830 KB". */
-export function fileSize(n: number): string {
-  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(n / 1024))} KB`;
-}
-
-/** A question's text: its header line (a form's "Style (1/2)") small above the question. */
-function QuestionText({ text }: { text: string }) {
-  const lines = text.split("\n");
-  const header = lines.length > 1 && lines[0].length < 60 && !/\?\s*$/.test(lines[0]) ? lines[0] : null;
-  const body = header ? lines.slice(1).join("\n") : text;
-  return (
-    <div className="ask-q">
-      {header && <span className="ask-label">{header}</span>}
-      <p>{body}</p>
-    </div>
   );
 }

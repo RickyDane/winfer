@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { DesktopClient } from "../client";
-import { go, haptic, useTick } from "../hooks";
+import { haptic, useTick } from "../hooks";
 import type { UsageAccount, UsageModelTotal, UsageProvider, UsageRange, UsageTokens, UsageWindow } from "../protocol";
 import { Icon, ProviderMark, providerInfo } from "./common";
-import { usePullToRefresh } from "./widgets";
+import { I } from "../ui/icons";
+import { Hdr } from "../ui/kit";
+import { usePullToRefresh } from "../ui/pull";
 
 const STALE_MS = 600_000;
 const RANGES: { id: UsageRange; label: string; title: string }[] = [
@@ -727,71 +729,51 @@ export function Usage({ client }: { client: DesktopClient }) {
     return latest ? `${status} · ${freshness(latest).short}` : status;
   }, [busy, providers, tab, tokens, range, limitAlerts]);
 
+  const tabBtn = (t: Tab, label: string, dot?: boolean) => (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={tab === t}
+      className={tab === t ? "on" : undefined}
+      onClick={() => {
+        haptic(5);
+        setTab(t);
+      }}
+    >
+      {label}
+      {dot && <i className="dot warn" style={{ marginLeft: 6 }} aria-hidden />}
+    </button>
+  );
   return (
-    <div className="screen">
-      <header className="bar">
-        <button className="icon-btn" aria-label="Back" onClick={() => go("/settings")}>
-          <Icon name="back" size={19} />
-        </button>
-        <div className="bar-title">
-          <b>Usage &amp; limits</b>
-          <span>{subtitle}</span>
-        </div>
-        <button
-          className="icon-btn usage-refresh"
-          data-busy={busy || undefined}
-          aria-label="Refresh"
-          onClick={() => {
-            haptic(6);
-            void load(range);
-          }}
-        >
-          <Icon name="refresh" size={17} />
-        </button>
-      </header>
+    <>
+      <Hdr
+        back="/overview"
+        t="Usage"
+        s={subtitle}
+        r={
+          <button
+            className="ib"
+            aria-label="Refresh"
+            disabled={busy}
+            onClick={() => {
+              haptic(6);
+              void load(range);
+            }}
+          >
+            {busy ? <span className="spin" /> : <I n="refresh" />}
+          </button>
+        }
+      />
+      <div className="seg2" role="tablist" aria-label="Usage view">
+        {tabBtn("limits", "Limits", limitAlerts > 0)}
+        {tabBtn("cost", "Cost")}
+        {tabBtn("tokens", "Tokens")}
+      </div>
       <div className="ptr" ref={ptr} aria-hidden>
-        <Icon name="refresh" size={15} />
+        <I n="refresh" s="s" />
       </div>
       <div className="scroll" ref={scroller}>
         <main className="usage">
-          <div className="usage-tabs" data-active={tab} role="tablist" aria-label="Usage view">
-            <span className="usage-tabs-slider" aria-hidden />
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "cost"}
-              onClick={() => {
-                haptic(5);
-                setTab("cost");
-              }}
-            >
-              Cost
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "tokens"}
-              onClick={() => {
-                haptic(5);
-                setTab("tokens");
-              }}
-            >
-              Tokens
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "limits"}
-              onClick={() => {
-                haptic(5);
-                setTab("limits");
-              }}
-            >
-              Limits
-              {limitAlerts > 0 && <span className="usage-alert-dot" aria-hidden />}
-            </button>
-          </div>
-
           {err && <div className="inline-error">{err}</div>}
 
           {!providers && !err ? (
@@ -839,6 +821,6 @@ export function Usage({ client }: { client: DesktopClient }) {
           )}
         </main>
       </div>
-    </div>
+    </>
   );
 }

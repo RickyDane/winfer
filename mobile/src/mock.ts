@@ -611,6 +611,9 @@ export class MockClient extends BaseClient {
         this.update(msg.paneId, { background: bg?.filter((t) => t.id !== msg.taskId) });
         return { t: "ack", id, ok: true };
       }
+      case "pane.archive":
+        this.update(msg.paneId, { archived: !msg.restore });
+        return { t: "ack", id, ok: true };
       case "pane.close": {
         if (this.findOrchTask(msg.paneId)) {
           this.update(msg.paneId, { status: "idle", message: null, request: null });

@@ -1,0 +1,314 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { DesktopClient } from "../client";
+import { ago, firstMessages, go, haptic, useClient } from "../hooks";
+import { forMachine } from "../multi";
+import { activeIsServer } from "../pairing";
+import type { ModelOption, Workspace } from "../protocol";
+import { Chip, Composer } from "../ui/Composer";
+import { I, PMark } from "../ui/icons";
+import { ConnStrip, Empty, Row, Sec, Sheet } from "../ui/kit";
+import { useMarks } from "../ui/marks";
+import { ModelSheet } from "../ui/ModelSheet";
+import { useSheets } from "../ui/sheets";
+import { UsageSheet } from "../ui/UsageSheet";
+import { defaultWorkspace, projectGroups, startEffort } from "../ui/start";
+import { threadItems } from "../ui/threadList";
+import { shortWindow, usageFor, useUsage } from "../ui/usage";
+import { linkState } from "./common";
+import { effortLabel } from "../ui/models";
+import { SUGGESTIONS } from "./Thread";
+
+interface Catalog {
+  models: ModelOption[];
+  defaultModel: string | null;
+  defaultEffort: string | null;
+  defaultEfforts: string[];
+}
+const NONE: Catalog = { models: [], defaultModel: null, defaultEffort: null, defaultEfforts: [] };
+
+/** The Start tab: a welcome, suggestions and recent threads over a composer that starts a new thread. */
+export function Start({ client, workspaceId }: { client: DesktopClient; workspaceId: string | null }) {
+  const all = useClient(client);
+  const marks = useMarks();
+  const usage = useUsage(client).providers;
+  const { sheet, open, close } = useSheets<"project" | "model" | "usage">();
+  const [ws, setWs] = useState<string | null>(workspaceId);
+  const [provider, setProvider] = useState<string | null>(null);
+  const [model, setModel] = useState<string | null>(null);
+  const [effort, setEffort] = useState<string | null>(null);
+  const [catalogs, setCatalogs] = useState<Record<string, Catalog | "loading">>({});
+  const requested = useRef(new Set<string>());
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+
+  const up = (w: Workspace) => linkState(forMachine(all, w.machine)) === "online";
+  const isPrimary = (w: Workspace) => !w.machine || !!all.machines.find((m) => m.id === w.machine)?.primary;
+  const chosenWs = defaultWorkspace(all.workspaces, ws, up, isPrimary);
+  const machine = chosenWs?.machine;
+  const state = forMachine(all, machine);
+  const online = linkState(state) === "online";
+  const server = state.welcome?.server ?? activeIsServer();
+  const machineName = chosenWs?.machineName ?? all.machines.find((m) => m.id === machine)?.name ?? state.welcome?.desktop ?? (server ? "Server" : "Desktop");
+  const chosenProvider = state.providers.find((p) => p.id === provider) ?? state.providers.find((p) => p.id === state.defaultProvider) ?? state.providers[0] ?? null;
+  const providerId = chosenProvider?.id ?? null;
+  const key = providerId ? `${machine ?? ""}/${providerId}` : null;
+
+  // The agent's models and effort defaults, once per machine and agent.
+  useEffect(() => {
+    if (!providerId || !key || !online || requested.current.has(key)) return;
+    requested.current.add(key);
+    setCatalogs((c) => ({ ...c, [key]: "loading" }));
+    client
+      .request({ t: "models.get", provider: providerId }, machine)
+      .then((r) => {
+        const entry: Catalog = r.t === "models" ? { models: r.models, defaultModel: r.defaultModel ?? null, defaultEffort: r.defaultEffort ?? null, defaultEfforts: r.defaultEfforts ?? [] } : NONE;
+        setCatalogs((c) => ({ ...c, [key]: entry }));
+      })
+      .catch(() => {
+        requested.current.delete(key);
+        setCatalogs((c) => ({ ...c, [key]: NONE }));
+      });
+  }, [client, providerId, key, machine, online]);
+
+  const raw = key ? catalogs[key] : undefined;
+  const catalog = raw && raw !== "loading" ? raw : null;
+  const models = catalog?.models ?? [];
+  const modelId = model ?? catalog?.defaultModel ?? null;
+  const modelEntry = modelId ? models.find((m) => m.id === modelId) ?? null : null;
+  const efforts = modelEntry ? modelEntry.efforts : catalog?.defaultEfforts ?? [];
+  const activeEffort = startEffort(effort, efforts, catalog?.defaultEffort ?? null);
+  const defaultName = catalog?.defaultModel ? models.find((m) => m.id === catalog.defaultModel)?.name ?? catalog.defaultModel : "The agent's own default";
+  const win = shortWindow(usageFor(usage, providerId));
+
+  // Recent threads to pick up again: working or waiting on you, newest first.
+  const recent = useMemo(
+    () => threadItems(all.panes, marks.read, marks.pinned).filter((t) => t.section === "need" || t.section === "work").sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 3),
+    [all.panes, marks],
+  );
+
+  async function start() {
+    if (!chosenWs || !chosenProvider || busy) return;
+    setBusy(true);
+    setErr(null);
+    haptic([8, 30, 8]);
+    try {
+      const first = text.trim();
+      const reply = await client.request({
+        t: "pane.new",
+        workspaceId: chosenWs.id,
+        provider: chosenProvider.id,
+        text: first || undefined,
+        model: model ?? undefined,
+        effort: effort && effort !== "default" && efforts.includes(effort) ? effort : undefined,
+      });
+      const id = reply.t === "ack" ? reply.paneId : undefined;
+      // The thread replaces this screen in place, showing the first message right away.
+      if (id && first) firstMessages.set(id, first);
+      if (id) location.replace(`#/pane/${encodeURIComponent(id)}`);
+      else go("/");
+    } catch (e) {
+      setErr((e as Error).message);
+      setBusy(false);
+    }
+  }
+
+  const pick = (prompt: string) => {
+    setText(prompt);
+    input.current?.focus();
+  };
+  const ready = online && !busy && !!chosenWs && !!chosenProvider;
+
+  return (
+    <>
+      <div className="hdr">
+        <button className="chip pj" style={{ marginLeft: 6 }} onClick={() => go("/settings/machines")} aria-label={`Machine: ${machineName}`}>
+          <span className={`dot ${online ? "ok" : "bad"}`} />
+          <span className="ell" style={{ maxWidth: 180 }}>{machineName}</span>
+          <I n="chev" s="xs" className="cx" />
+        </button>
+        <span className="sp" />
+        <button className="ib" aria-label="Usage" onClick={() => open("usage")}>
+          <I n="chart" />
+        </button>
+      </div>
+      <ConnStrip client={client} />
+      {all.workspaces.length === 0 ? (
+        <div className="scroll">
+          {online ? (
+            <Empty i="folder" t="No projects" p={`Update ${server ? "winferd on the server" : "winfer on your computer"} to start threads from your phone.`} />
+          ) : (
+            <Empty i="wifioff" t={`${server ? "Server" : "Computer"} not connected`} p={`Threads start once your ${server ? "server" : "computer"} is back online.`} />
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="scroll" style={{ display: "flex", flexDirection: "column" }}>
+            <div style={{ flex: 1 }} />
+            <div style={{ padding: "0 18px 10px" }}>
+              <div style={{ fontSize: 24, fontWeight: 600, letterSpacing: "-.01em", lineHeight: 1.2 }}>What should we build?</div>
+              <div style={{ fontSize: 13.5, color: "var(--subtle)", marginTop: 4 }}>
+                A new thread starts on <b style={{ color: "var(--muted)", fontWeight: 500 }}>{chosenWs?.name}</b>
+                {chosenProvider ? ` with ${chosenProvider.name}` : ""}.
+              </div>
+            </div>
+            <div className="rows">
+              {SUGGESTIONS.map((s) => (
+                <Row key={s.title} i={s.icon} l={s.title} chev={false} disabled={busy} onClick={() => pick(s.prompt)} />
+              ))}
+            </div>
+            {recent.length > 0 && (
+              <>
+                <Sec t="Continue" />
+                <div className="rows">
+                  {recent.map((t) => (
+                    <Row
+                      key={t.key}
+                      i="msg"
+                      l={t.title}
+                      d={
+                        t.section === "need" ? (
+                          <>
+                            <span className="warnc">{t.ws} · asks you</span> · {ago(t.updatedAt)}
+                          </>
+                        ) : (
+                          `${t.ws} · working · ${ago(t.updatedAt)}`
+                        )
+                      }
+                      onClick={() => go(t.path)}
+                    />
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+          <Composer
+            inputRef={input}
+            nav
+            value={text}
+            onChange={setText}
+            send={busy ? "off" : "send"}
+            disabled={!ready}
+            onSend={() => void start()}
+            placeholder="Describe a task…"
+            err={err}
+            top={
+              <div className="ctop">
+                <Chip cls="pj" label={`Project: ${chosenWs?.name ?? ""}`} onClick={() => open("project")}>
+                  <I n="folder" s="s" />
+                  <span className="ell" style={{ maxWidth: 200 }}>{chosenWs?.name ?? "Project"}</span>
+                  <I n="chev" s="xs" className="cx" />
+                </Chip>
+              </div>
+            }
+            tools={
+              <>
+                <Chip label="Model and effort" disabled={!chosenProvider} onClick={() => open("model")}>
+                  <PMark p={providerId} px={16} />
+                  <span className="ell" style={{ maxWidth: 140 }}>
+                    {raw === "loading" ? "Models…" : modelEntry?.name ?? modelId ?? chosenProvider?.name ?? "Agent"}
+                  </span>
+                  {efforts.length > 1 && activeEffort !== "default" && <span style={{ color: "var(--subtle)" }}>{effortLabel(activeEffort)}</span>}
+                </Chip>
+                {busy && <span className="spin" style={{ marginLeft: 6 }} />}
+              </>
+            }
+          />
+        </>
+      )}
+      {sheet === "usage" && <UsageSheet client={client} onClose={close} />}
+      {sheet === "project" && (
+        <ProjectSheet
+          client={client}
+          selected={chosenWs?.id ?? null}
+          onPick={(w) => {
+            if (w.machine !== machine) {
+              setProvider(null);
+              setModel(null);
+              setEffort(null);
+            }
+            setWs(w.id);
+            close();
+          }}
+          onClose={close}
+        />
+      )}
+      {sheet === "model" && (
+        <ModelSheet
+          rail={state.providers.map((p) => ({ id: p.id, provider: p.id, label: p.name }))}
+          tab={providerId}
+          onTab={(id) => {
+            if (id === providerId) return;
+            setProvider(id);
+            setModel(null);
+            setEffort(null);
+          }}
+          models={raw === "loading" || (online && !raw) ? null : models}
+          selected={model}
+          onSelect={(id) => {
+            haptic(5);
+            setModel(id);
+            const next = id ? models.find((m) => m.id === id) : null;
+            const nextEfforts = next ? next.efforts : catalog?.defaultEfforts ?? [];
+            if (effort && !nextEfforts.includes(effort)) setEffort(null);
+          }}
+          defaultRow={defaultName}
+          efforts={efforts}
+          effort={activeEffort}
+          onEffort={(e) => setEffort(e === "default" ? null : e)}
+          account={win ? { n: 1, left: `${Math.round(win.left)}% left` } : null}
+          onClose={close}
+        />
+      )}
+    </>
+  );
+}
+
+/** Projects by machine; an offline machine's are shown but can't be picked. */
+function ProjectSheet({ client, selected, onPick, onClose }: { client: DesktopClient; selected: string | null; onPick: (w: Workspace) => void; onClose: () => void }) {
+  const all = useClient(client);
+  const [q, setQ] = useState("");
+  const here = all.welcome?.desktop ?? (activeIsServer() ? "Server" : "This computer");
+  const groups = projectGroups(all.workspaces, q, here);
+  return (
+    <Sheet label="Project" title="Project" onClose={onClose}>
+      {all.workspaces.length > 1 && (
+        <label className="search">
+          <I n="search" />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search projects" enterKeyHint="search" />
+        </label>
+      )}
+      <div className="scroll">
+        {groups.length === 0 && <div className="load">No project matches.</div>}
+        {groups.map((g) => {
+          const s = forMachine(all, g.id);
+          const off = linkState(s) !== "online";
+          return (
+            <div key={g.machine}>
+              <Sec t={off ? `${g.machine} · offline` : g.machine} />
+              <div className="rows">
+                {g.items.map((w) => {
+                  const n = s.panes.filter((p) => p.workspaceId === w.id && !p.archived).length;
+                  return (
+                    <Row
+                      key={w.id}
+                      icon={<span className="wsav" style={{ width: 22, height: 22, fontSize: 11, borderRadius: 7 }}>{w.name[0]?.toUpperCase()}</span>}
+                      l={w.name}
+                      d={off ? "Starts once it's back online" : [n === 0 ? "No threads" : n === 1 ? "1 thread" : `${n} threads`, w.active && !s.welcome?.server ? "open" : null].filter(Boolean).join(" · ")}
+                      c={w.id === selected ? <I n="check" className="acc" /> : undefined}
+                      chev={false}
+                      disabled={off}
+                      onClick={() => onPick(w)}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+        <div style={{ height: 6 }} />
+      </div>
+    </Sheet>
+  );
+}

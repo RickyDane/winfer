@@ -25,6 +25,8 @@ export interface ClientState {
   showBgNotes: boolean;
   threads: Record<string, Thread>;
   error: string | null;
+  /** Phone-side: when the next reconnect attempt runs (ms epoch), while one is scheduled. */
+  retryAt?: number | null;
   /** With several paired machines: each one's own link and agents (empty with one). */
   machines: Machine[];
 }

@@ -15,7 +15,7 @@ beforeAll(async () => {
 
 describe("side panel", () => {
   it("routes each module", () => {
-    expect(parseRoute("#/panel")).toEqual({ name: "panel" });
+    expect(parseRoute("#/panel")).toEqual({ name: "overview" });
     expect(parseRoute("#/panel/android")).toEqual({ name: "android", workspaceId: null });
     expect(parseRoute("#/panel/android/B~ws-1")).toEqual({ name: "android", workspaceId: "B~ws-1" });
     expect(parseRoute("#/panel/browser/w%201")).toEqual({ name: "browser", workspaceId: "w 1" });

@@ -275,6 +275,7 @@ export type PhoneMsg =
   | { t: "usage.get"; range?: UsageRange }
   | { t: "pane.set"; paneId: string; model?: string; effort?: string }
   | { t: "pane.new"; workspaceId: string; provider?: string; text?: string; model?: string; effort?: string }
+  | { t: "pane.archive"; paneId: string; restore?: boolean }
   | { t: "pane.close"; paneId: string }
   | { t: "bg.stop"; paneId: string; taskId: string }
   | { t: "push.subscribe"; subscription: PushSubscriptionJSON }

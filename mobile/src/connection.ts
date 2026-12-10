@@ -116,8 +116,10 @@ export class RelayClient extends BaseClient {
     if (this.closed || this.retry) return;
     const delay = Math.min(MAX_BACKOFF, 1000 * 2 ** this.attempts) * (0.75 + Math.random() * 0.5);
     this.attempts++;
+    this.set({ retryAt: Date.now() + delay });
     this.retry = setTimeout(() => {
       this.retry = null;
+      this.set({ retryAt: null });
       void this.connect();
     }, delay);
   }

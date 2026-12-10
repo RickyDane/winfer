@@ -7,17 +7,19 @@ import { useEffect, useRef, useState } from "react";
 import type { DesktopClient } from "../client";
 import { haptic, useClient } from "../hooks";
 import { forMachine } from "../multi";
-import type { DesktopMsg, StreamMsg } from "../protocol";
+import type { DesktopMsg, PanelInfo, StreamMsg } from "../protocol";
+import { I } from "../ui/icons";
+import { Seg, Sheet } from "../ui/kit";
 import { linkState } from "./common";
-import { BarButton, PanelBar, fromB64, textToB64, withCtrl } from "./panelKit";
+import { BarButton, PanelBar, call, fromB64, textToB64, usePoll, withCtrl } from "./panelKit";
 
 const FONT_KEY = "winfer.termFont";
 
 /** Keys a phone keyboard lacks, as the bytes a terminal sends for them. */
 const KEYS: { label: string; title: string; data?: string; ctrl?: true }[] = [
-  { label: "Esc", title: "Escape", data: "\x1b" },
-  { label: "Tab", title: "Tab", data: "\t" },
-  { label: "Ctrl", title: "Control (next key)", ctrl: true },
+  { label: "esc", title: "Escape", data: "\x1b" },
+  { label: "tab", title: "Tab", data: "\t" },
+  { label: "ctrl", title: "Control (next key)", ctrl: true },
   { label: "^C", title: "Interrupt", data: "\x03" },
   { label: "↑", title: "Up", data: "\x1b[A" },
   { label: "↓", title: "Down", data: "\x1b[B" },
@@ -58,7 +60,7 @@ export function Term({ client, workspaceId, paneId }: { client: DesktopClient; w
       scrollback: 5000,
       allowProposedApi: true,
       convertEol: false,
-      theme: { background: cssVar("--code-bg", "#09090b"), foreground: cssVar("--fg", "#ececf0"), cursor: cssVar("--accent", "#7c8cff"), selectionBackground: "rgba(124,140,255,0.35)" },
+      theme: { background: "#0b0b0d", foreground: "#d6d6dc", cursor: cssVar("--accent", "#7c8cff"), selectionBackground: "rgba(124,140,255,0.35)" },
     });
     const f = new FitAddon();
     t.loadAddon(f);
@@ -129,23 +131,61 @@ export function Term({ client, workspaceId, paneId }: { client: DesktopClient; w
   }, [client, paneId, online]);
 
   const side = paneId.startsWith("side-terminal-");
+  const [cmd, setCmd] = useState("");
+  const [sizing, setSizing] = useState(false);
+  // The workspace's terminals as tabs (the side terminal first).
+  const [terms, setTerms] = useState<PanelInfo["terminals"]>([]);
+  usePoll(
+    () => {
+      if (!online) return;
+      call<PanelInfo>(client, { t: "panel.get", workspaceId })
+        .then((i) => setTerms(i.terminals.filter((t) => t.side || t.running || t.id === paneId)))
+        .catch(() => {});
+    },
+    5000,
+    [workspaceId, online],
+  );
+  const tabs = [...terms].sort((a, b) => Number(!!b.side) - Number(!!a.side));
+  const label = (t: PanelInfo["terminals"][number]) => (t.side ? "shell" : t.title);
+  const runCmd = () => {
+    haptic(6);
+    send(`${cmd}\r`);
+    setCmd("");
+  };
   return (
-    <div className="screen panel-screen term-screen">
-      <PanelBar title={side ? "Terminal" : (pane?.title ?? "Terminal")} subtitle={ws?.name}>
-        <BarButton icon="minus" label="Smaller text" onClick={() => setFont((f) => Math.max(8, f - 1))} />
-        <BarButton icon="plus" label="Larger text" onClick={() => setFont((f) => Math.min(20, f + 1))} />
+    <>
+      <PanelBar title={side ? "Terminal" : (pane?.title ?? "Terminal")} subtitle={[ws?.name, ws?.machineName].filter(Boolean).join(" · ")}>
+        <BarButton icon="sliders" label="Text size" active={sizing} onClick={() => setSizing(true)} />
       </PanelBar>
-      {exited && <p className="inline-error panel-error">{exited}</p>}
-      {!online && <p className="inline-error panel-error">The desktop is offline.</p>}
-      <div className="term-host" ref={host} onClick={() => term.current?.focus()} />
-      <div className="term-keys">
+      {tabs.length > 1 && (
+        <div className="ttabs" role="tablist">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              role="tab"
+              aria-selected={t.id === paneId}
+              className={t.id === paneId ? "on" : undefined}
+              onClick={() => t.id !== paneId && location.replace(`#/panel/terminal/${encodeURIComponent(workspaceId)}/${encodeURIComponent(t.id)}`)}
+            >
+              {t.running && <span className="dot ok" />}
+              <span className="ell">{label(t)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {exited && <div className="err-line top">{exited}</div>}
+      {!online && <div className="err-line top">Your computer is offline.</div>}
+      <div className="trm-wrap">
+        <div className="term-host" ref={host} onClick={() => term.current?.focus()} />
+      </div>
+      <div className="keys" role="toolbar" aria-label="Keys">
         {KEYS.map((k) => (
           <button
             key={k.title}
-            className="key-btn"
             title={k.title}
             aria-label={k.title}
-            data-on={(k.ctrl && ctrlOn) || undefined}
+            aria-pressed={k.ctrl ? ctrlOn : undefined}
+            className={k.ctrl && ctrlOn ? "on" : undefined}
             onPointerDown={(e) => e.preventDefault()}
             onClick={() => {
               haptic(4);
@@ -153,13 +193,32 @@ export function Term({ client, workspaceId, paneId }: { client: DesktopClient; w
                 ctrl.current = !ctrl.current;
                 setCtrlOn(ctrl.current);
               } else if (k.data) send(k.data);
-              term.current?.focus();
             }}
           >
             {k.label}
           </button>
         ))}
       </div>
-    </div>
+      <form
+        className="tline"
+        onSubmit={(e) => {
+          e.preventDefault();
+          runCmd();
+        }}
+      >
+        ❯
+        <input value={cmd} onChange={(e) => setCmd(e.target.value)} placeholder="Type a command…" aria-label="Command" autoCapitalize="off" autoCorrect="off" spellCheck={false} enterKeyHint="send" />
+        <button type="submit" className={`send${cmd ? "" : " off"}`} aria-label="Run" disabled={!online}>
+          <I n="up" />
+        </button>
+      </form>
+      {sizing && (
+        <Sheet label="Text size" title="Text size" onClose={() => setSizing(false)}>
+          <div style={{ padding: "4px 18px 14px" }}>
+            <Seg value={String(font)} options={[10, 11, 12, 13, 14, 16].map((n) => ({ v: String(n), l: String(n) }))} onChange={(v) => setFont(Number(v))} />
+          </div>
+        </Sheet>
+      )}
+    </>
   );
 }

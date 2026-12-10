@@ -1,58 +1,71 @@
 import { applyNebulaVars } from "./nebula";
 import type { Theme } from "./protocol";
 
-/** themes.json keys → the CSS variables the PWA paints with. */
-const VARS: Record<string, string> = {
-  app: "--app",
-  panel: "--panel",
-  panelRaised: "--raised",
-  hover: "--hover",
-  active: "--active",
-  border: "--border",
-  borderStrong: "--border-strong",
-  fg: "--fg",
-  fgMuted: "--muted",
-  fgSubtle: "--subtle",
-  accent: "--accent",
-  onAccent: "--on-accent",
-  success: "--ok",
-  warning: "--warn",
-  danger: "--danger",
-  claude: "--claude",
+/**
+ * Light or dark, from the phone's Appearance setting: "auto" follows the system. The palette itself
+ * is the design tokens in styles.css (`:root` dark, `html.light`); the desktop's theme only tells
+ * which mode it uses, kept for "auto" before the system reports one.
+ */
+export type Appearance = "auto" | "dark" | "light";
+
+const KEY = "winfer.appearance";
+const DESKTOP = "winfer.theme";
+const listeners = new Set<() => void>();
+
+export function appearance(): Appearance {
+  try {
+    const v = localStorage.getItem(KEY);
+    return v === "dark" || v === "light" ? v : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+/** The mode to paint with: the setting, or with "auto" the system's. */
+export function resolveMode(setting: Appearance, systemLight: boolean): "dark" | "light" {
+  if (setting !== "auto") return setting;
+  return systemLight ? "light" : "dark";
+}
+
+const systemLight = () => typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches;
+
+function paint() {
+  const mode = resolveMode(appearance(), systemLight());
+  const root = document.documentElement;
+  root.classList.toggle("light", mode === "light");
+  root.dataset.mode = mode;
+  root.style.colorScheme = mode;
+  applyNebulaVars(mode === "light");
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", mode === "light" ? "#ffffff" : "#0f0f11");
+  listeners.forEach((fn) => fn());
+}
+
+export function setAppearance(a: Appearance) {
+  try {
+    if (a === "auto") localStorage.removeItem(KEY);
+    else localStorage.setItem(KEY, a);
+  } catch {
+    /* private mode */
+  }
+  paint();
+}
+
+export const subscribeAppearance = (fn: () => void) => {
+  listeners.add(fn);
+  return () => void listeners.delete(fn);
 };
 
-const KEY = "winfer.theme";
-
-/** Wears the desktop's theme, and remembers it for the next launch. */
+/** The desktop sent its theme: remembered (it says which mode winfer runs in), the tokens stay the phone's. */
 export function applyTheme(theme: Theme, save = true) {
-  const root = document.documentElement;
-  for (const [k, v] of Object.entries(VARS)) {
-    const value = theme.ui[k];
-    if (value) root.style.setProperty(v, value);
-  }
-  const light = theme.mode === "light";
-  root.dataset.mode = light ? "light" : "dark";
-  root.style.colorScheme = light ? "light" : "dark";
-  applyNebulaVars(light);
-  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme.ui.panel ?? "#111113");
-  if (save) {
-    try {
-      localStorage.setItem(KEY, JSON.stringify(theme));
-    } catch {
-      /* private mode */
-    }
+  if (!save) return;
+  try {
+    localStorage.setItem(DESKTOP, JSON.stringify({ id: theme.id, mode: theme.mode }));
+  } catch {
+    /* private mode */
   }
 }
 
 export function restoreTheme() {
-  try {
-    const saved = localStorage.getItem(KEY);
-    if (saved) {
-      applyTheme(JSON.parse(saved) as Theme, false);
-      return;
-    }
-  } catch {
-    /* a broken entry: keep the default */
-  }
-  applyNebulaVars(false);
+  paint();
+  if (typeof matchMedia === "function") matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", paint);
 }
