@@ -439,7 +439,7 @@ impl Root {
                         this.execute(Command::WorkspaceSwitch(workspace.clone()), window, cx);
                         this.execute(Command::Focus(commands::PaneRef::Id(id.clone())), window, cx);
                     }))
-                    .child(Self::agent_tile(&pane.id, &pane.provider, status, c))
+                    .child(Self::agent_tile(&pane.id, super::model_badge::pane_mark(&pane), status, c))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
                         .child(div().flex().items_center().gap_2()
                             .child(div().flex_1().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))

@@ -7,7 +7,6 @@ use crate::theme::T_SM;
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, TaskMode};
 use super::home_view::{DEMO_PEER, machine_name};
-use super::model_badge::Family;
 use super::pane_header::ThreadHeaderData;
 use super::review::DiffStats;
 use super::thread_view::{
@@ -1002,7 +1001,7 @@ impl Root {
         let expanded = tile_expanded_state(&self.thread_ui.tile_expanded, &task.id, has_asks);
         let (state_text, state_tone) = sub_threads_state_line(working_count, asks_count, failed_count, done_count, count);
         let state_color = sub_state_color(state_tone, c);
-        let families: Vec<Option<Family>> = subs.iter().map(|s| s.model.badge.as_ref().map(|b| b.family)).chain(subagents.iter().map(|s| s.row.family)).collect();
+        let marks: Vec<&str> = subs.iter().map(|s| s.model.mark.as_str()).chain(subagents.iter().map(|s| s.row.mark.as_str())).collect();
         let toggle_tid = task.id.clone();
 
         let head = div()
@@ -1029,7 +1028,7 @@ impl Root {
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(render_model_stack(&families, 18.0, c.panel, c))
+                    .child(render_model_stack(&marks, 18.0, c.panel, c))
                     .child(
                         div()
                             .flex()
@@ -1090,7 +1089,6 @@ impl Root {
                 let action = self.sub_thread_ask_action(&s.pane_id, cx);
                 let asks = s.asks || action.is_some();
                 let dot = sub_dot_color(s.status, asks, c);
-                let fam = s.model.badge.as_ref().map(|b| b.family).unwrap_or(Family::Other);
                 let (drill_tid, drill_pid) = (task.id.clone(), s.pane_id.clone());
 
                 let mut right = div().flex().items_center().gap_1p5().flex_shrink_0();
@@ -1135,7 +1133,7 @@ impl Root {
                                 .items_center()
                                 .gap_1p5()
                                 .child(div().size(px(5.5)).flex_shrink_0().rounded_full().bg(dot))
-                                .child(super::model_badge::calm_disc(c, fam, c.panel, 14.0))
+                                .child(super::model_badge::calm_disc(c, &s.model.mark, c.panel, 14.0))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1184,7 +1182,7 @@ impl Root {
                             }
                         }))
                         .child(div().size(px(5.5)).flex_shrink_0().rounded_full().bg(dot))
-                        .child(super::model_badge::calm_disc(c, s.row.family.unwrap_or(Family::Other), c.panel, 14.0))
+                        .child(super::model_badge::calm_disc(c, &s.row.mark, c.panel, 14.0))
                         .child(
                             div()
                                 .flex_1()

@@ -573,6 +573,17 @@ impl CodeState {
         sub.and_then(|id| self.sub_approval(id)).or_else(|| self.approvals.first())
     }
 
+    /// The model the session runs on right now, as a spec: what the backend resolved it to (on the
+    /// asked model's backend), else what was asked. None while neither is known.
+    pub fn running_model(&self) -> Option<String> {
+        let asked = Some(self.model.as_str()).filter(|m| !m.is_empty());
+        Some(match self.actual_model.as_deref().filter(|a| !a.is_empty()) {
+            Some(a) if super::names::is_spec(a) => a.to_string(),
+            Some(a) => asked.and_then(super::names::backend_of).map_or_else(|| a.to_string(), |(id, _)| format!("{id}/{a}")),
+            None => asked?.to_string(),
+        })
+    }
+
     /// The subagents a thread's counts include: those of the latest turn, and earlier ones still
     /// running or asking.
     pub fn current_subagents(&self) -> Vec<(&CodeTask, usize)> {
@@ -1547,6 +1558,21 @@ mod tests {
         s.apply(ev(json!({ "type": "todos", "todos": [{ "content": "a", "status": "completed" }, { "content": "b", "status": "skipped" }, { "content": "c", "status": "failed" }] })));
         assert!(s.plan_done_at.is_some());
         assert_eq!(plan_summary(&s.todos), "1 of 3 · 1 skipped · 1 failed");
+    }
+
+    #[test]
+    fn the_running_model_follows_every_switch() {
+        let mut s = CodeState::default();
+        assert_eq!(s.running_model(), None);
+        let mut runs = |m: &str| {
+            s.apply(Ev::Model { model: m.into() });
+            s.running_model().unwrap()
+        };
+        assert_eq!(runs("claude/haiku"), "claude/haiku");
+        assert_eq!(runs("claude-haiku-5-5"), "claude/claude-haiku-5-5", "what the alias resolved to, on its backend");
+        assert_eq!(runs("codex/gpt-6.1-sol"), "codex/gpt-6.1-sol", "a handoff drops the old answer");
+        assert_eq!(runs("opencode"), "opencode");
+        assert_eq!(runs("anthropic/claude-sonnet"), "opencode/anthropic/claude-sonnet");
     }
 
     #[test]

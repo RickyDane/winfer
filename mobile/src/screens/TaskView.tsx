@@ -1,6 +1,7 @@
 import type { DesktopClient } from "../client";
 import { go, useClient, useTick } from "../hooks";
 import { Empty, Hdr } from "../ui/kit";
+import { paneMark } from "../ui/mark";
 import { parseQuestion } from "../ui/threadList";
 import { STAGE_LABEL, findTask, noAgentsNote, resolveTaskThread, taskThreads, taskTitle } from "./tasks";
 import { Thread, type SubThread } from "./Thread";
@@ -42,7 +43,7 @@ export function TaskView({ client, taskId, pickedPaneId }: { client: DesktopClie
         .map((t) => ({
           id: t.id,
           label: t.label,
-          provider: t.pane.provider,
+          mark: paneMark(t.pane),
           model: t.pane.config?.label ?? null,
           status: t.status,
           ask: t.needsInput,

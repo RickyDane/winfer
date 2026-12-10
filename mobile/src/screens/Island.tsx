@@ -4,6 +4,7 @@ import { go, haptic, useClient } from "../hooks";
 import type { Pane } from "../protocol";
 import { STATUS_LABEL } from "./common";
 import { I, PMark } from "../ui/icons";
+import { paneMark } from "../ui/mark";
 import { pref } from "../ui/prefs";
 
 const LOUD = new Set(["needs-input", "done", "error"]);
@@ -76,7 +77,7 @@ export function Island({ client, openPaneId }: { client: DesktopClient; openPane
         go(`/pane/${encodeURIComponent(shown.id)}`);
       }}
     >
-      {shown.status === "error" ? <I n="alert" s="lg" className="badc" /> : <PMark p={shown.provider} px={22} />}
+      {shown.status === "error" ? <I n="alert" s="lg" className="badc" /> : <PMark p={paneMark(shown)} px={22} />}
       <div className="tx">
         <b>{shown.status === "needs-input" ? `${shown.title} needs you` : shown.status === "error" ? `${shown.title} stopped` : `${shown.title} is ready`}</b>
         <small>{text}</small>

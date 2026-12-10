@@ -9,7 +9,7 @@ use super::commands::{Command, PaneRef};
 use super::home::{HomeTask, TaskMode};
 use super::home_nav::{self, Who};
 use super::home_view::machine_chip;
-use super::model_badge::{self, Family};
+use super::model_badge;
 use super::sidebar::monogram_tile;
 use super::threads::{SubThread, ThreadItem};
 use super::*;
@@ -49,7 +49,8 @@ pub struct SubThreadRow {
     pub pane_id: String,
     pub name: String,
     pub model_name: String,
-    pub family: Option<Family>,
+    /// Its logo (`model_badge::thread_mark`).
+    pub mark: String,
     pub status: AgentStatus,
     pub detail: String,
     pub asks: bool,
@@ -77,7 +78,7 @@ impl Hash for SubThreadRow {
         self.pane_id.hash(state);
         self.name.hash(state);
         self.model_name.hash(state);
-        self.family.map(|f| f as u8).hash(state);
+        self.mark.hash(state);
         (self.status as u8).hash(state);
         self.detail.hash(state);
         self.asks.hash(state);
@@ -116,6 +117,13 @@ pub(crate) struct TurnCard {
     pub card: SubThreadsCard,
 }
 
+/// A subagent's logo: by its own model, else (or when it only names an unknown id) the main one's.
+pub(crate) fn subagent_mark(st: &CodeState, model: Option<&str>) -> String {
+    let main = st.running_model();
+    let own = model.map(|m| model_badge::thread_mark("winfer", Some(m))).filter(|m| *m != "winfer");
+    own.unwrap_or_else(|| model_badge::thread_mark("winfer", main.as_deref())).to_string()
+}
+
 pub(crate) fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64) -> SubThreadRow {
     let kind = t.ev.agent.clone().unwrap_or_default();
     let name = t.ev.description.clone().or_else(|| t.ev.title.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| kind.clone());
@@ -139,13 +147,12 @@ pub(crate) fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64)
     let action = inline_ask_plan(approval, None, false, false);
     let ask = approval.map(|a| a.questions.first().map_or_else(|| if a.title.is_empty() { a.tool.clone() } else { a.title.clone() }, |q| q.question.clone()));
     let status = if approval.is_some() { AgentStatus::NeedsInput } else { status };
-    // An agent without its own model runs on the main one.
-    let family = model_badge::model_badge("winfer", t.ev.model.as_deref().or(Some(st.model.as_str())), None).map(|b| b.family);
+    let mark = subagent_mark(st, t.ev.model.as_deref());
     SubThreadRow {
         pane_id: String::new(),
         model_name: if name == kind { String::new() } else { kind },
         name,
-        family,
+        mark,
         status,
         asks: ask.is_some(),
         detail: ask.or_else(|| t.recent_lines.last().filter(|_| running).cloned()).unwrap_or_default(),
@@ -548,19 +555,19 @@ pub(super) fn sub_dot_color(status: AgentStatus, asks: bool, c: Colors) -> Hsla 
 
 /// Renders up to 3 overlapping calm dark circular provider discs (`size` px) plus a matching
 /// dark `"+N"` overflow disc when there are more than 3 sub-threads.
-pub(in crate::ui) fn render_model_stack(families: &[Option<Family>], size: f32, ring: Hsla, c: Colors) -> Div {
+pub(in crate::ui) fn render_model_stack(marks: &[&str], size: f32, ring: Hsla, c: Colors) -> Div {
     let mut stack = div().flex().items_center().flex_shrink_0();
-    let (shown, extra) = model_stack_overflow(families.len());
+    let (shown, extra) = model_stack_overflow(marks.len());
     let overlap = -(size * 0.28).round();
     if shown == 0 {
-        return stack.child(model_badge::calm_disc(c, Family::Claude, ring, size));
+        return stack.child(model_badge::calm_disc(c, "winfer", ring, size));
     }
-    for (i, fam) in families.iter().take(shown).enumerate() {
+    for (i, mark) in marks.iter().take(shown).enumerate() {
         let mut item = div().flex_shrink_0();
         if i > 0 {
             item = item.ml(px(overlap));
         }
-        stack = stack.child(item.child(model_badge::calm_disc(c, fam.unwrap_or(Family::Other), ring, size)));
+        stack = stack.child(item.child(model_badge::calm_disc(c, mark, ring, size)));
     }
     if extra > 0 {
         stack = stack.child(
@@ -645,7 +652,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
     let open = env.open(key, false);
     let view = env.view.clone();
     let toggle_key = key.to_string();
-    let families: Vec<Option<Family>> = card.rows.iter().map(|r| r.family).collect();
+    let marks: Vec<&str> = card.rows.iter().map(|r| r.mark.as_str()).collect();
     let count = card.rows.len();
     let count_label = format!("{count} sub-agent{}", if count == 1 { "" } else { "s" });
 
@@ -657,7 +664,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
     let state_color = sub_state_color(state_tone, c);
 
     let head_id = format!("{key}-head");
-    let head = card_head(SharedString::from(head_id.clone()), c, env.scale, render_model_stack(&families, 20.0, c.panel, c), count_label, state_text, state_color, &card.elapsed, open, None)
+    let head = card_head(SharedString::from(head_id.clone()), c, env.scale, render_model_stack(&marks, 20.0, c.panel, c), count_label, state_text, state_color, &card.elapsed, open, None)
         .debug_selector(move || head_id.clone())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {
@@ -843,7 +850,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
             };
             let model = (!row.model_name.is_empty()).then(|| {
                 div().flex().flex_shrink_0().items_center().gap(px(5.0)).text_size(px(11.0 * env.scale)).text_color(c.subtle)
-                    .child(model_badge::calm_disc(c, row.family.unwrap_or(Family::Other), c.panel, 14.0))
+                    .child(model_badge::calm_disc(c, &row.mark, c.panel, 14.0))
                     .child(row.model_name.clone())
             });
             let line1 = div().flex().items_center().gap_2().min_w_0()
@@ -966,7 +973,7 @@ impl Root {
                     pane_id: s.pane_id.clone(),
                     name: s.name.clone(),
                     model_name,
-                    family: s.model.badge.as_ref().map(|b| b.family),
+                    mark: s.model.mark.clone(),
                     status: s.status,
                     detail: s.detail.clone(),
                     asks,
@@ -1447,7 +1454,7 @@ mod tests {
             pane_id: id.into(),
             name: name.into(),
             model_name: "Claude Sonnet".into(),
-            family: Some(Family::Claude),
+            mark: "claude".into(),
             status,
             detail: String::new(),
             asks,

@@ -12,6 +12,7 @@ import { ModeSheet, ModelSheet, effortBars, modeOf } from "../ui/ModelSheet";
 import { newOutgoing, nextToSend, outbox, useOutbox } from "../ui/outbox";
 import { answeredLine, answerMsg, answersFor, questionView, recordAnswer } from "../ui/questions";
 import { useSheets } from "../ui/sheets";
+import { paneMark } from "../ui/mark";
 import { parseApproval } from "../ui/threadList";
 import { openTool } from "../ui/tools";
 import { shortWindow, usageFor, useUsage } from "../ui/usage";
@@ -205,7 +206,9 @@ export function fileSize(n: number): string {
 export interface SubThread {
   id: string;
   label: string;
-  provider: string | null;
+  /** Its logo (`paneMark`). */
+  mark: string | null;
+  /** Its model's display name. */
   model?: string | null;
   status: Pane["status"];
   line: ReactNode;
@@ -218,7 +221,7 @@ export function SubThreads({ subs }: { subs: SubThread[] }) {
   const work = subs.filter((s) => s.status === "working").length;
   const asks = subs.filter((s) => s.ask).length;
   const done = subs.filter((s) => s.status === "done").length;
-  const provs = [...new Set(subs.map((s) => s.provider))].slice(0, 3);
+  const marks = [...new Set(subs.map((s) => s.mark))].slice(0, 3);
   const parts: ReactNode[] = [];
   if (work) parts.push(`${work} working`);
   if (asks)
@@ -232,7 +235,7 @@ export function SubThreads({ subs }: { subs: SubThread[] }) {
     <div className="stc">
       <div className="sth">
         <span className="stk">
-          {provs.map((p) => (
+          {marks.map((p) => (
             <span key={p ?? "?"}>
               <PMark p={p} px={12} />
             </span>
@@ -251,7 +254,7 @@ export function SubThreads({ subs }: { subs: SubThread[] }) {
               <div className="l1">
                 <b>{s.label}</b>
                 <span className="md">
-                  <PMark p={s.provider} px={12} />
+                  <PMark p={s.mark} px={12} />
                   {s.model}
                 </span>
               </div>
@@ -482,6 +485,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
   const cfg = pane?.config ?? null;
   const backend = cfg ? backendOf(cfg.model) : null;
   const info = providerInfo(pane?.provider ?? null);
+  const mark = pane ? paneMark(pane) : null;
   const first = messages.length === 0 && !pane?.reply ? (firstMessages.get(paneId) ?? null) : null;
   useEffect(() => {
     if (messages.length > 0) firstMessages.delete(paneId);
@@ -546,7 +550,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
       )}
       {cfg ? (
         <Chip label="Model and effort" disabled={!ready} onClick={() => openSheet("model")}>
-          <PMark p={backend?.id ?? pane?.provider} px={16} />
+          <PMark p={mark} px={16} />
           <span className="ell" style={{ maxWidth: 120 }}>
             {cfg.label || "Model"}
           </span>
@@ -555,7 +559,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
       ) : (
         pane && (
           <span className="chip" style={{ cursor: "default" }}>
-            <PMark p={pane.provider} px={16} />
+            <PMark p={mark} px={16} />
             {info?.name}
           </span>
         )
@@ -821,7 +825,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
         {err && <div className="err-line">{err}</div>}
         <div className="take q">
           <div className="tk-h">
-            <PMark p={backend?.id ?? pane?.provider} px={16} />
+            <PMark p={mark} px={16} />
             <b>{info?.name ?? "The agent"} wants to run</b>
             <span className="sp" />
             {a.tool && <span>{a.tool}</span>}
@@ -858,7 +862,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
         {err && <div className="err-line">{err}</div>}
         <div className="take q">
           <div className="tk-h">
-            <PMark p={backend?.id ?? pane?.provider} px={16} />
+            <PMark p={mark} px={16} />
             <b>{qv.name ?? `${info?.name ?? "The agent"} asks`}</b>
             <span className="sp" />
             {qv.step && qv.total ? (
@@ -1062,7 +1066,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
           <div className="scroll">
             {cfg && (
               <div className="rows">
-                <Row icon={<PMark p={backend?.id ?? pane.provider} />} l="Model" v={cfg.label} onClick={() => pushSheet("model")} />
+                <Row icon={<PMark p={mark} />} l="Model" v={cfg.label} onClick={() => pushSheet("model")} />
                 {cfg.efforts.length > 1 && (
                   <Row
                     icon={

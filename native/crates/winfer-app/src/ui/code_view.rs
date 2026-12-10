@@ -3309,7 +3309,6 @@ impl CodeView {
     /// when open a clean row per agent: status dot, name and description, tool count and time, stop
     /// while it runs, a chevron into its output. The step it is on shows under its name.
     fn render_agent_tree(&self, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::ui::root::model_badge::{Family, model_badge};
         use crate::ui::root::thread_view::{agent_state_line, card_head, render_model_stack, sub_state_color};
         let st = &self.model.read(cx).state;
         let now = now_ms();
@@ -3335,9 +3334,8 @@ impl CodeView {
             Some(title) => format!("Swarm · {title}"),
             None => format!("{n} worker{}", if n == 1 { "" } else { "s" }),
         };
-        // An agent without its own model runs on the main one.
-        let family_of = |model: Option<&str>| model_badge("winfer", model.or(Some(st.model.as_str())), None).map(|b| b.family);
-        let families: Vec<Option<Family>> = agents.iter().map(|t| family_of(t.ev.model.as_deref())).collect();
+        let marks: Vec<String> = agents.iter().map(|t| crate::ui::root::thread_view::subagent_mark(st, t.ev.model.as_deref())).collect();
+        let marks: Vec<&str> = marks.iter().map(String::as_str).collect();
         let first = agents.iter().map(|t| t.started_at).min().unwrap_or(now);
         let end = if agents.iter().any(|t| t.active()) { now } else { agents.iter().filter_map(|t| t.ended_at).max().unwrap_or(now) };
         let board_btn = board.map(|b| {
@@ -3371,7 +3369,7 @@ impl CodeView {
                 .child(label)
                 .into_any_element()
         });
-        let head = card_head("cw-agents-head".into(), c, scale, render_model_stack(&families, 22.0, c.raised, c), title, state_text, sub_state_color(tone, c), &elapsed(end.saturating_sub(first)), open, board_btn)
+        let head = card_head("cw-agents-head".into(), c, scale, render_model_stack(&marks, 22.0, c.raised, c), title, state_text, sub_state_color(tone, c), &elapsed(end.saturating_sub(first)), open, board_btn)
             .debug_selector(|| "cw-agents-head".to_string())
             .on_click(cx.listener(move |this, _, _, cx| this.toggle("agent-tree", open, cx)));
         let mut wrap = div().mb_2().w_full().flex().flex_col().gap_0p5().child(head);
@@ -3424,7 +3422,7 @@ impl CodeView {
             // The step it is on (or the last it took), also nested tool calls.
             let step = t.recent_lines.last().cloned();
             let id_log = id.clone();
-            let family = family_of(t.ev.model.as_deref());
+            let mark = crate::ui::root::thread_view::subagent_mark(st, t.ev.model.as_deref());
             list = list.child(
                 div().id(SharedString::from(format!("agt-row-{id}"))).debug_selector({ let id = id.clone(); move || format!("agt-row-{id}") }).group(SharedString::from(format!("grp-agt-{id}"))).w_full().flex().items_center().justify_between().gap_2().py_1p5()
                     .when(i + 1 < n, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
@@ -3437,7 +3435,7 @@ impl CodeView {
                     .child(
                         div().flex_1().min_w_0().flex().items_center().gap_2()
                             .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(dot))
-                            .child(crate::ui::root::model_badge::calm_disc(c, family.unwrap_or(Family::Other), c.raised, 16.0))
+                            .child(crate::ui::root::model_badge::calm_disc(c, &mark, c.raised, 16.0))
                             .child(
                                 div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
                                     .child(
@@ -5420,7 +5418,7 @@ mod tests {
             let model = cx.new(|_| CodeModel::for_test(app.clone()));
             CodeView::new(model, app, window, cx)
         });
-        let row = |id: &str, status: AgentStatus, asks: bool| SubThreadRow { pane_id: id.into(), name: id.into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None, sub: None, machine: None };
+        let row = |id: &str, status: AgentStatus, asks: bool| SubThreadRow { pane_id: id.into(), name: id.into(), model_name: String::new(), mark: String::new(), status, detail: String::new(), asks, diff: None, action: None, sub: None, machine: None };
         let card = |rows: Vec<SubThreadRow>| SubThreadsCard { task_id: "t1".into(), rows, elapsed: "5s".into(), waiting_line: None, has_asks: false, working_count: 1 };
         let draw = |vcx: &mut gpui_kit::VisualTestContext| {
             vcx.run_until_parked();

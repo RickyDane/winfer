@@ -134,7 +134,7 @@ export function ThreadRow({ it, client, q = "", acts = true, dim }: { it: Thread
           <span className="t">
             <Hl text={it.title} q={q} />
           </span>
-          <PMark p={it.provider} px={15} className="pv" />
+          <PMark p={it.mark} px={15} className="pv" />
         </div>
         <div className="r3">
           <span className={`s${it.section === "need" ? " need" : ""}`}>

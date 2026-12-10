@@ -123,7 +123,8 @@ static WINFER_MARK: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::Lazy
 pub(super) fn backend_color(c: Colors, backend: &str) -> Hsla {
     match backend {
         "claude" => c.claude,
-        "chatgpt" | "codex" | "grok" => c.fg,
+        "chatgpt" | "openai" | "codex" | "grok" => c.fg,
+        "minimax" => super::super::theme::hex(crate::theme::brand::MINIMAX),
         "agy" => super::super::theme::hex(if c.light { "#3b78e7" } else { "#5b95ff" }),
         "opencode" => super::super::theme::hex(if c.light { "#c27803" } else { "#f5b544" }),
         "cursor" => super::super::theme::hex(if c.light { "#6366f1" } else { "#a0a0ff" }),
@@ -143,19 +144,23 @@ pub(super) fn mark(c: Colors, backend: &str, size: f32, opacity: f32) -> AnyElem
     if backend == "winfer" {
         return img(WINFER_MARK.clone()).size(px(size * 1.12)).flex_shrink_0().opacity(opacity).into_any_element();
     }
+    // No logo file for it: its initial.
+    if backend == "minimax" {
+        return div().size(px(size)).flex_shrink_0().flex().items_center().justify_center()
+            .text_size(px(size * 0.9)).line_height(px(size)).font_weight(FontWeight::EXTRA_BOLD).text_color(alpha(backend_color(c, backend), opacity)).child("M").into_any_element();
+    }
     if backend == "shell" {
         return Icon::new(IconName::SquareTerminal).size(px(size)).flex_shrink_0().text_color(alpha(c.muted, opacity)).into_any_element();
     }
     let file = match backend {
         "claude" => "claude",
-        "chatgpt" => "openai",
+        "chatgpt" | "openai" => "openai",
         "codex" => "codex",
         "agy" => "agy",
         "opencode" => "opencode",
         "cursor" => "cursor",
         "pi" => "pi",
         "muse" => "muse",
-        "winfer" => "winfer",
         "grok" => "grok",
         _ => "local",
     };

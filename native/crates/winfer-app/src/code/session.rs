@@ -143,6 +143,7 @@ impl CodeModel {
         if std::env::var_os("WINFER_NATIVE_CODE_DEMO").is_some() {
             let tx = tx.clone();
             let mode = demo_mode(&pane);
+            let switch = demo_switch(&pane);
             if let Some(setup) = super::demo::setup(&mode).filter(|_| crate::voice::home_pane(&pane.id).is_none()) {
                 let (app, id) = (model.app.clone(), pane.id.clone());
                 // Once the model is built: the app may be mid-update here.
@@ -170,6 +171,10 @@ impl CodeModel {
                         super::demo::Step::Gate(_) | super::demo::Step::OpenTaskLog(_) => Ok(()),
                         super::demo::Step::Ev(v) => tx.try_send(Msg::Bytes(format!("{v}\n").into_bytes())),
                     };
+                }
+                if let Some(model) = switch {
+                    let ev = serde_json::json!({ "type": "model", "model": model });
+                    let _ = tx.try_send(Msg::Bytes(format!("{ev}\n").into_bytes()));
                 }
             })
             .detach();
@@ -667,6 +672,15 @@ mod tests {
 
 /// The demo script a chat plays: `WINFER_NATIVE_CODE_DEMO`, or with `home` one per kind of Home chat.
 #[cfg(debug_assertions)]
+/// `WINFER_NATIVE_DEMO_MODELS="title=spec,…"`: the demo chat of the pane so titled then switches to
+/// that model, as a handoff or the picker would.
+#[cfg(debug_assertions)]
+fn demo_switch(pane: &Pane) -> Option<String> {
+    let list = std::env::var("WINFER_NATIVE_DEMO_MODELS").ok()?;
+    let title = pane.custom_title.as_deref()?;
+    list.split(',').filter_map(|p| p.split_once('=')).find(|(t, _)| *t == title).map(|(_, m)| m.to_string())
+}
+
 fn demo_mode(pane: &Pane) -> String {
     let mode = std::env::var("WINFER_NATIVE_CODE_DEMO").unwrap_or_default();
     if mode != "home" {

@@ -3,6 +3,7 @@
 //! cost, branch, model, dev server link, the "…" menu and the pane buttons.
 
 use crate::theme::{T_MD, T_SM, T_XS};
+use super::model_badge::pane_mark;
 use super::super::code_view::{dot_spinner, spinner};
 use super::commands::{Command, PaneRef};
 use super::home::{HomeTask, TaskMode};
@@ -865,6 +866,13 @@ impl Root {
             HeaderSubject::Thread(t) => self.split_from_link(t.task, c, cx),
             HeaderSubject::Pane(_) => None,
         };
+        // The logo of the model it runs on now (`thread_mark`): the shown pane's, else the thread's.
+        let mark = match &subject {
+            HeaderSubject::Pane(pane) => pane_mark(pane).to_string(),
+            HeaderSubject::Thread(t) => t.active_pane.map(|p| pane_mark(p).to_string())
+                .or_else(|| t.item.models.first().map(|m| m.mark.clone()))
+                .unwrap_or_else(|| t.provider.to_string()),
+        };
         let root = cx.entity();
         // Collapse by tile width: <340 secondary actions go to the "…" menu, <230 the title and the
         // rest of the actions too, <150 nothing more: avatar, "…" and close stay.
@@ -1690,7 +1698,7 @@ impl Root {
                     .justify_center()
                     .rounded(crate::theme::R_MD)
                     .bg(c.active)
-                    .child(crate::ui::code_pickers::mark(c, &provider, crate::theme::ICON / px(1.0), 1.0))
+                    .child(crate::ui::code_pickers::mark(c, &mark, crate::theme::ICON / px(1.0), 1.0))
                     .child(
                         div()
                             .absolute()

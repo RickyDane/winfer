@@ -139,6 +139,7 @@ const PANES: Pane[] = [
     updatedAt: now - 2 * min,
     request: null,
     reply: null,
+    model: "claude/opus",
     home: true,
     tasks: TASKS,
   },
@@ -202,6 +203,45 @@ const PANES: Pane[] = [
         { n: 4, label: "Type something." },
       ],
     },
+    reply: null,
+  },
+  {
+    id: "p-haiku",
+    workspaceId: "w-winfer",
+    title: "winfer code · search",
+    workspace: "winfer",
+    provider: "winfer",
+    model: "claude/claude-haiku-5-5",
+    status: "working",
+    message: "Searching the sources…",
+    updatedAt: now - 40_000,
+    request: null,
+    reply: null,
+  },
+  {
+    id: "p-sol",
+    workspaceId: "w-api",
+    title: "winfer code · migrations",
+    workspace: "api",
+    provider: "winfer",
+    model: "codex/gpt-6.1-sol",
+    status: "working",
+    message: "Writing the down steps…",
+    updatedAt: now - 50_000,
+    request: null,
+    reply: null,
+  },
+  {
+    id: "p-gemini",
+    workspaceId: "w-winfer",
+    title: "winfer code · theme",
+    workspace: "winfer",
+    provider: "winfer",
+    model: "agy/gemini-4-pro",
+    status: "working",
+    message: "Checking the light palette…",
+    updatedAt: now - 55_000,
+    request: null,
     reply: null,
   },
   {
@@ -644,7 +684,7 @@ export class MockClient extends BaseClient {
         if (!cfg || !model) return { t: "ack", id, ok: false, error: "That model isn't available." };
         const effort = msg.effort ?? (model.efforts.includes(cfg.effort) ? cfg.effort : "default");
         if (!model.efforts.includes(effort)) return { t: "ack", id, ok: false, error: "That model doesn't take that effort." };
-        this.update(msg.paneId, { config: { ...cfg, model: model.id, label: model.name, effort, efforts: model.efforts } });
+        this.update(msg.paneId, { model: model.id, config: { ...cfg, model: model.id, label: model.name, effort, efforts: model.efforts } });
         return { t: "ack", id, ok: true };
       }
       case "push.subscribe":

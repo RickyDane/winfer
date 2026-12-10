@@ -75,7 +75,9 @@ pub enum LifecycleBucket {
 pub struct ThreadModel {
     /// Provider id (e.g. `"winfer"`, `"claude"`, `"shell"`).
     pub provider: String,
-    /// Resolved model family and display name when known.
+    /// The logo it shows (`model_badge::thread_mark`).
+    pub mark: String,
+    /// The model's logo and full name when known.
     pub badge: Option<ModelBadge>,
 }
 
@@ -83,6 +85,7 @@ impl ThreadModel {
     pub fn from_pane(pane: &Pane) -> Self {
         Self {
             provider: pane.provider.clone(),
+            mark: model_badge::pane_mark(pane).to_string(),
             badge: model_badge::model_badge(&pane.provider, pane.current_model.as_deref(), pane.model.as_deref()),
         }
     }
@@ -90,6 +93,7 @@ impl ThreadModel {
     pub fn from_spec(provider: &str, model: Option<&str>) -> Self {
         Self {
             provider: provider.to_string(),
+            mark: model_badge::thread_mark(provider, model).to_string(),
             badge: model_badge::model_badge(provider, None, model),
         }
     }
@@ -459,6 +463,10 @@ fn build_task_item(
     let (bucket, settled) = settle_bucket(lifecycle_bucket(Some(task.stage), status), status, state.thread_marks.settled(&key), false);
 
     let mut models: Vec<ThreadModel> = sub_threads.iter().filter(|s| s.provider != "shell").map(|s| s.model.clone()).collect();
+    // Its agents archived or stowed: what they ran last.
+    if models.is_empty() {
+        models = task.panes.iter().filter_map(|id| state.pane(id)).filter(|p| p.provider != "shell").map(ThreadModel::from_pane).collect();
+    }
     if models.is_empty() {
         let provider = task.agent.as_deref().unwrap_or("winfer");
         let spec = rt.and_then(|r| r.orchestrator_model.as_deref()).or(task.model.as_deref());
@@ -898,16 +906,12 @@ impl Root {
                 .collect();
             let orchestrator_model = match t.mode {
                 TaskMode::Fork => self.home_model(&task_pane(&t.id)).and_then(|m| {
-                    let st = &m.read(cx).state;
-                    (!st.model.is_empty()).then(|| st.model.clone())
+                    m.read(cx).state.running_model()
                 }),
                 TaskMode::Remote => self
                     .overview_main_pane_id_readonly(t, cx)
                     .and_then(|pid| self.code_models.get(&pid))
-                    .and_then(|m| {
-                        let st = &m.read(cx).state;
-                        (!st.model.is_empty()).then(|| st.model.clone())
-                    }),
+                    .and_then(|m| m.read(cx).state.running_model()),
                 TaskMode::Light => None,
             };
             let remote_machine = t.machine.as_deref().and_then(super::home_view::machine_name);
@@ -969,7 +973,6 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::model_badge::Family;
     use crate::model::{AddPane, Workspace, WorktreeInfo};
 
     fn make_state() -> (AppState, String, String) {
@@ -1027,8 +1030,34 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn a_threads_logo_follows_its_model_live_in_rows_and_tiles() {
+        let (mut s, ws1, _) = make_state();
+        let chat = s.add_pane("winfer", AddPane { workspace_id: Some(ws1.clone()), ..Default::default() });
+        let cli = s.add_pane("codex", AddPane { workspace_id: Some(ws1.clone()), ..Default::default() });
+        let sub = s.add_pane("winfer", AddPane { workspace_id: Some(ws1.clone()), headless: true, ..Default::default() });
+        let tasks = vec![task("t1", 1, Some(&ws1), "winfer", TaskMode::Light, Stage::Running, vec![sub.clone()], 100)];
+        let marks = |s: &AppState, id: ThreadId| {
+            let list = build_threads(s, &tasks, &HashMap::new(), 2000);
+            list.items.iter().chain(&list.archived).find(|t| t.id == id).unwrap().models.iter().map(|m| m.mark.clone()).collect::<Vec<_>>()
+        };
+        let (own, thread) = (ThreadId::Pane(chat.clone()), ThreadId::Task("t1".into()));
+        assert_eq!(marks(&s, own.clone()), ["winfer"], "no model known yet");
+        for (model, mark) in [("claude/claude-haiku-5-5", "claude"), ("codex/gpt-6.1-sol", "openai"), ("agy/gemini-4-pro", "agy"), ("local/qwen3", "local")] {
+            s.pane_mut(&chat).unwrap().current_model = Some(model.into());
+            s.pane_mut(&sub).unwrap().current_model = Some(model.into());
+            assert_eq!(marks(&s, own.clone()), [mark]);
+            assert_eq!(marks(&s, thread.clone()), [mark], "a task shows its agents' model");
+        }
+        s.pane_mut(&cli).unwrap().current_model = Some("claude/opus".into());
+        assert_eq!(marks(&s, ThreadId::Pane(cli)), ["codex"], "a CLI keeps its own logo");
+        // Archived with its agent: still what that ran.
+        s.archive_pane(&sub);
+        assert_eq!(marks(&s, thread), ["local"]);
+    }
+
+    #[::core::prelude::v1::test]
     fn subagents_count_with_the_sub_threads_without_becoming_panes() {
-        let row = |status, asks| super::super::thread_view::SubThreadRow { pane_id: String::new(), name: "a".into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None, sub: None, machine: None };
+        let row = |status, asks| super::super::thread_view::SubThreadRow { pane_id: String::new(), name: "a".into(), model_name: String::new(), mark: String::new(), status, detail: String::new(), asks, diff: None, action: None, sub: None, machine: None };
         let mut item = ThreadItem {
             id: ThreadId::Pane("p1".into()),
             kind: ThreadKind::Pane { pane_id: "p1".into(), provider: "winfer".into(), is_shell: false },
@@ -1117,8 +1146,8 @@ mod tests {
         assert_eq!(t1.summary.text, "1 working · 1 asks");
         assert_eq!(t1.summary.elapsed, "25s");
         assert_eq!(t1.models.len(), 2);
-        assert_eq!(t1.models[0].badge.as_ref().unwrap().family, Family::Claude);
-        assert_eq!(t1.models[1].badge.as_ref().unwrap().family, Family::Gemini);
+        assert_eq!(t1.models[0].mark, "claude");
+        assert_eq!(t1.models[1].mark, "agy");
 
         // t2: Ready bucket
         let t2 = list.find(&ThreadId::Task("t2".into())).unwrap();
@@ -1138,7 +1167,7 @@ mod tests {
         assert!(!dr.is_shell());
         assert_eq!(dr.status, ThreadStatus::Working);
         assert_eq!(dr.bucket, LifecycleBucket::Working);
-        assert_eq!(dr.models[0].badge.as_ref().unwrap().family, Family::Claude);
+        assert_eq!(dr.models[0].mark, "claude");
 
         // Settled bucket has merged + cancelled
         let settled = lifecycle_sections(&list, "", None).settled;
@@ -1183,7 +1212,7 @@ mod tests {
         assert_eq!(item.branch.as_deref(), Some("winfer/remote-branch"));
         assert_eq!(item.status, ThreadStatus::NeedsYou);
         assert_eq!(item.bucket, LifecycleBucket::Working);
-        assert_eq!(item.models[0].badge.as_ref().unwrap().family, Family::Claude);
+        assert_eq!(item.models[0].mark, "claude");
     }
 
     #[test]
