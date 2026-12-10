@@ -82,6 +82,8 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 type AgentStatus = "idle" | "working" | "needs-input" | "done" | "error";
 interface Pane {
   id: string; title: string; workspace: string; workspaceId: string; archived: boolean;
+  // Went quiet and was settled (by itself or the user), and is not working or asking now; absent on older desktops. Home tasks carry the same flag.
+  settled?: boolean;
   provider: string | null;
   // The model spec it runs on right now ("claude/opus"), for its logo; absent or null: unknown.
   // A `winfer` agent shows that model's logo, any other agent its own.

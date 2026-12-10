@@ -130,6 +130,8 @@ export interface Pane {
   workspaceId?: string;
   /** Put aside in the desktop's archive (still running). */
   archived?: boolean;
+  /** Went quiet and was settled, by itself or by the user, and is not working or asking now. Older desktops don't send it. */
+  settled?: boolean;
   /** Phone-side, with several paired machines: whose pane this is. */
   machine?: string;
   machineName?: string;
@@ -198,6 +200,8 @@ export interface HomeTask {
   machine: string | null;
   remotePane: string | null;
   updatedAt: number;
+  /** Went quiet and was settled, by itself or by the user. Older desktops don't send it. */
+  settled?: boolean;
 }
 
 /** A running subagent (`kind: "agent"`) or background shell of a pane. */

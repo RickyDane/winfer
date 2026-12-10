@@ -454,6 +454,8 @@ impl Root {
         let plan = chat.as_ref().and_then(|m| crate::code::mobile::plan_json(&m.read(cx).state.todos));
         let stats = chat.as_ref().and_then(|m| self.chat_stats_throttled(&pane.id, &m.read(cx).state));
         let pr = self.pane_pr_json(pane);
+        // Settled (by itself or the user) and not live again: working or asking brings a thread back.
+        let settled = pane.provider != "shell" && !matches!(status.as_str(), "working" | "needs-input") && s.thread_marks.settled(&winfer_core::settle::pane_key(&pane.id)).is_some();
         let mut request = serde_json::to_value(&request).unwrap_or(Value::Null);
         if let (Some(form), Some(r)) = (form, request.as_object_mut()) {
             r.insert("form".into(), form);
@@ -472,6 +474,7 @@ impl Root {
             "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
             "head": pane.worktree.is_none().then(|| self.sidebar.heads.get(&pane.cwd).cloned().flatten()).flatten(),
             "pr": pr, "plan": plan, "stats": stats,
+            "settled": settled,
         })
     }
 
@@ -583,7 +586,10 @@ impl Root {
                     let panes = t.panes.iter().map(String::as_str).filter(|p| s.pane(p).is_some_and(|p| p.remote.is_none())).collect();
                     let machine = t.machine.as_deref().map(|peer| crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into()));
                     let orch_state = self.task_orchestrator_snapshot(t, cx);
-                    task_json(t, panes, machine, orch_state)
+                    let settled = s.thread_marks.settled(&winfer_core::settle::task_key(&t.id)).is_some() && t.stage.open();
+                    let mut v = task_json(t, panes, machine, orch_state);
+                    v["settled"] = json!(settled);
+                    v
                 })
                 .collect();
             snap["tasks"] = json!(tasks);

@@ -3,8 +3,8 @@ import { paneMark } from "./mark";
 import { STAGE_LABEL, taskAgents, taskOrchestratorPane, taskTitle } from "../screens/tasks";
 
 /** The Threads list's sections, as the mockup names them. */
-export type Section = "need" | "work" | "ready" | "done";
-export const SECTION_LABEL: Record<Section, string> = { need: "Needs you", work: "Working", ready: "Ready", done: "Done" };
+export type Section = "need" | "work" | "ready" | "settled" | "done";
+export const SECTION_LABEL: Record<Section, string> = { need: "Needs you", work: "Working", ready: "Ready", settled: "Settled", done: "Done" };
 export type GroupBy = "status" | "project" | "machine";
 
 /** One row of the Threads list: an agent pane, or one of Home's tasks (its agents become its sub-threads). */
@@ -80,13 +80,24 @@ function paneSection(p: Pane): Section {
   if (p.archived) return "done";
   if (p.request || p.status === "needs-input") return "need";
   if (p.status === "working") return "work";
+  if (p.settled) return "settled";
   if (p.status === "done" || p.status === "error") return "ready";
   return "done";
 }
 
-function taskSection(t: HomeTask, lead: Pane | null): Section {
+/** Whether a pane is doing something: working, or with a subagent or background shell still running. */
+const busy = (p: Pane) => p.status === "working" || !!p.background?.length;
+
+/**
+ * Where a task sits. Its stage says it is under way, but a thread that nothing works on yet (just
+ * started, no activity) is not "Working": it only counts once an agent really runs.
+ */
+function taskSection(t: HomeTask, lead: Pane | null, members: Pane[]): Section {
   if (lead?.request || t.stage === "needs-you") return "need";
-  if (t.stage === "planning" || t.stage === "running" || t.stage === "checking") return "work";
+  const live = t.stage === "planning" || t.stage === "running" || t.stage === "checking";
+  if (live && (members.some(busy) || (t.mode === "remote" && !members.length))) return "work";
+  if (t.settled && (live || t.stage === "ready")) return "settled";
+  if (live) return members.some((p) => p.status === "done" || p.status === "error") ? "ready" : "done";
   if (t.stage === "ready") return "ready";
   return "done";
 }
@@ -111,7 +122,9 @@ export function threadItems(panes: Pane[], read: ReadMarks = {}, pinned: Readonl
       const asking = [orch, ...agents].find((p) => p?.request) ?? null;
       const lead = asking ?? orch ?? agents[0] ?? null;
       const leadLine = lead ? paneLine(lead) : null;
-      const section = taskSection(t, lead);
+      const section = taskSection(t, lead, [orch, ...agents].filter((p): p is Pane => !!p));
+      // Nothing has happened in it yet: say so, not the stage ("Running").
+      const fresh = section === "done" && (t.stage === "planning" || t.stage === "running" || t.stage === "checking");
       const failed = t.stage === "failed" || t.stage === "cancelled";
       items.push({
         key: `task:${t.id}`,
@@ -125,7 +138,7 @@ export function threadItems(panes: Pane[], read: ReadMarks = {}, pinned: Readonl
         mark: lead ? paneMark(lead) : "winfer",
         updatedAt: Math.max(t.updatedAt, lead?.updatedAt ?? 0),
         section,
-        ...(section === "need" && leadLine ? leadLine : { line: clean(t.summary) || STAGE_LABEL[t.stage], bad: failed }),
+        ...(section === "need" && leadLine ? leadLine : { line: clean(t.summary) || (fresh ? "No activity yet" : STAGE_LABEL[t.stage]), bad: failed }),
         path: `/task/${encodeURIComponent(t.id)}`,
         subs: agents.length + (orch ? 1 : 0) - 1,
         pr: [orch, ...agents].find((p) => p?.pr)?.pr ?? null,
@@ -172,11 +185,11 @@ export interface Group {
   items: ThreadItem[];
 }
 
-const ORDER: Section[] = ["need", "work", "ready"];
+const ORDER: Section[] = ["need", "work", "ready", "settled"];
 const byRecent = (a: ThreadItem, b: ThreadItem) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt - a.updatedAt;
 
 /**
- * The list's sections: by status (Needs you · Working · Ready) or by project or machine; Done stays
+ * The list's sections: by status (Needs you · Working · Ready · Settled) or by project or machine; Done stays
  * apart (a row at the bottom). `project`: only that project's threads.
  */
 export function groupThreads(items: ThreadItem[], by: GroupBy = "status", project: string | null = null): { groups: Group[]; done: ThreadItem[] } {

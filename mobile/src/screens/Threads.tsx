@@ -235,7 +235,7 @@ export function Threads({ client }: { client: DesktopClient }) {
         {groups.map((g) => (
           <div key={g.key}>
             <Sec t={g.label} n={g.items.length} need={g.need} />
-            <ThreadRows items={g.items} client={client} dim={offline} />
+            <ThreadRows items={g.items} client={client} dim={offline || (by === "status" && g.key === "settled")} />
           </div>
         ))}
         {!groups.length && project && <div className="note" style={{ paddingTop: 16 }}>Nothing open in {project}.</div>}

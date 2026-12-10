@@ -49,6 +49,31 @@ describe("threadItems", () => {
     const t = threadItems([home, pane("a", "needs-input", { request: { kind: "approval", text: "Bash(ls)" } })]).find((i) => i.kind === "task")!;
     expect(t).toMatchObject({ section: "need", ask: "approval", code: "ls" });
   });
+  it("keeps a task nothing works on yet out of Working", () => {
+    const home = pane("home", "idle", { home: true, tasks: [task("t1", "running", ["a"]), task("t2", "running", ["b"]), task("t3", "planning", [])] });
+    const items = threadItems([home, pane("a", "idle"), pane("b", "done", { reply: "ok" })]);
+    const by = (id: string) => items.find((i) => i.key === `task:${id}`)!;
+    expect(by("t1")).toMatchObject({ section: "done", line: "No activity yet" });
+    expect(by("t2").section).toBe("ready");
+    expect(by("t3")).toMatchObject({ section: "done", line: "No activity yet" });
+  });
+  it("counts a task with a background process as working", () => {
+    const home = pane("home", "idle", { home: true, tasks: [task("t1", "running", ["a"])] });
+    const bg = { id: "b", kind: "shell" as const, title: "tests", label: "shell", detail: null, startedAt: 1 };
+    expect(threadItems([home, pane("a", "idle", { background: [bg] })]).find((i) => i.kind === "task")!.section).toBe("work");
+  });
+  it("puts settled threads in Settled unless they work or ask", () => {
+    const home = pane("home", "idle", { home: true, tasks: [task("t1", "ready", ["a"], { settled: true }), task("t2", "running", ["w"], { settled: true })] });
+    const items = threadItems([home, pane("a", "done"), pane("w", "working"), pane("s", "done", { settled: true }), pane("i", "idle", { settled: true }), pane("q", "needs-input", { settled: true, request: { kind: "approval", text: "Bash(ls)" } })]);
+    const sec = (k: string) => items.find((i) => i.key === k)!.section;
+    expect(sec("task:t1")).toBe("settled");
+    expect(sec("task:t2")).toBe("work");
+    expect(sec("pane:s")).toBe("settled");
+    expect(sec("pane:i")).toBe("settled");
+    expect(sec("pane:q")).toBe("need");
+    const { groups } = groupThreads(items);
+    expect(groups.map((g) => g.label)).toEqual(["Needs you", "Working", "Settled"]);
+  });
   it("moves read Ready threads to Done until something new happens", () => {
     expect(threadItems([pane("r", "done", { updatedAt: 10 })], { "pane:r": 10 })[0].section).toBe("done");
     expect(threadItems([pane("r", "done", { updatedAt: 11 })], { "pane:r": 10 })[0].section).toBe("ready");
