@@ -8,7 +8,10 @@ import { forMachine } from "../multi";
 import { Composer, Pill, PillIcon } from "./Composer";
 import { EffortIcon, EffortListSheet, ModelListSheet, Sheet, backendOf, effortLabel } from "./Pickers";
 import { Sky } from "./Sky";
-import { Welcome } from "./Thread";
+/** Placeholder until the Start screen (stage 3) replaces this one. */
+function Welcome(_: { server?: boolean; status: string; disabled?: boolean; onPick: (prompt: string) => void }) {
+  return null;
+}
 
 const sessions = (n: number) => (n === 0 ? "No sessions" : n === 1 ? "1 session" : `${n} sessions`);
 

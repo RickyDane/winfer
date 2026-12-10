@@ -5,7 +5,7 @@ import { go, tabOf, useClient, useRoute } from "./hooks";
 import { MockClient } from "./mock";
 import { MultiClient } from "./multi";
 import { activePairing, addPairing, loadPairings, parsePairPayload } from "./pairing";
-import { Inbox } from "./screens/Inbox";
+import { Threads } from "./screens/Threads";
 import { NewSession } from "./screens/NewSession";
 import { Island } from "./screens/Island";
 import { Nav } from "./ui/kit";
@@ -143,7 +143,7 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
     ) : paneId ? (
       <Thread key={paneId} client={client} paneId={paneId} />
     ) : (
-      <Inbox client={client} />
+      <Threads client={client} />
     );
   return (
     <div className="app">

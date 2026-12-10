@@ -5,6 +5,7 @@ import { TAB_PATH, go, goBack, haptic, useClient, useTick, type Tab } from "../h
 import { connStrips } from "./conn";
 import { I, type IconId } from "./icons";
 import { dragCloses } from "./sheets";
+import { threadItems } from "./threadList";
 
 /** Screen header: back, title + subtitle, right-side buttons (`.hdr`). */
 export function Hdr({ back, t, s, r, center, line, onBack }: { back?: string; t: ReactNode; s?: ReactNode; r?: ReactNode; center?: boolean; line?: boolean; onBack?: () => void }) {
@@ -119,7 +120,7 @@ const NAV: { tab: Tab; label: string; i: IconId }[] = [
 /** Bottom tabs: Start · Threads · Overview · Settings; Threads carries the needs-you count. */
 export function Nav({ client, active }: { client: DesktopClient; active: Tab }) {
   const state = useClient(client);
-  const need = state.panes.filter((p) => !p.archived && (p.status === "needs-input" || !!p.request)).length;
+  const need = threadItems(state.panes).filter((it) => it.section === "need").length;
   return (
     <nav className="nav" aria-label="Main">
       {NAV.map((n) => (

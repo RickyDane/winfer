@@ -534,3 +534,38 @@ html[data-nav="tab"]::view-transition-old(root),html[data-nav="tab"]::view-trans
 @keyframes vt-in-left{from{transform:translateX(-12%);opacity:0}}
 @keyframes vt-out-right{to{transform:translateX(30%);opacity:0}}
 @media (prefers-reduced-motion:reduce){*,::before,::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
+
+/* ===== stage 2: lists, thread, sheets as real buttons ===== */
+.lt .ib .bdg{top:9px;right:9px}
+.mrail button{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;color:var(--subtle)}
+.mrail button.on{background:var(--active);box-shadow:inset 0 0 0 1px var(--line-2);color:var(--fg)}
+.mlist.scroll{max-height:46vh}
+.mr{width:100%;text-align:left;font:inherit;color:inherit}
+.mr:disabled{opacity:.6}
+.eb{font:inherit;font-size:11.5px}
+.eb:disabled{opacity:.6}
+.quick button{flex:none;height:34px;display:flex;align-items:center;padding:0 12px;border-radius:17px;box-shadow:inset 0 0 0 1px var(--line-2);font-size:13.5px;color:var(--muted)}
+.quick button:active{background:var(--press)}
+.stats button{display:flex;align-items:center;gap:4px}
+.qo{width:100%;text-align:left;font:inherit;color:inherit}
+.qo:disabled{opacity:.6}
+.tk-opts{max-height:42vh;overflow-y:auto;overscroll-behavior:contain}
+.tk-q{white-space:pre-wrap}
+.xi{cursor:pointer}
+.xi-body{margin:0 0 6px 21px;padding:8px 10px;border-radius:8px;background:var(--code);font:12px/1.5 var(--mono);color:var(--muted);white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto}
+.x .p code,.x code{font-size:12px}
+.a{min-width:0;overflow-wrap:anywhere}
+.a pre{overflow-x:auto}
+.u{white-space:pre-wrap;overflow-wrap:anywhere}
+.screen-text{font:12px/1.5 var(--mono);white-space:pre-wrap;color:var(--muted)}
+.att{flex-wrap:wrap}
+.att button{display:grid;place-items:center;width:20px;height:20px;color:var(--subtle)}
+.viz-wrap{min-width:0}
+.jump{bottom:10px}
+.done-row .l{color:var(--muted)}
+.tr .fg{width:100%;text-align:left}
+.tr .bk button:disabled{opacity:.5}
+.ufail button{padding:0}
+.ptr{height:0;display:grid;place-items:center;color:var(--subtle);overflow:hidden}
+.str:active,.x[role=button]:active{opacity:.7}
+.feed .rows .row{padding-left:18px}

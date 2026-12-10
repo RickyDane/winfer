@@ -74,8 +74,8 @@ textarea, input, .md, .ask-code, .ask-q p, .turn-user p, .screen-text, .tool-bod
 
 /* ---------- Screens: the app color, with floating panel-colored cards on it ---------- */
 .screen { position: relative; display: flex; flex-direction: column; height: 100dvh; overflow: hidden; background: var(--panel); }
-.scroll { flex: 1; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; overscroll-behavior-y: contain; -webkit-overflow-scrolling: touch; position: relative; z-index: 1; }
-.scroll.tabbed { padding-bottom: calc(var(--sb) + 96px); scroll-padding-bottom: calc(var(--sb) + 96px); }
+
+
 
 /* The top bar is a floating card, like a pane's header on the desktop. */
 .bar, .pane-head {
@@ -308,19 +308,19 @@ textarea, input, .md, .ask-code, .ask-q p, .turn-user p, .screen-text, .tool-bod
 .avatar[data-status="done"] .avatar-dot { background: var(--ok); }
 .avatar[data-status="error"] .avatar-dot { background: var(--danger); }
 
-.empty { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 48px 24px; }
-.empty h3 { margin: 14px 0 4px; font-size: 15px; font-weight: 600; }
-.empty .sub { margin: 0; max-width: 280px; }
+
+
+
 .empty-mark { display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--r-xl); border: 1px solid var(--edge); background: var(--raised); }
 .empty-mark img { width: 22px; height: 22px; opacity: 0.85; }
 
-.notice { display: flex; align-items: center; gap: 10px; margin: 12px 10px 0; padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--r-xl); background: var(--raised); font-size: 12.5px; color: var(--muted); }
-.notice > svg { flex: none; width: 16px; height: 16px; }
-.notice p { margin: 0; flex: 1; }
-.notice[data-tone="warn"] { border-color: color-mix(in srgb, var(--warn) 40%, transparent); background: color-mix(in srgb, var(--warn) 7%, var(--raised)); }
-.notice[data-tone="warn"] > svg { color: var(--warn); }
-.notice[data-tone="danger"] { border-color: color-mix(in srgb, var(--danger) 40%, transparent); background: color-mix(in srgb, var(--danger) 8%, var(--raised)); }
-.notice[data-tone="danger"] > svg { color: var(--danger); }
+
+
+
+
+
+
+
 
 /* ---------- Sheets: the desktop's popovers, from the bottom ---------- */
 .sheet-wrap {
@@ -399,13 +399,13 @@ textarea, input, .md, .ask-code, .ask-q p, .turn-user p, .screen-text, .tool-bod
 
 /* ---------- Thread ---------- */
 .transcript { display: flex; flex-direction: column; padding: 12px 12px 18px; min-height: 100%; }
-.transcript > .notice { margin: 0 0 10px; }
+
 .fresh { animation: rise 0.35s var(--ease) both; }
 .loading { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 28px 0; font-size: 13px; color: var(--muted); }
 
 /* Your messages: an accent-tinted bubble on the right. */
 .turn-user { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; padding: 18px 0 6px; }
-.transcript > .turn-user:first-child, .notice + .turn-user { padding-top: 0; }
+.transcript > .turn-user:first-child { padding-top: 0; }
 .turn-user p {
   max-width: 85%; margin: 0; padding: 9px 13px; border-radius: var(--r-2xl);
   background: color-mix(in srgb, var(--accent) 13%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
@@ -443,8 +443,7 @@ textarea, input, .md, .ask-code, .ask-q p, .turn-user p, .screen-text, .tool-bod
 .bg-detail { margin: 2px 0 0; padding: 8px 10px; border: 1px solid var(--edge); border-radius: var(--r-lg); background: var(--code-bg); font: 11.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); max-height: 220px; overflow: auto; }
 .screen-text { margin: 0; padding: 10px 12px; border: 1px solid var(--edge); border-radius: var(--r-lg); background: var(--code-bg); font: 11.5px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
 
-/* Tool calls: cards with a tinted icon badge; a line joins consecutive ones' badges. */
-.tools { display: flex; flex-direction: column; margin: 4px 0; }
+
 .tool-wrap { position: relative; padding: 2px 0; }
 .tool-wrap[data-up]::before, .tool-wrap[data-down]::after { content: ""; position: absolute; left: 20.5px; width: 1px; height: 8px; background: var(--border-strong); }
 .tool-wrap[data-up]::before { top: 0; }
@@ -492,7 +491,7 @@ textarea, input, .md, .ask-code, .ask-q p, .turn-user p, .screen-text, .tool-bod
   max-height: max(80px, 40dvh); overflow-y: auto; overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
 }
-.wg-scroll .tools { margin: 0; }
+
 .wg-fade { position: absolute; left: 0; right: 0; height: 22px; pointer-events: none; transition: opacity 0.14s; }
 .wg-fade-top { top: 0; background: linear-gradient(to bottom, var(--panel), transparent); }
 .wg-fade-bot { bottom: 0; background: linear-gradient(to top, var(--panel), transparent); }
@@ -651,11 +650,7 @@ textarea, input, .md, .ask-code, .ask-q p, .turn-user p, .screen-text, .tool-bod
 
 /* ---------- Thread: dock (requests, chips and the composer) ---------- */
 .dock { position: relative; z-index: 2; flex: none; display: flex; flex-direction: column; gap: 8px; padding: 4px 8px calc(var(--sb) + 8px); }
-.jump {
-  position: absolute; right: 16px; bottom: calc(100% + 6px); width: 34px; height: 34px; border-radius: 50%;
-  display: grid; place-items: center; background: var(--raised); border: 1px solid var(--edge); color: var(--fg);
-  box-shadow: var(--lift-sm); animation: fade-in 0.2s both;
-}
+
 
 /* Approval and question: the desktop's warning-edged card above the composer. */
 .ask {
@@ -691,33 +686,18 @@ textarea, input, .md, .ask-code, .ask-q p, .turn-user p, .screen-text, .tool-bod
 .choice-free[data-on="true"] { color: var(--accent); }
 .ask-hint { font-size: 11.5px; color: var(--subtle); }
 
-.chips { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; margin: 0 -8px; padding: 0 8px; }
-.chips::-webkit-scrollbar { display: none; }
-.chip { flex: none; height: 30px; padding: 0 11px; border-radius: var(--r-lg); border: 1px solid var(--edge); background: var(--raised); font-size: 12.5px; color: var(--muted); white-space: nowrap; }
-.chip:active { background: var(--hover); color: var(--fg); }
 
-/* The composer: a raised card with a soft double shadow; pills and the send button below the text. */
-.composer {
-  position: relative; display: flex; flex-direction: column;
-  border-radius: var(--r-2xl); background: var(--raised); border: 1px solid var(--edge); box-shadow: var(--lift);
-  transition: border-color 0.25s;
-}
-.composer:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, var(--edge)); }
-/* While the agent works a short accent arc runs around the edge. */
-.composer[data-busy]::before {
-  content: ""; position: absolute; inset: -1px; border-radius: inherit; padding: 1px; pointer-events: none;
-  background: conic-gradient(from var(--angle, 0deg), transparent 0 70%, var(--accent), transparent 95%);
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude;
-  animation: rotate 3s linear infinite;
-}
+
+
+
+
+
+
+
 @property --angle { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
 @keyframes rotate { to { --angle: 360deg; } }
-.composer textarea {
-  display: block; width: 100%; resize: none; border: 0; outline: 0; background: none;
-  padding: 12px 14px 4px; min-height: 46px; max-height: 160px;
-  font-size: 16px; line-height: 1.45;
-}
-.composer textarea::placeholder { color: var(--subtle); }
+
+
 /* Files picked for the next message, and their upload's progress. */
 .attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 10px 0; }
 .attachment {
@@ -732,9 +712,9 @@ textarea, input, .md, .ask-code, .ask-q p, .turn-user p, .screen-text, .tool-bod
 .upload-progress { position: relative; flex-basis: 100%; display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--muted); }
 .upload-progress::after { content: ""; height: 3px; border-radius: 2px; background: var(--edge); }
 .upload-progress i { position: absolute; left: 0; bottom: 0; height: 3px; border-radius: 2px; background: var(--accent); transition: width 0.2s; z-index: 1; }
-.composer-bar { display: flex; align-items: center; gap: 6px; padding: 2px 7px 7px 7px; }
-.pills { flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; }
-.pills::-webkit-scrollbar { display: none; }
+
+
+
 .pill {
   flex: none; display: inline-flex; align-items: center; gap: 6px; height: 28px; max-width: 170px; padding: 0 8px;
   border-radius: var(--r-lg); font-size: 12px; color: var(--muted); white-space: nowrap; transition: background 0.15s, color 0.15s;
@@ -1218,7 +1198,7 @@ html[data-nav="tab"]::view-transition-new(root) { animation: vt-fade-in 0.24s va
 .ws-combo-none { padding: 14px 10px; font-size: 13px; color: var(--subtle); }
 .panel-all .group:first-child { margin-top: 0; }
 .row-favicon { width: 16px; height: 16px; border-radius: 3px; }
-.chip[aria-pressed="true"] { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 12%, var(--raised)); }
+
 .panel-hub { padding: 12px 10px 16px; }
 .panel-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .panel-tile {
@@ -1246,7 +1226,7 @@ html[data-nav="tab"]::view-transition-new(root) { animation: vt-fade-in 0.24s va
 .live-view[data-mode="touch"] { align-items: center; padding: 8px; }
 .live-view img { display: block; width: 100%; height: auto; max-height: 100%; object-fit: contain; transform-origin: center; background: #fff; }
 .live-view[data-mode="touch"] img { width: auto; max-width: 100%; border-radius: 14px; background: #000; box-shadow: var(--lift); }
-.live-view .empty { margin: auto; }
+
 
 /* Below the floating header like the other panel screens' rows (Files' filters, Android's chips). */
 .browser-nav { display: flex; align-items: center; gap: 2px; padding: 10px 6px 8px; border-bottom: 1px solid var(--border); }
