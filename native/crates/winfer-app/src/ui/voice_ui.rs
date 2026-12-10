@@ -5,7 +5,7 @@
 //! Home's reply is spoken in the Fish voice while it's written. The strip on Home's composer (and
 //! the title bar pill elsewhere, `voice_strip.rs`) shows what it's doing.
 
-use super::menu::MenuItem;
+use super::menu::{Badge, MenuItem};
 use super::voice_strip::{self, Action, Ear, Facts, Place, Problem, Strip, VoiceOn, quiet_problem};
 use super::voice_tools;
 use super::*;
@@ -1029,12 +1029,13 @@ impl Root {
     fn voice_mode_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         use crate::listen::Mode;
         let now = self.listen_mode(cx);
-        let mut items: Vec<MenuItem> = [(Mode::Push, "Push to talk"), (Mode::Wake, "Wake phrase"), (Mode::Continuous, "Continuously")]
+        let icon = |name: IconName| Badge::Icon(Icon::new(name));
+        let mut items: Vec<MenuItem> = [(Mode::Push, "Push to talk", IconName::Mic), (Mode::Wake, "Wake phrase", IconName::Ear), (Mode::Continuous, "Continuously", IconName::Radio)]
             .into_iter()
-            .map(|(mode, label)| MenuItem::run(label, move |this, _, cx| this.set_listen_mode(mode, cx)).checked(mode == now))
+            .map(|(mode, label, name)| MenuItem::run(label, move |this, _, cx| this.set_listen_mode(mode, cx)).badge(icon(name)).checked(mode == now))
             .collect();
         items.push(MenuItem::Separator);
-        items.push(MenuItem::command("Voice settings…", Command::Settings(Some("voice".into()))));
+        items.push(MenuItem::command("Voice settings…", Command::Settings(Some("voice".into()))).badge(Badge::Icon(Icon::new(crate::assets::AppIcon::Gear))));
         self.open_menu(at, None, items, cx);
     }
 }

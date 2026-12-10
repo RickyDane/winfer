@@ -39,6 +39,8 @@ pub(super) enum Badge {
     All,
     /// A paired machine, with whether it's reachable.
     Machine(bool),
+    /// A plain icon, no tile.
+    Icon(Icon),
 }
 
 /// One of a `MenuItem::Choice`'s buttons.
@@ -411,6 +413,7 @@ fn menu_badge(c: Colors, badge: Badge) -> Div {
         }
         Badge::NoProject => tile.bg(c.hover).child(Icon::new(IconName::Sparkles).size(px(10.0)).text_color(c.muted)),
         Badge::All => tile.bg(c.hover).child(Icon::new(IconName::Layers).size(px(10.0)).text_color(c.muted)),
+        Badge::Icon(icon) => tile.text_color(c.muted).child(icon.size(px(14.0))),
         Badge::Machine(up) => tile.relative().bg(c.hover)
             .child(Icon::new(IconName::Server).size(px(10.0)).text_color(if up { c.fg } else { c.subtle }))
             .child(div().absolute().right(px(-2.0)).bottom(px(-2.0)).size(px(6.0)).rounded_full().bg(if up { c.success } else { c.subtle })),

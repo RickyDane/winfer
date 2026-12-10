@@ -2,6 +2,7 @@
 //! Home's composer, and a title bar pill that stands in for it everywhere else. The exchange
 //! itself is in Home's chat; the strip only shows what the ears and the mouth are doing.
 
+use crate::assets::AppIcon;
 use crate::theme::{H_BTN_SM, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_7, T_SM, T_XS, Colors, alpha};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -367,6 +368,14 @@ fn icon_button(c: Colors, id: &'static str, icon: IconName, tip: &str) -> Statef
 /// The strip, the top row of Home's composer card.
 pub fn render_strip(c: Colors, s: &Strip, keys: Option<String>, on: OnAction) -> Div {
     let buttons = s.buttons.iter().enumerate().map(|(i, b)| {
+        // Either settings is the cog alone; its name is the tooltip.
+        if matches!(b.action, Action::VoiceSettings | Action::SystemSettings) {
+            return crate::ui::kit::icon_button(c, ("voice-act", i), true)
+                .when(b.line, |d| d.text_color(c.fg).border_1().border_color(c.border_strong))
+                .tooltip(crate::ui::code_view::tip(b.label))
+                .child(Icon::new(AppIcon::Gear).size(px(14.0)))
+                .on_click(click(b.action, &on));
+        }
         let look = if b.line { crate::ui::kit::Look::Line } else { crate::ui::kit::Look::Ghost };
         crate::ui::kit::button(c, ("voice-act", i), look)
             .h(H_BTN_SM)
