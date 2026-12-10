@@ -615,3 +615,17 @@ html[data-nav="tab"]::view-transition-old(root),html[data-nav="tab"]::view-trans
 .kpis button:active{opacity:.7}
 .row .cnt+.chv{margin-left:2px}
 .trm-wrap .xterm,.trm-wrap .xterm-viewport{background:#0b0b0d!important}
+/* pairing */
+.scan{position:absolute;inset:0;background:#0a0a0a;display:flex;flex-direction:column;z-index:5;padding-top:var(--sat)}
+.scan video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.scan-tx{position:absolute;left:0;right:0;top:calc(44% + 140px);text-align:center;color:#fff;font-size:15px}
+.scan-tx div{font-size:13px;opacity:.6;margin-top:4px}
+.field input{flex:1;min-width:0;height:100%;background:none;border:0;outline:0;font:13px var(--mono);color:var(--fg)}
+.field input::placeholder{color:var(--subtle)}
+.empty .note{padding:8px 0 0}
+/* usage page: the legacy cards as inline sections */
+.seg2>button{display:flex;align-items:center;justify-content:center}
+.seg2 .dot{width:6px;height:6px}
+.usage .usage-card{background:none;box-shadow:none;border:0;border-radius:0;border-top:1px solid var(--line);margin:0;padding-left:4px;padding-right:4px}
+.usage .usage-card:first-of-type{border-top:0}
+.usage .usage-model-row,.usage .usage-acct-row{background:none}

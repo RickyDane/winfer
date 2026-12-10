@@ -4,6 +4,7 @@ import { go, haptic, useClient } from "../hooks";
 import type { Pane } from "../protocol";
 import { STATUS_LABEL } from "./common";
 import { I, PMark } from "../ui/icons";
+import { pref } from "../ui/prefs";
 
 const LOUD = new Set(["needs-input", "done", "error"]);
 
@@ -23,7 +24,7 @@ export function Island({ client, openPaneId }: { client: DesktopClient; openPane
     // Nothing to compare against until the first pane list arrives.
     if (!before || before.size === 0) return;
     const hit = state.panes.find((p) => LOUD.has(p.status) && before.get(p.id) !== p.status && p.id !== openPaneId && before.has(p.id));
-    if (!hit) return;
+    if (!hit || !pref("banner")) return;
     haptic(hit.status === "needs-input" ? [12, 60, 12] : 10);
     setLeaving(false);
     swiped.current = false;

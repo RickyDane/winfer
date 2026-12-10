@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { pref } from "./ui/prefs";
 import { flushSync } from "react-dom";
 import type { ClientState, DesktopClient } from "./client";
 
@@ -65,6 +66,7 @@ export function replaceRoute(path: string) {
 
 /** A tiny tap on phones that support it (Android); no-op elsewhere. */
 export function haptic(pattern: number | number[] = 8) {
+  if (!pref("haptics")) return;
   try {
     navigator.vibrate?.(pattern);
   } catch {

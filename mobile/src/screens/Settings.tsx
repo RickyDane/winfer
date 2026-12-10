@@ -1,12 +1,20 @@
-import { useEffect, useState } from "react";
+// Settings: one list (this phone, threads, machines, plan, about) with a few sub-pages
+// (notifications, machines, a machine).
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { b64uDecode } from "../b64";
 import type { DesktopClient } from "../client";
 import { go, haptic, isIOS, isStandalone, useClient } from "../hooks";
-import { activeIsServer, activePairing, loadPairings, removePairing, setActive } from "../pairing";
-import { Icon, linkState } from "./common";
 import { forMachine } from "../multi";
-import { setCompactToolsOverride, useCompactTools } from "./compactTools";
+import { activeIsServer, activePairing, loadPairings, removePairing, setActive, type Pairing } from "../pairing";
+import type { Route } from "../routes";
+import { appearance, setAppearance, subscribeAppearance, type Appearance } from "../theme";
+import { I } from "../ui/icons";
+import { Empty, Hdr, LT, Row, Sec, Seg, Toggle } from "../ui/kit";
+import { setPref, usePref } from "../ui/prefs";
+import { UsageSheet } from "../ui/UsageSheet";
 import { setShowBgNotesOverride, useShowBgNotes } from "./bgNotes";
+import { linkState } from "./common";
+import { setCompactToolsOverride, useCompactTools } from "./compactTools";
 
 type PushState = "unsupported" | "ios-browser" | "denied" | "off" | "on" | "busy";
 
@@ -19,26 +27,21 @@ async function currentPush(): Promise<PushState> {
   return sub && Notification.permission === "granted" ? "on" : "off";
 }
 
-export function Settings({ client, mock, onChanged }: { client: DesktopClient; mock: boolean; onChanged: () => void }) {
+/** Web push for the machine that sends this phone notifications (the active pairing). */
+function usePush(client: DesktopClient) {
   const state = useClient(client);
   const [push, setPush] = useState<PushState>("busy");
   const [err, setErr] = useState<string | null>(null);
-  const [, bump] = useState(0);
-  const pairings = loadPairings();
-  const active = activePairing();
-  const compactTools = useCompactTools(state.compactTools);
-  const showBgNotes = useShowBgNotes(state.showBgNotes);
-
   useEffect(() => {
     currentPush().then(setPush, () => setPush("unsupported"));
   }, []);
 
-  async function enablePush() {
+  async function enable() {
     setErr(null);
     setPush("busy");
     try {
       const vapid = state.welcome?.vapidPublicKey;
-      if (!vapid) throw new Error(`Connect to your ${activeIsServer() ? "server" : "desktop"} first.`);
+      if (!vapid) throw new Error(`Connect to your ${activeIsServer() ? "server" : "computer"} first.`);
       if ((await Notification.requestPermission()) !== "granted") {
         setPush(Notification.permission === "denied" ? "denied" : "off");
         return;
@@ -54,12 +57,12 @@ export function Settings({ client, mock, onChanged }: { client: DesktopClient; m
     }
   }
 
-  async function disablePush() {
+  async function disable() {
     setErr(null);
     setPush("busy");
     try {
       await client.request({ t: "push.unsubscribe" });
-      // Keep the browser subscription when other desktops still use it.
+      // Keep the browser subscription when other machines still use it.
       if (loadPairings().length <= 1) {
         const reg = await navigator.serviceWorker.getRegistration();
         await (await reg?.pushManager.getSubscription())?.unsubscribe();
@@ -70,196 +73,294 @@ export function Settings({ client, mock, onChanged }: { client: DesktopClient; m
       setPush(await currentPush().catch(() => "off" as const));
     }
   }
+  return { push, err, enable, disable };
+}
 
-  async function unpair(deviceId: string) {
-    if (!confirm("Unpair this desktop? You'll need a new pair link to reconnect.")) return;
-    if (deviceId === active?.deviceId) await client.request({ t: "push.unsubscribe" }).catch(() => {});
-    removePairing(deviceId);
+const pushLabel = (p: PushState) => (p === "on" ? "On" : p === "busy" ? "…" : p === "ios-browser" ? "Needs Home Screen" : p === "denied" ? "Blocked" : p === "unsupported" ? "Not available" : "Off");
+
+/** A paired machine's name, link and kind as the phone knows them. */
+function machineInfo(state: ReturnType<typeof useClient>, p: Pairing, isActive: boolean) {
+  const m = state.machines.find((x) => x.id === p.deviceId);
+  const s = m ? forMachine(state, m.id) : isActive ? state : null;
+  const link = s ? linkState(s) : null;
+  const server = m?.welcome?.server ?? (isActive ? state.welcome?.server : undefined) ?? p.server ?? false;
+  const name = m?.name ?? (isActive && state.welcome ? state.welcome.desktop : p.name);
+  const threads = state.panes.filter((x) => (state.machines.length > 1 ? x.machine === p.deviceId : true) && !x.archived).length;
+  const status = link === "online" ? "Connected" : link === "away" ? "Offline" : link === "offline" ? "Not connected" : link ? "Connecting…" : "Not connected";
+  return { m, link, server, name, threads, status, version: (m?.welcome ?? (isActive ? state.welcome : null))?.version };
+}
+
+export function Settings({ client, mock, onChanged, route }: { client: DesktopClient; mock: boolean; onChanged: () => void; route: Route }) {
+  if (route.name === "machine") return <MachinePage client={client} id={route.id} onChanged={onChanged} />;
+  if (route.name === "settings" && route.page === "notifications") return <Notifications client={client} mock={mock} />;
+  if (route.name === "settings" && route.page === "machines") return <Machines client={client} />;
+  return <SettingsMain client={client} mock={mock} onChanged={onChanged} />;
+}
+
+function SettingsMain({ client, mock, onChanged }: { client: DesktopClient; mock: boolean; onChanged: () => void }) {
+  const state = useClient(client);
+  const { push } = usePush(client);
+  const look = useSyncExternalStore(subscribeAppearance, appearance);
+  const haptics = usePref("haptics");
+  const compactTools = useCompactTools(state.compactTools);
+  const showBgNotes = useShowBgNotes(state.showBgNotes);
+  const [usage, setUsage] = useState(false);
+  const pairings = loadPairings();
+  const active = activePairing();
+
+  async function unpair() {
+    if (!active) return;
+    if (!confirm(`Unpair this phone from ${state.welcome?.desktop ?? active.name}? You'll need a new pair link to reconnect.`)) return;
+    await client.request({ t: "push.unsubscribe" }).catch(() => {});
+    removePairing(active.deviceId);
     onChanged();
-    bump((n) => n + 1);
     if (!loadPairings().length) go("/pair");
   }
 
+  return (
+    <>
+      <LT t="Settings" />
+      <div className="scroll">
+        <Sec t="This phone" />
+        <div className="rows">
+          <Row i="bell" l="Notifications" v={pushLabel(push)} onClick={() => go("/settings/notifications")} />
+          <Row
+            i="moon"
+            l="Appearance"
+            c={<Seg<Appearance> small value={look} options={[{ v: "auto", l: "Auto" }, { v: "dark", l: "Dark" }, { v: "light", l: "Light" }]} onChange={(a) => (haptic(5), setAppearance(a))} />}
+          />
+          <Row i="hand" l="Haptics" c={<Toggle label="Haptics" on={haptics} onChange={(v) => (setPref("haptics", v), v && haptic(8))} />} />
+        </div>
+        <Sec t="Threads" />
+        <div className="rows">
+          <Row i="layers" l="Compact tool calls" d="Group tool calls into one expandable line" c={<Toggle label="Compact tool calls" on={compactTools} onChange={(v) => (haptic(8), setCompactToolsOverride(v))} />} />
+          <Row i="term" l="Background results" d="One line per finished background task" c={<Toggle label="Background results" on={showBgNotes} onChange={(v) => (haptic(8), setShowBgNotesOverride(v))} />} />
+        </div>
+        <Sec t="Machines" />
+        <div className="rows">
+          {pairings.map((p) => {
+            const info = machineInfo(state, p, p.deviceId === active?.deviceId);
+            return (
+              <Row
+                key={p.deviceId}
+                i={info.server ? "server" : "laptop"}
+                l={info.name}
+                v={info.link === "online" ? <span className="dot ok" /> : info.status}
+                onClick={() => go(`/settings/machine/${encodeURIComponent(p.deviceId)}`)}
+              />
+            );
+          })}
+          <Row i="plus" l="Pair another machine" cls="pri" onClick={() => go("/pair")} />
+        </div>
+        <Sec t="Plan" />
+        <div className="rows">
+          <Row i="chart" l="Usage & limits" d="Accounts and what is left of each limit" onClick={() => setUsage(true)} />
+        </div>
+        <Sec t="About" />
+        <div className="rows">
+          <Row i="info" l="Version" v={state.welcome ? `${state.welcome.version}` : "—"} />
+          <Row i="lock" l="End-to-end encrypted" d="The relay only sees ciphertext" />
+        </div>
+        {mock && <div className="note">Demo mode: a made-up computer with made-up threads.</div>}
+        {active && (
+          <div className="rows" style={{ marginTop: 14 }}>
+            <Row i="power" l="Unpair this phone" cls="dang" chev={false} onClick={() => void unpair()} />
+          </div>
+        )}
+        <div style={{ height: 16 }} />
+      </div>
+      {usage && <UsageSheet client={client} onClose={() => setUsage(false)} />}
+    </>
+  );
+}
+
+function Notifications({ client, mock }: { client: DesktopClient; mock: boolean }) {
+  const state = useClient(client);
+  const { push, err, enable, disable } = usePush(client);
+  const banner = usePref("banner");
   const on = push === "on";
-  const canToggle = push === "on" || push === "off";
-  const pushNote =
-    push === "ios-browser"
-      ? "On iPhone, notifications need the Home Screen app: Share → Add to Home Screen, then open winfer from there."
-      : push === "unsupported"
-        ? "This browser doesn't support web push."
-        : push === "denied"
-          ? "Notifications are blocked. Allow them for this site in your browser settings."
-          : mock
-            ? "Mock mode: notifications are disabled."
-            : "Alerts when an agent finishes, errors, or needs your input — even with this app closed. Sent only while you're away from your computer: winfer isn't the focused window, or hasn't been touched for an hour.";
+  const canToggle = (push === "on" || push === "off") && !mock;
+  const target = state.welcome?.desktop ?? activePairing()?.name ?? "your computer";
 
   return (
-    <div className="screen">
-      <header className="bar">
-        <div className="bar-title">
-          <b>Settings</b>
-          <span>{state.welcome ? `${state.welcome.desktop} · winfer ${state.welcome.version}` : "This phone"}</span>
+    <>
+      <Hdr back="/settings" t="Notifications" />
+      <div className="scroll">
+        <div className="rows">
+          <Row
+            i="bell"
+            l="Push notifications"
+            d={
+              push === "ios-browser" ? (
+                <span className="warnc">Not available in Safari</span>
+              ) : push === "denied" ? (
+                <span className="warnc">Blocked in your browser's settings</span>
+              ) : push === "unsupported" ? (
+                "This browser can't receive push"
+              ) : on ? (
+                `On for this phone · from ${target}`
+              ) : (
+                "Off"
+              )
+            }
+            cls={push === "ios-browser" || push === "unsupported" ? "dis" : undefined}
+            c={push === "busy" ? <span className="spin" /> : <Toggle label="Push notifications" on={on} disabled={!canToggle} onChange={() => (haptic(8), void (on ? disable() : enable()))} />}
+          />
         </div>
-      </header>
-      <div className="scroll tabbed">
-        <main className="settings">
-
-          <section className="group">
-            <h2>Notifications</h2>
-            <div className="group-card">
-              <div className="row">
-                <span className="row-icon">
-                  <Icon name="bell" />
-                </span>
-                <span className="row-main">
-                  <b>Push notifications</b>
-                  <span>{on ? "On for this phone" : push === "busy" ? "Working…" : "Off"}</span>
-                </span>
-                <button
-                  className="toggle"
-                  role="switch"
-                  aria-checked={on}
-                  aria-label="Push notifications"
-                  data-busy={push === "busy"}
-                  disabled={mock || (!canToggle && push !== "busy") || push === "busy"}
-                  onClick={() => {
-                    haptic(8);
-                    void (on ? disablePush() : enablePush());
-                  }}
-                />
+        {err && <div className="err-line">{err}</div>}
+        {push === "ios-browser" ? (
+          <>
+            <div style={{ padding: "18px 18px 6px" }}>
+              <div style={{ fontSize: 17, fontWeight: 600 }}>Add winfer to your Home Screen</div>
+              <div style={{ fontSize: 14, color: "var(--muted)", marginTop: 4 }}>iPhone delivers push only to apps opened from the Home Screen.</div>
+              <div className="steps">
+                <div>
+                  <span className="n">1</span>
+                  <span>
+                    Tap <b>Share</b> <I n="ext" s="xs" /> in Safari's toolbar
+                  </span>
+                </div>
+                <div>
+                  <span className="n">2</span>
+                  <span>
+                    Choose <b>Add to Home Screen</b>
+                  </span>
+                </div>
+                <div>
+                  <span className="n">3</span>
+                  <span>Open winfer from the Home Screen and turn notifications on here</span>
+                </div>
               </div>
             </div>
-            <p className="group-foot">{pushNote}</p>
-            {err && <div className="inline-error">{err}</div>}
-          </section>
+            <div className="note">Your pairing carries over. Denied before? Allow winfer in iOS Settings → Notifications.</div>
+          </>
+        ) : (
+          <div className="note">
+            {mock
+              ? "Demo mode: notifications are off."
+              : "When a thread needs you, is ready or stops with an error, even with this app closed. Sent only while you're away from your computer."}
+            {state.machines.length > 1 && ` Push comes from ${target}; pick another machine under Settings → Machines.`}
+          </div>
+        )}
+        <Sec t="While the app is open" />
+        <div className="rows">
+          <Row i="msg" l="Show a banner" d="For other threads; swipe up to dismiss" c={<Toggle label="Show a banner" on={banner} onChange={(v) => (haptic(8), setPref("banner", v))} />} />
+        </div>
+        <div style={{ height: 16 }} />
+      </div>
+    </>
+  );
+}
 
-          <section className="group">
-            <h2>Plan</h2>
-            <div className="group-card">
-              <button className="row" onClick={() => go("/usage")}>
-                <span className="row-icon">
-                  <Icon name="gauge" />
-                </span>
-                <span className="row-main">
-                  <b>Usage &amp; limits</b>
-                  <span>What's left of each plan's limits</span>
-                </span>
-                <Icon name="right" size={16} className="chev" />
-              </button>
-            </div>
-          </section>
+function Machines({ client }: { client: DesktopClient }) {
+  const state = useClient(client);
+  const pairings = loadPairings();
+  const active = activePairing();
+  return (
+    <>
+      <Hdr back="/settings" t="Machines" />
+      <div className="scroll">
+        <div className="rows">
+          {pairings.map((p) => {
+            const info = machineInfo(state, p, p.deviceId === active?.deviceId);
+            return (
+              <Row
+                key={p.deviceId}
+                i={info.server ? "server" : "laptop"}
+                l={info.name}
+                d={
+                  <>
+                    <span className={info.link === "online" ? "okc" : undefined}>{info.status}</span> · {info.server ? "server" : "desktop"}
+                    {info.link === "online" ? ` · ${info.threads === 1 ? "1 thread" : `${info.threads} threads`}` : ""}
+                  </>
+                }
+                onClick={() => go(`/settings/machine/${encodeURIComponent(p.deviceId)}`)}
+              />
+            );
+          })}
+        </div>
+        <div className="rows" style={{ marginTop: 12 }}>
+          <Row i="qr" l="Pair another machine" d="Scan its QR code or paste its link" cls="pri" onClick={() => go("/pair")} />
+        </div>
+        <div className="note">Each machine has its own end-to-end key. Threads from every machine show together.</div>
+      </div>
+    </>
+  );
+}
 
-          <section className="group">
-            <h2>Display</h2>
-            <div className="group-card">
-              <div className="row">
-                <span className="row-icon">
-                  <Icon name="wrench" />
-                </span>
-                <span className="row-main">
-                  <b>Compact tool calls</b>
-                  <span>{compactTools ? "Grouped into expandable work rows" : "Show every tool call inline"}</span>
-                </span>
-                <button
-                  className="toggle"
-                  role="switch"
-                  aria-checked={compactTools}
-                  aria-label="Compact tool calls"
-                  onClick={() => {
-                    haptic(8);
-                    setCompactToolsOverride(!compactTools);
-                  }}
-                />
-              </div>
-              <div className="row">
-                <span className="row-icon">
-                  <Icon name="info" />
-                </span>
-                <span className="row-main">
-                  <b>Background task results</b>
-                  <span>{showBgNotes ? "One row per finished task" : "Hidden from the thread"}</span>
-                </span>
-                <button
-                  className="toggle"
-                  role="switch"
-                  aria-checked={showBgNotes}
-                  aria-label="Background task results"
-                  onClick={() => {
-                    haptic(8);
-                    setShowBgNotesOverride(!showBgNotes);
-                  }}
-                />
-              </div>
-            </div>
-            <p className="group-foot">Folds consecutive tool calls into a single expandable row with live step status, matching winfer on your desktop.</p>
-          </section>
+function MachinePage({ client, id, onChanged }: { client: DesktopClient; id: string; onChanged: () => void }) {
+  const state = useClient(client);
+  const p = loadPairings().find((x) => x.deviceId === id);
+  const active = activePairing();
+  if (!p)
+    return (
+      <>
+        <Hdr back="/settings/machines" t="Machine" />
+        <Empty i="laptop" t="Not paired" p="This phone isn't paired with that machine anymore." />
+      </>
+    );
+  const isActive = p.deviceId === active?.deviceId;
+  const info = machineInfo(state, p, isActive);
+  const projects = state.workspaces.filter((w) => (state.machines.length > 1 ? w.machine === p.deviceId : true)).length;
+  const several = loadPairings().length > 1;
 
-          <section className="group">
-            <h2>{pairings.length > 1 ? "Machines" : "Desktops"}</h2>
-            <div className="group-card">
-              {pairings.map((p) => {
-                const isActive = p.deviceId === active?.deviceId;
-                const m = state.machines.find((x) => x.id === p.deviceId);
-                const live = m ? linkState(forMachine(state, m.id)) : null;
-                return (
-                  <button
-                    key={p.deviceId}
-                    className="row"
-                    onClick={() => {
+  async function unpair() {
+    if (!confirm(`Unpair ${info.name}? You'll need a new pair link to reconnect.`)) return;
+    if (isActive) await client.request({ t: "push.unsubscribe" }).catch(() => {});
+    removePairing(p!.deviceId);
+    onChanged();
+    if (!loadPairings().length) go("/pair");
+    else go("/settings/machines");
+  }
+
+  return (
+    <>
+      <Hdr back="/settings/machines" t={info.name} s={`${info.server ? "Server" : "Desktop"}${info.version ? ` · winfer ${info.version}` : ""}`} />
+      <div className="scroll">
+        <div className="rows">
+          <Row
+            i="activity"
+            l="Status"
+            v={
+              <>
+                <span className={`dot${info.link === "online" ? " ok" : ""}`} />
+                {info.status}
+              </>
+            }
+          />
+          <Row i="msg" l="Threads" v={String(info.threads)} onClick={() => go("/")} />
+          <Row i="folder" l="Projects" v={String(projects)} onClick={() => go("/overview")} />
+          <Row i="clock" l="Paired" v={new Date(p.createdAt).toLocaleDateString([], { day: "numeric", month: "short" })} />
+        </div>
+        {several && (
+          <>
+            <Sec t="On this phone" />
+            <div className="rows">
+              <Row
+                i="bell"
+                l="Notifications and usage from here"
+                d="One machine sends this phone push and its usage"
+                c={
+                  <Toggle
+                    label="Notifications and usage from this machine"
+                    on={isActive}
+                    disabled={isActive}
+                    onChange={() => {
                       haptic(6);
                       setActive(p.deviceId);
                       onChanged();
-                      go("/");
                     }}
-                  >
-                    <span className="row-icon">
-                      <Icon name="laptop" />
-                    </span>
-                    <span className="row-main">
-                      <b>{m?.name ?? (isActive && state.welcome ? state.welcome.desktop : p.name)}</b>
-                      <span>
-                        {live && `${live === "online" ? "Connected" : live === "away" ? "Offline" : live === "offline" ? "Not connected" : "Connecting…"} · `}
-                        {m && isActive ? "Notifications & usage" : `Paired ${new Date(p.createdAt).toLocaleDateString()}`}
-                      </span>
-                    </span>
-                    {isActive && <Icon name="check" size={18} className="check" />}
-                  </button>
-                );
-              })}
-              <button className="row" onClick={() => go("/pair")}>
-                <span className="row-icon">
-                  <Icon name="plus" />
-                </span>
-                <span className="row-main">
-                  <b>{pairings.length > 1 ? "Pair another machine" : "Pair another desktop"}</b>
-                </span>
-                <Icon name="right" size={16} className="chev" />
-              </button>
+                  />
+                }
+              />
             </div>
-            {pairings.length > 1 && <p className="group-foot">Agents from every machine show together. Tap one to get its notifications and usage here.</p>}
-            {mock && <p className="group-foot">Mock mode: using a fake desktop.</p>}
-          </section>
-
-          {active && (
-            <section className="group">
-              <div className="group-card">
-                <button className="row row-danger" onClick={() => unpair(active.deviceId)}>
-                  <span className="row-icon">
-                    <Icon name="x" />
-                  </span>
-                  <span className="row-main">
-                    <b>Unpair {state.welcome?.desktop ?? active.name}</b>
-                  </span>
-                </button>
-              </div>
-            </section>
-          )}
-
-          <div className="secure">
-            <Icon name="shield" size={14} /> End-to-end encrypted · the relay only sees ciphertext
-          </div>
-        </main>
+          </>
+        )}
+        <div className="rows" style={{ marginTop: 14 }}>
+          <Row i="refresh" l="Re-pair" d="New key, same machine" onClick={() => go("/pair")} />
+          <Row i="trash" l={`Unpair ${info.name}`} cls="dang" chev={false} onClick={() => void unpair()} />
+        </div>
       </div>
-    </div>
+    </>
   );
 }

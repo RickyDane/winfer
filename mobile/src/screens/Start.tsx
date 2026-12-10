@@ -10,6 +10,7 @@ import { ConnStrip, Empty, Row, Sec, Sheet } from "../ui/kit";
 import { useMarks } from "../ui/marks";
 import { ModelSheet } from "../ui/ModelSheet";
 import { useSheets } from "../ui/sheets";
+import { UsageSheet } from "../ui/UsageSheet";
 import { defaultWorkspace, projectGroups, startEffort } from "../ui/start";
 import { threadItems } from "../ui/threadList";
 import { shortWindow, usageFor, useUsage } from "../ui/usage";
@@ -30,7 +31,7 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
   const all = useClient(client);
   const marks = useMarks();
   const usage = useUsage(client).providers;
-  const { sheet, open, close } = useSheets<"project" | "model">();
+  const { sheet, open, close } = useSheets<"project" | "model" | "usage">();
   const [ws, setWs] = useState<string | null>(workspaceId);
   const [provider, setProvider] = useState<string | null>(null);
   const [model, setModel] = useState<string | null>(null);
@@ -128,7 +129,7 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
           <I n="chev" s="xs" className="cx" />
         </button>
         <span className="sp" />
-        <button className="ib" aria-label="Usage" onClick={() => go("/usage")}>
+        <button className="ib" aria-label="Usage" onClick={() => open("usage")}>
           <I n="chart" />
         </button>
       </div>
@@ -216,6 +217,7 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
           />
         </>
       )}
+      {sheet === "usage" && <UsageSheet client={client} onClose={close} />}
       {sheet === "project" && (
         <ProjectSheet
           client={client}

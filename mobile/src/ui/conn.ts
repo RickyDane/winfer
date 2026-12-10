@@ -41,7 +41,8 @@ export function connStrips(state: ClientState, networkUp: boolean, now = Date.no
   const tail = (n: number) => (n ? ` · ${n} ${n === 1 ? "thread" : "threads"} paused` : "");
   if (multi) {
     for (const m of state.machines) {
-      if (m.error && !REVOKED.test(m.error) && m.socket === "closed") out.push({ key: m.id, tone: "bad", icon: "alert", b: m.name, text: `: ${m.error}`, retry: true, machine: m.id });
+      if (m.error && REVOKED.test(m.error)) out.push({ key: m.id, tone: "bad", icon: "lock", b: m.name, text: " removed this phone", machine: m.id });
+      else if (m.error && m.socket === "closed") out.push({ key: m.id, tone: "bad", icon: "alert", b: m.name, text: `: ${m.error}`, retry: true, machine: m.id });
       else if (m.socket === "open" && m.desktopOnline === false)
         out.push({ key: m.id, tone: "", icon: m.welcome?.server ? "server" : "laptop", b: m.name, text: ` is offline${tail(paused(m.id))}`, machine: m.id });
     }

@@ -11,6 +11,7 @@ import { ConnStrip, Empty, Hdr, LT, Row, Sec } from "../ui/kit";
 import { useMarks } from "../ui/marks";
 import { inProject, threadItems, type ThreadItem } from "../ui/threadList";
 import { openTool } from "../ui/tools";
+import { UsageSheet } from "../ui/UsageSheet";
 import { shortWindow, useUsage, windowName } from "../ui/usage";
 import { linkState } from "./common";
 import { call, usePoll } from "./panelKit";
@@ -69,6 +70,7 @@ export function Overview({ client }: { client: DesktopClient }) {
   const marks = useMarks();
   const usage = useUsage(client).providers;
   const [bgOpen, setBgOpen] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
   const items = useMemo(() => threadItems(all.panes, marks.read, marks.pinned), [all.panes, marks]);
   const count = (s: ThreadItem["section"]) => items.filter((t) => t.section === s).length;
   const several = all.machines.length > 1;
@@ -88,7 +90,7 @@ export function Overview({ client }: { client: DesktopClient }) {
       <LT
         t="Overview"
         r={
-          <button className="ib" aria-label="Usage" onClick={() => go("/usage")}>
+          <button className="ib" aria-label="Usage" onClick={() => setUsageOpen(true)}>
             <I n="chart" />
           </button>
         }
@@ -164,7 +166,7 @@ export function Overview({ client }: { client: DesktopClient }) {
                         <I n="right" className="chv" />
                       </>
                     }
-                    onClick={() => go("/usage")}
+                    onClick={() => setUsageOpen(true)}
                   />
                 );
               })}
@@ -186,6 +188,7 @@ export function Overview({ client }: { client: DesktopClient }) {
         )}
         <div style={{ height: 14 }} />
       </div>
+      {usageOpen && <UsageSheet client={client} onClose={() => setUsageOpen(false)} />}
       {bgOpen && <BgSheet client={client} paneId="" items={bg} ready={linkState(all) === "online"} onClose={() => setBgOpen(false)} />}
     </>
   );

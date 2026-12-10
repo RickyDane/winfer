@@ -29,5 +29,7 @@ describe("connStrips", () => {
     const m = (id: string, online: boolean) => ({ id, name: id, primary: id === "a", socket: "open" as const, desktopOnline: online, welcome: null, providers: [], defaultProvider: null, error: null });
     const s = connStrips(st({ socket: "open", desktopOnline: true, machines: [m("a", true), m("mini", false)], panes: [pane("x", "needs-input", "mini")] }), true);
     expect(s).toEqual([expect.objectContaining({ machine: "mini", text: " is offline · 1 thread paused" })]);
+    const gone = connStrips(st({ socket: "open", machines: [m("a", true), { ...m("mini", true), socket: "closed" as const, error: "Pairing revoked" }] }), true);
+    expect(gone).toEqual([expect.objectContaining({ machine: "mini", icon: "lock", text: " removed this phone" })]);
   });
 });

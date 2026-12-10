@@ -4,12 +4,13 @@ import { RelayClient } from "./connection";
 import { go, tabOf, useClient, useRoute } from "./hooks";
 import { MockClient } from "./mock";
 import { MultiClient } from "./multi";
-import { activePairing, addPairing, loadPairings, parsePairPayload } from "./pairing";
+import { activePairing, addPairing, loadPairings, parsePairPayload, removePairing } from "./pairing";
 import { Threads } from "./screens/Threads";
 import { Start } from "./screens/Start";
 import { Island } from "./screens/Island";
 import { Nav } from "./ui/kit";
-import { Pair } from "./screens/Pair";
+import { Pair, Revoked } from "./screens/Pair";
+import { REVOKED } from "./ui/conn";
 import { Settings } from "./screens/Settings";
 import { TaskView } from "./screens/TaskView";
 import { Thread } from "./screens/Thread";
@@ -119,9 +120,21 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
         })()
       : null);
   const tab = tabOf(route);
-  const screen =
+  const revoked = state.machines.length <= 1 && !!state.error && REVOKED.test(state.error);
+  const others = loadPairings().filter((p) => p.deviceId !== activePairing()?.deviceId);
+  const screen = revoked ? (
+    <Revoked
+      name={state.welcome?.desktop ?? activePairing()?.name ?? "Your computer"}
+      others={others.length ? others[0].name : null}
+      onUnpair={() => {
+        const a = activePairing();
+        if (a) removePairing(a.deviceId);
+        onChanged();
+      }}
+    />
+  ) :
     route.name === "settings" || route.name === "machine" ? (
-      <Settings client={client} mock={mock} onChanged={onChanged} />
+      <Settings client={client} mock={mock} onChanged={onChanged} route={route} />
     ) : route.name === "usage" ? (
       <Usage client={client} />
     ) : route.name === "overview" ? (
@@ -150,7 +163,7 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
   return (
     <div className="app">
       <div className="view">{screen}</div>
-      {tab && <Nav client={client} active={tab} />}
+      {tab && !revoked && <Nav client={client} active={tab} />}
       <Island client={client} openPaneId={openPaneId} />
     </div>
   );
