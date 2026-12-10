@@ -136,6 +136,8 @@ mod updates_ui;
 #[allow(dead_code)]
 #[path = "voice_tools.rs"]
 pub mod voice_tools;
+#[path = "voice_strip.rs"]
+pub(super) mod voice_strip;
 #[path = "voice_ui.rs"]
 mod voice_ui;
 #[path = "wake_ui.rs"]
@@ -1757,6 +1759,14 @@ impl Root {
         let group_size = s.group_view().map(|g| g.members.len());
         let in_group = group_size.is_some();
         let live_on = self.voice_on();
+        // Away from Home's chat, voice mode shows here instead of the button.
+        let voice_pill = (self.voice_place(cx) == voice_strip::Place::Pill).then(|| self.voice_strip(cx)).flatten().map(|strip| {
+            let root = cx.weak_entity();
+            let on: voice_strip::OnAction = std::rc::Rc::new(move |action, window, cx| {
+                let _ = root.update(cx, |this, cx| this.voice_strip_action(action, window, cx));
+            });
+            voice_strip::render_pill(*c, &strip, cx.listener(|this, _, window, cx| this.open_home_chat(window, cx)), on).into_any_element()
+        });
         let all: Vec<&Pane> = s.all_panes().collect();
         let sessions = if self.home.loaded { live_count } else { all.iter().filter(|p| !p.archived).count() };
         // The sidebar's project filter narrows the Overview too: its tab names the project.
@@ -1847,12 +1857,13 @@ impl Root {
                     .children(self.render_bg_chip(schedule::ORPHANS, c, cx))
                     .child(self.render_usage_meter(c, cx))
                     .children(self.render_wake_badge(c, cx))
-                    .child(
+                    .child(voice_pill.unwrap_or_else(|| {
                         icon_btn("live-voice", IconName::AudioLines)
-                            .when(live_on, |d| d.text_color(c.accent))
+                            .when(live_on, |d| d.text_color(c.accent).bg(c.active))
                             .tooltip(crate::ui::code_view::tip(if self.voice_facts().listening { "Send voice request" } else if live_on { "Talk to Jarvis (steer)" } else { "Start live voice conversation" }))
-                            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::LiveVoice, window, cx))),
-                    )
+                            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::LiveVoice, window, cx)))
+                            .into_any_element()
+                    }))
                     .child(
                         crate::ui::kit::button(c, "new-pane", crate::ui::kit::Look::Line)
                             .tooltip(crate::ui::code_view::tip("New thread or terminal"))
@@ -2629,8 +2640,9 @@ impl Render for Root {
         let approval = self.render_approval(&c, cx);
         let whats_new = self.render_whats_new(&c, cx);
         let usage_info = self.render_usage_info(&c, cx);
-        let voice_hud = self.render_voice_hud(&c, cx);
-        let listen_offer = self.render_listen_offer(&c, cx);
+        self.sync_voice_strip(cx);
+        #[cfg(debug_assertions)]
+        self.voice_demo_menu(window, cx);
         let toasts = self.render_toasts(&c, cx);
         let drag_shield = match &self.drag {
             Some(Drag::Pane { active: true, .. }) => Some(CursorStyle::ClosedHand),
@@ -2791,8 +2803,6 @@ impl Render for Root {
             .children(approval)
             .children(whats_new)
             .children(usage_info)
-            .children(voice_hud)
-            .children(listen_offer)
             
             .children(toasts)
             .children(drag_shield)

@@ -167,7 +167,7 @@ impl Root {
             }
             Event::Error(text) => {
                 self.wake.failed = self.wake.running.clone();
-                self.toast_action(format!("Listening: {text}"), "Open settings", Command::Settings(Some("voice".into())), cx);
+                self.voice_failed("Couldn’t listen", text, cx);
             }
             Event::Ended => {
                 // Not stopped by us (that changes the epoch first): it gave up.
@@ -179,6 +179,11 @@ impl Root {
             }
         }
         cx.notify();
+    }
+
+    /// "Try again" in the strip: a listener that gave up is started anew.
+    pub(super) fn wake_retry(&mut self) {
+        self.wake.failed = None;
     }
 
     /// The request after the phrase is over (`None`: cut short, with what was heard so far): to

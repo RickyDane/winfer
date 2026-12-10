@@ -1307,6 +1307,11 @@ impl Root {
         o.model.read(cx).state.busy.then(|| o.step.clone().unwrap_or_else(|| "thinking".into()))
     }
 
+    /// When Home's running turn started (ms since the epoch).
+    pub(super) fn orchestrator_since(&self, cx: &App) -> Option<u64> {
+        self.home.conductor.as_ref()?.model.read(cx).state.turn_started
+    }
+
     /// The step a forked task's orchestrator is on, while it works.
     pub(super) fn fork_step(&self, task_id: &str, cx: &App) -> Option<String> {
         let o = self.home.forks.get(task_id)?;

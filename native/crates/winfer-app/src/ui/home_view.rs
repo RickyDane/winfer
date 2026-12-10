@@ -167,6 +167,7 @@ impl Root {
         .detach();
         if pane_id == CONDUCTOR {
             view.update(cx, |v, cx| v.set_changes(&self.home.changes, cx));
+            cx.subscribe_in(&view, window, |this, _, ev: &crate::ui::code_view::VoiceAction, window, cx| this.voice_strip_action(ev.0, window, cx)).detach();
         }
         self.home.views.insert(pane_id.to_string(), view.clone());
         Some(view)
