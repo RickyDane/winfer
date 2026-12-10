@@ -10,24 +10,26 @@ pub enum Mode {
     Ask,
     #[serde(rename = "auto-edit")]
     AutoEdit,
-    #[serde(rename = "yolo")]
-    Yolo,
+    // The serialized ids stay "yolo" / "yolo-plan" (stored settings, wire to older peers);
+    // "autopilot" / "autopilot-plan" are accepted too. Only the user-facing label changed.
+    #[serde(rename = "yolo", alias = "autopilot")]
+    Autopilot,
     #[serde(rename = "plan")]
     Plan,
-    #[serde(rename = "yolo-plan")]
-    YoloPlan,
+    #[serde(rename = "yolo-plan", alias = "autopilot-plan")]
+    AutopilotPlan,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 5] = [Mode::Ask, Mode::AutoEdit, Mode::Plan, Mode::YoloPlan, Mode::Yolo];
+    pub const ALL: [Mode; 5] = [Mode::Ask, Mode::AutoEdit, Mode::Plan, Mode::AutopilotPlan, Mode::Autopilot];
 
     pub fn id(self) -> &'static str {
         match self {
             Mode::Ask => "ask",
             Mode::AutoEdit => "auto-edit",
-            Mode::Yolo => "yolo",
+            Mode::Autopilot => "yolo",
             Mode::Plan => "plan",
-            Mode::YoloPlan => "yolo-plan",
+            Mode::AutopilotPlan => "yolo-plan",
         }
     }
 
@@ -35,9 +37,9 @@ impl Mode {
         match self {
             Mode::Ask => "Ask",
             Mode::AutoEdit => "Auto-edit",
-            Mode::Yolo => "Yolo",
+            Mode::Autopilot => "Autopilot",
             Mode::Plan => "Plan",
-            Mode::YoloPlan => "Yolo plan",
+            Mode::AutopilotPlan => "Autopilot plan",
         }
     }
 
@@ -46,13 +48,22 @@ impl Mode {
             Mode::Ask => "Ask before edits, commands and network",
             Mode::AutoEdit => "File edits go through; commands still ask",
             Mode::Plan => "Read-only: plan without changing anything",
-            Mode::YoloPlan => "Plan; tools run without approval",
-            Mode::Yolo => "Nothing asks",
+            Mode::AutopilotPlan => "Plan; tools run without approval",
+            Mode::Autopilot => "Nothing asks",
         }
     }
 
+    /// A mode from its id. Also takes the user-facing names, any case, spaces for dashes:
+    /// "autopilot", "autopilot plan", "yolo plan" (the old name stays as an alias).
     pub fn parse(id: &str) -> Option<Mode> {
-        Mode::ALL.into_iter().find(|m| m.id() == id)
+        let norm = id.trim().to_lowercase().replace([' ', '_'], "-");
+        let norm = match norm.as_str() {
+            "autopilot" => "yolo",
+            "autopilot-plan" => "yolo-plan",
+            "autoedit" => "auto-edit",
+            other => other,
+        };
+        Mode::ALL.into_iter().find(|m| m.id() == norm)
     }
 }
 
@@ -465,7 +476,7 @@ pub const COMMANDS: [(&str, &str); 24] = [
     ("/subagent-model", "Model sub-agents run on while the main model orchestrates"),
     ("/effort", "Set reasoning effort"),
     ("/ultracode", "Toggle Ultracode multi-agent mode (Claude, Codex & Gemini)"),
-    ("/mode", "Permission mode: ask, auto-edit, plan, yolo-plan, yolo"),
+    ("/mode", "Permission mode: ask, auto-edit, plan, autopilot-plan, autopilot"),
     ("/new", "Start a new conversation"),
     ("/resume", "Resume a past session"),
     ("/btw", "Ask a side question about this session without interrupting the turn"),
@@ -539,6 +550,39 @@ mod tests {
     }
 
     #[test]
+    fn autopilot_keeps_the_old_wire_ids_and_accepts_the_new_names() {
+        // Ids on the wire and in stored settings stay "yolo" / "yolo-plan".
+        assert_eq!(Mode::Autopilot.id(), "yolo");
+        assert_eq!(Mode::AutopilotPlan.id(), "yolo-plan");
+        assert_eq!(serde_json::to_value(Mode::Autopilot).unwrap(), "yolo");
+        assert_eq!(serde_json::to_value(Mode::AutopilotPlan).unwrap(), "yolo-plan");
+        // Old and new ids both load.
+        for (raw, want) in [("yolo", Mode::Autopilot), ("autopilot", Mode::Autopilot), ("yolo-plan", Mode::AutopilotPlan), ("autopilot-plan", Mode::AutopilotPlan)] {
+            assert_eq!(serde_json::from_value::<Mode>(json!(raw)).unwrap(), want, "{raw}");
+            assert_eq!(Mode::parse(raw), Some(want), "{raw}");
+        }
+        // Voice / slash command spellings.
+        for (raw, want) in [("Autopilot", Mode::Autopilot), ("autopilot plan", Mode::AutopilotPlan), ("Yolo", Mode::Autopilot), ("yolo plan", Mode::AutopilotPlan), (" Auto-edit ", Mode::AutoEdit)] {
+            assert_eq!(Mode::parse(raw), Some(want), "{raw}");
+        }
+        assert_eq!(Mode::parse("nonsense"), None);
+        let ev = parse_line(r#"{"type":"ready","session":"s1","model":"m","mode":"autopilot","cwd":"/x","branch":null}"#).unwrap();
+        assert!(matches!(ev, Ev::Ready { mode: Mode::Autopilot, .. }));
+    }
+
+    #[test]
+    fn no_user_facing_mode_text_says_yolo() {
+        for m in Mode::ALL {
+            for text in [m.label(), m.hint()] {
+                assert!(!text.to_lowercase().contains("yolo"), "{text}");
+            }
+        }
+        assert_eq!(Mode::Autopilot.label(), "Autopilot");
+        assert_eq!(Mode::AutopilotPlan.label(), "Autopilot plan");
+        assert!(COMMANDS.iter().all(|(n, d)| !n.to_lowercase().contains("yolo") && !d.to_lowercase().contains("yolo")));
+    }
+
+    #[test]
     fn ready_carries_the_session() {
         let ev = parse_line(r#"{"type":"ready","session":"s1","model":"claude/opus","mode":"auto-edit","cwd":"/x","branch":"main"}"#).unwrap();
         let Ev::Ready { mode, branch, .. } = ev else { panic!() };
@@ -551,7 +595,7 @@ mod tests {
         let c = Cmd::Send { text: "hi".into(), images: vec![], files: vec![], skill: None, steer: true };
         assert_eq!(c.json()["type"], "steer");
         assert!(c.line().ends_with('\n'));
-        assert_eq!(Cmd::SetMode(Mode::YoloPlan).json()["mode"], "yolo-plan");
+        assert_eq!(Cmd::SetMode(Mode::AutopilotPlan).json()["mode"], "yolo-plan");
         assert_eq!(Cmd::SetEffort(None).json()["effort"], Value::Null);
         assert_eq!(Cmd::SetUltracode(true).json()["type"], "set_ultracode");
         assert_eq!(Cmd::SetUltracode(true).json()["ultracode"], true);

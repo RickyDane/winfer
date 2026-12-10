@@ -1623,11 +1623,11 @@ mod tests {
     #[test]
     fn sending_commands_updates_the_state_at_once() {
         let mut s = CodeState::default();
-        s.send(Cmd::SetMode(Mode::Yolo));
+        s.send(Cmd::SetMode(Mode::Autopilot));
         s.send(Cmd::SetEffort(None));
         s.send(Cmd::SetSubagent { model: None, effort: Some("low".into()) });
         s.send(Cmd::SetCompaction { trim: Some(50), compact: None });
-        assert_eq!((s.mode, s.effort.as_str(), s.sub_effort.clone(), s.trim_at), (Mode::Yolo, "default", None, 50));
+        assert_eq!((s.mode, s.effort.as_str(), s.sub_effort.clone(), s.trim_at), (Mode::Autopilot, "default", None, 50));
         assert_eq!(s.outbox.len(), 4);
     }
 

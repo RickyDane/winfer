@@ -95,7 +95,7 @@ export interface PaneConfig {
   effort: string;
   /** The levels the current model takes, "default" first. */
   efforts: string[];
-  /** The chat's permission mode ("Yolo", "Ask"…), and whether it runs without asking. */
+  /** The chat's permission mode ("Autopilot", "Ask"…; older desktops say "Yolo"), and whether it runs without asking (wire name `yolo`, kept). */
   mode?: string;
   yolo?: boolean;
   cwd?: string | null;

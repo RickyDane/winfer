@@ -136,34 +136,8 @@ export function ModelSheet({
   );
 }
 
-/** Permission modes as the mockup draws them; the desktop's mode name picks one. */
-export const MODES: { id: "m-ask" | "m-edit" | "m-plan" | "m-yolo"; label: string; d: string }[] = [
-  { id: "m-ask", label: "Ask", d: "Asks before every edit and command" },
-  { id: "m-edit", label: "Edit", d: "Edits files, asks before commands" },
-  { id: "m-plan", label: "Plan", d: "Writes a plan first, then waits for you" },
-  { id: "m-yolo", label: "Autopilot", d: "Works without asking; you can still stop it" },
-];
-export function modeOf(mode: string | undefined, yolo?: boolean): (typeof MODES)[number] {
-  const m = (mode ?? "").toLowerCase();
-  // "Auto-edit" edits without asking but still asks before commands.
-  if (!yolo && /auto-?edit|accept/.test(m)) return MODES[1];
-  if (yolo || /yolo|auto|bypass|full/.test(m)) return MODES[3];
-  if (/plan/.test(m)) return MODES[2];
-  if (/edit|accept/.test(m)) return MODES[1];
-  return MODES[0];
-}
-
-/** The desktop's WinferCode modes (`Mode::ALL`), for a thread started from the phone (feature `mode`). */
-export const DESKTOP_MODES: ModeOption[] = [
-  { id: "ask", label: "Ask", hint: "Ask before edits, commands and network" },
-  { id: "auto-edit", label: "Auto-edit", hint: "File edits go through; commands still ask" },
-  { id: "plan", label: "Plan", hint: "Read-only: plan without changing anything" },
-  { id: "yolo-plan", label: "Yolo plan", hint: "Plan; tools run without approval" },
-  { id: "yolo", label: "Yolo", hint: "Nothing asks" },
-];
-
-/** The mockup's icon for one of the desktop's modes (`ask`, `auto-edit`, `plan`, `yolo-plan`, `yolo`). */
-export const modeIcon = (id: string) => modeOf(id.replace("auto-edit", "edit"), /^yolo$/.test(id)).id;
+import { MODES, modeIcon, modeName, modeOf } from "./modes";
+export { DESKTOP_MODES, MODES, modeIcon, modeName, modeOf } from "./modes";
 
 /**
  * The thread's permission mode. With feature `mode` (`modes`, `onPick`) the desktop's modes are
@@ -175,7 +149,7 @@ export function ModeSheet({ mode, yolo, modes, current, onPick, busy, err, onClo
       <Sheet label="Mode" title="Mode" onClose={onClose}>
         <div className="rows">
           {modes.map((m) => (
-            <Row key={m.id} i={modeIcon(m.id)} l={m.label} d={m.hint} chev={false} disabled={busy} c={m.id === current ? <I n="check" className="acc" /> : undefined} onClick={() => m.id !== current && (haptic(6), onPick(m.id))} />
+            <Row key={m.id} i={modeIcon(m.id)} l={modeName(m.label)} d={m.hint} chev={false} disabled={busy} c={m.id === current ? <I n="check" className="acc" /> : undefined} onClick={() => m.id !== current && (haptic(6), onPick(m.id))} />
           ))}
         </div>
         {err && <div className="err-line">{err}</div>}
@@ -190,7 +164,7 @@ export function ModeSheet({ mode, yolo, modes, current, onPick, busy, err, onClo
           <Row key={m.id} i={m.id} l={m.label} d={m.d} c={m.id === cur.id ? <I n="check" className="acc" /> : undefined} cls={m.id === cur.id ? "" : "dis"} />
         ))}
       </div>
-      <div className="note">{mode ? `This thread runs in ${mode} mode. ` : ""}Change the mode in winfer on your computer.</div>
+      <div className="note">{mode ? `This thread runs in ${modeName(mode)} mode. ` : ""}Change the mode in winfer on your computer.</div>
       <div style={{ height: 8 }} />
     </Sheet>
   );

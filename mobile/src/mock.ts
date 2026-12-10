@@ -51,7 +51,7 @@ const TASKS: HomeTask[] = [
       message: "Reviewing auth tests",
       request: null,
       reply: null,
-      config: { model: "claude/opus", label: "Opus 5.5", effort: "high", efforts: LEVELS, mode: "Yolo", yolo: true, cwd: "/Users/me/code/winfer", branch: "main" },
+      config: { model: "claude/opus", label: "Opus 5.5", effort: "high", efforts: LEVELS, mode: "Autopilot", yolo: true, cwd: "/Users/me/code/winfer", branch: "main" },
       background: [],
       updatedAt: now - 9 * min,
     },
@@ -86,7 +86,7 @@ const TASKS: HomeTask[] = [
         ],
       },
       reply: null,
-      config: { model: "claude/sonnet", label: "Sonnet 5.5", effort: "medium", efforts: LEVELS, mode: "Yolo", yolo: true },
+      config: { model: "claude/sonnet", label: "Sonnet 5.5", effort: "medium", efforts: LEVELS, mode: "Autopilot", yolo: true },
       background: [],
       updatedAt: now - 18 * min,
     },
@@ -132,8 +132,8 @@ const MODES_DESKTOP = [
   { id: "ask", label: "Ask", hint: "Ask before edits, commands and network" },
   { id: "auto-edit", label: "Auto-edit", hint: "File edits go through; commands still ask" },
   { id: "plan", label: "Plan", hint: "Read-only: plan without changing anything" },
-  { id: "yolo-plan", label: "Yolo plan", hint: "Plan; tools run without approval" },
-  { id: "yolo", label: "Yolo", hint: "Nothing asks" },
+  { id: "yolo-plan", label: "Autopilot plan", hint: "Plan; tools run without approval" },
+  { id: "yolo", label: "Autopilot", hint: "Nothing asks" },
 ];
 
 /** Every protocol extension (`?mock=1&legacy=1`: none, as an older desktop). */
@@ -332,7 +332,7 @@ const PANES: Pane[] = [
     updatedAt: now - 30 * min,
     request: null,
     reply: null,
-    config: { model: "claude/sonnet", label: "Sonnet 5.5", effort: "high", efforts: LEVELS, mode: "Yolo", modeId: "yolo", modes: MODES_DESKTOP, yolo: true, ultracode: true, ultracodeOk: true, cwd: "/Users/me/code/winfer", branch: "main" },
+    config: { model: "claude/sonnet", label: "Sonnet 5.5", effort: "high", efforts: LEVELS, mode: "Autopilot", modeId: "yolo", modes: MODES_DESKTOP, yolo: true, ultracode: true, ultracodeOk: true, cwd: "/Users/me/code/winfer", branch: "main" },
   },
   {
     id: "p-idle",
@@ -703,7 +703,7 @@ export class MockClient extends BaseClient {
         const effort = msg.effort ?? cat?.defaultEffort ?? "default";
         const config =
           provider.id === "winfer" && chosenModel
-            ? { model: chosenModel.id, label: chosenModel.name, effort, efforts: chosenModel.efforts.length ? chosenModel.efforts : LEVELS, mode: "Yolo", yolo: true, cwd: `/Users/me/code/${ws.name}`, branch: "main" }
+            ? { model: chosenModel.id, label: chosenModel.name, effort, efforts: chosenModel.efforts.length ? chosenModel.efforts : LEVELS, mode: "Autopilot", yolo: true, cwd: `/Users/me/code/${ws.name}`, branch: "main" }
             : null;
         this.panes.push({
           id: paneId,

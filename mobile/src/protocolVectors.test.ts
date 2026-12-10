@@ -3,6 +3,7 @@ import vectors from "../../docs/mobile/test-vectors.json";
 import { initialState } from "./client";
 import { has } from "./features";
 import type { Changes, Form, PlanItem, PullRequest, TurnStats, UsageAccount } from "./protocol";
+import { DESKTOP_MODES, modeName, modeOf, modeIcon } from "./ui/modes";
 import { fileDelta, formAnswer, planTitle, prLook, statsLine } from "./ui/extras";
 
 // docs/mobile/test-vectors.json "protocol": the desktop's tests (winfer-core code::mobile) build the same shapes.
@@ -42,5 +43,21 @@ describe("protocol extension vectors", () => {
     const accounts = v.usage.providers[0].accounts as UsageAccount[];
     expect(accounts.findIndex((a) => a.active)).toBe(1);
     expect(v.usage.autoSwitch).toBe(true);
+  });
+
+  it("names the modes Autopilot but keeps the wire ids", () => {
+    // What the desktop sends, and what the phone offers for a new thread, are the same list.
+    expect(DESKTOP_MODES).toEqual(v.modes);
+    expect(v.modes.map((m) => m.id)).toEqual(["ask", "auto-edit", "plan", "yolo-plan", "yolo"]);
+    // Older desktops still say "Yolo": shown as Autopilot.
+    for (const [old, now] of Object.entries(v.legacyModeLabels)) expect(modeName(old)).toBe(now);
+    expect(modeName("Auto-edit")).toBe("Auto-edit");
+    expect(modeName(undefined)).toBe("");
+    // The sheet's icon and chip follow the old id and the `yolo` flag.
+    expect(modeIcon("yolo")).toBe("m-yolo");
+    expect(modeOf("Yolo", true).label).toBe("Autopilot");
+    expect(modeOf("Autopilot plan", false).label).toBe("Autopilot");
+    // No user-facing mode text says Yolo.
+    for (const m of [...DESKTOP_MODES, ...v.modes]) expect(`${m.label} ${m.hint}`).not.toMatch(/yolo/i);
   });
 });

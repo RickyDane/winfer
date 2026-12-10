@@ -473,11 +473,11 @@ pub(super) fn browser_action(tool: &str, args: &Value, seen: Option<String>, rep
 
 /// Whether Jarvis's app-side policy should auto-approve actions (still enforcing never-touch and
 /// "Local only"): true when Settings → Jarvis → "Act without asking" is on, OR when auto-approve
-/// / YOLO is enabled for Home's conductor provider (`winfer`) in agent or WinferCode settings.
+/// / Autopilot (YOLO) is enabled for Home's conductor provider (`winfer`) in agent or WinferCode settings.
 pub(super) fn should_auto_approve(helper_auto_approve: bool, state_auto_approve: &[String], conductor_provider: &str, harness_mode: Option<&str>) -> bool {
     helper_auto_approve
         || state_auto_approve.iter().any(|p| p == conductor_provider)
-        || harness_mode.is_some_and(|m| m.eq_ignore_ascii_case("yolo"))
+        || harness_mode.is_some_and(|m| m.eq_ignore_ascii_case("yolo") || m.eq_ignore_ascii_case("autopilot"))
 }
 
 pub(super) fn now_ms() -> u64 {
@@ -1094,6 +1094,7 @@ mod tests {
         // Settings → WinferCode → Permission mode = yolo
         assert!(should_auto_approve(false, &none, "winfer", Some("yolo")));
         assert!(should_auto_approve(false, &none, "winfer", Some("YOLO")));
+        assert!(should_auto_approve(false, &none, "winfer", Some("autopilot")));
     }
 
     #[test]

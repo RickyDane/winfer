@@ -194,8 +194,8 @@ pub fn mode_glyph(tint: Hsla, mode: Mode, size: f32) -> AnyElement {
         Mode::Ask => Icon::new(AppIcon::ModeAsk),
         Mode::AutoEdit => Icon::new(AppIcon::ModeEdit),
         Mode::Plan => Icon::new(AppIcon::ModePlan),
-        Mode::YoloPlan => Icon::new(IconName::Flag),
-        Mode::Yolo => Icon::new(AppIcon::ModeYolo),
+        Mode::AutopilotPlan => Icon::new(IconName::Flag),
+        Mode::Autopilot => Icon::new(AppIcon::ModeAutopilot),
     };
     icon.size(px(size)).flex_shrink_0().text_color(tint).into_any_element()
 }

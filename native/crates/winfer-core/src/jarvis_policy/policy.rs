@@ -58,7 +58,7 @@ pub struct Policy {
     pub profile: CapabilityProfile,
     pub broker: ApprovalBroker,
     pub log: ActionLog,
-    /// The user's "act without asking" / YOLO mode: skips confirmation prompts (both class rules
+    /// The user's "act without asking" / Autopilot (formerly YOLO) mode: skips confirmation prompts (both class rules
     /// and untrusted-turn prompts). The never-touch list and capability tier ("Local only") still
     /// strictly apply.
     pub auto_approve: bool,

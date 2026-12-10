@@ -106,7 +106,7 @@ pub(super) fn target_mark(choice: &TargetChoice, label: &str, color: Hsla) -> An
 
 /// Resolves the WinferCode permission mode for a new thread.
 /// `"No project"` chores run directly in `~` without a git worktree, so they never silently
-/// inherit a global `default_mode` (e.g. `Yolo` or `AutoEdit`) and default safely to `Mode::Ask`.
+/// inherit a global `default_mode` (e.g. `Autopilot` or `AutoEdit`) and default safely to `Mode::Ask`.
 /// A thread on another machine doesn't take this machine's default either: it starts in what
 /// is shown (the picked mode, else `Ask`).
 pub fn effective_mode(target: &TargetChoice, picked: Option<Mode>, default_mode: Option<Mode>) -> Mode {
@@ -782,7 +782,7 @@ mod tests {
             worktree: target.worktree,
             headless: true,
             prompt: None,
-            mode: Some(effective_mode(&TargetChoice::NoProject, None, Some(Mode::Yolo)).id().to_string()),
+            mode: Some(effective_mode(&TargetChoice::NoProject, None, Some(Mode::Autopilot)).id().to_string()),
             ..Default::default()
         });
         let pane = s.pane(&pane_id).unwrap();
@@ -856,17 +856,17 @@ mod tests {
     }
 
     #[test]
-    fn no_project_defaults_to_ask_mode_instead_of_inheriting_yolo() {
-        // Global Yolo / AutoEdit default must NOT leak into standalone `~` chores.
-        assert_eq!(effective_mode(&TargetChoice::NoProject, None, Some(Mode::Yolo)), Mode::Ask);
-        assert_eq!(effective_mode(&TargetChoice::NoProject, None, Some(Mode::YoloPlan)), Mode::Ask);
+    fn no_project_defaults_to_ask_mode_instead_of_inheriting_autopilot() {
+        // Global Autopilot / AutoEdit default must NOT leak into standalone `~` chores.
+        assert_eq!(effective_mode(&TargetChoice::NoProject, None, Some(Mode::Autopilot)), Mode::Ask);
+        assert_eq!(effective_mode(&TargetChoice::NoProject, None, Some(Mode::AutopilotPlan)), Mode::Ask);
         assert_eq!(effective_mode(&TargetChoice::NoProject, None, Some(Mode::AutoEdit)), Mode::Ask);
         // Normal project workspaces keep inheriting the saved default mode.
-        assert_eq!(effective_mode(&TargetChoice::Workspace("w1".into()), None, Some(Mode::Yolo)), Mode::Yolo);
+        assert_eq!(effective_mode(&TargetChoice::Workspace("w1".into()), None, Some(Mode::Autopilot)), Mode::Autopilot);
         // Another machine's thread never inherits this machine's default; a pick goes through.
         let far = RemoteTarget { peer: "p".into(), machine: "mac".into(), workspace_id: "w".into(), workspace_name: "core".into() };
-        assert_eq!(effective_mode(&TargetChoice::Remote(far.clone()), None, Some(Mode::Yolo)), Mode::Ask);
-        assert_eq!(effective_mode(&TargetChoice::Remote(far), Some(Mode::Plan), Some(Mode::Yolo)), Mode::Plan);
+        assert_eq!(effective_mode(&TargetChoice::Remote(far.clone()), None, Some(Mode::Autopilot)), Mode::Ask);
+        assert_eq!(effective_mode(&TargetChoice::Remote(far), Some(Mode::Plan), Some(Mode::Autopilot)), Mode::Plan);
     }
 
     #[test]

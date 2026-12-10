@@ -19,7 +19,7 @@ const SOLID: &[(&str, &[u8])] = &[
     ("solid/mode-edit.svg", include_bytes!("../assets/solid/mode-edit.svg")),
     ("solid/mode-plan.svg", include_bytes!("../assets/solid/mode-plan.svg")),
     ("solid/mode-flag.svg", include_bytes!("../assets/solid/mode-flag.svg")),
-    ("solid/mode-yolo.svg", include_bytes!("../assets/solid/mode-yolo.svg")),
+    ("solid/mode-autopilot.svg", include_bytes!("../assets/solid/mode-autopilot.svg")),
 ];
 
 const LINE: &[(&str, &[u8])] = &[
@@ -29,7 +29,7 @@ const LINE: &[(&str, &[u8])] = &[
     ("line/mode-ask.svg", include_bytes!("../assets/line/mode-ask.svg")),
     ("line/mode-edit.svg", include_bytes!("../assets/line/mode-edit.svg")),
     ("line/mode-plan.svg", include_bytes!("../assets/line/mode-plan.svg")),
-    ("line/mode-yolo.svg", include_bytes!("../assets/line/mode-yolo.svg")),
+    ("line/mode-autopilot.svg", include_bytes!("../assets/line/mode-autopilot.svg")),
     ("line/pr.svg", include_bytes!("../assets/line/pr.svg")),
     ("line/pr-draft.svg", include_bytes!("../assets/line/pr-draft.svg")),
     ("line/worktree.svg", include_bytes!("../assets/line/worktree.svg")),
@@ -52,8 +52,8 @@ pub enum AppIcon {
     ModeEdit,
     /// Folded map: Plan.
     ModePlan,
-    /// Double chevron: Autopilot (yolo).
-    ModeYolo,
+    /// Double chevron: Autopilot.
+    ModeAutopilot,
     /// Open pull request.
     Pr,
     /// Draft pull request (dashed head).
@@ -71,7 +71,7 @@ impl gpui_kit::assets::IconNamed for AppIcon {
             AppIcon::ModeAsk => "line/mode-ask.svg",
             AppIcon::ModeEdit => "line/mode-edit.svg",
             AppIcon::ModePlan => "line/mode-plan.svg",
-            AppIcon::ModeYolo => "line/mode-yolo.svg",
+            AppIcon::ModeAutopilot => "line/mode-autopilot.svg",
             AppIcon::Pr => "line/pr.svg",
             AppIcon::PrDraft => "line/pr-draft.svg",
             AppIcon::Worktree => "line/worktree.svg",
