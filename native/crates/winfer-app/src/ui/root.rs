@@ -1800,13 +1800,13 @@ impl Root {
                 div().flex().items_center().min_w_0().gap(SP_1).rounded(R_MD).bg(c.hover).p(SP_1)
                     // The start page: "What should agents do in …?" and a composer to start a thread.
                     .child(
-                        tab("tab-start", IconName::MessageSquarePlus, "Start".into(), view == View::Start)
+                        tab("tab-start", IconName::MessageSquarePlus, "Start".into(), workspace_tab::lit_tab(&view, in_group) == Some(workspace_tab::TitleTab::Start))
                             .tooltip(crate::ui::code_view::tip("Start a thread"))
                             .on_click(cx.listener(|this, _, _, cx| this.show_start_page(cx))),
                     )
                     .child(workspace_tab)
                     .child(
-                        tab("tab-overview", IconName::Layers, overview_label, view == View::Overview && !in_group)
+                        tab("tab-overview", IconName::Layers, overview_label, workspace_tab::lit_tab(&view, in_group) == Some(workspace_tab::TitleTab::Overview))
                             .child(count(sessions))
                             .when(waiting, |d| d.child(div().size_1p5().rounded_full().bg(c.warning)))
                             .tooltip(crate::ui::code_view::tip(if view == View::Overview && !in_group {
@@ -1828,7 +1828,7 @@ impl Root {
                     })
                     .when(archived > 0 || view == View::Archive, |d| {
                         d.child(
-                            tab("tab-archive", IconName::Archive, "Archive".into(), view == View::Archive)
+                            tab("tab-archive", IconName::Archive, "Archive".into(), workspace_tab::lit_tab(&view, in_group) == Some(workspace_tab::TitleTab::Archive))
                                 .child(count(archived))
                                 .on_click(set(View::Archive)),
                         )
@@ -2494,13 +2494,22 @@ impl Render for Root {
         };
         let c = theme::colors(&theme_id);
         // Home's opening brief: when the user comes to Home after a while away.
-        let home_on = view == View::Home;
+        // Home's own chat, not a thread's full page (which Home's chat also draws).
+        let home_on = view == View::Home && self.home.thread.is_none();
         if home_on != self.home.shown {
             self.home.shown = home_on;
             if home_on {
                 self.home_opened(cx);
             } else {
                 self.home_closed();
+            }
+        }
+        // Back from Home or a thread's page to the tiles: the focused tile takes the keys again.
+        let paged = view == View::Home;
+        if paged != self.thread_ui.paged {
+            self.thread_ui.paged = paged;
+            if !paged {
+                self.focused_view = None;
             }
         }
         // Workspace and overview sit on the main card; Home and the pages draw their own.

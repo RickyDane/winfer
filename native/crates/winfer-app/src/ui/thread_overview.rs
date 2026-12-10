@@ -333,6 +333,8 @@ pub(super) struct ThreadUi {
     pub lazy_fork_errors: HashMap<String, String>,
     /// Terminal sub-thread or new terminal thread pane id waiting to receive keyboard focus.
     pub pending_terminal_focus: Option<String>,
+    /// Home or a thread's full page was on screen last frame.
+    pub paged: bool,
     /// WinferCode pane or task id waiting to focus its composer once rendered in Focused Thread View.
     pub pending_code_focus: Option<String>,
     /// Last non-overview view (`Home` or `Workspace`) so `ViewTarget::Toggle` returns cleanly.

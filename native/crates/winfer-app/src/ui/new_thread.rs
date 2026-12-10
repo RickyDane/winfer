@@ -373,18 +373,15 @@ impl Root {
         }
     }
 
-    /// Shows a just started thread focused with its composer (WinferCode) or terminal: among its
-    /// project's panes (on the Overview while that shows, or for No project).
-    pub(super) fn focus_new_thread(&mut self, task_id: &str, pane: &str, provider: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_new_session(Some(task_id), pane, provider, None, window, cx);
+    /// Shows a thread the user just started (the start page, the New thread dialog) full page,
+    /// its composer (WinferCode) or terminal focused.
+    pub(super) fn focus_new_thread(&mut self, task_id: &str, _pane: &str, _provider: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_thread(task_id, None, cx);
     }
 
-    /// Shows a just asked-for thread on another machine on the Overview, its tile focused.
+    /// Shows a just asked-for thread on another machine full page.
     pub(super) fn show_new_remote_thread(&mut self, task_id: &str, cx: &mut Context<Self>) {
-        let tile = super::thread_overview::thread_tile_id(task_id);
-        self.show_tile_on_overview(&tile, None, cx);
-        self.update_state(cx, |s| s.focus_pane(&tile));
-        self.focused_view = None;
+        self.open_thread(task_id, None, cx);
     }
 
     fn submit_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {

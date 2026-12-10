@@ -208,8 +208,6 @@ impl Root {
         {
             self.home.thread = None;
         }
-        // The conductor runs whenever Home shows: its latest reply is quoted above a task's chat.
-        let started = self.conductor(cx).map(|_| ());
         let refs = self.home_refs();
         for v in self.home.views.values() {
             v.update(cx, |v, cx| v.set_refs(refs.clone(), cx));
@@ -227,6 +225,8 @@ impl Root {
             return panel(div()).relative().children(self.render_task_chat(&t, threads, &waiting, c, window, cx));
         }
 
+        // The conductor runs while Home's own chat shows (a thread's full page doesn't start it).
+        let started = self.conductor(cx).map(|_| ());
         let body: AnyElement = match started.and_then(|_| self.home_view_for(CONDUCTOR, window, cx).ok_or_else(|| "Couldn't open the chat.".to_string())) {
             Ok(view) => div().flex_1().min_h_0().child(view).into_any_element(),
             Err(e) => div().flex_1().flex().items_center().justify_center().p_6().text_size(T_MD).text_color(c.muted).child(e).into_any_element(),
@@ -785,7 +785,6 @@ impl Root {
         if self.home.thread.is_none() {
             self.home.seen = self.home_model(CONDUCTOR).map_or(0, |m| m.read(cx).state.items.len());
         }
-        self.home.thread = Some(task_id.to_string());
         match pick {
             Some(Some(p)) => {
                 self.home.agent.insert(task_id.to_string(), p);
@@ -795,14 +794,19 @@ impl Root {
             }
             None => {}
         }
-        if self.state.read(cx).view() != View::Home {
-            self.update_state(cx, |s| s.set_view(View::Home));
+        let mut page = self.home.thread.take();
+        let mut from = None;
+        self.update_state(cx, |s| from = super::thread_first::show_thread_page(s, &mut page, task_id));
+        self.home.thread = page;
+        if from.is_some() {
+            self.home.back_to = from;
         }
         cx.notify();
     }
 
     /// Back from a task's chat to Home's.
     pub(super) fn home_back(&mut self, cx: &mut Context<Self>) {
+        self.home.back_to = None;
         if self.home.thread.take().is_some() {
             cx.notify();
         }
@@ -836,8 +840,17 @@ impl Root {
                 self.home_drill(&task_id, Some(None), cx);
                 true
             }
+            // Esc never closes a thread's page (⌘W does, asking about its worktree); ⌘[ goes
+            // back to where it was opened from (Home's chat when that was Home).
+            super::thread_view::BackAction::ToHome if esc => false,
             super::thread_view::BackAction::ToHome => {
-                self.home_back(cx);
+                match self.home.back_to.take() {
+                    Some(view) => {
+                        self.home.thread = None;
+                        self.update_state(cx, |s| s.set_view(view));
+                    }
+                    None => self.home_back(cx),
+                }
                 true
             }
         }

@@ -43,7 +43,28 @@ pub(super) fn tab_label(s: &AppState) -> String {
 
 /// The tab is lit while the project's panes show (the Start tab is the start page's).
 pub(super) fn tab_active(view: &View) -> bool {
-    *view == View::Workspace
+    lit_tab(view, false) == Some(TitleTab::Project)
+}
+
+/// The title bar's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TitleTab {
+    Start,
+    Project,
+    Overview,
+    Archive,
+}
+
+/// The title bar tab lit for `view`: none for Home's chat and a thread's full page (and for a
+/// group's view, which has its own segment); the project and Overview tabs lead back to the tiles.
+pub(super) fn lit_tab(view: &View, in_group: bool) -> Option<TitleTab> {
+    match view {
+        View::Start => Some(TitleTab::Start),
+        View::Workspace => Some(TitleTab::Project),
+        View::Overview if !in_group => Some(TitleTab::Overview),
+        View::Archive => Some(TitleTab::Archive),
+        _ => None,
+    }
 }
 
 impl Root {

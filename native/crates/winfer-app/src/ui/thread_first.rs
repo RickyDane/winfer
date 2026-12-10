@@ -146,6 +146,51 @@ impl NewThread {
     }
 }
 
+/// Shows a thread's full page: Home's chat with `task_id` drilled into (`View::Home` with
+/// `home.thread`), the single thread view (thread header, transcript, composer) with no pane
+/// header and no other tiles around it. No title bar tab is lit for it. Returns the view it was
+/// opened from, if not Home (⌘[ goes back there).
+pub(super) fn show_thread_page(s: &mut AppState, page: &mut Option<String>, task_id: &str) -> Option<View> {
+    *page = Some(task_id.to_string());
+    let from = s.view();
+    (from != View::Home).then(|| {
+        s.set_view(View::Home);
+        from
+    })
+}
+
+/// Where the user is: the view, the thread page shown, the focused tile, the active project.
+/// Starting threads in the background must leave all of it as it was.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Place {
+    view: View,
+    thread: Option<String>,
+    focused: Option<String>,
+    workspace: String,
+}
+
+impl Place {
+    pub(super) fn of(s: &AppState, thread: Option<&str>) -> Self {
+        Self { view: s.view(), thread: thread.map(str::to_string), focused: s.focused_pane_id.clone(), workspace: s.active_workspace_id.clone() }
+    }
+
+    /// Puts the user back here; whether anything had moved.
+    pub(super) fn restore(&self, s: &mut AppState, thread: &mut Option<String>) -> bool {
+        if Self::of(s, thread.as_deref()) == *self {
+            return false;
+        }
+        if s.active_workspace_id != self.workspace && s.workspaces.iter().any(|w| w.id == self.workspace) {
+            s.active_workspace_id = self.workspace.clone();
+        }
+        if s.view() != self.view {
+            s.set_view(self.view.clone());
+        }
+        s.focused_pane_id = self.focused.clone();
+        *thread = self.thread.clone();
+        true
+    }
+}
+
 impl Root {
     /// THE entry point for starting a thread on this machine: every path that starts an agent
     /// session goes through here (⌘T, splits, the palette and the New pane dialog via
@@ -174,7 +219,7 @@ impl Root {
     /// the pane; a pane that isn't drawn starts anyway.
     pub(super) fn start_session(&mut self, provider: &str, opts: AddPane, cx: &mut Context<Self>) -> Result<(Option<HomeTask>, String), String> {
         if self.opens_as_thread(provider, cx) {
-            let (task, pane) = self.start_thread(NewThread::user(provider, opts), cx)?;
+            let (task, pane) = self.keeping_focus(cx, |this, cx| this.start_thread(NewThread::user(provider, opts), cx))?;
             return Ok((Some(task), pane));
         }
         let pane = self.state.update(cx, |s, cx| {
@@ -334,64 +379,31 @@ impl Root {
         cx.notify();
     }
 
-    /// Opens a thread where the user works on it: on the Overview while that shows (see
-    /// [`Self::open_thread_on_overview`]), else its agent (`sub`, or its own) among its project's
-    /// panes. A sub-agent that runs headless, a remote or No project thread and a settled one open
-    /// as on the Overview.
+    /// Opens a thread full page (a sidebar row, a thread link, the start page): its single
+    /// thread view, from any tab (see [`show_thread_page`]); `sub`: one of its agents, drilled
+    /// into there. The project and Overview tabs lead back to the tiles.
     pub(super) fn open_thread(&mut self, task_id: &str, sub: Option<&str>, cx: &mut Context<Self>) {
-        if self.state.read(cx).view() != View::Overview
-            && let Some(task) = self.task(task_id).cloned()
-            && task.stage.open()
-        {
-            let main = self.overview_main_pane_id_readonly(&task, cx);
-            let tiled = |p: &str| self.state.read(cx).pane(p).is_some_and(|p| !p.headless);
-            let main = main.filter(|_| task.mode == TaskMode::Light);
-            // A sub-agent tiled on its own (opened as a pane, popped out) is focused itself; a
-            // headless one is drilled into inside its thread's tile, as on the Overview.
-            let (target, drill) = match sub {
-                Some(p) if main.as_deref() != Some(p) && tiled(p) => (Some(p.to_string()), None),
-                Some(p) if main.as_deref() != Some(p) => (main, Some(p.to_string())),
-                _ => (main, None),
-            };
-            if let Some(p) = target.filter(|p| self.shows_in_project(p, cx)) {
-                self.show_pane_in_project(&p, cx);
-                match drill {
-                    Some(sub) => self.drill_overview_sub_thread(task_id, &sub, cx),
-                    None => self.exit_overview_sub_thread(task_id, cx),
-                }
-                return;
-            }
-        }
-        self.open_thread_on_overview(task_id, sub, cx);
+        let main = self.task(task_id).and_then(|t| self.overview_main_pane_id_readonly(t, cx));
+        let pick = sub.filter(|p| main.as_deref() != Some(*p)).map(str::to_string);
+        // Its composer (or terminal) takes the keys once the page is drawn.
+        self.thread_ui.pending_code_focus = Some(task_id.to_string());
+        self.thread_ui.pending_terminal_focus = pick.clone().or(main);
+        self.home_drill(task_id, Some(pick), cx);
     }
 
-    /// Shows a thread on the Overview, its tile focused (`sub`: one of its agents, drilled into in
-    /// the tile). A thread the Overview doesn't show (settled, or a closed task) opens in Home's
-    /// chat instead.
-    pub(super) fn open_thread_on_overview(&mut self, task_id: &str, sub: Option<&str>, cx: &mut Context<Self>) {
-        let tile = thread_tile_id(task_id);
-        let threads = self.threads(cx);
-        if !super::thread_overview::overview_tile_ids(self.state.read(cx), &self.home.tasks, &threads).contains(&tile) {
-            self.home_drill(task_id, Some(sub.map(str::to_string)), cx);
-            return;
+    /// Starts threads in the background (an agent splitting work off, auto orchestration, races):
+    /// the user stays where they are, the new threads only appear in the sidebar and the tiles.
+    pub(super) fn keeping_focus<T>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self, &mut Context<Self>) -> T) -> T {
+        let before = Place::of(self.state.read(cx), self.home.thread.as_deref());
+        let out = f(self, cx);
+        let mut thread = self.home.thread.clone();
+        let mut changed = false;
+        self.state.update(cx, |s, _| changed = before.restore(s, &mut thread));
+        if changed {
+            self.home.thread = thread;
+            cx.notify();
         }
-        self.update_state(cx, |s| {
-            if s.group_view().is_some_and(|g| !g.members.contains(&tile)) {
-                s.active_group = None;
-            }
-            if s.view() != View::Overview {
-                s.set_view(View::Overview);
-            }
-            s.overview.zoomed_pane_id = s.overview.zoomed_pane_id.take().filter(|z| *z == tile);
-            s.focus_pane(&tile);
-        });
-        let main = self.task(task_id).cloned().and_then(|t| self.overview_main_pane_id_readonly(&t, cx));
-        match sub.filter(|p| main.as_deref() != Some(*p)) {
-            Some(p) => self.drill_overview_sub_thread(task_id, p, cx),
-            None => self.exit_overview_sub_thread(task_id, cx),
-        }
-        self.focused_view = None;
-        cx.notify();
+        out
     }
 
     /// Shows the Overview with `tile` in it, next to `beside`. In a group's view the tile joins the
@@ -510,6 +522,100 @@ pub(super) fn migrate_bare_chat_panes(s: &mut AppState, tasks: &[HomeTask], is_c
         retile_as_thread(s, &t.panes[0], &thread_tile_id(&t.id));
     }
     made
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::super::workspace_tab::{TitleTab, lit_tab};
+    use super::{Place, show_thread_page};
+    use crate::model::{AddPane, AppState, View};
+
+    fn state() -> (AppState, String) {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let ws = s.workspaces[0].id.clone();
+        (s, ws)
+    }
+
+    #[test]
+    fn a_sidebar_click_opens_the_thread_full_page_from_every_tab() {
+        let from = [View::Start, View::Workspace, View::Overview, View::Archive, View::Page("p/x".into())];
+        for view in from {
+            let (mut s, _) = state();
+            s.set_view(view.clone());
+            let mut page = None;
+            let back = show_thread_page(&mut s, &mut page, "t1");
+            assert_eq!((s.view(), page.as_deref()), (View::Home, Some("t1")), "from {view:?}");
+            // No title bar tab is lit on a thread's page; ⌘[ goes back where it came from.
+            assert_eq!(lit_tab(&s.view(), false), None);
+            assert_eq!(back, Some(view));
+        }
+        // From Home's own chat, and from another thread's page: that thread, back stays Home's.
+        let (mut s, _) = state();
+        s.set_view(View::Home);
+        let mut page = None;
+        assert_eq!(show_thread_page(&mut s, &mut page, "t1"), None);
+        assert_eq!(show_thread_page(&mut s, &mut page, "t2"), None);
+        assert_eq!((s.view(), page.as_deref()), (View::Home, Some("t2")));
+    }
+
+    #[test]
+    fn the_project_and_overview_tabs_go_back_to_the_tiles() {
+        let (mut s, _) = state();
+        let mut page = None;
+        show_thread_page(&mut s, &mut page, "t1");
+        s.set_view(View::Workspace);
+        assert_eq!(lit_tab(&s.view(), false), Some(TitleTab::Project));
+        show_thread_page(&mut s, &mut page, "t1");
+        s.set_view(View::Overview);
+        assert_eq!(lit_tab(&s.view(), false), Some(TitleTab::Overview));
+        // A group's view lights its own segment, not the Overview tab.
+        assert_eq!(lit_tab(&View::Overview, true), None);
+        assert_eq!(lit_tab(&View::Start, false), Some(TitleTab::Start));
+    }
+
+    #[test]
+    fn a_thread_started_on_the_start_page_opens_full_page() {
+        let (mut s, ws) = state();
+        s.set_view(View::Start);
+        // The start page makes the thread's own agent (a pane among its project's) ...
+        let own = s.add_pane("winfer", AddPane { workspace_id: Some(ws), ..Default::default() });
+        assert_eq!(s.focused_pane_id.as_deref(), Some(own.as_str()));
+        // ... and shows the new thread full page.
+        let mut page = None;
+        assert_eq!(show_thread_page(&mut s, &mut page, "t-new"), Some(View::Start));
+        assert_eq!((s.view(), page.as_deref()), (View::Home, Some("t-new")));
+    }
+
+    #[test]
+    fn a_split_off_thread_leaves_the_user_on_the_parent_thread() {
+        let (mut s, ws) = state();
+        let parent = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), ..Default::default() });
+        let mut page = None;
+        show_thread_page(&mut s, &mut page, "t-parent");
+        let here = Place::of(&s, page.as_deref());
+        // Starting a split-off thread adds its agent among the project's panes, which focuses it
+        // (and a start may move the view); the user stays on the parent's page.
+        let child = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), ..Default::default() });
+        assert_eq!(s.focused_pane_id.as_deref(), Some(child.as_str()));
+        s.set_view(View::Workspace);
+        let mut thread = Some("t-child".to_string());
+        assert!(here.restore(&mut s, &mut thread));
+        assert_eq!((s.view(), thread.as_deref(), s.focused_pane_id.as_deref()), (View::Home, Some("t-parent"), Some(parent.as_str())));
+        assert_eq!(Place::of(&s, thread.as_deref()), here);
+        // The split-off thread is there all the same (sidebar, tiles); nothing moved: no-op.
+        assert!(s.pane(&child).is_some());
+        assert!(!here.restore(&mut s, &mut thread));
+
+        // In the project tab the focused tile stays focused too.
+        s.set_view(View::Workspace);
+        s.focus_pane(&parent);
+        let here = Place::of(&s, None);
+        s.add_pane("winfer", AddPane { workspace_id: Some(ws), ..Default::default() });
+        let mut thread = None;
+        here.restore(&mut s, &mut thread);
+        assert_eq!((s.view(), s.focused_pane_id.as_deref()), (View::Workspace, Some(parent.as_str())));
+    }
 }
 
 #[cfg(test)]

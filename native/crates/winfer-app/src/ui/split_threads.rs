@@ -276,7 +276,10 @@ impl Root {
             None => self.pane_label(pane_id, cx),
         };
         let prompt = format!("{}{}", spec.prompt, child_note(&parent_title));
-        let (task, _pane) = self.start_direct_light_task(&ws_id, &ws_name, &provider, &prompt, Some(true), spec.model.clone(), spec.effort.clone(), FirstMessage::default(), cx)?;
+        // The split-off thread starts in the background: the user stays on the parent thread.
+        let (task, _pane) = self.keeping_focus(cx, |this, cx| {
+            this.start_direct_light_task(&ws_id, &ws_name, &provider, &prompt, Some(true), spec.model.clone(), spec.effort.clone(), FirstMessage::default(), cx)
+        })?;
         if let Some(t) = self.task_mut(&task.id) {
             t.name = spec.title.clone();
             t.split_from = Some(parent.as_ref().map_or_else(|| pane_id.to_string(), |p| p.id.clone()));
@@ -294,7 +297,7 @@ impl Root {
     pub(super) fn open_split_thread(&mut self, task_id: &str, cx: &mut Context<Self>) {
         let id = task_id.trim_end_matches('/').to_string();
         if self.task(&id).is_some() {
-            self.open_thread_on_overview(&id, None, cx);
+            self.open_thread(&id, None, cx);
         } else if self.state.read(cx).pane(&id).is_some() {
             // A parent that is a pane of the user's own.
             self.update_state(cx, |s| s.focus_pane(&id));

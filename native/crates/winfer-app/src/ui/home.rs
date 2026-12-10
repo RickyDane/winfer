@@ -475,8 +475,11 @@ pub(super) struct Home {
     /// The "what changed" cards in the conductor's chat, oldest first (kept as `home.changes`).
     pub(super) changes: Vec<ChangeCard>,
     pub(super) loaded: bool,
-    /// The thread the Home chat shows: None for the conductor, else the task drilled into.
+    /// The thread the Home chat shows: None for the conductor, else the task drilled into (a
+    /// thread's full page, see [`super::thread_first::show_thread_page`]).
     pub thread: Option<String>,
+    /// The view a thread's full page was opened from (⌘[ returns there); None from Home.
+    pub back_to: Option<crate::model::View>,
     /// The focused thread as last seen: (task, still open then, its workspace), to tell it
     /// closing from the user leaving it.
     pub(super) watch: Option<(String, bool, Option<String>)>,
