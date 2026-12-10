@@ -391,6 +391,49 @@ impl Root {
         self.home_drill(task_id, Some(pick), cx);
     }
 
+    /// An archived pane, full page: its thread's page, or by itself in the Archived view.
+    pub(super) fn open_archived(&mut self, pane: &crate::model::Pane, cx: &mut Context<Self>) {
+        let remote = pane.remote.as_ref().map(|r| (r.peer.as_str(), r.pane.as_str()));
+        let task = super::home_nav::owning_task(&self.home.tasks, &pane.id, remote).and_then(|id| self.task(id));
+        if let Some(task) = task {
+            // A fork's Main is its orchestrator: each of its agents is a sub-thread.
+            let own = task.mode != TaskMode::Fork && task.panes.first() == Some(&pane.id);
+            let (id, sub) = (task.id.clone(), (!own).then(|| pane.id.clone()));
+            self.open_thread(&id, sub.as_deref(), cx);
+        } else {
+            self.thread_ui.archive_open = Some(pane.id.clone());
+            let id = pane.id.clone();
+            self.update_state(cx, |s| {
+                s.set_view(View::Archive);
+                s.focus_pane(&id);
+            });
+        }
+        self.focused_view = None;
+    }
+
+    /// Takes an archived thread's agents out of the archive, back into its project and the
+    /// Overview. The user stays where they are.
+    pub(super) fn restore_thread(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        let Some(task) = self.task(task_id) else { return };
+        let panes: Vec<crate::model::Pane> = super::thread_overview::archived_thread_panes(self.state.read(cx), task).into_iter().cloned().collect();
+        self.restore_panes(panes, cx);
+    }
+
+    /// Unarchives `panes` without going to them.
+    pub(super) fn restore_panes(&mut self, panes: Vec<crate::model::Pane>, cx: &mut Context<Self>) {
+        for pane in panes {
+            if let Some(remote) = pane.remote {
+                self.remote_archive(&remote.peer, &remote.pane, true, cx);
+                continue;
+            }
+            self.update_state(cx, |s| {
+                let name = s.provider_name(&pane.provider);
+                s.unarchive_pane(&pane.id);
+                s.log_activity(&pane.workspace_id, format!("Restored {name} from the archive"), Some(pane.provider.clone()));
+            });
+        }
+    }
+
     /// Starts threads in the background (an agent splitting work off, auto orchestration, races):
     /// the user stays where they are, the new threads only appear in the sidebar and the tiles.
     pub(super) fn keeping_focus<T>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self, &mut Context<Self>) -> T) -> T {

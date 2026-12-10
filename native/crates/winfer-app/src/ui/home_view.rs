@@ -347,6 +347,7 @@ impl Root {
             };
             threads
                 .find(&super::threads::ThreadId::Task(t.id.clone()))
+                .or_else(|| threads.archived.iter().find(|i| i.id.as_str() == t.id))
                 .and_then(|item| self.build_sub_threads_card(t, item, main_pane_id, main_busy, cx))
         } else {
             None
@@ -689,13 +690,18 @@ impl Root {
         if let Some(path) = worktree {
             items.push(MenuItem::run(if cfg!(target_os = "macos") { "Open worktree in Finder" } else { "Open worktree in Explorer" }, move |_, _, _| super::sidebar::reveal_path(&path)));
         }
+        let archived = !super::thread_overview::archived_thread_panes(s, t).is_empty();
+        if archived {
+            let id = t.id.clone();
+            items.push(MenuItem::run("Restore from archive", move |this, _, cx| this.restore_thread(&id, cx)));
+        }
         if t.stage.open() {
             let rename_tid = t.id.clone();
             let main_pid = pane.filter(|p| p.remote.is_none()).map(|p| p.id.clone());
             items.push(MenuItem::run("Rename…", move |this, window, cx| {
                 this.start_rename_task(&rename_tid, main_pid.clone(), window, cx);
             }));
-            if let Some(p) = pane {
+            if let Some(p) = pane.filter(|_| !archived) {
                 let arch_tid = t.id.clone();
                 let arch_title = super::sidebar::task_row_title(t);
                 let sub_count = t
@@ -712,7 +718,8 @@ impl Root {
         let all = t.clone();
         let n = t.panes.iter().filter(|p| s.pane(p).is_some()).count();
         let is_no_project = t.workspace_id.as_deref() == Some(crate::model::NO_PROJECT_WORKSPACE_ID);
-        if n > 0 || !is_no_project {
+        // An archived thread has no panes in the tiles to show.
+        if !archived && (n > 0 || !is_no_project) {
             let label = if n > 1 {
                 format!("Show all {n} panes")
             } else if is_no_project {
@@ -1353,6 +1360,21 @@ impl Root {
                 r,
                 HomeTask { worktrees: vec!["/tmp".into()], ..task(4, "Dark mode toggle on the settings page", TaskMode::Light, Stage::Merged, Vec::new(), "claude/sonnet") },
             ];
+            // `=archived`: the forked thread, a merged one and a shell start in the archive.
+            if std::env::var("WINFER_NATIVE_HOME_DEMO").is_ok_and(|v| v == "archived") {
+                let merged = add(self, "dark-mode-toggle", cx);
+                let shell = self.state.update(cx, |s, _| s.add_pane("shell", crate::model::AddPane { custom_title: Some("dev server".into()), ..Default::default() }));
+                let mut gone = Vec::new();
+                for t in &mut self.home.tasks {
+                    if t.number == 4 {
+                        t.panes = vec![merged.clone()];
+                    }
+                    if matches!(t.number, 2 | 4) {
+                        gone.extend(t.panes.clone());
+                    }
+                }
+                self.update_state(cx, |s| gone.iter().chain([&shell]).for_each(|p| s.archive_pane(p)));
+            }
             // Their chats start now (as when the workspace showed them), so what they ask shows.
             for p in self.home.tasks.iter().flat_map(|t| t.panes.clone().into_iter().chain(t.remote_pane.clone())).collect::<Vec<_>>() {
                 self.code_model(&p, cx);

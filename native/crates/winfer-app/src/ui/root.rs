@@ -1457,11 +1457,16 @@ impl Root {
         if self.search.is_some() || self.sidebar.renaming.is_some() {
             return;
         }
-        let focused = self.state.read(cx).focused_pane_id.clone();
+        // The Archived view's list shows no pane: only one open full size there takes the keys.
+        let archive = self.state.read(cx).view() == View::Archive;
+        let focused = self.state.read(cx).focused_pane_id.clone().filter(|id| !archive || self.thread_ui.archive_open.as_ref() == Some(id));
         if focused == self.focused_view {
             return;
         }
         self.focused_view = focused.clone();
+        if archive && focused.is_none() {
+            self.focus.focus(window, cx);
+        }
         // Not a pane: Home's chats focus their own composer; thread tiles in Overview focus
         // their active CodeView composer or TerminalView.
         if let Some(id) = focused.filter(|id| !crate::voice::is_orchestrator(id)) {
@@ -1764,7 +1769,7 @@ impl Root {
             Some((label, n)) if !label.is_empty() => (SharedString::from(format!("Overview · {label}")), n),
             _ => ("Overview".into(), sessions),
         };
-        let archived = all.iter().filter(|p| p.archived).count();
+        let archived = self.thread_ui.archived_count;
         let waiting = all.iter().any(|p| !p.archived && p.status == AgentStatus::NeedsInput);
         let c = *c;
         let workspace_tab = self.render_workspace_tab(name, workspace_tab::tab_active(&view), no_workspace, c, cx);
@@ -1828,7 +1833,7 @@ impl Root {
                     })
                     .when(archived > 0 || view == View::Archive, |d| {
                         d.child(
-                            tab("tab-archive", IconName::Archive, "Archive".into(), workspace_tab::lit_tab(&view, in_group) == Some(workspace_tab::TitleTab::Archive))
+                            tab("tab-archive", IconName::Archive, "Archived".into(), workspace_tab::lit_tab(&view, in_group) == Some(workspace_tab::TitleTab::Archive))
                                 .child(count(archived))
                                 .on_click(set(View::Archive)),
                         )
@@ -2022,21 +2027,74 @@ impl Root {
         area
     }
 
-    fn render_archive(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// The Archived view: archived threads as thread rows, or one archived pane of no thread
+    /// full size.
+    fn render_archive(&mut self, threads: &threads::ThreadList, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        use crate::theme::{ICON, ICON_SM, SP_1, SP_4, SP_6, T_MD, T_SM};
         let bounds = self.tile_bounds;
-        let archived: Vec<Pane> = self.state.read(cx).all_panes().filter(|p| p.archived).cloned().collect();
-        let mut area = div().relative().size_full();
-        let Some(tree) = layout::build_preset(layout::Preset::Grid, &archived.iter().map(|p| p.id.clone()).collect::<Vec<_>>()) else {
-            return area.child(div().size_full().flex().items_center().justify_center().text_sm().text_color(c.subtle).child("Nothing archived"));
-        };
-        let mut rects = Vec::new();
-        place(&tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
-        for (i, rect) in rects.into_iter().enumerate() {
-            let Some(pane) = archived.iter().find(|p| p.id == rect.id).cloned() else { continue };
-            let element = self.render_pane(&pane, i + 1, false, rect.bounds, bounds.origin, c, window, cx);
-            area = area.child(element);
+        let open = self.thread_ui.archive_open.as_deref().and_then(|id| self.state.read(cx).pane(id)).filter(|p| p.archived).cloned();
+        if let Some(pane) = open {
+            let element = self.render_pane(&pane, 1, false, bounds, bounds.origin, c, window, cx);
+            return div().relative().size_full().child(element);
         }
-        area
+        let rows: Vec<AnyElement> = threads
+            .archived
+            .iter()
+            .map(|item| {
+                let id = item.id.clone();
+                let restore = crate::ui::kit::button(*c, SharedString::from(format!("unarchive-{}", id.as_str())), crate::ui::kit::Look::Ghost)
+                    .tooltip(crate::ui::code_view::tip("Put back into its project and the Overview"))
+                    .on_click(cx.listener(move |this, _, _, cx| match &id {
+                        threads::ThreadId::Task(task) => this.restore_thread(task, cx),
+                        threads::ThreadId::Pane(pane) => {
+                            let pane = this.state.read(cx).pane(pane).cloned();
+                            this.restore_panes(pane.into_iter().collect(), cx);
+                        }
+                    }))
+                    .child(Icon::new(IconName::ArchiveRestore).size(ICON_SM))
+                    .child("Restore");
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SP_4)
+                    .py(SP_1)
+                    .border_b_1()
+                    .border_color(c.edge)
+                    .child(div().flex_1().min_w_0().child(self.render_thread_row(item, true, *c, cx)))
+                    .child(restore)
+                    .into_any_element()
+            })
+            .collect();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(SP_4)
+            .h(crate::theme::H_HEADER)
+            .flex_shrink_0()
+            .px(px(16.0))
+            .border_b_1()
+            .border_color(c.edge)
+            .text_size(T_MD)
+            .text_color(c.fg)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(Icon::new(IconName::Archive).size(ICON).text_color(c.muted))
+            .child("Archived");
+        let body = if rows.is_empty() {
+            div().flex_1().flex().items_center().justify_center().text_size(T_SM).text_color(c.subtle).child("Nothing archived").into_any_element()
+        } else {
+            div()
+                .id("archived-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .items_center()
+                .p(SP_6)
+                .child(div().w_full().max_w(px(640.0)).flex_shrink_0().flex().flex_col().children(rows))
+                .into_any_element()
+        };
+        div().size_full().flex().flex_col().overflow_hidden().rounded(crate::theme::R_LG).border_1().border_color(c.edge).bg(c.panel).child(header).child(body)
     }
 
     fn drop_indicator(&self, c: &Colors, cx: &App) -> Option<impl IntoElement + use<>> {
@@ -2482,6 +2540,7 @@ impl Render for Root {
         let filter = threads::active_filter(&self.sidebar.filters, self.sidebar.filter_workspace.as_deref());
         self.thread_ui.overview_only = thread_first::filtered_tiles(&threads, filter.as_deref());
         let live_count = self.overview_tile_count_from(&threads, cx);
+        self.thread_ui.archived_count = threads.archived.len();
         let (theme_id, view, sidebar_open, side_open, side_width, tree, zoomed) = {
             let s = self.state.read(cx);
             // The Overview's tiles, or the project's panes; the start page is the welcome screen.
@@ -2516,7 +2575,7 @@ impl Render for Root {
         let carded = matches!(view, View::Start | View::Workspace | View::Overview);
         let tiles = match view {
             View::Home => self.render_home(&threads, &c, window, cx),
-            View::Archive => self.render_archive(&c, window, cx),
+            View::Archive => self.render_archive(&threads, &c, window, cx),
             View::Page(key) => self.render_plugin_page(&key, &c, cx),
             _ => self.render_tiles(tree, zoomed, &threads, &c, window, cx),
         };

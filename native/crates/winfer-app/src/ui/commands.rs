@@ -587,7 +587,8 @@ impl Root {
         let s = self.state.read(cx);
         let view = s.view();
         let ids: Vec<String> = if view == View::Archive {
-            s.all_panes().filter(|p| p.archived).map(|p| p.id.clone()).collect()
+            // Only the pane open full size; the list shows none.
+            self.thread_ui.archive_open.iter().filter(|id| s.pane(id).is_some_and(|p| p.archived)).cloned().collect()
         } else if view == View::Overview {
             s.shown_layout(false).as_ref().map(leaves).unwrap_or_default()
         } else {
@@ -902,7 +903,11 @@ impl Root {
                     return;
                 }
                 let Some(pane) = self.state.read(cx).pane(&id).cloned() else { return };
-                if pane.headless && !pane.archived {
+                if pane.archived {
+                    self.open_archived(&pane, cx);
+                    return;
+                }
+                if pane.headless {
                     if self.show_in_home(&pane.id, cx) {
                         self.update_state(cx, |s| {
                             if let Some(p) = s.pane_mut(&pane.id) {
@@ -922,9 +927,7 @@ impl Root {
                     if !is_no_project && pane.workspace_id != s.active_workspace_id {
                         s.set_active_workspace(&pane.workspace_id);
                     }
-                    if pane.archived {
-                        s.set_view(View::Archive);
-                    } else if is_no_project {
+                    if is_no_project {
                         s.set_view(View::Overview);
                     } else if matches!(s.view(), View::Archive | View::Start) {
                         // The start page has no tiles: the pane shows among its project's.
@@ -1002,6 +1005,10 @@ impl Root {
                 }
             }
             C::ToggleArchiveFocused => {
+                // The Archived list shows no pane to act on.
+                if self.state.read(cx).view() == View::Archive && self.thread_ui.archive_open.is_none() {
+                    return;
+                }
                 let s = self.state.read(cx);
                 let Some(restore) = s.focused_pane_id.as_deref().and_then(|id| s.pane(id)).map(|p| {
                     p.remote.as_ref().and_then(|r| self.remote_pane_archived(r)).unwrap_or(p.archived)
@@ -1299,6 +1306,11 @@ impl Root {
                 };
                 if next == View::Overview && cur != View::Overview {
                     self.thread_ui.prev_non_overview = Some(cur);
+                }
+                if next == View::Archive {
+                    // The Archived tab shows its list, from a pane open in it too.
+                    self.thread_ui.archive_open = None;
+                    self.focused_view = None;
                 }
                 if next == View::Workspace {
                     // From the welcome screen asked for over panes too.

@@ -241,6 +241,9 @@ pub struct PaneThreadInfo {
 #[derive(Clone, Debug, Default)]
 pub struct ThreadList {
     pub items: Vec<ThreadItem>,
+    /// The Archived view's rows: archived threads, then archived panes of no archived thread.
+    /// Never in `items`, so no sidebar section, tile or group shows them.
+    pub archived: Vec<ThreadItem>,
 }
 
 impl ThreadList {
@@ -554,6 +557,15 @@ fn settle_bucket(bucket: LifecycleBucket, status: ThreadStatus, mark: Option<win
     (LifecycleBucket::Settled, Some(mark))
 }
 
+/// A task's project name: its workspace's, else its folder's.
+fn task_workspace_name(state: &AppState, task: &HomeTask) -> String {
+    task.workspace_id
+        .as_deref()
+        .and_then(|wid| state.workspaces.iter().find(|w| w.id == wid))
+        .map(|w| w.name.clone())
+        .unwrap_or_else(|| task.workspace.rsplit('/').next().unwrap_or(&task.workspace).to_string())
+}
+
 /// Pure builder for the unified thread list.
 ///
 /// Reuses `sidebar::group_panes`, `sidebar::tasks_elsewhere`, and `sidebar::task_row_state`.
@@ -566,14 +578,29 @@ pub fn build_threads(
     let mut items = Vec::new();
     let mut seen_tasks: HashSet<String> = HashSet::new();
 
+    // Archived threads first, so none of the live passes below lists them.
+    let mut archived = Vec::new();
+    let mut stowed: HashSet<&str> = HashSet::new();
+    let mut by_age: Vec<&HomeTask> = tasks.iter().collect();
+    by_age.sort_by_key(|t| std::cmp::Reverse(t.updated));
+    for task in by_age {
+        let panes = super::thread_overview::archived_thread_panes(state, task);
+        if panes.is_empty() || !seen_tasks.insert(task.id.clone()) {
+            continue;
+        }
+        stowed.extend(panes.iter().map(|p| p.id.as_str()));
+        let ws_name = task_workspace_name(state, task);
+        archived.push(build_task_item(state, task, &panes, task.workspace_id.clone(), ws_name, runtime.get(&task.id), now_secs));
+    }
+    for ws in &state.workspaces {
+        archived.extend(ws.panes.iter().filter(|p| p.archived && !stowed.contains(p.id.as_str())).map(|p| build_pane_item(state, ws, p)));
+    }
+
     // Every workspace: a paired machine's sessions are threads like the local ones.
     for ws in &state.workspaces {
         let grouped = group_panes(ws, tasks);
         for g in grouped.tasks {
             if !seen_tasks.insert(g.task.id.clone()) {
-                continue;
-            }
-            if super::thread_overview::remote_task_archived(state, g.task) {
                 continue;
             }
             // Collect all live panes of this task across workspaces if any spanned workspaces.
@@ -619,9 +646,6 @@ pub fn build_threads(
         if !seen_tasks.insert(task.id.clone()) {
             continue;
         }
-        if super::thread_overview::remote_task_archived(state, task) {
-            continue;
-        }
         let panes: Vec<&Pane> = task.panes.iter().filter_map(|id| state.pane(id)).filter(|p| !p.archived).collect();
         let ws_name = task.workspace.rsplit('/').next().unwrap_or(&task.workspace).to_string();
         items.push(build_task_item(
@@ -640,12 +664,7 @@ pub fn build_threads(
     settled.sort_by_key(|t| std::cmp::Reverse(t.updated));
     for task in settled {
         let panes: Vec<&Pane> = task.panes.iter().filter_map(|id| state.pane(id)).filter(|p| !p.archived).collect();
-        let ws_name = task
-            .workspace_id
-            .as_deref()
-            .and_then(|wid| state.workspaces.iter().find(|w| w.id == wid))
-            .map(|w| w.name.clone())
-            .unwrap_or_else(|| task.workspace.rsplit('/').next().unwrap_or(&task.workspace).to_string());
+        let ws_name = task_workspace_name(state, task);
         items.push(build_task_item(
             state,
             task,
@@ -672,7 +691,7 @@ pub fn build_threads(
             .then_with(|| b.updated.cmp(&a.updated))
     });
 
-    ThreadList { items }
+    ThreadList { items, archived }
 }
 
 /// One entry of the Lifecycle sidebar's project filter (`All projects`, each workspace,

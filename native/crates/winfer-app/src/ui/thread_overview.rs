@@ -17,7 +17,7 @@ use super::thread_view::{
 use super::threads::{SubThread, ThreadId, ThreadList, ThreadStatus, ThreadSubagent};
 use super::*;
 use crate::code::protocol::Cmd;
-use crate::model::{AgentStatus, AppState, THREAD_TILE_PREFIX, View, WorktreeInfo, is_thread_tile_id};
+use crate::model::{AgentStatus, AppState, Pane, THREAD_TILE_PREFIX, View, WorktreeInfo, is_thread_tile_id};
 use crate::ui::code_view::{CodeView, spinner};
 use crate::voice::task_pane;
 use gpui_kit::component::tooltip::Tooltip;
@@ -42,36 +42,20 @@ pub fn is_thread_tile(tile_id: &str) -> bool {
     is_thread_tile_id(tile_id)
 }
 
-/// Whether every existing pane of a Light task is currently archived (so the thread rests in
-/// Archive and returns to Overview as soon as any pane is restored).
-fn light_task_all_panes_archived(state: &AppState, task: &HomeTask) -> bool {
-    if task.mode != TaskMode::Light || task.panes.is_empty() {
-        return false;
-    }
-    let mut found = false;
-    for pid in &task.panes {
-        if let Some(p) = state.pane(pid) {
-            found = true;
-            if !p.archived {
-                return false;
-            }
-        }
-    }
-    found
-}
-
-/// True when a `TaskMode::Remote` task's local mirror stub pane exists and is archived.
-pub(super) fn remote_task_archived(state: &AppState, task: &HomeTask) -> bool {
+/// The panes that make `task` an archived thread: every one of its agents still open is in the
+/// archive (a remote thread: its mirror here). Empty: the thread is live.
+pub(super) fn archived_thread_panes<'a>(state: &'a AppState, task: &HomeTask) -> Vec<&'a Pane> {
+    let own = task.panes.iter().filter_map(|id| state.pane(id));
     if task.mode != TaskMode::Remote {
-        return false;
+        let own: Vec<&Pane> = own.collect();
+        return if own.iter().all(|p| p.archived) { own } else { Vec::new() };
     }
-    let (Some(peer), Some(rpane)) = (task.machine.as_deref(), task.remote_pane.as_deref()) else {
-        return false;
+    let (Some(peer), Some(there)) = (task.machine.as_deref(), task.remote_pane.as_deref()) else {
+        return Vec::new();
     };
-    state
-        .all_panes()
-        .find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == rpane))
-        .is_some_and(|p| p.archived)
+    let mirror = state.all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == there));
+    let Some(mirror) = mirror.filter(|p| p.archived) else { return Vec::new() };
+    std::iter::once(mirror).chain(own.filter(|p| p.archived && p.id != mirror.id)).collect()
 }
 
 /// Computes the effective header status for an Overview thread tile:
@@ -95,6 +79,7 @@ pub fn thread_header_status(
 }
 
 /// Computes the authoritative ordered set of Overview tile ids:
+/// Archived threads aren't in `threads.live()`, so they get no tile.
 /// - Every active (non-settled) thread from `threads` -> ONE `"thread:<task_id>"` tile (never N sub-agent panes).
 /// - Every standalone manual shell or direct agent pane -> `<pane_id>`.
 /// - Any standalone remote workspace tile not owned by an open task -> `<pane_id>`.
@@ -105,11 +90,6 @@ pub fn overview_tile_ids(state: &AppState, tasks: &[HomeTask], threads: &ThreadL
     for item in threads.live() {
         match &item.id {
             ThreadId::Task(tid) => {
-                if tasks.iter().find(|t| t.id == *tid).is_some_and(|t| {
-                    light_task_all_panes_archived(state, t) || remote_task_archived(state, t)
-                }) {
-                    continue;
-                }
                 let id = thread_tile_id(tid);
                 if seen.insert(id.clone()) {
                     out.push(id);
@@ -344,6 +324,10 @@ pub(super) struct ThreadUi {
     pub pending_sessions: Vec<(String, crate::model::AddPane)>,
     /// The tiles the Overview shows under the sidebar's project filter (`None`: all of them).
     pub overview_only: Option<HashSet<String>>,
+    /// The archived pane of no thread open full size in the Archived view (`None`: its list).
+    pub archive_open: Option<String>,
+    /// Rows of the Archived view, counted on its title bar tab.
+    pub archived_count: usize,
     /// Open threads whose own agent was saved headless (older versions) were tiled among their
     /// project's panes, once per launch (`thread_first::own_agents_to_tile`).
     pub own_agents_tiled: bool,
@@ -1857,6 +1841,70 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn archived_threads_show_in_the_archive_only_until_restored() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let ws = s.active_workspace_id.clone();
+        let mut add = |provider: &str, headless: bool| s.add_pane(provider, AddPane { workspace_id: Some(ws.clone()), headless, ..Default::default() });
+        let (a, b, b_sub, shell, fork_sub) = (add("winfer", false), add("winfer", false), add("winfer", true), add("shell", false), add("winfer", true));
+        let tasks = vec![
+            task("a", 1, Some(&ws), TaskMode::Light, Stage::Running, vec![a.clone()]),
+            task("b", 2, Some(&ws), TaskMode::Light, Stage::Merged, vec![b.clone(), b_sub.clone()]),
+            task("f", 3, Some(&ws), TaskMode::Fork, Stage::Running, vec![fork_sub.clone()]),
+        ];
+        let build = |s: &AppState| build_threads(s, &tasks, &HashMap::new(), 1_000);
+        let ids = |items: &[super::super::threads::ThreadItem]| {
+            let mut ids: Vec<String> = items.iter().map(|i| i.id.as_str().to_string()).collect();
+            ids.sort();
+            ids
+        };
+        let project = |s: &AppState| s.workspaces.iter().find(|w| w.id == ws).and_then(|w| w.layout.as_ref()).map(leaves).unwrap_or_default();
+
+        let threads = build(&s);
+        assert!(threads.archived.is_empty());
+        s.sync_overview_ids(&overview_tile_ids(&s, &tasks, &threads));
+        s.thread_groups.join("thread:f", "thread:a").unwrap();
+
+        // "Archive thread" on each, and a shell of no thread.
+        for p in [&a, &b, &b_sub, &fork_sub, &shell] {
+            s.archive_pane(p);
+        }
+        let threads = build(&s);
+        assert!(threads.items.is_empty(), "no sidebar section lists an archived thread, settled or not");
+        assert_eq!(ids(&threads.archived), ids_of(&["a", "b", "f", &shell]));
+        assert!(project(&s).is_empty());
+        assert!(overview_tile_ids(&s, &tasks, &threads).is_empty());
+        for p in [&a, &b, &shell] {
+            assert_eq!(project_leaf_thread(&s, &tasks, p), None);
+        }
+        // The group drops its archived members, as `sync_thread_groups` does with these ids.
+        let live = overview_tile_ids(&s, &tasks, &threads);
+        s.thread_groups.retain_members(|m| live.iter().any(|id| id == m));
+        assert!(s.thread_groups.is_empty());
+
+        // Restoring puts a thread back in its project and the Overview; the rest stay.
+        s.unarchive_pane(&a);
+        let threads = build(&s);
+        assert_eq!(ids(&threads.items), ["a"]);
+        assert_eq!(ids(&threads.archived), ids_of(&["b", "f", &shell]));
+        assert_eq!(project(&s), [a.clone()]);
+        assert_eq!(project_leaf_thread(&s, &tasks, &a), Some("a"));
+        assert_eq!(overview_tile_ids(&s, &tasks, &threads), ["thread:a"]);
+
+        // An archived agent of a live thread is a row of its own there, and leaves the thread live.
+        s.unarchive_pane(&b);
+        let threads = build(&s);
+        assert!(threads.find(&ThreadId::Task("b".into())).is_some());
+        assert_eq!(ids(&threads.archived), ids_of(&["f", &shell, &b_sub]));
+    }
+
+    fn ids_of(ids: &[&str]) -> Vec<String> {
+        let mut ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+        ids.sort();
+        ids
+    }
+
+    #[::core::prelude::v1::test]
     fn adopted_remote_thread_maps_to_thread_tile_and_remote_shell_stays_pane_tile() {
         let mut s = AppState::new();
         let rws = s.remote_workspace("peer-1", "rw-1", "home · dane-server");
@@ -1908,6 +1956,7 @@ mod tests {
         s.archive_pane(&agent_stub);
         let threads = build_threads(&s, &tasks, &runtime, 1_000);
         assert!(threads.find(&ThreadId::Task("t-rem".into())).is_none());
+        assert!(threads.archived.iter().any(|i| i.id.as_str() == "t-rem"), "its row in the Archived view");
         let tiles_archived = overview_tile_ids(&s, &tasks, &threads);
         assert!(!tiles_archived.contains(&"thread:t-rem".to_string()));
     }

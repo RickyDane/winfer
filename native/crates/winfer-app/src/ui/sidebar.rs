@@ -1506,7 +1506,7 @@ impl Root {
     fn render_archived_row(&self, ws_name: &str, is_no_project: bool, entry: &ArchivedPane, show_workspace: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         let pane = entry.pane;
-        let active = s.view() == View::Archive && s.focused_pane_id.as_deref() == Some(pane.id.as_str());
+        let active = s.view() == View::Archive && self.thread_ui.archive_open.as_deref() == Some(pane.id.as_str());
         let label = s.pane_label(pane);
         let branch = format_branch(pane.worktree.as_ref().map(|w| w.branch.as_str()));
         let mono = crate::fonts::mono(cx);

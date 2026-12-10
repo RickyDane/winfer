@@ -2,7 +2,7 @@
 //! breadcrumb navigation ("workspace / Thread title / Sub-thread name", the title going back to Main),
 //! and inline quick-answer / Approve routing.
 
-use crate::theme::{H_CHIP, R_SM, SP_7, T_MD, T_SM, T_XS};
+use crate::theme::{H_CHIP, ICON_SM, R_SM, SP_7, T_MD, T_SM, T_XS};
 use crate::ui::kit;
 use super::answer::Via;
 use super::commands::{Command, PaneRef};
@@ -1287,6 +1287,19 @@ impl Root {
                 )
             })
             .children(sub_crumb.as_ref().map(|(v, s)| crate::ui::code_view::sub_status(v, s, c)))
+            .when(!super::thread_overview::archived_thread_panes(self.state.read(cx), t).is_empty(), |d| {
+                let id = t.id.clone();
+                d.child(
+                    kit::button(c, "thread-hdr-restore", kit::Look::Line)
+                        .h(H_CHIP)
+                        .px(px(9.0))
+                        .text_size(T_XS)
+                        .tooltip(|window, cx| Tooltip::new("Archived: put it back into its project and the Overview").build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| this.restore_thread(&id, cx)))
+                        .child(Icon::new(IconName::ArchiveRestore).size(ICON_SM))
+                        .child("Restore"),
+                )
+            })
             .child(
                 ghost("home-task-more")
                     .px_1()
