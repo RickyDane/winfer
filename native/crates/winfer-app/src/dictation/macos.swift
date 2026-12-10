@@ -304,6 +304,13 @@ func authorize(_ done: @escaping (String?) -> Void) {
     }
 }
 
+/// The microphone was refused (captures of ours that don't go through `authorize` only hear silence).
+@_cdecl("wf_mic_denied")
+public func wfMicDenied() -> Bool {
+    let mic = AVCaptureDevice.authorizationStatus(for: .audio)
+    return mic == .denied || mic == .restricted
+}
+
 @_cdecl("wf_dictation_start")
 public func wfDictationStart(_ ctx: UnsafeMutableRawPointer?, _ cb: WfDictationCallback, _ device: UnsafePointer<CChar>?) {
     let device = device.map { String(cString: $0) }
@@ -315,7 +322,8 @@ public func wfDictationStart(_ ctx: UnsafeMutableRawPointer?, _ cb: WfDictationC
             queue.async {
                 guard !session.ended else { return }
                 if let problem {
-                    session.emit(2, problem)
+                    // The refused microphone is its own event: winfer offers the settings pane.
+                    session.emit(problem == micDenied ? 4 : 2, problem)
                     return session.finish()
                 }
                 session.begin()

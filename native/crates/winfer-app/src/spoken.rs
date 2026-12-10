@@ -1059,7 +1059,7 @@ fn play(mp3: &[u8], mark: u64) -> Result<(), String> {
 /// is disconnected once it's over.
 fn queue_update(samples: Vec<f32>, rate: u32, mark: u64) -> mpsc::Receiver<()> {
     let (done_tx, done) = mpsc::channel::<()>();
-    speaker().push_update(Clip { samples, rate, epoch: 0, done: Some(done_tx), ack: false, wake_reply: false }, mark);
+    speaker().push_update(Clip { samples, rate, epoch: 0, done: Some(done_tx), ack: false, wake_reply: false, text: String::new() }, mark);
     done
 }
 
@@ -1265,6 +1265,32 @@ static LIVE_OPEN: AtomicBool = AtomicBool::new(false);
 static LIVE_PLAYING: AtomicBool = AtomicBool::new(false);
 /// The currently playing live clip is a wake-activation reply ("Hmm?" / "Yes, sir?" / "Hm?" / "Ja, Sir?").
 static WAKE_REPLY_PLAYING: AtomicBool = AtomicBool::new(false);
+/// The sentence of a live reply being said (the voice strip's caption).
+static CAPTION: Mutex<Caption> = Mutex::new(Caption(None));
+
+/// The caption follows the pieces as they're played: set as one starts, kept while the next piece
+/// of the same reply is on its way, gone once the reply has been said or cut off.
+#[derive(Default)]
+struct Caption(Option<String>);
+
+impl Caption {
+    fn start(&mut self, piece: &str) {
+        self.0 = (!piece.is_empty()).then(|| piece.to_string());
+    }
+
+    /// A piece is over; `more`: the reply goes on.
+    fn ended(&mut self, more: bool) {
+        if !more {
+            self.0 = None;
+        }
+    }
+}
+
+/// The sentence being said right now, as it's spoken (no markdown).
+pub fn saying() -> Option<String> {
+    CAPTION.lock().ok().and_then(|c| c.0.clone())
+}
+
 /// Bumped by [`live_cut`]: what live voice had queued from before is dropped.
 static LIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The live voice session that may cut and hold (an old one's late calls do nothing).
@@ -1329,7 +1355,7 @@ fn fetch_piece(agent: &ureq::Agent, job: &Job) -> Option<Clip> {
         return None;
     }
     trace(|| format!("live piece in {} ms ({:.1} s): {}", started.elapsed().as_millis(), samples.len() as f64 / rate.max(1) as f64, job.text));
-    Some(Clip { samples, rate, epoch: job.epoch, done: None, ack: false, wake_reply: false })
+    Some(Clip { samples, rate, epoch: job.epoch, done: None, ack: false, wake_reply: false, text: job.text.clone() })
 }
 
 /// The piece from whoever is to say it: Fish Audio, with the local voice behind it, or that alone.
@@ -1398,6 +1424,9 @@ pub fn live_cut() {
     LIVE_OPEN.store(false, Ordering::SeqCst);
     if let Ok(mut q) = speaker().queue.lock() {
         q.clear_live();
+    }
+    if let Ok(mut c) = CAPTION.lock() {
+        c.ended(false);
     }
     speaker().wake.notify_all();
 }
@@ -1587,7 +1616,7 @@ fn play_cached(
     let s = speaker();
     if let Ok(mut q) = s.queue.lock() {
         let slot = q.reserve(crate::playback::stops(), epoch, Instant::now());
-        q.fill(slot, Some(Clip { samples: samples.to_vec(), rate, epoch, done: None, ack: true, wake_reply }));
+        q.fill(slot, Some(Clip { samples: samples.to_vec(), rate, epoch, done: None, ack: true, wake_reply, text: phrase.to_string() }));
     }
     s.wake.notify_all();
     true
@@ -1863,6 +1892,8 @@ struct Clip {
     ack: bool,
     /// A wake-activation reply ("Hmm?" / "Yes, sir?" / "Hm?" / "Ja, Sir?").
     wake_reply: bool,
+    /// What a live clip says ([`saying`]).
+    text: String,
 }
 
 struct Speaker {
@@ -2132,6 +2163,11 @@ fn speak_loop() {
             wake_log(|| format!("play start (fresh_output={fresh_output}, lead_in={lead_in_ms}ms, tail={tail_drain_ms}ms, total={secs:.2}s, rate={})", out.rate));
         }
         trace(|| format!("playback start ({lane:?}, {secs:.1} s of audio{})", if overlapping { ", WHILE OTHER AUDIO PLAYS" } else { "" }));
+        if lane == Lane::Live
+            && let Ok(mut c) = CAPTION.lock()
+        {
+            c.start(&clip.text);
+        }
         let started = Instant::now();
         let mut why = "";
         while !out.done() {
@@ -2166,6 +2202,11 @@ fn speak_loop() {
         WAKE_REPLY_PLAYING.store(false, Ordering::SeqCst);
         LIVE_PLAYING.store(false, Ordering::SeqCst);
         drop(clip.done);
+        let more = why.is_empty() && (LIVE_OPEN.load(Ordering::SeqCst) || s.queue.lock().is_ok_and(|q| q.live_pending(stale)));
+        // An acknowledgement giving way to the answer is replaced by its first sentence.
+        if let Ok(mut c) = CAPTION.lock() {
+            c.ended(more);
+        }
         idle_since = Instant::now();
         if clip.wake_reply {
             wake_log(|| format!("play end (elapsed={}ms{why})", started.elapsed().as_millis()));
@@ -2182,6 +2223,25 @@ fn live_coming_locked(q: &Queue<Clip>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_caption_follows_the_pieces_as_they_are_said() {
+        let mut sentences = super::Sentences::default();
+        let mut pieces = sentences.push("Your **Mac** is a MacBook Pro. It has 36 GB of memory. ");
+        pieces.extend(sentences.finish());
+        let pieces: Vec<String> = pieces.iter().map(|p| super::speakable(p)).collect();
+        assert_eq!(pieces, ["Your Mac is a MacBook Pro.", "It has 36 GB of memory."]);
+        let mut caption = super::Caption(None);
+        caption.start(&pieces[0]);
+        assert_eq!(caption.0.as_deref(), Some("Your Mac is a MacBook Pro."));
+        // The next sentence is still being fetched: the last one stays.
+        caption.ended(true);
+        assert_eq!(caption.0.as_deref(), Some("Your Mac is a MacBook Pro."));
+        caption.start(&pieces[1]);
+        assert_eq!(caption.0.as_deref(), Some("It has 36 GB of memory."));
+        caption.ended(false);
+        assert_eq!(caption.0, None);
+    }
+
     use super::*;
 
     #[test]

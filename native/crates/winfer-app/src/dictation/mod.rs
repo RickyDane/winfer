@@ -19,11 +19,21 @@ pub enum Event {
     /// Everything heard so far; `done` once it is final.
     Text { text: String, done: bool },
     Error(String),
+    /// The user hasn't allowed the microphone (Privacy & Security): the text says where.
+    MicDenied(String),
     Ended,
 }
 
 pub fn supported() -> bool {
     cfg!(any(target_os = "macos", windows))
+}
+
+/// Whether the user refused winfer the microphone (only macOS says).
+pub fn mic_denied() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::mic_denied();
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// The speech language that hears German and English, whichever is spoken (the default).
