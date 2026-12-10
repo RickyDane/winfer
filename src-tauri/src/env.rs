@@ -62,6 +62,21 @@ pub fn env_var(name: &str) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
+/// `CLAUDE_CODE_ENTRYPOINT` for Claude Code that winfer runs headlessly (`-p`, stream-json): the
+/// user's own when their environment sets one, else "winfer". Headless Claude Code otherwise
+/// reports `sdk-cli`, which uses up the 5-hour window about 1.8x faster for the same work
+/// (anthropics/claude-code#97074). Interactive panes keep Claude Code's own `cli`.
+pub fn claude_entrypoint() -> (&'static str, String) {
+    claude_entrypoint_from(env_var(CLAUDE_ENTRYPOINT))
+}
+
+pub const CLAUDE_ENTRYPOINT: &str = "CLAUDE_CODE_ENTRYPOINT";
+
+/// [`claude_entrypoint`] given the host environment's value.
+pub fn claude_entrypoint_from(host: Option<String>) -> (&'static str, String) {
+    (CLAUDE_ENTRYPOINT, host.filter(|v| !v.is_empty()).unwrap_or_else(|| "winfer".into()))
+}
+
 /// Full path of a program on the login PATH. On Windows this also finds npm shims like
 /// `codex.cmd`, which `Command::new("codex")` would miss.
 pub fn find_command(command: &str) -> Option<PathBuf> {
