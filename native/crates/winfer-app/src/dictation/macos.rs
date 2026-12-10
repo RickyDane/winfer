@@ -13,6 +13,7 @@ unsafe extern "C" {
     fn wf_speech_context(terms: *const c_char);
     fn wf_speech_language(language: *const c_char);
     fn wf_speech_require_local(require: bool);
+    fn wf_mic_denied() -> bool;
 }
 
 extern "C" fn on_event(ctx: *mut c_void, kind: i32, text: *const c_char) {
@@ -21,17 +22,27 @@ extern "C" fn on_event(ctx: *mut c_void, kind: i32, text: *const c_char) {
     }
     let text = if text.is_null() { String::new() } else { unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned() };
     let tx = unsafe { &*(ctx as *const async_channel::Sender<Event>) };
-    let ev = match kind {
-        0 => Event::Text { text, done: false },
-        1 => Event::Text { text, done: true },
-        2 => Event::Error(text),
-        _ => Event::Ended,
-    };
+    let ev = event_of(kind, text);
     let ended = ev == Event::Ended;
     let _ = tx.try_send(ev);
     if ended {
         // Swift calls `ended` exactly once per session, after which it drops the context.
         drop(unsafe { Box::from_raw(ctx as *mut async_channel::Sender<Event>) });
+    }
+}
+
+pub fn mic_denied() -> bool {
+    unsafe { wf_mic_denied() }
+}
+
+/// The Swift side's event kinds (`macos.swift`).
+fn event_of(kind: i32, text: String) -> Event {
+    match kind {
+        0 => Event::Text { text, done: false },
+        1 => Event::Text { text, done: true },
+        2 => Event::Error(text),
+        4 => Event::MicDenied(text),
+        _ => Event::Ended,
     }
 }
 
@@ -65,4 +76,16 @@ pub fn stop() {
 
 pub fn cancel() {
     unsafe { wf_dictation_cancel() };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Event, event_of};
+
+    #[test]
+    fn a_refused_microphone_is_its_own_event() {
+        assert_eq!(event_of(4, "Allow winfer".into()), Event::MicDenied("Allow winfer".into()));
+        assert_eq!(event_of(2, "Recognition failed".into()), Event::Error("Recognition failed".into()));
+        assert_eq!(event_of(3, String::new()), Event::Ended);
+    }
 }

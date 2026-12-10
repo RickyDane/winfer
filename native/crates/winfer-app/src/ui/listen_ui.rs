@@ -2,7 +2,6 @@
 //! utterances of continuous listening, offers in the bubble, "not you", auto-mute during calls,
 //! and holding a turn Jarvis took up unasked to answering and reading.
 
-use crate::theme::{T_SM, T_XS};
 use super::*;
 use crate::code::protocol::{Cmd, Mode as Permission};
 use crate::code::state::Item;
@@ -305,6 +304,11 @@ impl Root {
         cx.notify();
     }
 
+    /// Voice mode closed with an offer up: gone, without counting as a correction.
+    pub(super) fn listen_drop_offer(&mut self) {
+        self.listen.session.offer = None;
+    }
+
     /// The offer's ✕. In the shadow run it says "that wasn't for you", which counts for the
     /// threshold.
     pub(super) fn listen_dismiss_offer(&mut self, cx: &mut Context<Self>) {
@@ -482,28 +486,9 @@ impl Root {
             });
         }
     }
-
-    /// The offer in the main window (without the bubble).
-    pub(super) fn render_listen_offer(&mut self, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (text, shadow) = self.listen_offer()?;
-        let c = *c;
-        let button = |id: &'static str, label: &'static str| div().id(id).px_2().py_1().rounded_md().cursor_pointer().text_size(T_SM).hover(move |d| d.bg(c.hover)).child(label);
-        Some(
-            div().absolute().bottom(px(if self.voice_on() { 140.0 } else { 16.0 })).left_0().right_0().flex().justify_center()
-                .child(
-                    div().id("listen-offer").w(px(400.0)).flex().flex_col().gap_1().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_lg().px_3().py_2().occlude()
-                        .child(div().text_size(T_XS).text_color(c.subtle).child(offer_title(shadow)))
-                        .child(div().text_size(px(12.5)).text_color(c.fg).whitespace_normal().child(text.chars().take(280).collect::<String>()))
-                        .child(div().flex().justify_end().gap_1()
-                            .child(button("listen-offer-no", "Not for you").text_color(c.muted).on_click(cx.listener(|this, _, _, cx| this.listen_dismiss_offer(cx))))
-                            .child(button("listen-offer-send", "Send to Jarvis").text_color(c.accent).on_click(cx.listener(|this, _, _, cx| this.listen_send_offer(cx))))),
-                )
-                .into_any_element(),
-        )
-    }
 }
 
-/// What an offer is headed with, here and in the bubble's panel.
+/// What an offer is headed with, in the bubble's panel.
 pub(super) fn offer_title(shadow: bool) -> &'static str {
     if shadow { "Shadow run: Jarvis would have answered" } else { "Was that for Jarvis?" }
 }

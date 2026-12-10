@@ -2,9 +2,11 @@
 //! A request (the wake phrase, the shortcut, the title bar's wave button, or the follow-up window
 //! after an answer) is heard on the device (or by OpenAI's transcription, if chosen), handed to
 //! Home's conductor as the user's message (shown in its chat at once), acknowledged aloud, and
-//! Home's reply is spoken in the Fish voice while it's written. The HUD shows what it's doing.
+//! Home's reply is spoken in the Fish voice while it's written. The strip on Home's composer (and
+//! the title bar pill elsewhere, `voice_strip.rs`) shows what it's doing.
 
-use crate::theme::T_SM;
+use super::menu::{Badge, MenuItem};
+use super::voice_strip::{self, Action, Ear, Facts, Place, Problem, Strip, VoiceOn, quiet_problem};
 use super::voice_tools;
 use super::*;
 use crate::backend;
@@ -15,17 +17,6 @@ use crate::voice::stream::{Conversation, Origin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-
-/// What the ears are doing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Ear {
-    #[default]
-    Off,
-    /// Hearing a request; `follow_up`: the window after an answer (it closes quietly).
-    Listening { follow_up: bool },
-    /// OpenAI is transcribing it.
-    Transcribing,
-}
 
 /// What the ears and the conversation are at, for the desktop bubble.
 pub(super) struct VoiceFacts {
@@ -45,6 +36,9 @@ enum ToggleAction {
     FinishCapture,
     Ignore,
 }
+
+/// macOS's Privacy & Security → Microphone pane.
+const MIC_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 
 /// How long after Jarvis speaks a wake reply ("Hmm?" / "Yes, sir?") STT echo of that phrase is stripped.
 const WAKE_REPLY_ECHO_WINDOW: Duration = Duration::from_secs(15);
@@ -114,8 +108,12 @@ pub(super) struct VoiceUi {
     mark: u64,
     session: u64,
     follow: FollowUp,
+    /// What went wrong, shown in the strip until acted on, closed or listened over.
+    problem: Option<Problem>,
+    /// The capture in progress is a follow-up window's.
+    capture_follow_up: bool,
     /// A conversation is going on (from the first request until it's all said and the follow-up
-    /// window closed): the HUD shows, and Home's replies to events are spoken.
+    /// window closed): the strip shows, and Home's replies to events are spoken.
     active: bool,
     /// True when the current listening/wake/barge-in capture silenced active speech playback, so
     /// saying nothing (quiet timeout / bare wake / released barge-in) cuts the interrupted reply.
@@ -234,6 +232,7 @@ impl Root {
         let handed = self.jarvis_heard(text.trim(), true, cx);
         self.orchestrate(&handed, false, Authority::Full, cx)?;
         self.home.voice_turn = spoken_waiting;
+        self.voice.problem = None;
         self.voice.heard.clear();
         self.voice.asked = Some(text.trim().to_string());
         self.voice.answered = None;
@@ -244,6 +243,10 @@ impl Root {
     /// follow-up window opens.
     pub(super) fn voice_mute(&mut self, cx: &mut Context<Self>) {
         self.voice.follow.disarm();
+        if self.voice_on() {
+            // The strip stays, to unmute from.
+            self.voice.problem = Some(Problem::Muted);
+        }
         if self.voice.ear != Ear::Off {
             self.voice.epoch += 1;
             self.voice_end_capture();
@@ -294,15 +297,20 @@ impl Root {
     fn voice_start_listening(&mut self, follow_up: bool, cx: &mut Context<Self>) {
         let wake_reply = crate::spoken::wake_reply_active();
         let was_speaking = !follow_up && !wake_reply && (crate::spoken::live_active() || crate::playback::is_playing());
-        if crate::voice::mic::muted() {
+        let muted = crate::voice::mic::muted();
+        // Refused in the system's settings: a capture would only hear silence.
+        if muted || crate::dictation::mic_denied() {
             if was_speaking {
                 self.voice_barge_in();
             }
             if !follow_up {
-                self.toast("The microphone is muted. Unmute it to talk to Jarvis.", cx);
+                self.voice.problem = Some(if muted { Problem::Muted } else { Problem::MicDenied });
+                cx.notify();
             }
             return;
         }
+        self.voice.problem = None;
+        self.voice.capture_follow_up = follow_up;
         if self.voice.should_silence_on_start_listening(follow_up, wake_reply) {
             // Talking while Jarvis works or speaks: quiet playback so the mic doesn't hear him,
             // without cutting the ongoing turn if the user steers.
@@ -337,12 +345,12 @@ impl Root {
         // Windows' recognizer may use Microsoft's service.
         if crate::local_tier::on() && !cfg!(target_os = "macos") {
             self.voice.ear = Ear::Off;
-            self.toast("“Local only” has no on-device speech recognition on this system yet.", cx);
+            self.voice_failed("Couldn’t listen", "“Local only” has no on-device speech recognition on this system yet.".into(), cx);
             return;
         }
         if !crate::dictation::supported() {
             self.voice.ear = Ear::Off;
-            self.toast("Speech recognition isn't available on this system.", cx);
+            self.voice_failed("Couldn’t listen", "Speech recognition isn't available on this system.".into(), cx);
             return;
         }
         let epoch = self.voice.epoch;
@@ -403,7 +411,11 @@ impl Root {
                 None
             }
             Some(crate::dictation::Event::Error(e)) => {
-                self.toast_action(format!("Jarvis couldn't listen: {e}"), "Open settings", Command::Settings(Some("voice".into())), cx);
+                self.voice_failed("Couldn’t listen", e, cx);
+                Some(End::Quiet)
+            }
+            Some(crate::dictation::Event::MicDenied(_)) => {
+                self.voice.problem = Some(Problem::MicDenied);
                 Some(End::Quiet)
             }
             Some(crate::dictation::Event::Ended) => Some(self.voice.endpoint.as_ref().map_or(End::Quiet, TextEndpoint::finish)),
@@ -441,7 +453,7 @@ impl Root {
     fn voice_record(&mut self, wait: Duration, terms: Vec<String>, cx: &mut Context<Self>) {
         let Some(key) = winfer_backend::realtime::stored_api_key() else {
             self.voice.ear = Ear::Off;
-            self.toast_action("OpenAI transcription needs an OpenAI API key.", "Open settings", Command::Settings(Some("voice".into())), cx);
+            self.voice_failed("Couldn’t listen", "OpenAI transcription needs an OpenAI API key.".into(), cx);
             return;
         };
         let epoch = self.voice.epoch;
@@ -494,7 +506,7 @@ impl Root {
                     let _ = this.update(cx, |this, cx| {
                         if this.voice.epoch == epoch {
                             if let Err(e) = other {
-                                this.toast(format!("Jarvis couldn't listen: {e}"), cx);
+                                this.voice_failed("Couldn’t listen", e, cx);
                             }
                             this.voice_heard(End::Quiet, cx);
                         }
@@ -524,8 +536,8 @@ impl Root {
                     Ok(t) if !t.trim().is_empty() => this.voice_heard(End::Said(t), cx),
                     Ok(_) => this.voice_heard(End::Quiet, cx),
                     Err(e) => {
+                        this.voice_failed("Couldn’t transcribe that", e, cx);
                         this.voice_heard(End::Quiet, cx);
-                        this.toast(format!("Jarvis couldn't transcribe that: {e}"), cx);
                     }
                 }
             });
@@ -567,6 +579,10 @@ impl Root {
             // Nothing said (quiet timeout or follow-up ended): cut if active speech was
             // interrupted, else resume any held turn.
             End::Quiet => {
+                // What already went wrong says more than "nothing heard".
+                if self.voice.problem.is_none() {
+                    self.voice.problem = quiet_problem(self.voice.capture_follow_up, self.voice.interrupted_speech);
+                }
                 self.voice.heard.clear();
                 self.voice_capture_empty(cx);
             }
@@ -574,7 +590,13 @@ impl Root {
         cx.notify();
     }
 
-    /// The wake phrase was heard: the HUD shows what follows it. Playback is silenced without
+    /// Something went wrong: told in the strip.
+    pub(super) fn voice_failed(&mut self, title: &'static str, text: String, cx: &mut Context<Self>) {
+        self.voice.problem = Some(if crate::dictation::mic_denied() { Problem::MicDenied } else { Problem::Failed { title, text } });
+        cx.notify();
+    }
+
+    /// The wake phrase was heard: the strip shows what follows it. Playback is silenced without
     /// cutting an ongoing turn so the request can steer it. For a bare wake phrase, Jarvis replies
     /// aloud ("Hmm?" / "Yes, sir?" in EN; "Hm?" / "Ja, Sir?" in DE) after silencing any prior speech.
     pub(super) fn voice_woke(&mut self, request: &str, interrupted: bool, cx: &mut Context<Self>) {
@@ -582,6 +604,7 @@ impl Root {
         self.voice.epoch += 1;
         self.voice.ear = Ear::Off;
         self.voice.active = true;
+        self.voice.problem = None;
         self.voice.follow.disarm();
         self.voice_silence_for_listening(interrupted);
         self.voice.heard = request.to_string();
@@ -684,11 +707,12 @@ impl Root {
         let handed = if authority == Authority::Full { self.jarvis_heard(&text, false, cx) } else { text.clone() };
         if let Err(e) = self.orchestrate(&handed, false, authority, cx) {
             self.voice_capture_empty(cx);
-            self.toast(format!("Couldn't hand that to Home: {e}"), cx);
+            self.voice_failed("Couldn’t reach Home", e, cx);
             return false;
         }
         self.voice.interrupted_speech = false;
         self.voice.active = true;
+        self.voice.problem = None;
         self.voice.asked = Some(text.clone());
         self.voice.answered = None;
         let stopped = crate::playback::stopped_since(self.voice.mark);
@@ -895,6 +919,7 @@ impl Root {
         self.voice.ear = Ear::Off;
         self.voice.follow.disarm();
         self.voice.talk.clear();
+        self.voice.problem = None;
         self.home.voice_turn = false;
         self.voice.active = false;
         cx.notify();
@@ -906,46 +931,112 @@ impl Root {
             return true;
         }
         if !self.voice_on() {
-            return false;
+            // A message left in Home's strip.
+            let shown = self.state.read(cx).view() == View::Home && self.voice.problem.take().is_some();
+            cx.notify();
+            return shown;
         }
         self.stop_voice(cx);
         true
     }
 
-    pub(super) fn render_voice_hud(&mut self, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.voice_on() {
-            return None;
+    /// What the strip and the pill show now.
+    pub(super) fn voice_strip(&self, cx: &App) -> Option<Strip> {
+        #[cfg(debug_assertions)]
+        if let Some(facts) = voice_strip::demo() {
+            return voice_strip::content(&facts);
         }
-        let c = *c;
+        let v = &self.voice;
         let speaking = crate::spoken::live_active();
-        let thinking = self.voice.ear == Ear::Off && self.voice.talk.open() && !speaking;
-        let (label, color) = match self.voice.ear {
-            Ear::Listening { follow_up: true } => ("Listening for a follow-up…".to_string(), c.success),
-            Ear::Listening { follow_up: false } => ("Listening…".to_string(), c.success),
-            Ear::Transcribing => ("Transcribing…".to_string(), c.muted),
-            Ear::Off if speaking => ("Speaking".to_string(), c.accent),
-            Ear::Off if thinking => (format!("Thinking · {}", self.orchestrator_step(cx).unwrap_or_else(|| "thinking".into())), c.accent),
-            Ear::Off => ("Jarvis".to_string(), c.muted),
-        };
-        let line = |who: &str, text: &str, color: Hsla| {
-            div().flex().gap_1p5().text_size(T_SM).child(div().text_color(color).child(who.to_string())).child(div().flex_1().min_w_0().text_color(c.fg).whitespace_normal().child(text.chars().take(280).collect::<String>()))
-        };
-        let you = if self.voice.heard.is_empty() { self.voice.asked.as_deref() } else { Some(self.voice.heard.as_str()) };
-        let you = you.map(|t| line("You", t, c.subtle));
-        let answered = self.voice.answered.as_deref().map(|t| line("Jarvis", t, c.accent));
-        Some(
-            div().absolute().bottom(px(16.0)).left_0().right_0().flex().justify_center()
-                .child(
-                    div().id("voice-hud").w(px(400.0)).flex().flex_col().gap_1p5().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_lg().px_3().py_2().occlude()
-                        .child(div().flex().items_center().gap_2()
-                            .child(if thinking { crate::ui::code_view::spinner(c.accent, 14.0, "voice-step-sp").into_any_element() } else { Icon::new(IconName::AudioLines).size(px(15.0)).text_color(color).into_any_element() })
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(c.fg).child(label))
-                            .child(div().id("voice-stop").p_1p5().rounded_md().cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)).tooltip(crate::ui::code_view::tip("Stop (Esc)".to_string())).child(Icon::new(IconName::X).size(px(15.0))).on_click(cx.listener(|this, _, _, cx| this.stop_voice(cx)))))
-                        .children(you)
-                        .children(answered),
-                )
-                .into_any_element(),
-        )
+        let thinking = v.ear == Ear::Off && v.talk.open() && !speaking;
+        let started = thinking.then(|| self.orchestrator_since(cx)).flatten();
+        voice_strip::content(&Facts {
+            ear: v.ear,
+            wake_capturing: self.wake_capturing(),
+            following: v.active && self.listen_following(),
+            on: self.voice_on(),
+            heard: v.heard.clone(),
+            interrupted: v.interrupted_speech,
+            speaking,
+            saying: crate::spoken::saying(),
+            thinking,
+            step: thinking.then(|| self.orchestrator_step(cx)).flatten(),
+            secs: started.map(|t| crate::code::state::now_ms().saturating_sub(t) / 1000),
+            muted: crate::voice::mic::muted(),
+            offer: self.listen_offer(),
+            problem: v.problem.clone(),
+        })
+    }
+
+    pub(super) fn voice_place(&self, cx: &App) -> Place {
+        voice_strip::place(self.state.read(cx).view() == View::Home, self.home.thread.is_some())
+    }
+
+    /// Hands Home's chat its strip (none while it isn't what's shown), and tells every composer
+    /// whether voice mode is up.
+    pub(super) fn sync_voice_strip(&mut self, cx: &mut Context<Self>) {
+        let strip = self.voice_strip(cx);
+        cx.set_global(VoiceOn(strip.is_some()));
+        let Some(view) = self.home.views.get(CONDUCTOR).cloned() else { return };
+        let here = self.voice_place(cx) == Place::Strip;
+        let keys = super::commands::keys_for(&Command::LiveVoice, self.state.read(cx));
+        view.update(cx, |v, cx| v.set_voice(strip.filter(|_| here).map(|s| (s, keys)), cx));
+    }
+
+    /// A click in the strip or the pill.
+    pub(super) fn voice_strip_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Action::Toggle => self.toggle_voice(window, cx),
+            Action::Mute => self.set_mic_muted(true, window, cx),
+            Action::Unmute => {
+                self.set_mic_muted(false, window, cx);
+                self.voice.problem = None;
+                if !self.voice_speaking() {
+                    self.voice_start_listening(false, cx);
+                }
+            }
+            Action::Close => {
+                self.listen_drop_offer();
+                self.stop_voice(cx);
+            }
+            Action::ModeMenu(at) => self.voice_mode_menu(at, cx),
+            Action::SendOffer => self.listen_send_offer(cx),
+            Action::DismissOffer => self.listen_dismiss_offer(cx),
+            Action::VoiceSettings => {
+                self.voice.problem = None;
+                self.execute(Command::Settings(Some("voice".into())), window, cx);
+            }
+            Action::Retry => {
+                self.voice.problem = None;
+                self.wake_retry();
+                self.voice_start_listening(false, cx);
+            }
+            Action::SystemSettings => cx.open_url(MIC_SETTINGS),
+        }
+        cx.notify();
+    }
+
+    /// Development aid: `WINFER_NATIVE_VOICE=modemenu` opens the label's menu once, for screenshots.
+    #[cfg(debug_assertions)]
+    pub(super) fn voice_demo_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        static OPENED: AtomicBool = AtomicBool::new(false);
+        if self.state.read(cx).hydrated && std::env::var("WINFER_NATIVE_VOICE").as_deref() == Ok("modemenu") && !OPENED.swap(true, Ordering::SeqCst) {
+            let size = window.viewport_size();
+            self.voice_mode_menu(point(size.width * 0.34, size.height - px(250.0)), cx);
+        }
+    }
+
+    fn voice_mode_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        use crate::listen::Mode;
+        let now = self.listen_mode(cx);
+        let icon = |name: IconName| Badge::Icon(Icon::new(name));
+        let mut items: Vec<MenuItem> = [(Mode::Push, "Push to talk", IconName::Mic), (Mode::Wake, "Wake phrase", IconName::Ear), (Mode::Continuous, "Continuously", IconName::Radio)]
+            .into_iter()
+            .map(|(mode, label, name)| MenuItem::run(label, move |this, _, cx| this.set_listen_mode(mode, cx)).badge(icon(name)).checked(mode == now))
+            .collect();
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::command("Voice settings…", Command::Settings(Some("voice".into()))).badge(Badge::Icon(Icon::new(crate::assets::AppIcon::Gear))));
+        self.open_menu(at, None, items, cx);
     }
 }
 
@@ -961,7 +1052,7 @@ fn whole(text: &str) -> Vec<String> {
 mod tests {
     use super::{Ear, Origin, ToggleAction, VoiceUi};
     use crate::code::protocol::{Cmd, Ev};
-    use crate::code::state::CodeState;
+    use crate::code::state::{CodeState, Item};
     use crate::voice::stream::VOICE_PREFIX;
 
     #[test]
@@ -1052,6 +1143,26 @@ mod tests {
         assert_eq!(end.origin, Some(Origin::Voice));
         assert!(!end.waiting && !end.cut && !end.holding);
         assert_eq!(said, ["Building the simulation now.", "Opening the black hole view.", "Next on your calendar is Standup at 3."]);
+    }
+
+    #[test]
+    fn a_spoken_exchange_is_in_the_chat_once() {
+        let mut state = CodeState::default();
+        let mut voice = VoiceUi::default();
+        state.submit(&format!("{VOICE_PREFIX} what hardware is this"), &[], None);
+        voice.talk.asked(&state.items, false);
+        state.apply(Ev::TurnStart);
+        state.apply(Ev::TextDelta { id: "t1".into(), text: "A **MacBook Pro**. With 36".into() });
+        voice.talk.changed(&state.items, false);
+        state.apply(Ev::Text { id: "t1".into(), text: "A **MacBook Pro**. With 36 GB.".into() });
+        state.apply(Ev::TurnDone { ms: None });
+        voice.talk.turn_ended(&state.items, false);
+        let said: Vec<&str> = state.items.iter().filter_map(|i| match i {
+            Item::User { text, .. } | Item::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        // The request as heard and the answer as written (markdown and all), each once.
+        assert_eq!(said, [format!("{VOICE_PREFIX} what hardware is this").as_str(), "A **MacBook Pro**. With 36 GB."]);
     }
 
     #[test]

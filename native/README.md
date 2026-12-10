@@ -134,6 +134,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_DEVICE_DEMO=1` (`menu`: with the start menu open): the Devices panel shows two made-up Android devices, one mirrored with a drawn screen; `WINFER_NATIVE_LAYER=devices` opens it
 - `WINFER_NATIVE_WORKSPACE=<dir>`: opens a workspace for this folder at launch
 - `WINFER_NATIVE_VIEW=start|workspace|overview|home`: starts in this view instead of the start page
+- `WINFER_NATIVE_VOICE=<state>`: shows voice mode's strip (Home's composer) or title bar pill (any other view) in that state with made-up content, without a microphone or a voice: `listening`, `partial`, `transcribing`, `thinking`, `speaking`, `followup`, `interrupted`, `muted`, `offer`, `nospeech`, `error`, `denied`, `modemenu` (listening with the mode menu open)
 - `WINFER_NATIVE_LAYER=keys:<shortcut id>,…`: runs those shortcuts in order once the agents are detected; extra
   steps: `enter` (confirm the New pane dialog), `start-thread` (send the start page's composer),
   `move:2-1-bottom` (drop tile 2 on tile 1's edge: left, right, top or bottom; tiles numbered in reading order) and

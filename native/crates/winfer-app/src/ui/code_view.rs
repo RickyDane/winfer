@@ -107,6 +107,8 @@ struct Dictating {
 
 pub struct CodeView {
     dictation: Option<Dictating>,
+    /// Voice mode's strip on the composer, with the shortcut shown on its button.
+    voice: Option<(super::root::voice_strip::Strip, Option<String>)>,
     pub(super) model: Entity<CodeModel>,
     pub(super) app: Entity<AppState>,
     list: ListState,
@@ -191,6 +193,11 @@ const PAGE_ROWS: usize = 30;
 pub struct OpenLink(pub String);
 
 impl EventEmitter<OpenLink> for CodeView {}
+
+/// A click in the voice strip on this chat's composer (only Home's chat has one).
+pub struct VoiceAction(pub super::root::voice_strip::Action);
+
+impl EventEmitter<VoiceAction> for CodeView {}
 impl EventEmitter<super::root::thread_view::SubThreadEvent> for CodeView {}
 impl EventEmitter<super::setup_view::SetupActionEvent> for CodeView {}
 
@@ -1006,7 +1013,7 @@ impl CodeView {
         list.set_follow_mode(FollowMode::Tail);
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
+        Self { dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -1062,6 +1069,13 @@ impl CodeView {
     pub(super) fn set_refs(&mut self, refs: super::root::home_nav::Refs, cx: &mut Context<Self>) {
         if self.refs.as_deref() != Some(&refs) {
             self.refs = Some(Rc::new(refs));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_voice(&mut self, voice: Option<(super::root::voice_strip::Strip, Option<String>)>, cx: &mut Context<Self>) {
+        if self.voice != voice {
+            self.voice = voice;
             cx.notify();
         }
     }
@@ -1645,7 +1659,7 @@ impl CodeView {
                     self.set_input(&draft, window, cx);
                 }
             }
-            Event::Error(msg) => {
+            Event::Error(msg) | Event::MicDenied(msg) => {
                 if let Some(d) = self.dictation.as_mut() {
                     d.heard = true;
                 }
@@ -2174,6 +2188,7 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
         cache.entry(key.to_string()).or_insert_with(|| images.iter().filter_map(|u| data_image(u)).collect()).clone()
     };
     let top = if first { 0.0 } else if env.compact { 10.0 } else { 22.0 };
+    let spoken = text.starts_with(crate::voice::stream::VOICE_PREFIX);
     let text = display_user_text(text);
     let full = list_wraps(text, 13.0 * env.scale, env.width * 0.78 - 28.0);
     let dbg_key = key.to_string();
@@ -2195,10 +2210,17 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
                     })
                     .child(gpui_kit::img(image).max_h(px(220.0)))
             }))))
-            .when(!text.is_empty(), |d| d.child(
+            .when(!text.is_empty(), |d| {
                 // Selectable like assistant text (mark, then ⌘/Ctrl+C). Keep the user's line breaks.
-                TextView::markdown(SharedString::from(format!("cw-user-{key}")), SharedString::from(text.replace('\n', "  \n"))).selectable(true),
-            )),
+                let said = TextView::markdown(SharedString::from(format!("cw-user-{key}")), SharedString::from(text.replace('\n', "  \n"))).selectable(true);
+                if !spoken {
+                    return d.child(said);
+                }
+                // A request that was spoken carries a small wave.
+                d.child(div().flex().items_start().gap(SP_3)
+                    .child(div().pt(px(4.0 * env.scale)).flex_shrink_0().text_color(c.subtle).child(Icon::new(IconName::AudioLines).size(px(12.0))))
+                    .child(div().min_w_0().when(full, |d| d.flex_1()).child(said)))
+            }),
     ))
 }
 
@@ -3791,7 +3813,8 @@ impl CodeView {
     fn render_status(&self, c: Colors, cx: &App) -> Option<AnyElement> {
         let (_, _, _, _, _, _, show_rate, ..) = self.prefs(cx);
         let st = &self.model.read(cx).state;
-        if !st.busy {
+        // Voice mode has the strip, and Esc ends it rather than the turn.
+        if !st.busy || self.voice.is_some() {
             return None;
         }
         let lay = composer_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
@@ -3918,10 +3941,17 @@ impl CodeView {
                 .tooltip(tip(if on { format!("Fast mode is on: {fast_speed}, higher usage. Click to turn off") } else if listed { format!("Turn on fast mode: {fast_speed}, higher usage") } else { "Try fast mode. Codex doesn't list a fast tier for this model, so it may not apply".to_string() }))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_model(&target, window, cx)))
         });
+        // Voice mode owns the microphone.
+        let voice_up = cx.try_global::<super::root::voice_strip::VoiceOn>().is_some_and(|v| v.0);
         let mic_btn = crate::dictation::supported().then(|| {
             let on = self.dictation.as_ref().is_some_and(|d| !d.stopping);
             let mic_sz = attach_sz;
-            div().id("cw-mic").size(px(mic_sz)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
+            let button = div().id("cw-mic").size(px(mic_sz)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM)
+                .child(Icon::new(IconName::Mic).size(px(if lay.ultra_v { 13.0 } else { 14.0 })));
+            if voice_up {
+                return button.text_color(c.muted).opacity(0.35).tooltip(tip("Dictation is off while voice mode is on"));
+            }
+            button.cursor_pointer()
                 .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.active).text_color(c.fg)))
                 .when(on, |d| d.text_color(c.danger).bg(alpha(c.danger, 0.16)))
                 .tooltip(tip(if on { "Listening · release to insert" } else { "Hold to dictate" }))
@@ -3931,7 +3961,6 @@ impl CodeView {
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.stop_dictation(cx)))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.stop_dictation(cx)))
-                .child(Icon::new(IconName::Mic).size(px(if lay.ultra_v { 13.0 } else { 14.0 })))
         });
         let send_btn = nebula_send(c, stop, can_send, animate_send, if stop { IconName::Square } else { IconName::ArrowUp }, send_sz)
             .tooltip(tip(if stop { "Interrupt (Esc)" } else if busy { "Steer the running turn (Enter)" } else { "Send (Enter)" }))
@@ -3966,6 +3995,13 @@ impl CodeView {
                 cx.stop_propagation();
             }));
         card = card.border_1().rounded(R_LG);
+        if let Some((strip, keys)) = &self.voice {
+            let view = cx.weak_entity();
+            let on: super::root::voice_strip::OnAction = Rc::new(move |action, _, cx| {
+                let _ = view.update(cx, |_, cx| cx.emit(VoiceAction(action)));
+            });
+            card = card.child(super::root::voice_strip::render_strip(c, strip, keys.clone(), on));
+        }
         if let Some((machine, done)) = uploading {
             // The last message's files on their way to the machine the chat runs on.
             card = card.child(
