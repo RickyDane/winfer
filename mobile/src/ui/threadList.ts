@@ -1,4 +1,5 @@
 import type { HomeTask, Pane, PaneRequest, PullRequest } from "../protocol";
+import { paneMark } from "./mark";
 import { STAGE_LABEL, taskAgents, taskOrchestratorPane, taskTitle } from "../screens/tasks";
 
 /** The Threads list's sections, as the mockup names them. */
@@ -17,6 +18,8 @@ export interface ThreadItem {
   machine?: string;
   title: string;
   provider: string | null;
+  /** The logo it shows (`threadMark`). */
+  mark: string | null;
   updatedAt: number;
   section: Section;
   /** What the thread is doing, one line. */
@@ -119,6 +122,7 @@ export function threadItems(panes: Pane[], read: ReadMarks = {}, pinned: Readonl
         machine: home.machineName,
         title: taskTitle(t),
         provider: lead?.provider ?? "winfer",
+        mark: lead ? paneMark(lead) : "winfer",
         updatedAt: Math.max(t.updatedAt, lead?.updatedAt ?? 0),
         section,
         ...(section === "need" && leadLine ? leadLine : { line: clean(t.summary) || STAGE_LABEL[t.stage], bad: failed }),
@@ -138,6 +142,7 @@ export function threadItems(panes: Pane[], read: ReadMarks = {}, pinned: Readonl
       machine: p.machineName,
       title: p.title,
       provider: p.provider,
+      mark: paneMark(p),
       updatedAt: p.updatedAt,
       section: paneSection(p),
       ...paneLine(p),

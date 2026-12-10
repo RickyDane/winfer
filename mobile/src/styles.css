@@ -518,7 +518,7 @@ html.light .seg2>button.on {box-shadow:0 1px 2px rgba(0,0,0,.08),0 0 0 .5px rgba
 .toggle {border:0;padding:0}
 .toggle[disabled] {opacity:.45}
 .pv-mark {display:inline-grid;place-items:center;flex:none}
-.pv-mark.claude {color:var(--c-claude)}.pv-mark.codex {color:var(--fg)}.pv-mark.agy {color:var(--c-agy)}.pv-mark.winfer {color:var(--accent)}
+.pv-mark.claude {color:var(--c-claude)}.pv-mark.codex,.pv-mark.openai {color:var(--fg)}.pv-mark.agy {color:var(--c-agy)}.pv-mark.winfer {color:var(--accent)}
 
 /* screen transitions */
 ::view-transition-old(root),::view-transition-new(root) {animation-duration:.28s;animation-timing-function:var(--ease)}

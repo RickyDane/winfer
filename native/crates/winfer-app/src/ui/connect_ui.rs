@@ -46,6 +46,8 @@ pub struct RemotePane {
     pub parent: Option<String>,
     /// Live worktree/agent setup steps reported by winferd (None on older servers).
     pub setup: Option<winfer_core::setup::ThreadSetup>,
+    /// The model spec it runs on there, for its logo (None: unknown, or an older server).
+    pub model: Option<String>,
 }
 
 impl Mirror {
@@ -75,6 +77,7 @@ impl RemotePane {
             head: v["head"].as_str().map(str::to_string),
             parent: v["parent"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
             setup: serde_json::from_value(v["setup"].clone()).ok(),
+            model: v["model"].as_str().or_else(|| v["config"]["model"].as_str()).filter(|m| !m.is_empty()).map(str::to_string),
         })
     }
 }
@@ -468,6 +471,11 @@ impl Root {
                     s.set_pane_status(local, pane.status, focused);
                 }
                 sync_remote_setup(s, local, pane.setup.as_ref());
+                if pane.model.is_some()
+                    && let Some(p) = s.pane_mut(local).filter(|p| p.current_model != pane.model)
+                {
+                    p.current_model = pane.model.clone();
+                }
             }
             cx.notify();
         });

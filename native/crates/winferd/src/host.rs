@@ -336,6 +336,8 @@ impl Host {
             "provider": if pane.provider == "shell" { None } else { Some(pane.provider.clone()) },
             "status": status_text, "message": message, "request": request, "reply": reply,
             "config": crate::chats::config(&pane.id).map(|(c, _)| c),
+            // What it runs on now, for its logo.
+            "model": crate::chats::running_model(&pane.id).or_else(|| pane.current_model.clone()).or_else(|| pane.model.clone()),
             // Its own worktree's branch (none: it works in the project folder).
             "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
             "head": pane.worktree.is_none().then(|| winfer_core::folders::head_branch(&pane.cwd)).flatten(),

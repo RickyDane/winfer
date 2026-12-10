@@ -173,7 +173,7 @@ impl Root {
     }
 
     /// Home's task numbers and paired machines, which its chats turn into links and chips.
-    fn home_refs(&self) -> Refs {
+    fn home_refs(&self, cx: &App) -> Refs {
         let mut tasks: Vec<u32> = self.home.tasks.iter().map(|t| t.number).collect();
         tasks.sort_unstable();
         tasks.dedup();
@@ -181,6 +181,8 @@ impl Root {
         if cfg!(debug_assertions) && self.home.tasks.iter().any(|t| t.machine.as_deref() == Some(DEMO_PEER)) {
             machines.push("mac-studio".into());
         }
+        let s = self.state.read(cx);
+        let first_agent = |t: &HomeTask| t.panes.iter().filter_map(|id| s.pane(id)).find(|p| p.provider != "shell");
         let info = self.home.tasks.iter().map(|t| TaskInfo {
             number: t.number,
             title: if t.name.is_empty() {
@@ -190,8 +192,9 @@ impl Root {
                 t.name.clone()
             },
             workspace: t.workspace.clone(),
-            provider: t.agent.clone(),
-            model: t.model.clone(),
+            // What its first agent runs now, else what the task was given (for its row's logo).
+            provider: t.agent.clone().or_else(|| first_agent(t).map(|p| p.provider.clone())),
+            model: first_agent(t).and_then(|p| p.current_model.clone().or_else(|| p.model.clone())).or_else(|| t.model.clone()),
             status: match t.stage {
                 Stage::Planning | Stage::Running | Stage::Checking => RowStatus::Running,
                 Stage::NeedsYou => RowStatus::NeedsYou,
@@ -208,7 +211,7 @@ impl Root {
         {
             self.home.thread = None;
         }
-        let refs = self.home_refs();
+        let refs = self.home_refs(cx);
         for v in self.home.views.values() {
             v.update(cx, |v, cx| v.set_refs(refs.clone(), cx));
         }

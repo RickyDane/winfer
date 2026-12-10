@@ -83,6 +83,9 @@ type AgentStatus = "idle" | "working" | "needs-input" | "done" | "error";
 interface Pane {
   id: string; title: string; workspace: string; workspaceId: string; archived: boolean;
   provider: string | null;
+  // The model spec it runs on right now ("claude/opus"), for its logo; absent or null: unknown.
+  // A `winfer` agent shows that model's logo, any other agent its own.
+  model?: string | null;
   status: AgentStatus; message: string | null; updatedAt: number; // ms epoch
   request: {
     kind: "approval" | "question"; text: string;

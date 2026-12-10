@@ -13,7 +13,7 @@ use crate::theme::{H_BTN, H_BTN_SM, H_INPUT, H_NAV, ICON, ICON_SM, ICON_XS, R_MD
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Stage, TaskMode};
 use super::menu::{Badge, MenuChoice, MenuItem};
-use super::model_badge::{self, ModelBadge, model_badge};
+use super::model_badge::{ModelBadge, model_badge, pane_mark};
 use super::review::ReviewStatus;
 use super::threads::{self, LifecycleBucket, ThreadItem, ThreadKind, ThreadModel, ThreadStatus};
 use super::*;
@@ -639,8 +639,8 @@ fn thread_model_discs(item: &ThreadItem, size: f32, c: Colors) -> Div {
     let models: &[ThreadModel] = &item.models;
     let mut seen: Vec<&str> = Vec::new();
     for m in models {
-        if !seen.contains(&m.provider.as_str()) {
-            seen.push(&m.provider);
+        if !seen.contains(&m.mark.as_str()) {
+            seen.push(&m.mark);
         }
     }
     row.children(seen.iter().take(THREAD_DISCS_MAX).map(|p| crate::ui::code_pickers::mark(c, p, size, 1.0)))
@@ -1093,20 +1093,14 @@ impl Root {
         lines.join("\n")
     }
 
-    /// The agent's brand mark on a rounded tile, with its status as a dot in the corner (a
-    /// spinner while it works). `key`: the pane, naming the spinner.
-    pub(super) fn agent_tile(key: &str, provider: &str, status: AgentStatus, c: Colors) -> Div {
-        Self::tile(key, provider, status, false, c)
-    }
-
-    fn tile(key: &str, provider: &str, status: AgentStatus, dot_on_top: bool, c: Colors) -> Div {
-        let shell = provider == "shell";
+    /// The agent's logo (`model_badge::thread_mark`) on a rounded tile, with its status as a dot in
+    /// the corner (a spinner while it works). `key`: the pane, naming the spinner.
+    pub(super) fn agent_tile(key: &str, mark: &str, status: AgentStatus, c: Colors) -> Div {
         div().relative().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(7.0)).bg(c.hover)
-            .child(crate::ui::code_pickers::mark(c, provider, 14.0, 1.0))
-            .when(!shell, |d| {
+            .child(crate::ui::code_pickers::mark(c, mark, 14.0, 1.0))
+            .when(mark != "shell", |d| {
                 let color = status_color(status, &c);
-                let dot = div().absolute().right(px(-2.0)).size(px(8.0));
-                let dot = if dot_on_top { dot.top(px(-2.0)) } else { dot.bottom(px(-2.0)) };
+                let dot = div().absolute().right(px(-2.0)).bottom(px(-2.0)).size(px(8.0));
                 d.child(match status {
                     AgentStatus::Working => dot.child(crate::ui::code_view::dot_spinner(color, 8.0, SharedString::from(format!("tile-sp-{key}")))),
                     _ => dot.rounded_full().bg(color),
@@ -1116,18 +1110,6 @@ impl Root {
 
     fn pane_badge(pane: &Pane) -> Option<ModelBadge> {
         model_badge(&pane.provider, pane.current_model.as_deref(), pane.model.as_deref())
-    }
-
-    /// The agent tile with the pane's current model on its bottom-right corner; the status dot
-    /// then moves to the top. `ring`: the background the tile sits on.
-    fn session_tile(pane: &Pane, status: AgentStatus, ring: Hsla, c: Colors) -> Div {
-        let Some(badge) = Self::pane_badge(pane) else { return Self::agent_tile(&pane.id, &pane.provider, status, c) };
-        let name = badge.name;
-        Self::tile(&pane.id, &pane.provider, status, true, c).child(
-            div().id(SharedString::from(format!("model-{}", pane.id))).absolute().right(px(-6.0)).bottom(px(-6.0))
-                .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
-                .child(model_badge::disc(c, badge.family, ring)),
-        )
     }
 
     /// Middle click on a session row closes it, like a browser tab.
@@ -2347,7 +2329,7 @@ impl Root {
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| if needs_you { this.open_waiting_pane(&focus, window, cx) } else { this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx) }))
                 .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
-                .child(Self::session_tile(p, p.status, c.panel, c))
+                .child(Self::agent_tile(&p.id, pane_mark(p), p.status, c))
         };
         let mut body = div().flex().flex_col().items_center().gap_1p5().py_2();
         let waiting = self.waiting_panes(cx);

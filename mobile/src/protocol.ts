@@ -134,6 +134,8 @@ export interface Pane {
   machine?: string;
   machineName?: string;
   provider: string | null;
+  /** The model spec it runs on now, for its logo; older desktops don't send it. */
+  model?: string | null;
   status: AgentStatus;
   message: string | null;
   updatedAt: number;

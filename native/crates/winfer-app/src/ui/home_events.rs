@@ -356,11 +356,26 @@ fn row_status(e: &HomeEvent, handled: bool, latest: bool, task: Option<RowStatus
     }
 }
 
+/// The agent id behind an event's agent name ("Claude Code", "WinferCode") or a task's agent.
+fn agent_id(name: &str) -> Option<&'static str> {
+    let name = name.to_lowercase();
+    [("winfer", "winfer"), ("wincode", "winfer"), ("claude", "claude"), ("codex", "codex"), ("antigravity", "agy"), ("gemini", "agy"), ("agy", "agy"), ("grok", "grok"), ("cursor", "cursor"), ("opencode", "opencode"), ("pi", "pi"), ("muse", "muse")]
+        .into_iter().find(|(prefix, _)| name.starts_with(prefix)).map(|(_, id)| id)
+}
+
+/// The row's logo (`model_badge::thread_mark`); None when no agent or model is known.
+fn row_mark(agent: Option<&str>, info: Option<&TaskInfo>) -> Option<&'static str> {
+    let model = info.and_then(|i| i.model.as_deref());
+    let agent = agent.or_else(|| info.and_then(|i| i.provider.as_deref())).and_then(agent_id).or(model.map(|_| "winfer"))?;
+    Some(match agent {
+        "winfer" => model_badge::winfer_mark(model),
+        cli => cli,
+    })
+}
+
 fn row_icon(env: &Env, e: &HomeEvent, info: Option<&TaskInfo>) -> AnyElement {
-    let provider = e.agent.as_deref().or_else(|| info.and_then(|i| i.provider.as_deref()));
-    let model = info.and_then(|i| i.model.as_deref()).filter(|_| e.agent.is_none());
-    if let Some((color, file)) = model_badge::mark(env.c, provider, model) {
-        return svg().path(SharedString::from(format!("providers/{file}.svg"))).size(ROW_ICON).text_color(color).into_any_element();
+    if let Some(mark) = row_mark(e.agent.as_deref(), info) {
+        return crate::ui::code_pickers::mark(env.c, mark, ROW_ICON / px(1.0), 1.0);
     }
     let note = e.raw.strip_prefix(home_event::PREFIX).unwrap_or(&e.raw);
     let icon = match e.kind {
