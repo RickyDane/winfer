@@ -1,14 +1,14 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import type { DesktopClient } from "./client";
 import { RelayClient } from "./connection";
-import { go, useClient, useRoute } from "./hooks";
+import { go, tabOf, useClient, useRoute } from "./hooks";
 import { MockClient } from "./mock";
 import { MultiClient } from "./multi";
 import { activePairing, addPairing, loadPairings, parsePairPayload } from "./pairing";
 import { Inbox } from "./screens/Inbox";
 import { NewSession } from "./screens/NewSession";
 import { Island } from "./screens/Island";
-import { TabBar } from "./screens/TabBar";
+import { Nav } from "./ui/kit";
 import { Pair } from "./screens/Pair";
 import { Settings } from "./screens/Settings";
 import { TaskView } from "./screens/TaskView";
@@ -91,15 +91,17 @@ export function App() {
 
   if (!client || route.name === "pair")
     return (
-      <Pair
-        error={pairError}
-        canCancel={!!client}
-        onPaired={() => {
-          setPairError(null);
-          changed();
-          go("/");
-        }}
-      />
+      <div className="app">
+        <Pair
+          error={pairError}
+          canCancel={!!client}
+          onPaired={() => {
+            setPairError(null);
+            changed();
+            go("/");
+          }}
+        />
+      </div>
     );
   return <Screens client={client} mock={MOCK} onChanged={changed} />;
 }
@@ -116,37 +118,38 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
           return found ? (resolveTaskThread(found.task, found.home, state.panes, route.paneId)?.id ?? null) : null;
         })()
       : null);
+  const tab = tabOf(route);
   const screen =
-    route.name === "settings" ? (
+    route.name === "settings" || route.name === "machine" ? (
       <Settings client={client} mock={mock} onChanged={onChanged} />
     ) : route.name === "usage" ? (
       <Usage client={client} />
-    ) : route.name === "panel" ? (
+    ) : route.name === "overview" || route.name === "project" ? (
       <Panel client={client} />
     ) : route.name === "browser" ? (
       <Browser key={route.workspaceId} client={client} workspaceId={route.workspaceId} />
     ) : route.name === "android" ? (
       <Android key={route.workspaceId ?? ""} client={client} workspaceId={route.workspaceId} />
     ) : route.name === "terminal" ? (
-      <Suspense fallback={<div className="screen panel-screen" />}>
+      <Suspense fallback={<div className="view" />}>
         <Term key={route.paneId} client={client} workspaceId={route.workspaceId} paneId={route.paneId} />
       </Suspense>
     ) : route.name === "files" ? (
       <Files key={route.workspaceId + (route.path ?? "")} client={client} workspaceId={route.workspaceId} path={route.path} />
-    ) : route.name === "new" ? (
+    ) : route.name === "start" ? (
       <NewSession client={client} workspaceId={route.workspaceId} />
     ) : route.name === "task" ? (
       <TaskView key={route.id} client={client} taskId={route.id} pickedPaneId={route.paneId} />
     ) : paneId ? (
       <Thread key={paneId} client={client} paneId={paneId} />
     ) : (
-      <Inbox key={route.name} client={client} home={route.name === "home"} />
+      <Inbox client={client} />
     );
   return (
-    <>
-      {screen}
-      {(route.name === "inbox" || route.name === "home" || route.name === "settings" || route.name === "panel") && <TabBar client={client} active={route.name} />}
+    <div className="app">
+      <div className="view">{screen}</div>
+      {tab && <Nav client={client} active={tab} />}
       <Island client={client} openPaneId={openPaneId} />
-    </>
+    </div>
   );
 }

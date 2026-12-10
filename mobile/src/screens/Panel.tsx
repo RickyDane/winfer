@@ -2,7 +2,7 @@
 // terminals and files — each opening full screen.
 import { useState } from "react";
 import type { ClientState, DesktopClient } from "../client";
-import { go, haptic, setPanelBack, useClient } from "../hooks";
+import { go, haptic, useClient } from "../hooks";
 import { forMachine } from "../multi";
 import type { Pane, PanelInfo, Workspace, WorkspaceTabs } from "../protocol";
 import { ConnNotice, Icon, ProviderMark, linkState, type IconName } from "./common";
@@ -20,18 +20,16 @@ const MODULES: { id: ModuleId; label: string; icon: IconName; text: string }[] =
 ];
 
 /** Opens a side-panel module of workspace `wsId`; its Back returns to `from`. */
-function openModule(wsId: string, id: ModuleId, from: string) {
+function openModule(wsId: string, id: ModuleId, _from?: string) {
   haptic(6);
-  setPanelBack(from);
   const w = encodeURIComponent(wsId);
   if (id === "terminal") go(`/panel/terminal/${w}/${encodeURIComponent(`side-terminal-${wsId}`)}`);
   // Android too: the workspace picks the machine whose devices show.
   else go(`/panel/${id}/${w}`);
 }
 
-function openTerminal(wsId: string, termId: string, from: string) {
+function openTerminal(wsId: string, termId: string, _from?: string) {
   haptic(6);
-  setPanelBack(from);
   go(`/panel/terminal/${encodeURIComponent(wsId)}/${encodeURIComponent(termId)}`);
 }
 
@@ -282,14 +280,12 @@ function AllWorkspaces({ client }: { client: DesktopClient }) {
 
   const openTab = (wsId: string, tab: string) => {
     haptic(6);
-    setPanelBack("/panel");
     void call(client, { t: "browser.call", op: "select", workspaceId: wsId, tab })
       .catch(() => {})
       .then(() => go(`/panel/browser/${encodeURIComponent(wsId)}`));
   };
   const openFile = (anchor: Workspace, path: string) => {
     haptic(6);
-    setPanelBack("/panel");
     go(`/panel/files/${encodeURIComponent(anchor.id)}/${encodeURIComponent(path)}`);
   };
 

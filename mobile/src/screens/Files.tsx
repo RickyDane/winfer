@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { DesktopClient } from "../client";
 import { DownloadCancelled, fetchFile, progressOf, saveBlob } from "../download";
-import { go, haptic, panelBack, useClient } from "../hooks";
+import { goBack, haptic, useClient } from "../hooks";
 import { forMachine } from "../multi";
 import type { DownloadChunk, DownloadStat, FileData, FileEntry, FilesOp } from "../protocol";
 import { Icon, linkState } from "./common";
@@ -176,7 +176,7 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
   const hiddenCount = useMemo(() => listing?.entries.filter((e) => e.name.startsWith(".")).length ?? 0, [listing]);
 
   if (path)
-    return <FileView client={client} workspaceId={workspaceId} path={path} root={docs?.root ?? listing?.root ?? ""} dl={dl} onBack={() => (opened ? go(panelBack()) : (setPath(null), void loadDocs()))} />;
+    return <FileView client={client} workspaceId={workspaceId} path={path} root={docs?.root ?? listing?.root ?? ""} dl={dl} onBack={() => (opened ? goBack("/overview") : (setPath(null), void loadDocs()))} />;
 
   const root = listing?.root ?? docs?.root ?? "";
   const atRoot = !listing || samePath(listing.dir, listing.root);

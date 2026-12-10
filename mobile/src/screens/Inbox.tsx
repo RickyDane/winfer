@@ -1,7 +1,7 @@
 import { createPortal } from "react-dom";
 import { useCallback, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { DesktopClient } from "../client";
-import { ago, go, haptic, setFromTask, useClient, useTick, vtName } from "../hooks";
+import { ago, go, haptic, useClient, useTick, vtName } from "../hooks";
 import { isFreeText, sortPanes, type AgentStatus, type Pane, type RequestOption } from "../protocol";
 import { Avatar, ConnNotice, Icon, STATUS_LABEL, linkState, providerInfo } from "./common";
 import { activeIsServer } from "../pairing";
@@ -102,7 +102,6 @@ export function Inbox({ client, home = false }: { client: DesktopClient; home?: 
   };
 
   const open = (p: Pane) => {
-    setFromTask(null);
     go(`/pane/${encodeURIComponent(p.id)}`);
   };
   const canStart = state.workspaces.length > 0 && state.providers.length > 0;
