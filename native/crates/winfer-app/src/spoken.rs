@@ -1963,6 +1963,7 @@ impl Output {
             if c.pos >= c.samples.len() || crate::playback::stopped_since(c.mark) {
                 c.meter.reset();
                 crate::playback::reset_level();
+                crate::playback::hold_output_rms(0.0);
                 while frames(0.0) {}
                 return;
             }
@@ -1986,9 +1987,11 @@ impl Output {
             if played && !crate::playback::stopped_since(c.mark) {
                 let levels = c.meter.commit_block();
                 crate::playback::publish_levels(levels);
+                crate::playback::hold_output_rms(c.meter.rms());
             } else {
                 c.meter.reset();
                 crate::playback::reset_level();
+                crate::playback::hold_output_rms(0.0);
             }
         };
         let on_error = |e| eprintln!("spoken updates: audio output: {e}");

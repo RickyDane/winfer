@@ -42,6 +42,41 @@ static LEVEL_BANDS: [AtomicU32; BAND_COUNT] = [
 static INPUT: [AtomicU32; 2 + BAND_COUNT] = [const { AtomicU32::new(0) }; 2 + BAND_COUNT];
 static INPUT_METER: Mutex<Option<(u32, AudioMeter)>> = Mutex::new(None);
 
+/// The raw RMS of the newest blocks, for the voice strip's wave: the loudest block since the strip
+/// last looked, as f32 bits (non-negative floats order like their bits, so `fetch_max` holds the
+/// peak lock-free); 0: no block since. The strip does its own scaling and smoothing.
+static INPUT_RMS: AtomicU32 = AtomicU32::new(0);
+static OUTPUT_RMS: AtomicU32 = AtomicU32::new(0);
+/// Stands in for digital silence, so a silent block still reads as a block.
+const SILENT_RMS: f32 = 1e-9;
+
+#[inline]
+fn hold_rms(slot: &AtomicU32, rms: f32) {
+    let rms = if rms.is_finite() { rms.clamp(SILENT_RMS, 4.0) } else { SILENT_RMS };
+    slot.fetch_max(rms.to_bits(), Ordering::Relaxed);
+}
+
+fn take_rms(slot: &AtomicU32) -> Option<f32> {
+    let bits = slot.swap(0, Ordering::Relaxed);
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
+/// The loudest microphone block's RMS since the last call; None: no block came in since.
+pub fn take_input_rms() -> Option<f32> {
+    take_rms(&INPUT_RMS)
+}
+
+/// The loudest played block's RMS since the last call; None: nothing was played since.
+pub fn take_output_rms() -> Option<f32> {
+    take_rms(&OUTPUT_RMS)
+}
+
+/// Notes a played block's RMS for [`take_output_rms`]. Safe on the audio thread (one atomic).
+#[inline]
+pub fn hold_output_rms(rms: f32) {
+    hold_rms(&OUTPUT_RMS, rms);
+}
+
 /// Meters a block of mono microphone samples. Safe on the audio thread: it never waits (a block
 /// that meets a reset is skipped) and doesn't allocate.
 pub fn meter_input(samples: impl Iterator<Item = f32>, sample_rate: u32) {
@@ -49,6 +84,7 @@ pub fn meter_input(samples: impl Iterator<Item = f32>, sample_rate: u32) {
     if crate::voice::mic::muted() {
         *slot = None;
         store_input(Levels::ZERO);
+        hold_rms(&INPUT_RMS, 0.0);
         return;
     }
     if slot.as_ref().is_none_or(|(rate, _)| *rate != sample_rate) {
@@ -59,6 +95,7 @@ pub fn meter_input(samples: impl Iterator<Item = f32>, sample_rate: u32) {
         meter.feed_sample(sample);
     }
     store_input(meter.commit_block());
+    hold_rms(&INPUT_RMS, meter.rms());
 }
 
 /// The microphone's current levels (lock-free).
@@ -238,6 +275,8 @@ pub struct AudioMeter {
     band_sq: [f32; BAND_COUNT],
     count: usize,
     levels: Levels,
+    /// The last committed block's plain RMS.
+    rms: f32,
 }
 
 impl AudioMeter {
@@ -256,6 +295,7 @@ impl AudioMeter {
             band_sq: [0.0; BAND_COUNT],
             count: 0,
             levels: Levels::ZERO,
+            rms: 0.0,
         }
     }
 
@@ -286,6 +326,7 @@ impl AudioMeter {
         let n = self.count as f32;
         let dt = n / self.sample_rate;
         let rms = (self.sum_sq / n).sqrt();
+        self.rms = rms;
         let target = normalize_rms(rms, 0.0);
         self.levels.fast = smooth_envelope(self.levels.fast, target, dt, FAST_ATTACK_S, FAST_RELEASE_S);
         self.levels.slow = smooth_envelope(self.levels.slow, target, dt, SLOW_ATTACK_S, SLOW_RELEASE_S);
@@ -324,6 +365,12 @@ impl AudioMeter {
         self.band_sq = [0.0; BAND_COUNT];
         self.count = 0;
         self.levels = Levels::ZERO;
+        self.rms = 0.0;
+    }
+
+    /// The plain RMS of the block last committed (0 after a reset).
+    pub fn rms(&self) -> f32 {
+        self.rms
     }
 }
 

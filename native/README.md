@@ -134,6 +134,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_WORKSPACE=<dir>`: opens a workspace for this folder at launch
 - `WINFER_NATIVE_VIEW=start|workspace|overview|home`: starts in this view instead of the start page
 - `WINFER_NATIVE_VOICE=<state>`: shows voice mode's strip (Home's composer) or title bar pill (any other view) in that state with made-up content, without a microphone or a voice: `listening`, `partial`, `transcribing`, `thinking`, `speaking`, `followup`, `interrupted`, `muted`, `offer`, `nospeech`, `error`, `denied`, `modemenu` (listening with the mode menu open)
+- `WINFER_NATIVE_VOICE_LEVEL=sine|<dBFS>`: the voice strip's and pill's wave follow a made-up level instead of the microphone (listening) or the spoken voice (speaking): `sine` swells and falls like speech, a number (e.g. `-20`) holds that level. Combine with `WINFER_NATIVE_VOICE=listening` or `speaking`.
 - `WINFER_NATIVE_LAYER=keys:<shortcut id>,…`: runs those shortcuts in order once the agents are detected; extra
   steps: `enter` (confirm the New pane dialog), `start-thread` (send the start page's composer),
   `move:2-1-bottom` (drop tile 2 on tile 1's edge: left, right, top or bottom; tiles numbered in reading order) and

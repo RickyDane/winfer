@@ -11,6 +11,10 @@ use gpui_kit::*;
 use std::rc::Rc;
 use std::time::Duration;
 
+#[path = "voice_level.rs"]
+pub mod voice_level;
+use voice_level::Source;
+
 /// What the ears are doing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Ear {
@@ -297,27 +301,34 @@ fn click(action: Action, on: &OnAction) -> impl Fn(&ClickEvent, &mut Window, &mu
     }
 }
 
-/// Seven bars, moving while something is heard or said.
-fn wave(c: Colors, live: bool, id: &'static str) -> Div {
-    div().w(px(28.0)).h(px(18.0)).flex_shrink_0().flex().items_center().justify_center().gap(SP_1).children((0..7usize).map(move |i| {
-        let bar = div().w(px(2.0)).h(px(3.0)).rounded(px(1.0)).bg(if live { c.muted } else { c.subtle });
-        if !live {
-            return bar.into_any_element();
-        }
-        let reach = if i > 0 && i < 6 { 12.0 } else { 6.0 };
-        bar.with_animation((id, i), Animation::new(Duration::from_millis(2100)).repeat().with_max_fps(30.0), move |d, t| {
-            let k = (t * std::f32::consts::TAU * 3.0 + i as f32 * 1.3).sin().abs();
-            d.h(px(4.0 + k * reach))
-        })
-        .into_any_element()
-    }))
+/// Which level the strip's wave follows; None: it doesn't move, and asks for no frames.
+pub fn level_source(s: &Strip) -> Option<Source> {
+    (s.lead == Lead::Wave).then_some(if s.speaking { Source::Voice } else { Source::Mic })
 }
 
-fn lead(c: Colors, lead: Lead, id: &'static str) -> AnyElement {
+/// The wave's box and its bars' height range.
+const WAVE_W: f32 = 28.0;
+const WAVE_H: f32 = 18.0;
+const BAR_MIN: f32 = 3.0;
+
+/// Seven bars: following the microphone or the voice, else flat.
+fn wave(c: Colors, source: Option<Source>, id: &'static str) -> AnyElement {
+    let row = || div().w(px(WAVE_W)).h(px(WAVE_H)).flex_shrink_0().flex().items_center().justify_center().gap(SP_1);
+    let bar = move |h: f32| div().w(px(2.0)).h(px(BAR_MIN + h * (WAVE_H - BAR_MIN))).rounded(px(1.0));
+    let Some(source) = source else {
+        return row().children((0..voice_level::BARS).map(|_| bar(0.0).bg(c.subtle))).into_any_element();
+    };
+    // Repeats only to be drawn again each frame: the bars read the level, not the clock.
+    row().with_animation(id, Animation::new(Duration::from_secs(1)).repeat().with_max_fps(60.0), move |d, _| {
+        d.children(voice_level::now(source).map(|h| bar(h).bg(c.muted)))
+    })
+    .into_any_element()
+}
+
+fn lead(c: Colors, s: &Strip, id: &'static str) -> AnyElement {
     let boxed = |child: AnyElement| div().w(px(28.0)).h(px(18.0)).flex_shrink_0().flex().items_center().justify_center().child(child);
-    match lead {
-        Lead::Wave => wave(c, true, id).into_any_element(),
-        Lead::Flat => wave(c, false, id).into_any_element(),
+    match s.lead {
+        Lead::Wave | Lead::Flat => wave(c, level_source(s), id),
         Lead::Spinner => boxed(crate::ui::code_view::spinner(c.muted, 12.0, id).into_any_element()).into_any_element(),
         Lead::Alert => boxed(Icon::new(IconName::TriangleAlert).size(px(14.0)).text_color(c.danger).into_any_element()).into_any_element(),
         Lead::MicOff => boxed(Icon::new(IconName::MicOff).size(px(14.0)).text_color(c.warning).into_any_element()).into_any_element(),
@@ -393,7 +404,7 @@ pub fn render_strip(c: Colors, s: &Strip, keys: Option<String>, on: OnAction) ->
     });
     div().w_full().h(px(42.0)).flex_shrink_0().flex().items_center().gap(SP_5).pl(SP_7).pr(SP_4).border_b_1().border_color(c.border)
         .debug_selector(|| "voice-strip".to_string())
-        .child(lead(c, s.lead, "voice-strip-lead"))
+        .child(lead(c, s, "voice-strip-lead"))
         .child(state_label(c, s, Some(&on), "voice-modes"))
         .child(caption(c, s, "voice-caption"))
         .child(div().flex().flex_shrink_0().items_center().gap(SP_1)
@@ -409,7 +420,7 @@ pub fn render_pill(c: Colors, s: &Strip, go_home: impl Fn(&ClickEvent, &mut Wind
         // The title bar drags the window.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(go_home)
-        .child(lead(c, s.lead, "voice-pill-lead"))
+        .child(lead(c, s, "voice-pill-lead"))
         .child(state_label(c, s, None, "voice-pill-state"))
         .child(div().flex().min_w_0().max_w(px(170.0)).text_size(T_XS).child(caption(c, s, "voice-pill-caption")))
         .child(icon_button(c, "voice-pill-close", IconName::X, "End voice (Esc)").on_click(click(Action::Close, &on)))
@@ -418,7 +429,7 @@ pub fn render_pill(c: Colors, s: &Strip, go_home: impl Fn(&ClickEvent, &mut Wind
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's `test` would stand in for the built-in one.
-    use super::{Action, Ear, Facts, Lead, Place, Problem, content, place, quiet_problem};
+    use super::{Action, Ear, Facts, Lead, Place, Problem, Source, content, level_source, place, quiet_problem};
 
     fn facts() -> Facts {
         Facts { on: true, ..Default::default() }
@@ -480,6 +491,26 @@ mod tests {
         assert_eq!(of("Your Mac is a MacBook Pro."), "Your Mac is a MacBook Pro.");
         assert_eq!(of("It has 36 GB."), "It has 36 GB.");
         assert!(content(&Facts { speaking: true, ..facts() }).unwrap().speaking, "the view reads the sentence as it's said");
+    }
+
+    #[test]
+    fn the_wave_follows_a_level_only_while_listening_or_speaking() {
+        let source = |f: Facts| content(&f).and_then(|s| level_source(&s));
+        let listening = Facts { ear: Ear::Listening { follow_up: false }, ..facts() };
+        assert_eq!(source(listening.clone()), Some(Source::Mic));
+        assert_eq!(source(Facts { heard: "open it".into(), ..listening.clone() }), Some(Source::Mic));
+        assert_eq!(source(Facts { interrupted: true, ..listening }), Some(Source::Mic));
+        assert_eq!(source(Facts { ear: Ear::Listening { follow_up: true }, ..facts() }), Some(Source::Mic));
+        assert_eq!(source(Facts { following: true, ..facts() }), Some(Source::Mic));
+        assert_eq!(source(Facts { wake_capturing: true, ..facts() }), Some(Source::Mic));
+        assert_eq!(source(Facts { speaking: true, ..facts() }), Some(Source::Voice));
+        // Everything else stands still and asks for no frames.
+        assert_eq!(source(facts()), None, "idle");
+        assert_eq!(source(Facts { thinking: true, ..facts() }), None, "thinking keeps its spinner");
+        assert_eq!(source(Facts { ear: Ear::Transcribing, ..facts() }), None);
+        assert_eq!(source(Facts { muted: true, ..facts() }), None);
+        assert_eq!(source(Facts { offer: Some(("later".into(), false)), ..Default::default() }), None);
+        assert_eq!(source(Facts { problem: Some(Problem::NoSpeech), ..Default::default() }), None);
     }
 
     #[test]
