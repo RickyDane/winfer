@@ -2,7 +2,7 @@
 //! AppKit from the top, so what gets them, and what the cursor and focus become, is real.
 //! Only in debug builds.
 
-use objc2_app_kit::{NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
+use objc2_app_kit::{NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowOcclusionState};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSString};
 use std::ffi::c_void;
 
@@ -129,7 +129,7 @@ impl Driver<'_> {
         let cursor = NSCursor::currentCursor();
         let cursor = [(NSCursor::pointingHandCursor(), "hand"), (NSCursor::IBeamCursor(), "ibeam"), (NSCursor::arrowCursor(), "arrow")].into_iter().find(|(c, _)| *c == cursor).map_or("other", |(_, n)| n);
         let page = super::page_has_focus(self.host as *const NSView as *mut c_void);
-        format!("pageFocus={page} responder={responder} cursor={cursor} key={}", self.window.isKeyWindow())
+        format!("pageFocus={page} responder={responder} cursor={cursor} key={} visible={}", self.window.isKeyWindow(), self.window.occlusionState().contains(NSWindowOcclusionState::Visible))
     }
 }
 
@@ -151,7 +151,7 @@ fn key_characters(name: &str) -> &str {
 /// Runs one line in the window of GPUI view `host`, and answers (None: not a line for this):
 /// `move <x> <y>`, `click <x> <y> [left|right] [times]`, `drag <x> <y> <x2> <y2>`,
 /// `wheel <x> <y> <dy>`, `type <text>`, `key <code> [cmd,shift,ctrl,alt] [characters]`, `menukey <code> <characters>`
-/// (to an open menu), `state`.
+/// (to an open menu), `back` and `front` (the window, among all others), `state`.
 /// Main thread, outside GPUI's updates.
 pub fn run(host: *mut c_void, line: &str) -> Option<String> {
     // SAFETY: the caller's live GPUI view.
@@ -202,6 +202,8 @@ pub fn run(host: *mut c_void, line: &str) -> Option<String> {
             let app = NSApplication::sharedApplication(MainThreadMarker::new().expect("main thread"));
             app.postEvent_atStart(&driver.key_event(NSEventType::KeyDown, code, NSEventModifierFlags::empty(), key_characters(word(2))), false);
         }
+        "back" => driver.window.orderBack(None),
+        "front" => driver.window.orderFrontRegardless(),
         "state" => return Some(driver.state()),
         _ => return None,
     }

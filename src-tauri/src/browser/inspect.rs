@@ -370,7 +370,8 @@ pub async fn browser_pick_start(
         json!({
             "mode": "searchForNode",
             "highlightConfig": {
-                "showInfo": true,
+                // The panel labels it itself.
+                "showInfo": false,
                 "contentColor": { "r": 109, "g": 124, "b": 255, "a": 0.25 },
                 "borderColor": { "r": 109, "g": 124, "b": 255, "a": 0.9 },
                 "marginColor": { "r": 245, "g": 181, "b": 68, "a": 0.2 }

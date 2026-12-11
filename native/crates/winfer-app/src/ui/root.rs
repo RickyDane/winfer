@@ -2369,6 +2369,7 @@ impl Render for Root {
             self.group_demo(window, cx);
             match std::env::var("WINFER_NATIVE_LAYER").as_deref() {
                 Ok("palette") => self.execute(Command::Palette(None), window, cx),
+                Ok("side") => window.dispatch_action(Box::new(ToggleSidePanel), cx),
                 // `keys:<binding id>,…`: runs those shortcuts' commands in order once the agents
                 // are detected (`enter` confirms the New pane dialog), e.g.
                 // `keys:new-pane-default-agent,enter,split-down`.

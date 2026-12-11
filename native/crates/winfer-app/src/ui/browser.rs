@@ -1278,8 +1278,9 @@ pub struct BrowserPanel {
     /// The last press opened (or closed) an option list or already released its button, so the
     /// physical mouse-up mustn't send a duplicate `mouseReleased`.
     swallowed: bool,
-    /// The shown page took the keyboard by itself: the panel is to have GPUI's focus.
-    page_took_focus: bool,
+    /// The panel is to have GPUI's focus, from the next frame on: its page took the keyboard by
+    /// itself, or picking started, which Escape ends.
+    wants_focus: bool,
     /// Keys the option list took the press of; their releases aren't the page's.
     menu_keys: HashSet<String>,
     menu_scroll: ScrollHandle,
@@ -1433,7 +1434,7 @@ impl BrowserPanel {
             choosing_files: false,
             press_seq: 0,
             swallowed: false,
-            page_took_focus: false,
+            wants_focus: false,
             menu_keys: HashSet::new(),
             menu_scroll: ScrollHandle::new(),
             attach_count: 0,
@@ -1666,7 +1667,7 @@ impl BrowserPanel {
             native::Event::Found { target, count, index } => self.found(&target, count, index),
             native::Event::Focused { target } => {
                 if self.active().is_some_and(|(_, tab)| tab.id == target) {
-                    self.page_took_focus = true;
+                    self.wants_focus = true;
                     cx.notify();
                 }
             }
@@ -1794,6 +1795,7 @@ impl BrowserPanel {
         let start = !self.picking;
         if start {
             self.picking = true;
+            self.wants_focus = true;
         } else {
             self.stop_picking();
         }
@@ -3838,7 +3840,7 @@ impl Render for BrowserPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (input_view, input_focus) = (cx.entity(), self.focus.clone());
         // Else the panel would take the keyboard back from the page it was clicked into.
-        if std::mem::take(&mut self.page_took_focus) && !input_focus.is_focused(window) {
+        if std::mem::take(&mut self.wants_focus) && !input_focus.is_focused(window) {
             window.focus(&input_focus, cx);
         }
         let (theme_id, view, active_workspace, workspaces) = {
