@@ -5,6 +5,7 @@ use super::super::context_menu::{self, ContextProbe, MenuItemEntry};
 use super::{Edit, Event};
 use crate::ui::hole::Hole;
 use gpui_kit::{App, DispatchPhase, Hitbox, Hsla, MouseMoveEvent, MouseUpEvent, Rgba, Window, WindowId};
+#[cfg(target_os = "macos")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -16,8 +17,12 @@ use std::time::Duration;
 use winfer_backend::browser::{embedded, log};
 
 mod guard;
+#[cfg(windows)]
+mod windows;
 
+#[cfg(target_os = "macos")]
 const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
+#[cfg(target_os = "macos")]
 const HELPER: &str = "winfer-browser-helper";
 /// Starting takes well under a second; the main thread may be busy before it.
 const START_WITHIN: Duration = Duration::from_secs(30);
@@ -33,11 +38,18 @@ struct Parts {
 }
 
 /// The Chromium beside this app (`native/scripts` puts it there).
+#[cfg(target_os = "macos")]
 fn bundled() -> Option<Parts> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let contents = exe.parent()?.parent()?;
     let parts = Parts { framework: contents.join("Frameworks").join(FRAMEWORK), helper: contents.join("MacOS").join(HELPER) };
     (parts.framework.is_dir() && parts.helper.is_file()).then_some(parts)
+}
+
+/// WebView2 is the system's: nothing comes with the app.
+#[cfg(windows)]
+fn bundled() -> Option<Parts> {
+    Some(Parts { framework: PathBuf::new(), helper: PathBuf::new() })
 }
 
 /// What to run, if pages are to be native views here.
@@ -76,6 +88,8 @@ pub fn setup(cx: &mut App) {
     winfer_cef::log_to(log::write);
     winfer_cef::prepare();
     AVAILABLE.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    windows::register(cx);
     cx.on_window_closed(|_, id| forget(id)).detach();
     let started: Mutex<Option<Result<u16, String>>> = Mutex::default();
     embedded::offer(move || started.lock().unwrap().get_or_insert_with(|| start(&parts, &dir)).clone());
@@ -152,6 +166,8 @@ impl winfer_cef::Host for Host {
             winfer_cef::Event::Menu { target, command, at } => Event::Menu { target, command, at: (at.x as f32, at.y as f32), info: probe(&at) },
             winfer_cef::Event::Focused { target } => Event::Focused { target },
             winfer_cef::Event::Closed { .. } => return,
+            #[cfg(windows)]
+            winfer_cef::Event::Cursor { target } => Event::Cursor { target },
         };
         _ = EVENTS.0.try_send(event);
     }
@@ -171,6 +187,12 @@ impl winfer_cef::Host for Host {
 /// that it isn't.
 type HostView = usize;
 
+#[cfg(windows)]
+fn host_view(window: &Window) -> Option<HostView> {
+    windows::host(window)
+}
+
+#[cfg(target_os = "macos")]
 fn host_view(window: &Window) -> Option<HostView> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr() as HostView),
@@ -214,6 +236,14 @@ pub fn settle(window: &Window, hole: Option<Hole>) {
         return;
     }
     let id = window.window_handle().window_id();
+    // A window shows pages once it is composed for them.
+    #[cfg(windows)]
+    if let Some(hole) = &hole {
+        if host_view(window).is_none() {
+            return windows::ensure(window);
+        }
+        windows::frame(window, hole.bounds);
+    }
     let next = hole.and_then(|hole| {
         let (at, size) = (hole.bounds.origin, hole.bounds.size);
         let frame = winfer_cef::ViewFrame { x: at.x.as_f32().into(), y: at.y.as_f32().into(), width: size.width.as_f32().into(), height: size.height.as_f32().into(), radius: hole.radius.as_f32().into() };
@@ -239,6 +269,8 @@ pub fn settle(window: &Window, hole: Option<Hole>) {
 }
 
 fn forget(id: WindowId) {
+    #[cfg(windows)]
+    windows::forget(id);
     BACKDROPS.with_borrow_mut(|b| b.remove(&id));
     let Some(gone) = PLACED.with_borrow_mut(|p| p.remove(&id)) else { return };
     if !PLACED.with_borrow(|p| p.values().any(|o| o.target == gone.target)) {
@@ -250,6 +282,8 @@ fn forget(id: WindowId) {
 /// page's element paints.
 pub fn mouse(window: &mut Window, hitbox: Hitbox, keep: bool) {
     let Some(host) = host_view(window) else { return };
+    #[cfg(windows)]
+    windows::cursor(window, &hitbox);
     let covered = keep || !hitbox.is_hovered(window);
     winfer_cef::on_main(move || winfer_cef::set_covered(host as *mut c_void, covered));
     window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {

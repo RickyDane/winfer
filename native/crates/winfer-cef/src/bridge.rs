@@ -209,6 +209,11 @@ impl Bridge {
                         }
                     }
                     Heard::Hide => {}
+                    Heard::Replace(text) => {
+                        if to_client.send(Message::text(text)).is_err() {
+                            break;
+                        }
+                    }
                     Heard::Release(session) => {
                         let detach = json!({ "id": RELEASE, "method": "Target.detachFromTarget", "params": { "sessionId": session } });
                         let _ = release.send(Message::text(detach.to_string()));
@@ -234,7 +239,28 @@ impl Bridge {
         self.state.lock().unwrap().contexts.insert(context.into(), profile.into());
     }
 
+    /// A tab of the engine's own is on its way, which no client is to hear of: until [`Self::hide`]
+    /// names it, clients hear of no new tab.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn hiding(&self) {
+        self.state.lock().unwrap().opening += 1;
+    }
+
+    /// The tab [`Self::hiding`] announced; None: it didn't open.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn hide(&self, target: Option<&str>) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.opening = state.opening.saturating_sub(1);
+            if let Some(target) = target {
+                state.helpers.insert(target.into());
+            }
+        }
+        self.helped.notify_waiters();
+    }
+
     /// Whether a client hears of this tab's dialogs, and so answers them.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn watched(&self, target: &str) -> bool {
         self.state.lock().unwrap().watched.contains(target)
     }
@@ -377,6 +403,8 @@ enum Heard {
     Hide,
     /// A session with a helper tab, which would keep it waiting for the client.
     Release(String),
+    /// Another message in its place.
+    Replace(String),
 }
 
 /// One client's connection.
@@ -397,6 +425,8 @@ struct Seen {
     sessions: HashMap<String, (String, String)>,
     /// Sessions with helper tabs.
     hidden: HashSet<String>,
+    /// The client's `Target.getTargets` under way, by id: helper tabs are taken out of the answers.
+    listings: HashSet<u64>,
 }
 
 /// Undoes what the connection set, as Chromium does.
@@ -454,8 +484,14 @@ impl Command {
 impl Connection {
     /// A command on its way to Chromium.
     fn notice(&self, text: &str) {
-        let Some(method @ ("Target.setAutoAttach" | "Target.setDiscoverTargets" | "Page.enable")) = method_of(text) else { return };
+        let Some(method @ ("Target.setAutoAttach" | "Target.setDiscoverTargets" | "Target.getTargets" | "Page.enable")) = method_of(text) else { return };
         let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+        if method == "Target.getTargets" {
+            if let Some(id) = v["id"].as_u64() {
+                self.seen.lock().unwrap().listings.insert(id);
+            }
+            return;
+        }
         if method == "Page.enable" {
             let target = v["sessionId"].as_str().and_then(|s| self.seen.lock().unwrap().sessions.get(s).map(|(target, _)| target.clone()));
             self.bridge.state.lock().unwrap().watched.extend(target);
@@ -476,7 +512,23 @@ impl Connection {
     async fn hear(&self, text: &str) -> Heard {
         // Answers start with their id.
         if text.starts_with("{\"id\":") {
-            return if text.starts_with(&format!("{{\"id\":{RELEASE},")) { Heard::Hide } else { Heard::Pass };
+            if text.starts_with(&format!("{{\"id\":{RELEASE},")) {
+                return Heard::Hide;
+            }
+            let listing = !self.seen.lock().unwrap().listings.is_empty();
+            if listing
+                && let Ok(mut v) = serde_json::from_str::<Value>(text)
+                && v["sessionId"].is_null()
+                && let Some(id) = v["id"].as_u64()
+                && self.seen.lock().unwrap().listings.remove(&id)
+            {
+                let helpers = self.bridge.state.lock().unwrap().helpers.clone();
+                if let Some(infos) = v["result"]["targetInfos"].as_array_mut() {
+                    infos.retain(|info| !helpers.contains(info["targetId"].as_str().unwrap_or_default()));
+                }
+                return Heard::Replace(v.to_string());
+            }
+            return Heard::Pass;
         }
         let Some(method) = method_of(text) else { return Heard::Pass };
         let Some(what) = method.strip_prefix("Target.") else {

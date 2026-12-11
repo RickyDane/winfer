@@ -1,0 +1,227 @@
+//! Where a window shows its page: DirectComposition visuals of a device of this crate's own,
+//! which the app puts between GPUI's surfaces (GPUI's window composition takes them as an
+//! "external" surface). WebView2 shows nothing in a visual of GPUI's own device.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::rc::{Rc, Weak};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::core::{IUnknown, Interface as _};
+
+/// A page's place in its window, in GPUI's pixels from the window's top left.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Frame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    /// Of the two bottom corners.
+    pub radius: f64,
+}
+
+pub struct Layer {
+    pub(crate) hwnd: HWND,
+    device: IDCompositionDevice,
+    /// The one GPUI places.
+    root: IDCompositionVisual,
+    /// The page's, at its frame.
+    pub(crate) page: IDCompositionVisual,
+    clip: IDCompositionRectangleClip,
+    /// GPUI's placement, in device pixels: the layer's own, and its parent's origin.
+    bounds: Cell<(i32, i32, i32, i32)>,
+    parent: Cell<(i32, i32)>,
+    pub(crate) state: RefCell<Shown>,
+}
+
+/// What the engine keeps of a window.
+#[derive(Default)]
+pub(crate) struct Shown {
+    pub scale: f64,
+    pub frame: Frame,
+    /// The tab that is shown, by its key.
+    pub tab: Option<u64>,
+    /// Something of GPUI's is under the mouse, over the page.
+    pub covered: bool,
+    /// Buttons pressed on the page: it keeps the mouse until they're let go.
+    pub buttons: u32,
+    pub backdrop: [f64; 3],
+}
+
+thread_local! {
+    static LAYERS: RefCell<HashMap<usize, Weak<Layer>>> = RefCell::default();
+}
+
+/// The live layer `host` names.
+pub(crate) fn find(host: *mut c_void) -> Option<Rc<Layer>> {
+    LAYERS.with_borrow(|l| l.get(&(host as usize))?.upgrade())
+}
+
+pub(crate) fn all() -> Vec<Rc<Layer>> {
+    LAYERS.with_borrow(|l| l.values().filter_map(Weak::upgrade).collect())
+}
+
+impl Layer {
+    /// A layer for the window `hwnd`. Main thread.
+    pub fn new(hwnd: *mut c_void) -> windows::core::Result<Rc<Self>> {
+        // SAFETY: plain DirectComposition calls; a device without a target is ours alone.
+        let (device, root, page, clip) = unsafe {
+            let device: IDCompositionDevice = DCompositionCreateDevice2(None)?;
+            let root = device.CreateVisual()?;
+            let page = device.CreateVisual()?;
+            let clip = device.CreateRectangleClip()?;
+            page.SetClip(&clip)?;
+            root.AddVisual(&page, true, None)?;
+            device.Commit()?;
+            (device, root, page, clip)
+        };
+        let layer = Rc::new(Self {
+            hwnd: HWND(hwnd),
+            device,
+            root,
+            page,
+            clip,
+            bounds: Cell::default(),
+            parent: Cell::default(),
+            state: RefCell::new(Shown {
+                scale: 1.0,
+                covered: true,
+                ..Default::default()
+            }),
+        });
+        LAYERS.with_borrow_mut(|l| {
+            l.retain(|_, w| w.strong_count() > 0);
+            l.insert(layer.host() as usize, Rc::downgrade(&layer));
+        });
+        Ok(layer)
+    }
+
+    /// Names the layer to the engine's functions (`place`, `set_covered`...).
+    pub fn host(&self) -> *mut c_void {
+        self as *const Self as *mut c_void
+    }
+
+    /// The visual GPUI places.
+    pub fn visual(&self) -> IUnknown {
+        self.root.cast().expect("a visual is an IUnknown")
+    }
+
+    /// GPUI's pixels to device pixels.
+    pub fn set_scale(&self, scale: f64) {
+        let changed = {
+            let mut s = self.state.borrow_mut();
+            let changed = s.scale != scale;
+            s.scale = scale;
+            changed
+        };
+        if changed {
+            self.arrange();
+        }
+    }
+
+    pub fn set_bounds(&self, x: i32, y: i32, width: i32, height: i32) {
+        self.bounds.set((x, y, width, height));
+        self.arrange();
+    }
+
+    pub fn bounds(&self) -> (i32, i32, i32, i32) {
+        self.bounds.get()
+    }
+
+    pub fn set_parent_origin(&self, x: i32, y: i32) {
+        self.parent.set((x, y));
+        self.arrange();
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        // SAFETY: plain DirectComposition calls.
+        unsafe {
+            if let Ok(v) = self.root.cast::<IDCompositionVisual3>() {
+                let _ = v.SetOpacity2(if visible { 1.0 } else { 0.0 });
+            }
+            let _ = self.device.Commit();
+        }
+    }
+
+    pub(crate) fn set_frame(&self, frame: Frame) {
+        self.state.borrow_mut().frame = frame;
+        self.arrange();
+    }
+
+    /// The page's size in device pixels.
+    pub(crate) fn page_size(&self) -> (i32, i32) {
+        let s = self.state.borrow();
+        (
+            ((s.frame.width * s.scale).round() as i32).max(1),
+            ((s.frame.height * s.scale).round() as i32).max(1),
+        )
+    }
+
+    /// A point in GPUI's pixels from the window's top left, in the page's device pixels.
+    pub(crate) fn to_page(&self, x: f64, y: f64) -> (i32, i32) {
+        let s = self.state.borrow();
+        (
+            ((x - s.frame.x) * s.scale).round() as i32,
+            ((y - s.frame.y) * s.scale).round() as i32,
+        )
+    }
+
+    fn arrange(&self) {
+        let (bx, by, ..) = self.bounds.get();
+        let (px, py) = self.parent.get();
+        let (frame, scale) = {
+            let s = self.state.borrow();
+            (s.frame, s.scale)
+        };
+        let (w, h) = self.page_size();
+        let radius = (frame.radius * scale) as f32;
+        log::debug!(
+            "layer: bounds {:?} parent {:?} frame {frame:?} scale {scale} page {w}x{h}",
+            self.bounds.get(),
+            self.parent.get()
+        );
+        // SAFETY: plain DirectComposition calls.
+        unsafe {
+            let _ = self.root.SetOffsetX2((bx - px) as f32);
+            let _ = self.root.SetOffsetY2((by - py) as f32);
+            let _ = self
+                .page
+                .SetOffsetX2(((frame.x * scale).round() as i32 - bx) as f32);
+            let _ = self
+                .page
+                .SetOffsetY2(((frame.y * scale).round() as i32 - by) as f32);
+            let _ = self.clip.SetLeft2(0.0);
+            let _ = self.clip.SetTop2(0.0);
+            let _ = self.clip.SetRight2(w as f32);
+            let _ = self.clip.SetBottom2(h as f32);
+            // The two bottom corners, as the hole's.
+            for set in [
+                IDCompositionRectangleClip::SetBottomLeftRadiusX2,
+                IDCompositionRectangleClip::SetBottomLeftRadiusY2,
+                IDCompositionRectangleClip::SetBottomRightRadiusX2,
+                IDCompositionRectangleClip::SetBottomRightRadiusY2,
+            ] {
+                let _ = set(&self.clip, radius);
+            }
+            let _ = self.device.Commit();
+        }
+    }
+
+    pub(crate) fn commit(&self) {
+        // SAFETY: plain DirectComposition call.
+        let _ = unsafe { self.device.Commit() };
+    }
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        let key = self as *const Self as usize;
+        let tab = self.state.get_mut().tab.take();
+        // Dropped from inside GPUI, maybe: the tab is parked from the main thread's loop.
+        if let Some(tab) = tab {
+            super::pump::on_main(move || super::engine::park_key(tab, key));
+        }
+        let _ = LAYERS.try_with(|l| l.borrow_mut().remove(&key));
+    }
+}

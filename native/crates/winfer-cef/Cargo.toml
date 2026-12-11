@@ -2,7 +2,7 @@
 name = "winfer-cef"
 version.workspace = true
 edition.workspace = true
-description = "The browser panel's Chromium (CEF), embedded as native views. macOS only for now; empty elsewhere."
+description = "The browser panel's Chromium, embedded as native views: CEF on macOS, WebView2 on Windows; empty elsewhere."
 
 [[bin]]
 name = "winfer-browser-helper"
@@ -27,7 +27,7 @@ objc2-core-foundation = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Gdi", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62"
 
 [target.'cfg(windows)'.dev-dependencies]

@@ -67,6 +67,11 @@ local-tts = ["dep:sherpa-onnx"]
 native-browser = ["dep:winfer-cef"]
 
 [target.'cfg(windows)'.dependencies]
+# GPUI Fast underneath on Windows: its window composition puts the browser panel's pages
+# (WebView2, through winfer-cef) between GPUI's own surfaces.
+gpui-kit = { workspace = true, features = ["gpui-fast"] }
+# The browser panel's pages: WebView2, which comes with Windows.
+winfer-cef = { path = "../winfer-cef" }
 # The Win32 ones are for the updater's UAC prompt (updates.rs).
 windows = { version = "0.62", features = ["Foundation", "Media_SpeechRecognition", "Win32_System_WinRT", "Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 

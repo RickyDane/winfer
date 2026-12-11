@@ -1665,6 +1665,7 @@ impl BrowserPanel {
                 self.show_coming_tab();
             }
             native::Event::Found { target, count, index } => self.found(&target, count, index),
+            native::Event::Cursor { .. } => {}
             native::Event::Focused { target } => {
                 if self.active().is_some_and(|(_, tab)| tab.id == target) {
                     self.wants_focus = true;
