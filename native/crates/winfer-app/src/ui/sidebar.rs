@@ -116,10 +116,13 @@ struct DockSection {
 
 /// The sections docked above the bottom bar: as tall as their rows, so a section opens upwards
 /// from the bottom, until `DOCK_MAX_HEIGHT`, where each one's rows scroll under its header.
-fn render_dock(sections: Vec<DockSection>, row_gap: Pixels) -> Option<AnyElement> {
+/// A hairline between the dock's top and the list, and between its sections; when a section is
+/// open the dock casts a shadow up onto the list it now covers.
+fn render_dock(sections: Vec<DockSection>, row_gap: Pixels, c: Colors) -> Option<AnyElement> {
     if sections.is_empty() {
         return None;
     }
+    let open = sections.iter().any(|s| !s.rows.is_empty());
     let mut dock = div()
         .id("sidebar-dock")
         .debug_selector(|| "sidebar-dock".to_string())
@@ -128,8 +131,20 @@ fn render_dock(sections: Vec<DockSection>, row_gap: Pixels) -> Option<AnyElement
         .flex_shrink_0()
         .max_h(relative(DOCK_MAX_HEIGHT))
         .overflow_hidden()
+        .bg(c.app)
+        .border_t_1()
+        .border_color(c.border)
+        .when(open, |d| {
+            d.shadow(vec![
+                BoxShadow { color: c.shadow, offset: point(px(0.0), px(-10.0)), blur_radius: px(24.0), spread_radius: px(0.0), inset: false },
+                BoxShadow { color: crate::theme::alpha(c.shadow, 0.6), offset: point(px(0.0), px(-2.0)), blur_radius: px(6.0), spread_radius: px(0.0), inset: false },
+            ])
+        })
         .py_1p5();
-    for DockSection { id, header, rows } in sections {
+    for (i, DockSection { id, header, rows }) in sections.into_iter().enumerate() {
+        if i > 0 {
+            dock = dock.child(section_separator(c).my(px(SIDEBAR_LIST_INSET / 2.0)));
+        }
         dock = dock.child(div().flex_shrink_0().child(header));
         if !rows.is_empty() {
             let min_h = px(rows.len().min(DOCK_MIN_ROWS) as f32 * DOCK_MIN_ROW_H);
@@ -191,6 +206,11 @@ const SIDEBAR_LIST_INSET: f32 = 8.0;
 
 /// Extra top spacing above a collapsible section header (`0` for the first section in the list so
 /// the uniform [`SIDEBAR_LIST_INSET`] isn't doubled; `SIDEBAR_LIST_INSET` for subsequent sections).
+/// The thin line between two sidebar sections.
+fn section_separator(c: Colors) -> Div {
+    div().flex_shrink_0().h(px(1.0)).mx(SP_3).bg(c.border)
+}
+
 fn section_header_top_pad(is_first: bool) -> f32 {
     if is_first { 0.0 } else { SIDEBAR_LIST_INSET }
 }
@@ -1754,7 +1774,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let m = list_metrics(ThreadDensity::read(self.state.read(cx)));
-        div()
+        // A section below another starts with a hairline, midway in the gap between them.
+        let half_pad = px(section_header_top_pad(first).min(m.section_gap) / 2.0);
+        let header = div()
             .id(id)
             .flex()
             .items_center()
@@ -1762,7 +1784,7 @@ impl Root {
             .h(m.section_h)
             .pl(SP_5)
             .pr(SP_3)
-            .mt(px(section_header_top_pad(first).min(m.section_gap)))
+            .mt(half_pad)
             .rounded(R_SM)
             .text_size(T_XS)
             .font_weight(FontWeight::SEMIBOLD)
@@ -1784,8 +1806,8 @@ impl Root {
                 div().flex().items_center().gap(SP_2).text_size(T_XS).font_weight(FontWeight::MEDIUM)
                     .child(count.to_string())
                     .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(ICON_XS).opacity(0.7)),
-            )
-            .into_any_element()
+            );
+        div().flex().flex_col().mt(half_pad).when(!first, |d| d.child(section_separator(c))).child(header).into_any_element()
     }
 
     /// The sidebar's own menu (right-click on a section header): row density and grouping.
@@ -2336,8 +2358,8 @@ impl Root {
             (list, searching || section_open(s, "archived", false))
         };
         if !archived.is_empty() {
-            let below_rows = dock.last().is_some_and(|d| !d.rows.is_empty());
-            let header = self.render_section_header("sec-archived", "Archived", archived.len(), archived_open, "archived", false, !below_rows, c, cx);
+            // The dock draws the line between it and Settled.
+            let header = self.render_section_header("sec-archived", "Archived", archived.len(), archived_open, "archived", false, true, c, cx);
             let mut rows = Vec::new();
             if archived_open {
                 for (ws_name, is_no_project, pane, task_number) in &archived {
@@ -2371,7 +2393,7 @@ impl Root {
                     .child(body)
                     .children(ungroup_zone),
             )
-            .children(render_dock(dock, metrics.row_gap))
+            .children(render_dock(dock, metrics.row_gap, c))
             .child(footer)
     }
 
@@ -3056,7 +3078,7 @@ mod tests {
             let sections = vec![section("sidebar-settled-rows", self.settled), section("sidebar-archived-rows", self.archived)];
             div().w(px(240.0)).h(px(600.0)).flex().flex_col().overflow_hidden()
                 .child(div().flex_1().min_h_0())
-                .children(super::render_dock(sections, px(0.0)))
+                .children(super::render_dock(sections, px(0.0), crate::theme::colors("dark")))
         }
     }
 
