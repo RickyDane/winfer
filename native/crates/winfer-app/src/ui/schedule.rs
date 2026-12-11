@@ -202,9 +202,9 @@ impl Root {
             }
             return true;
         }
-        // A closed pane of the user's own thread: the user hears it, Home doesn't.
+        // A closed pane Home doesn't follow: the user hears it, Home doesn't.
         self.load_home(cx);
-        if self.is_users_pane(&d.owner) {
+        if !self.is_homes_pane(&d.owner) {
             self.spoken_home_event(&d.text, cx);
             return true;
         }
