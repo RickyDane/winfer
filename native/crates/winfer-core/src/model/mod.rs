@@ -353,6 +353,10 @@ pub struct Pane {
     pub status: AgentStatus,
     #[serde(skip)]
     pub wants_worktree: bool,
+    /// The branch the user named for the worktree a pane wants (the New thread dialog); None:
+    /// winfer names it from the work.
+    #[serde(skip)]
+    pub worktree_branch: Option<String>,
     #[serde(skip)]
     pub resume: bool,
     #[serde(skip)]
@@ -714,6 +718,8 @@ pub fn clean_agent_title(raw: &str, names: &[&str]) -> Option<String> {
 pub struct AddPane {
     pub split_from: Option<String>,
     pub worktree: Option<bool>,
+    /// The new worktree's branch name, as the user typed it (see `Pane::worktree_branch`).
+    pub worktree_branch: Option<String>,
     pub prompt: Option<String>,
     pub attachments: Vec<crate::code::state::Attachment>,
     /// The permission mode a winfer code pane starts in (`Mode::id`).
@@ -1342,6 +1348,7 @@ impl AppState {
                 cwd,
                 worktree: opts.existing_worktree,
                 wants_worktree: wants,
+                worktree_branch: opts.worktree_branch.filter(|b| wants && !b.trim().is_empty()),
                 task_goal: opts.task_goal,
                 resume: opts.resume_session.is_some(),
                 session_id: opts.resume_session,
@@ -2330,6 +2337,18 @@ mod tests {
         back.remove_pane(&a);
         back.remove_pane(&c);
         assert!(back.thread_groups.is_empty(), "a group of one dissolves");
+    }
+
+    #[test]
+    fn a_named_worktree_branch_is_kept_only_for_a_pane_that_wants_a_worktree() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let named = s.add_pane("winfer", AddPane { worktree: Some(true), worktree_branch: Some("feature/x".into()), ..Default::default() });
+        assert_eq!(s.pane(&named).unwrap().worktree_branch.as_deref(), Some("feature/x"));
+        let shared = s.add_pane("winfer", AddPane { worktree: Some(false), worktree_branch: Some("feature/y".into()), ..Default::default() });
+        assert_eq!(s.pane(&shared).unwrap().worktree_branch, None);
+        let blank = s.add_pane("winfer", AddPane { worktree: Some(true), worktree_branch: Some("  ".into()), ..Default::default() });
+        assert_eq!(s.pane(&blank).unwrap().worktree_branch, None);
     }
 
     #[test]

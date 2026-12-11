@@ -1390,6 +1390,39 @@ pub enum CheckoutOutcome {
     },
 }
 
+/// A branch name the user typed, made usable: trimmed, inner whitespace turned into `-`.
+/// `Ok(None)` when empty (winfer names the branch itself); `Err` says what git won't take
+/// (the rules of `git check-ref-format --branch`).
+pub fn normalize_branch_name(input: &str) -> Result<Option<String>, String> {
+    let name = input.split_whitespace().collect::<Vec<_>>().join("-");
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let bad = |why: &str| Err(format!("“{name}” can't be a branch name: {why}."));
+    if let Some(c) = name.chars().find(|c| c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')) {
+        return bad(&format!("it has “{c}”"));
+    }
+    if name.starts_with('-') {
+        return bad("it starts with “-”");
+    }
+    if name == "@" || name.contains("@{") {
+        return bad("it has “@{” or is “@”");
+    }
+    if name.contains("..") {
+        return bad("it has “..”");
+    }
+    if name.ends_with('.') {
+        return bad("it ends with “.”");
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+        return bad("a “/” starts, ends or doubles it");
+    }
+    if name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock")) {
+        return bad("a part starts with “.” or ends with “.lock”");
+    }
+    Ok(Some(name))
+}
+
 /// Step 2 of worktree setup: creates a new worktree and branch from `start_ref` (or current HEAD).
 #[allow(dead_code)]
 pub fn checkout_worktree_named_from(
@@ -1400,6 +1433,26 @@ pub fn checkout_worktree_named_from(
     start_ref: Option<&str>,
     cancel: &AtomicBool,
 ) -> CheckoutOutcome {
+    checkout_worktree_branch_from(worktrees_dir, dir, work, workspace, None, start_ref, cancel)
+}
+
+/// [`checkout_worktree_named_from`] with the branch named by the user: `branch` (see
+/// [`normalize_branch_name`]) is used as is, or with `-2`, `-3`… when it's taken; its worktree
+/// folder is the name with `/` as `-`. `None` names it from `work` or `workspace`.
+#[allow(dead_code)]
+pub fn checkout_worktree_branch_from(
+    worktrees_dir: &Path,
+    dir: &Path,
+    work: Option<&str>,
+    workspace: &str,
+    branch: Option<&str>,
+    start_ref: Option<&str>,
+    cancel: &AtomicBool,
+) -> CheckoutOutcome {
+    let exact = match branch.map(normalize_branch_name).transpose() {
+        Ok(b) => b.flatten(),
+        Err(error) => return CheckoutOutcome::Failed { error, output: String::new(), partial: None },
+    };
     if cancel.load(Ordering::Acquire) {
         return CheckoutOutcome::Cancelled { partial: None };
     }
@@ -1433,14 +1486,29 @@ pub fn checkout_worktree_named_from(
         Err(e) => return CheckoutOutcome::Failed { error: e, output: String::new(), partial: None },
     };
 
+    if let Some(name) = &exact {
+        // Git keeps `a/b` under `a`: a branch `a` leaves no room for it, whatever the suffix.
+        let lower = name.to_lowercase();
+        if let Some(clash) = lower.match_indices('/').map(|(i, _)| &lower[..i]).find(|p| branches.contains(*p)) {
+            let error = format!("Branch “{clash}” already exists, so “{name}” can't be made. Pick another name.");
+            return CheckoutOutcome::Failed { error, output: String::new(), partial: None };
+        }
+    }
+
     for n in 1..1000u32 {
-        let (kind, leaf) = match &named {
-            Some((kind, slug)) if n == 1 => (*kind, slug.clone()),
-            Some((kind, slug)) => (*kind, format!("{slug}-{n}")),
-            None => ("agent", format!("{ws_slug}-{n}")),
+        let (branch, leaf) = if let Some(name) = &exact {
+            let branch = if n == 1 { name.clone() } else { format!("{name}-{n}") };
+            let leaf = branch.replace('/', "-");
+            (branch, leaf)
+        } else {
+            let (kind, leaf) = match &named {
+                Some((kind, slug)) if n == 1 => (*kind, slug.clone()),
+                Some((kind, slug)) => (*kind, format!("{slug}-{n}")),
+                None => ("agent", format!("{ws_slug}-{n}")),
+            };
+            let separator = if branches.contains(&kind.to_string()) { '-' } else { '/' };
+            (format!("{kind}{separator}{leaf}"), leaf)
         };
-        let separator = if branches.contains(&kind.to_string()) { '-' } else { '/' };
-        let branch = format!("{kind}{separator}{leaf}");
         let path = parent.join(&leaf);
         if used.contains(&branch.to_lowercase()) || branch_exists(&repo, &branch) || path.exists() {
             continue;
@@ -1794,6 +1862,39 @@ mod tests {
         // No index in the repo: none in the worktree.
         let wt = create(&temp_dir("wt"), &plain, "claude").unwrap().unwrap();
         assert!(!Path::new(&wt.path).join(".codegraph").exists());
+    }
+
+    #[test]
+    fn typed_branch_names_are_tidied_or_refused() {
+        assert_eq!(normalize_branch_name("  "), Ok(None));
+        assert_eq!(normalize_branch_name(" feature/login fix "), Ok(Some("feature/login-fix".into())));
+        for bad in ["-x", "a..b", "a:b", "a~1", "x/", "/x", "a//b", "a/.b", "a.lock", "a.", "@", "a@{b", "a[b", "a\\b"] {
+            assert!(normalize_branch_name(bad).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn checkout_uses_the_typed_branch_and_suffixes_it_when_taken() {
+        let repo = repo();
+        let wts = temp_dir("wt");
+        let cancel = AtomicBool::new(false);
+        let made = |name: &str| match checkout_worktree_branch_from(&wts, &repo, Some("Fix login"), "app", Some(name), None, &cancel) {
+            CheckoutOutcome::Created { info, .. } => info,
+            other => panic!("not created: {other:?}"),
+        };
+        let first = made("feature/my login");
+        assert_eq!(first.branch, "feature/my-login");
+        assert!(first.path.ends_with("feature-my-login"));
+        assert_eq!(made("feature/my-login").branch, "feature/my-login-2");
+        // `main` is a branch: `main/x` can't be one.
+        match checkout_worktree_branch_from(&wts, &repo, None, "app", Some("main/x"), None, &cancel) {
+            CheckoutOutcome::Failed { error, partial: None, .. } => assert!(error.contains("main"), "{error}"),
+            other => panic!("should fail: {other:?}"),
+        }
+        match checkout_worktree_branch_from(&wts, &repo, None, "app", Some("a..b"), None, &cancel) {
+            CheckoutOutcome::Failed { partial: None, .. } => {}
+            other => panic!("should fail: {other:?}"),
+        }
     }
 
     #[test]

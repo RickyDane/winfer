@@ -410,12 +410,15 @@ pub fn free_number(tasks: &[HomeTask]) -> u32 {
     n
 }
 
-/// What a task's first agent gets besides the prompt (the welcome screen's attachments and mode).
+/// What a task's first agent gets besides the prompt (the welcome screen's attachments and mode,
+/// the New thread dialog's branch name).
 #[derive(Default)]
 pub(super) struct FirstMessage {
     pub attachments: Vec<crate::code::state::Attachment>,
     /// A winfer code mode id.
     pub mode: Option<String>,
+    /// The branch for the agent's new worktree, as the user named it (None: winfer names it).
+    pub worktree_branch: Option<String>,
 }
 
 /// A short one-line goal from a prompt: its first non-empty line, cut at a word boundary.
@@ -3011,7 +3014,7 @@ impl Root {
         let headless = p.id != "shell" && !own_agent && !s.open_sub_threads_as_panes();
         let prompt = (!prompt.trim().is_empty()).then(|| prompt.to_string());
         let task_goal = (!task.goal.trim().is_empty()).then(|| task.goal.clone());
-        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt, worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal, orchestrator_title: name, attachments: first.attachments, mode: first.mode, headless, ..Default::default() };
+        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt, worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal, orchestrator_title: name, worktree_branch: first.worktree_branch, attachments: first.attachments, mode: first.mode, headless, ..Default::default() };
         let title = task.title();
         let id = self.state.update(cx, |s, cx| {
             let id = s.add_pane(&p.id, opts);

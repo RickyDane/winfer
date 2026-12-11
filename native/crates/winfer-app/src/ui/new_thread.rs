@@ -13,7 +13,7 @@ use crate::code::protocol::Mode;
 use crate::model::{AppState, NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID};
 use crate::ui::code_pickers::mark;
 use crate::ui::code_view::tip;
-use gpui_kit::component::input::{MoveDown, MoveUp};
+use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub(super) struct NewThreadUi {
     show_other_harnesses: bool,
     /// Override for git worktree creation (`None` = follow workspace default; always `false` for No project).
     use_worktree: Option<bool>,
+    /// The new worktree's branch name; empty: winfer names it from the work.
+    branch: Entity<InputState>,
     error: Option<String>,
 }
 
@@ -243,6 +245,18 @@ impl Root {
         where_list.set_cursor(items.iter().position(|i| i.pick == WherePick::Target(target.clone())).unwrap_or(0), items.len());
         // Typing searches the projects at once; the dialog's keys work from there.
         where_list.focus(window, cx);
+        let branch = cx.new(|cx| InputState::new(window, cx).placeholder("Branch name (optional)"));
+        cx.subscribe_in(&branch, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
+                if let Some(nt) = this.sidebar.new_thread.as_mut() {
+                    nt.error = None;
+                }
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.submit_new_thread(window, cx),
+            _ => {}
+        })
+        .detach();
         self.sidebar.new_thread = Some(NewThreadUi {
             focus,
             target,
@@ -250,6 +264,7 @@ impl Root {
             provider: Some(provider),
             show_other_harnesses,
             use_worktree: None,
+            branch,
             error: None,
         });
         self.focused_view = None;
@@ -320,6 +335,7 @@ impl Root {
         target_choice: TargetChoice,
         provider: String,
         use_worktree: Option<bool>,
+        worktree_branch: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -350,7 +366,7 @@ impl Root {
         }
 
         let mode = (provider == "winfer").then(|| effective_mode(&target_choice, None, self.welcome.default_mode).id().to_string());
-        let first = FirstMessage { attachments: Vec::new(), mode };
+        let first = FirstMessage { attachments: Vec::new(), mode, worktree_branch };
         let mut resolved: Option<ResolvedTarget> = None;
         self.update_state(cx, |s| {
             resolved = Some(resolve_target(s, &target_choice, use_worktree));
@@ -388,8 +404,32 @@ impl Root {
         let Some(nt) = self.sidebar.new_thread.as_ref() else { return };
         let target_choice = nt.target.clone();
         let use_worktree = nt.use_worktree;
+        let typed = nt.branch.read(cx).value().to_string();
+        // The name is only asked for, and only used, when the thread gets a worktree of its own.
+        let worktree_branch = match self.new_thread_worktree(cx) {
+            true => match winfer_backend::worktree::normalize_branch_name(&typed) {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Some(nt) = self.sidebar.new_thread.as_mut() {
+                        nt.error = Some(e);
+                    }
+                    cx.notify();
+                    return;
+                }
+            },
+            false => None,
+        };
         let provider = self.new_thread_provider(cx);
-        self.launch_new_thread(target_choice, provider, use_worktree, window, cx);
+        self.launch_new_thread(target_choice, provider, use_worktree, worktree_branch, window, cx);
+    }
+
+    /// Whether the thread the dialog starts gets its own git worktree: a local project's
+    /// default, or what the Worktree toggle says.
+    fn new_thread_worktree(&self, cx: &App) -> bool {
+        let Some(nt) = self.sidebar.new_thread.as_ref() else { return false };
+        let TargetChoice::Workspace(id) = &nt.target else { return false };
+        let s = self.state.read(cx);
+        s.workspaces.iter().find(|w| &w.id == id && w.is_user_workspace()).is_some_and(|w| nt.use_worktree.unwrap_or(w.use_worktrees))
     }
 
     /// The native folder picker; `then` gets the chosen folder. Cancelling does nothing.
@@ -434,9 +474,9 @@ impl Root {
     }
 
     pub(super) fn render_new_thread(&mut self, c: &Colors, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (focus, target, show_other_harnesses, use_worktree, error) = {
+        let (focus, target, show_other_harnesses, use_worktree, branch, error) = {
             let nt = self.sidebar.new_thread.as_ref()?;
-            (nt.focus.clone(), nt.target.clone(), nt.show_other_harnesses, nt.use_worktree, nt.error.clone())
+            (nt.focus.clone(), nt.target.clone(), nt.show_other_harnesses, nt.use_worktree, nt.branch.clone(), nt.error.clone())
         };
         let c = *c;
         let selected_provider = self.new_thread_provider(cx);
@@ -568,6 +608,30 @@ impl Root {
             );
         }
 
+        // ---- Branch: the worktree's branch name (only when the thread gets a worktree) ----
+        let branch_row = (selected_ws_info.is_some() && effective_worktree).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Branch"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(30.0))
+                        .px_2p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(c.edge)
+                        .text_size(T_SM)
+                        .child(Icon::new(IconName::GitBranch).size(px(12.0)).text_color(c.subtle))
+                        .child(div().flex_1().min_w_0().child(Input::new(&branch).appearance(false))),
+                )
+                .child(div().text_size(px(11.0)).text_color(c.subtle).child("Leave empty to have winfer name it."))
+        });
+
         let other_row = (show_other_harnesses && !other_harnesses.is_empty()).then(|| {
             let mut row = div().flex().flex_wrap().items_center().gap_1p5().pt_1();
             for (i, (pid, pname)) in other_harnesses.iter().enumerate() {
@@ -596,10 +660,17 @@ impl Root {
                 .track_focus(&focus)
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                     // Enter picks the highlighted row; ⌘Enter (Ctrl+Enter) starts the thread.
+                    // In the Branch field Enter starts it and the arrows stay in the field.
                     let k = e.keystroke.key.as_str();
                     let m = e.keystroke.modifiers;
                     let primary = if cfg!(target_os = "macos") { m.platform && !m.control } else { m.control && !m.platform };
-                    if k == "enter" && primary && !m.alt && !m.shift {
+                    let in_branch = this.sidebar.new_thread.as_ref().is_some_and(|nt| nt.branch.read(cx).focus_handle(cx).is_focused(window));
+                    if in_branch && k == "enter" && !m.modified() {
+                        cx.stop_propagation();
+                        this.submit_new_thread(window, cx);
+                    } else if in_branch && matches!(k, "up" | "down") {
+                        // The field moves its own cursor.
+                    } else if k == "enter" && primary && !m.alt && !m.shift {
                         cx.stop_propagation();
                         this.submit_new_thread(window, cx);
                     } else if k == "enter" && !m.modified() {
@@ -673,6 +744,7 @@ impl Root {
                                     .child(primary_row)
                                     .children(other_row),
                             )
+                            .children(branch_row)
                         })
                         .when_some(error, |d, err| {
                             d.child(div().text_size(px(11.5)).text_color(c.danger).child(err))

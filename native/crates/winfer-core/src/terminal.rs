@@ -1015,6 +1015,7 @@ fn run_setup_pipeline(
             let dir = winfer_backend::pty::resolve_cwd(Some(&source_cwd));
             let work = pane.task_goal.clone().or_else(|| pane.prompt.clone()).filter(|_| !pane.local_only);
             let title = pane.title.clone();
+            let branch = pane.worktree_branch.clone();
             let start_ref = setup.as_ref().and_then(|s| s.start_ref.clone());
             let c = cancel.clone();
 
@@ -1023,11 +1024,12 @@ fn run_setup_pipeline(
                     Ok(d) => d,
                     Err(e) => return CheckoutOutcome::Failed { error: e, output: String::new(), partial: None },
                 };
-                winfer_backend::worktree::checkout_worktree_named_from(
+                winfer_backend::worktree::checkout_worktree_branch_from(
                     &wt_dir,
                     &dir,
                     work.as_deref(),
                     &title,
+                    branch.as_deref(),
                     start_ref.as_deref(),
                     &c,
                 )

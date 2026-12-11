@@ -661,7 +661,7 @@ impl Root {
         if let TargetChoice::Remote(remote) = &target {
             let model = self.welcome.model.clone();
             let effort = self.welcome.effort.clone().filter(|e| !e.is_empty() && e != "default");
-            let first = FirstMessage { attachments: self.welcome.attachments.iter().map(|(a, _)| a.clone()).collect(), mode: Some(self.welcome_mode(cx).id().to_string()) };
+            let first = FirstMessage { attachments: self.welcome.attachments.iter().map(|(a, _)| a.clone()).collect(), mode: Some(self.welcome_mode(cx).id().to_string()), ..Default::default() };
             match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, &task, Some(true), model, effort, first, cx) {
                 Ok(started) => {
                     self.clear_welcome_draft(window, cx);
@@ -687,7 +687,7 @@ impl Root {
             }
         };
         let Some((ws_id, ws_name, worktree)) = place else { return };
-        let first = FirstMessage { attachments, mode };
+        let first = FirstMessage { attachments, mode, ..Default::default() };
         match self.start_direct_light_task(&ws_id, &ws_name, &provider, &task, worktree, model, effort, first, cx) {
             Ok((started, pane)) => {
                 self.clear_welcome_draft(window, cx);
