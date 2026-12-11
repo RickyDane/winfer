@@ -1378,6 +1378,14 @@ impl Root {
                 let mut items = if live_panes.len() == 1 {
                     let pane = &live_panes[0];
                     let mut items = self.pane_menu(pane, cx);
+                    // The row shows the thread's title: rename the thread (and its pane with it).
+                    let (rename_tid, rename_pid) = (id.clone(), pane.remote.is_none().then(|| pane.id.clone()));
+                    for i in &mut items {
+                        if matches!(i, MenuItem::Item { label, .. } if label == "Rename…") {
+                            let (tid, pid) = (rename_tid.clone(), rename_pid.clone());
+                            *i = MenuItem::run("Rename…", move |this, window, cx| this.start_rename_task(&tid, pid.clone(), window, cx));
+                        }
+                    }
                     let (thread, agent, open_pane) = (id.clone(), pane.id.clone(), pane.id.clone());
                     let mut first = vec![MenuItem::run("Open thread", move |this, _, cx| this.open_thread(&thread, Some(&agent), cx))];
                     if !pane.headless || pane.archived {
@@ -1459,6 +1467,18 @@ impl Root {
                     tidy.pop();
                 }
                 let mut items = tidy;
+                // Rename in this row, not in a thread header that may not be on screen.
+                for i in &mut items {
+                    if let MenuItem::Item { label, run, .. } = i
+                        && label == "Rename…"
+                    {
+                        let inner = run.clone();
+                        *run = std::rc::Rc::new(move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
+                            inner(this, window, cx);
+                            this.sidebar.rename_in_header = false;
+                        });
+                    }
+                }
                 if !stage.open() {
                     let drop_id = id.clone();
                     items.push(MenuItem::Separator);
@@ -1498,14 +1518,17 @@ impl Root {
         let tip_item = item.clone();
         let status_pill = thread_status_pill(item, show_workspace, c);
 
-        let pane_id_for_rename = item.id.pane_id();
-        let renaming = pane_id_for_rename.and_then(|pid| {
-            self.sidebar
-                .renaming
-                .as_ref()
-                .filter(|(id, _)| !self.sidebar.renaming_workspace && !self.sidebar.rename_in_header && id == pid)
-                .map(|(_, input)| input.clone())
-        });
+        // A pane row renames its pane; a thread row its thread (`start_rename_task`'s key).
+        let rename_key = match &item.kind {
+            ThreadKind::Pane { pane_id, .. } => pane_id.clone(),
+            ThreadKind::Task { task_id, .. } => super::thread_overview::thread_tile_id(task_id),
+        };
+        let renaming = self
+            .sidebar
+            .renaming
+            .as_ref()
+            .filter(|(id, _)| !self.sidebar.renaming_workspace && !self.sidebar.rename_in_header && *id == rename_key)
+            .map(|(_, input)| input.clone());
         let hover_dir = match &item.kind {
             ThreadKind::Pane { pane_id, .. } => s.pane(pane_id).filter(|p| p.remote.is_none()).map(|p| p.cwd.clone()),
             ThreadKind::Task { .. } => item

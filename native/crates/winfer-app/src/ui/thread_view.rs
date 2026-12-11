@@ -1139,7 +1139,26 @@ impl Root {
             monogram_tile(&crumb_data.workspace).size(px(16.0)).rounded(px(4.0)).text_size(px(8.5)).into_any_element()
         });
         let task_id_for_crumb = t.id.clone();
-        let ws_and_title = if deeper {
+        // "Rename…" from this header's menu (`start_rename_task`): the title becomes the field.
+        let rename_key = super::thread_overview::thread_tile_id(&t.id);
+        let renaming = self
+            .sidebar
+            .renaming
+            .as_ref()
+            .filter(|(k, _)| !self.sidebar.renaming_workspace && self.sidebar.rename_in_header && *k == rename_key)
+            .map(|(_, i)| i.clone());
+        let ws_and_title = if let Some(input) = renaming {
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .px_1p5()
+                .children(badge)
+                .when(has_ws, |d| d.child(div().flex_shrink_0().text_color(c.muted).child(crumb_data.workspace.clone())).child(sep()))
+                .child(div().w(px(260.0)).min_w_0().child(gpui_kit::component::input::Input::new(&input)))
+                .into_any_element()
+        } else if deeper {
             let view = sub_view.clone();
             div()
                 .id("thread-crumb-main")
