@@ -183,6 +183,15 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
+/// The page in the container `id` took the keyboard: as when it was clicked into, which Chromium
+/// doesn't report itself.
+pub(crate) fn page_focused(id: usize) {
+    let target = STATE.with_borrow(|s| s.tabs.values().find(|t| t.container.as_ref().is_some_and(|c| c.id() == id))?.opened.as_ref().map(|o| o.target.clone()));
+    if let Some(target) = target {
+        emit(Event::Focused { target });
+    }
+}
+
 fn target_of(key: TabKey) -> Option<String> {
     STATE.with_borrow(|s| s.tabs.get(&key)?.opened.as_ref().map(|o| o.target.clone()))
 }

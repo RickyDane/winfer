@@ -59,6 +59,11 @@ pub struct Container {
 }
 
 impl Container {
+    /// Tells it from other containers, as [`page_focused`](super::engine::page_focused) gets it.
+    pub(crate) fn id(&self) -> usize {
+        key(&self.view)
+    }
+
     pub fn new() -> Self {
         let mtm = MainThreadMarker::new().expect("browser tabs live on the main thread");
         let view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, SIZE));
@@ -300,19 +305,24 @@ pub fn allowing_focus<R>(f: impl FnOnce() -> R) -> R {
 /// A page brought to the front makes itself the first responder (agents do that all the time),
 /// which would take the keyboard from what the user types in. Only a press on it and
 /// [`allowing_focus`] may.
+/// A page that does get the keyboard tells its tab, so the app knows who types.
 extern "C" fn make_first_responder(this: *mut AnyObject, _: Sel, responder: *mut AnyObject) -> Bool {
-    if !ALLOW_FOCUS.get() && !responder.is_null() {
-        // SAFETY: AppKit passes the live window and a live responder.
-        let (window, responder) = unsafe { (&*(this as *const NSWindow), &*(responder as *const NSResponder)) };
-        let page = responder.downcast_ref::<NSView>().and_then(|view| HOLES.with_borrow(|h| h.values().find(|hole| view.isDescendantOf(&hole.container)).map(|hole| hole.container.clone())));
-        if let Some(page) = page
-            && !focused_view(window).is_some_and(|f| f.isDescendantOf(&page))
-        {
-            return Bool::NO;
-        }
+    // SAFETY: AppKit passes the live window and a live responder, or null.
+    let (window, view) = unsafe { (&*(this as *const NSWindow), responder.cast::<NSResponder>().as_ref()) };
+    let page = view
+        .and_then(|r| r.downcast_ref::<NSView>())
+        .and_then(|view| HOLES.with_borrow(|h| h.values().find(|hole| view.isDescendantOf(&hole.container)).map(|hole| hole.container.clone())))
+        .filter(|page| !focused_view(window).is_some_and(|f| f.isDescendantOf(page)));
+    if page.is_some() && !ALLOW_FOCUS.get() {
+        return Bool::NO;
     }
     // SAFETY: the superclass's own implementation, with the arguments just passed in.
-    unsafe { msg_send![super(this, objc2::class!(NSWindow)), makeFirstResponder: responder] }
+    let done: Bool = unsafe { msg_send![super(this, objc2::class!(NSWindow)), makeFirstResponder: responder] };
+    if let Some(page) = page.filter(|_| done.as_bool()) {
+        let page = key(&page);
+        crate::on_main(move || super::engine::page_focused(page));
+    }
+    done
 }
 
 /// Nothing of GPUI's where the page shows: AppKit then finds the page's view, right below.

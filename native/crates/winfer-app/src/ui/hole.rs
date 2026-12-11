@@ -112,7 +112,9 @@ fn round(hole: &Hole, color: Hsla, window: &mut Window) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Not `super::*`: GPUI's `test` attribute would stand in for the plain one.
+    use super::around;
+    use gpui_kit::{Bounds, Edges, Pixels, point, px, size};
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))

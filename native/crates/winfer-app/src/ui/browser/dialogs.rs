@@ -5,7 +5,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use serde_json::Value;
 
@@ -152,6 +152,8 @@ pub fn render_js_dialog<V: 'static>(
 
     let backdrop = div()
         .absolute()
+        .top_0()
+        .left_0()
         .size_full()
         .flex()
         .items_center()
@@ -161,7 +163,8 @@ pub fn render_js_dialog<V: 'static>(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(card);
-    deferred(backdrop).with_priority(3).into_any_element()
+    // The page's last child, over everything in it: no need to draw it later.
+    backdrop.into_any_element()
 }
 
 #[cfg(test)]

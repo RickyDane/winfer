@@ -1278,6 +1278,8 @@ pub struct BrowserPanel {
     /// The last press opened (or closed) an option list or already released its button, so the
     /// physical mouse-up mustn't send a duplicate `mouseReleased`.
     swallowed: bool,
+    /// The shown page took the keyboard by itself: the panel is to have GPUI's focus.
+    page_took_focus: bool,
     /// Keys the option list took the press of; their releases aren't the page's.
     menu_keys: HashSet<String>,
     menu_scroll: ScrollHandle,
@@ -1431,6 +1433,7 @@ impl BrowserPanel {
             choosing_files: false,
             press_seq: 0,
             swallowed: false,
+            page_took_focus: false,
             menu_keys: HashSet::new(),
             menu_scroll: ScrollHandle::new(),
             attach_count: 0,
@@ -1661,6 +1664,12 @@ impl BrowserPanel {
                 self.show_coming_tab();
             }
             native::Event::Found { target, count, index } => self.found(&target, count, index),
+            native::Event::Focused { target } => {
+                if self.active().is_some_and(|(_, tab)| tab.id == target) {
+                    self.page_took_focus = true;
+                    cx.notify();
+                }
+            }
             native::Event::Menu { target, command, at, info } => {
                 let Some(action) = ContextAction::of(command) else { return };
                 let Some(workspace) = self.tabs.iter().find(|(_, tabs)| tabs.iter().any(|t| t.id == target)).map(|(ws, _)| ws.clone()) else { return };
@@ -3749,6 +3758,8 @@ impl BrowserPanel {
         };
         let backdrop = div()
             .absolute()
+            .top_0()
+            .left_0()
             .size_full()
             .occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(dismiss))
@@ -3813,7 +3824,7 @@ impl BrowserPanel {
             .text_ellipsis()
             .child(label);
         let frac = [left / page_w, top / page_h, right / page_w, bottom / page_h];
-        Some((deferred(div().absolute().size_full().child(chip)).with_priority(1).into_any_element(), frac))
+        Some((deferred(div().absolute().top_0().left_0().size_full().child(chip)).with_priority(1).into_any_element(), frac))
     }
 }
 
@@ -3826,6 +3837,10 @@ impl Focusable for BrowserPanel {
 impl Render for BrowserPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (input_view, input_focus) = (cx.entity(), self.focus.clone());
+        // Else the panel would take the keyboard back from the page it was clicked into.
+        if std::mem::take(&mut self.page_took_focus) && !input_focus.is_focused(window) {
+            window.focus(&input_focus, cx);
+        }
         let (theme_id, view, active_workspace, workspaces) = {
             let s = self.state.read(cx);
             let ws_list: Vec<(String, String)> = s.workspaces.iter().filter(|w| !w.is_no_project()).map(|w| (w.id.clone(), w.name.clone())).collect();
@@ -4177,7 +4192,6 @@ impl Render for BrowserPanel {
                 .children(cursor)
                 .children(select_menu)
                 .children(context_menu)
-                .children(dialog)
                 .when_some(self.message.clone().filter(|_| !has_tab), |d, text| {
                     let failed = self.workspace.as_ref().is_some_and(|w| self.failed.contains(w));
                     d.child(
@@ -4252,6 +4266,7 @@ impl Render for BrowserPanel {
                 // White until a streamed page's first picture.
                 .child(hole::background(if own.is_some() || native { c.app } else { hsla(0.0, 0.0, 1.0, 1.0) }, if undocked { Corners::default() } else { Corners { bottom_left: px(11.0), bottom_right: px(11.0), ..Default::default() } }))
                 .child(body)
+                .children(dialog)
                 // Over the page: taking room for it would lay the page out twice for every load.
                 .when(loading, |d| {
                     d.child(div().absolute().top_0().left_0().h(px(2.0)).w_full().bg(Hsla { a: 0.25, ..c.accent }).child(div().h_full().w_1_2().bg(c.accent)))

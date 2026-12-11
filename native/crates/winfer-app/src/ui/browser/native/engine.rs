@@ -133,7 +133,8 @@ impl winfer_cef::Host for Host {
             winfer_cef::Event::Popup { opened, opener, foreground } => Event::Popup { target: opened.target, opener, foreground },
             winfer_cef::Event::Found { target, count, index } => Event::Found { target, count: count.max(0) as u64, index: index.max(0) as u64 },
             winfer_cef::Event::Menu { target, command, at } => Event::Menu { target, command, at: (at.x as f32, at.y as f32), info: probe(&at) },
-            winfer_cef::Event::Closed { .. } | winfer_cef::Event::Focused { .. } => return,
+            winfer_cef::Event::Focused { target } => Event::Focused { target },
+            winfer_cef::Event::Closed { .. } => return,
         };
         _ = EVENTS.0.try_send(event);
     }

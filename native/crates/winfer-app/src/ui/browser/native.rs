@@ -24,6 +24,8 @@ pub enum Event {
     Found { target: String, count: u64, index: u64 },
     /// An entry of the page's context menu was picked, for what is at `at` (of the view).
     Menu { target: String, command: i32, at: (f32, f32), info: ContextProbe },
+    /// The page took the keyboard, as when it was clicked into.
+    Focused { target: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
