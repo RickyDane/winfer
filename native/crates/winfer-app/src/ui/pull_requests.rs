@@ -1,9 +1,9 @@
-//! The pull request of a thread's branch, shown on its sidebar row. `gh pr list` once per local
-//! repository that has a thread on a branch of its own, off the UI thread, one at a time, and kept
-//! for a few minutes. No `gh`, not signed in, not a GitHub remote: nothing is shown.
+//! The pull request of a thread's branch, shown on its sidebar row. `gh pr list` (for an Azure
+//! DevOps remote `az repos pr list`) once per local repository that has a thread on a branch of its
+//! own, off the UI thread, one at a time, and kept for a few minutes. No `gh` or `az`, not signed
+//! in, a remote of another host: nothing is shown, and the reason is in winfer's log.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,11 @@ use crate::model::{AppState, Pane};
 
 /// How long a repository's list is good for.
 const REFRESH: Duration = Duration::from_secs(120);
-/// After a failure (offline, signed out, not GitHub), the wait before asking again.
+/// After a failure (offline, signed out, another host), the wait before asking again.
 const RETRY: Duration = Duration::from_secs(600);
-const TIMEOUT: Duration = Duration::from_secs(20);
+const GH_TIMEOUT: Duration = Duration::from_secs(20);
+/// `az` is a Python program: its first start takes many seconds on a slow or virus-scanned disk.
+const AZ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Branches nobody opens a pull request from: a fork's `main` must not mark a thread on ours.
 const SHARED_BRANCHES: [&str; 3] = ["main", "master", "develop"];
 
@@ -139,6 +141,100 @@ fn parse_prs(json: &str) -> Option<Vec<Pr>> {
     )
 }
 
+/// An Azure DevOps repository, as its remote names it.
+#[derive(Debug, PartialEq, Eq)]
+struct AzureRepo {
+    org: String,
+    project: String,
+    repo: String,
+}
+
+/// The Azure DevOps repository a git remote points at, over https or ssh, on dev.azure.com or the
+/// older visualstudio.com; None for any other host.
+fn azure_repo(remote: &str) -> Option<AzureRepo> {
+    // `git@host:path` is ssh's short form of a URL.
+    let short = || remote.split_once(':').map(|(host, path)| format!("ssh://{host}/{path}"));
+    let url = if remote.contains("://") { remote.to_string() } else { short()? };
+    let url = url::Url::parse(url.trim()).ok()?;
+    let host = url.host_str()?.to_lowercase();
+    let path: Vec<String> = url.path().split('/').filter(|p| !p.is_empty()).map(crate::ui::viewer::percent_decode).collect();
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    let (org, project, repo) = if host == "ssh.dev.azure.com" || host == "vs-ssh.visualstudio.com" {
+        match path[..] {
+            ["v3", org, project, repo] => (org, project, repo),
+            _ => return None,
+        }
+    } else {
+        let (org, rest) = match host.strip_suffix(".visualstudio.com") {
+            Some(org) => (org, &path[..]),
+            None if host == "dev.azure.com" => (*path.first()?, &path[1..]),
+            None => return None,
+        };
+        let rest = rest.strip_prefix(&["DefaultCollection"]).unwrap_or(rest);
+        match rest {
+            [project, "_git", repo] | [project, "_git", "_full" | "_optimized", repo] => (org, *project, *repo),
+            // A project's repository of the same name.
+            ["_git", repo] => (org, *repo, *repo),
+            _ => return None,
+        }
+    };
+    Some(AzureRepo { org: org.into(), project: project.into(), repo: repo.into() })
+}
+
+impl AzureRepo {
+    fn org_url(&self) -> String {
+        format!("https://dev.azure.com/{}", self.org)
+    }
+
+    /// The pull request's page: `az` lists only its API address.
+    fn pr_url(&self, number: u64) -> Option<String> {
+        let mut url = url::Url::parse("https://dev.azure.com").ok()?;
+        url.path_segments_mut().ok()?.extend([&self.org, &self.project, "_git", &self.repo, "pullrequest", &number.to_string()]);
+        Some(url.into())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AzureListed {
+    pull_request_id: u64,
+    status: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    is_draft: Option<bool>,
+    source_ref_name: String,
+    #[serde(default)]
+    fork_source: Option<serde_json::Value>,
+}
+
+/// What `az repos pr list` printed; None when it isn't that.
+fn parse_azure_prs(json: &str, at: &AzureRepo) -> Option<Vec<Pr>> {
+    let listed: Vec<AzureListed> = serde_json::from_str(json).ok()?;
+    Some(
+        listed
+            .into_iter()
+            .filter_map(|l| {
+                let state = match l.status.as_str() {
+                    "completed" => PrState::Merged,
+                    "abandoned" => PrState::Closed,
+                    _ if l.is_draft == Some(true) => PrState::Draft,
+                    _ => PrState::Open,
+                };
+                Some(Pr {
+                    number: l.pull_request_id,
+                    url: at.pr_url(l.pull_request_id)?,
+                    title: l.title.unwrap_or_default(),
+                    state,
+                    checks: None,
+                    branch: l.source_ref_name.strip_prefix("refs/heads/")?.to_string(),
+                    fork: l.fork_source.is_some(),
+                })
+            })
+            .collect(),
+    )
+}
+
 /// The one to show for `branch`: from this repository before a fork's, a running one before a
 /// finished one, then the newest.
 fn pick<'a>(prs: &'a [Pr], branch: &str) -> Option<&'a Pr> {
@@ -151,7 +247,8 @@ fn pick<'a>(prs: &'a [Pr], branch: &str) -> Option<&'a Pr> {
 struct Repo {
     prs: Vec<Pr>,
     at: Instant,
-    failed: bool,
+    /// Why the last listing failed.
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -179,24 +276,31 @@ impl PrCache {
             .into_iter()
             .filter_map(|r| {
                 let repo = &self.repos[r];
-                let wait = if repo.failed { RETRY } else { REFRESH };
+                let wait = if repo.error.is_some() { RETRY } else { REFRESH };
                 now.duration_since(repo.at).checked_sub(wait).map(|over| (over, r))
             })
             .max_by_key(|(over, _)| *over)
             .map(|(_, r)| r.clone())
     }
 
-    /// Keeps what was listed; after a failure the last good list stays.
-    fn store(&mut self, root: String, found: Option<Vec<Pr>>, now: Instant) -> bool {
-        let repo = self.repos.entry(root).or_insert_with(|| Repo { prs: Vec::new(), at: now, failed: false });
+    /// Keeps what was listed; after a failure the last good list stays, and a new reason is logged.
+    fn store(&mut self, root: String, found: Result<Vec<Pr>, String>, now: Instant) -> bool {
+        let repo = self.repos.entry(root.clone()).or_insert_with(|| Repo { prs: Vec::new(), at: now, error: None });
         repo.at = now;
-        repo.failed = found.is_none();
         match found {
-            Some(prs) if prs != repo.prs => {
+            Ok(prs) => {
+                repo.error = None;
+                let changed = prs != repo.prs;
                 repo.prs = prs;
-                true
+                changed
             }
-            _ => false,
+            Err(e) => {
+                if repo.error.as_ref() != Some(&e) {
+                    winfer_backend::diagnostics::warn("pull requests", &format!("none shown for {root}: {e}"));
+                }
+                repo.error = Some(e);
+                false
+            }
         }
     }
 }
@@ -213,14 +317,20 @@ pub(super) fn demo_pr(row: &str) -> Option<Pr> {
     Some(Pr { number: 400 + n % 100, url: "https://github.com/".into(), title: "Demo".into(), state, checks, branch: String::new(), fork: false })
 }
 
-/// Where a pane works and on which branch, when that is on this machine.
-fn pane_target(p: &Pane, heads: &HashMap<String, Option<String>>) -> Option<(String, String)> {
+/// Where a pane works and on which branches, when that is on this machine. In a worktree that is
+/// the branch checked out there now (agents rename theirs, or switch to another, before they open a
+/// pull request), then the one it was made with.
+fn pane_targets(p: &Pane, heads: &HashMap<String, Option<String>>) -> Vec<(String, String)> {
     if p.remote.is_some() {
-        return None;
+        return Vec::new();
     }
+    let head = |dir: &str| heads.get(dir).cloned().flatten();
     match &p.worktree {
-        Some(w) => Some((w.repo.clone(), w.branch.clone())),
-        None => Some((p.cwd.clone(), heads.get(&p.cwd)?.clone()?)),
+        Some(w) => {
+            let now = head(&w.path).filter(|b| *b != w.branch);
+            now.into_iter().chain([w.branch.clone()]).map(|b| (w.repo.clone(), b)).collect()
+        }
+        None => head(&p.cwd).map(|b| (p.cwd.clone(), b)).into_iter().collect(),
     }
 }
 
@@ -231,7 +341,7 @@ fn wanted_dirs(s: &AppState, heads: &HashMap<String, Option<String>>) -> HashSet
         .filter(|w| w.remote.is_none() && !w.is_no_project())
         .flat_map(|w| {
             let root = heads.get(&w.root_dir).cloned().flatten().map(|b| (w.root_dir.clone(), b));
-            w.panes.iter().filter(|p| !p.archived).filter_map(|p| pane_target(p, heads)).chain(root)
+            w.panes.iter().filter(|p| !p.archived).flat_map(|p| pane_targets(p, heads)).chain(root)
         })
         .filter(|(dir, branch)| !dir.is_empty() && !SHARED_BRANCHES.contains(&branch.as_str()))
         .map(|(dir, _)| dir)
@@ -249,7 +359,7 @@ pub(super) fn pr_targets(s: &AppState, item: &ThreadItem, heads: &HashMap<String
         ThreadKind::Task { .. } => item.sub_threads.iter().filter_map(|t| s.pane(&t.pane_id)).collect(),
     };
     panes.sort_by_key(|p| p.worktree.is_none());
-    let mut out: Vec<(String, String)> = panes.into_iter().filter_map(|p| pane_target(p, heads)).collect();
+    let mut out: Vec<(String, String)> = panes.into_iter().flat_map(|p| pane_targets(p, heads)).collect();
     // A running task with no agents yet works in its project's folder. A finished one doesn't:
     // whatever is checked out there now isn't its own.
     if out.is_empty()
@@ -262,56 +372,98 @@ pub(super) fn pr_targets(s: &AppState, item: &ThreadItem, heads: &HashMap<String
     out
 }
 
-/// `gh pr list` in `root`, then the open ones' checks (asked apart: a list with every check of
-/// 200 pull requests is slow and big, and without checks the links still show); None when there's
-/// no `gh`, it fails or takes too long. Blocks.
-fn list(root: &str) -> Option<Vec<Pr>> {
-    let mut prs = parse_prs(&gh(root, &["pr", "list", "--state", "all", "--limit", "200", "--json", "number,url,title,state,isDraft,headRefName,isCrossRepository"])?)?;
+/// The pull requests of the repository `root` is a checkout of, or why they can't be listed. Blocks.
+fn list(root: &str) -> Result<Vec<Pr>, String> {
+    match remote_url(root).as_deref().and_then(azure_repo) {
+        Some(at) => list_azure(root, &at),
+        None => list_github(root),
+    }
+}
+
+/// Where `origin` points, else the first remote there is.
+fn remote_url(root: &str) -> Option<String> {
+    let git = |args: &[&str]| winfer_backend::worktree::git_with_timeout(std::path::Path::new(root), args, GH_TIMEOUT).ok();
+    git(&["remote", "get-url", "origin"]).or_else(|| git(&["remote", "get-url", git(&["remote"])?.lines().next()?]))
+}
+
+/// `gh pr list`, then the open ones' checks (asked apart: a list with every check of 200 pull
+/// requests is slow and big, and without checks the links still show).
+fn list_github(root: &str) -> Result<Vec<Pr>, String> {
+    let gh = |args: &[&str]| run(root, "gh", args, &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1")], GH_TIMEOUT);
+    let listed = gh(&["pr", "list", "--state", "all", "--limit", "200", "--json", "number,url,title,state,isDraft,headRefName,isCrossRepository"])?;
+    let mut prs = parse_prs(&listed).ok_or("gh printed no list of pull requests")?;
     if prs.iter().any(|p| matches!(p.state, PrState::Open | PrState::Draft))
-        && let Some(checks) = gh(root, &["pr", "list", "--state", "open", "--limit", "100", "--json", "number,statusCheckRollup"]).as_deref().and_then(parse_checks)
+        && let Some(checks) = gh(&["pr", "list", "--state", "open", "--limit", "100", "--json", "number,statusCheckRollup"]).ok().as_deref().and_then(parse_checks)
     {
         for pr in &mut prs {
             pr.checks = checks.get(&pr.number).copied();
         }
     }
-    Some(prs)
+    Ok(prs)
 }
 
-/// Runs `gh` with `args` in `root` and returns what it printed; None when there's no `gh`, it
-/// fails or takes too long. Blocks.
-fn gh(root: &str, args: &[&str]) -> Option<String> {
-    let gh = winfer_backend::env::find_command("gh")?;
-    let mut cmd = std::process::Command::new(gh);
+/// `az repos pr list` (its azure-devops extension). Without checks: `az` tells those only one pull
+/// request at a time.
+fn list_azure(root: &str, at: &AzureRepo) -> Result<Vec<Pr>, String> {
+    // `--name=value`: no name can pass for an option.
+    let (org, project, repo) = (format!("--organization={}", at.org_url()), format!("--project={}", at.project), format!("--repository={}", at.repo));
+    let args = ["repos", "pr", "list", "--status", "all", "--top", "200", "--detect", "false", "--output", "json", "--only-show-errors", &org, &project, &repo];
+    // Without the extension it fails and says so, rather than installing it unasked.
+    let listed = run(root, "az", &args, &[("AZURE_EXTENSION_USE_DYNAMIC_INSTALL", "no")], AZ_TIMEOUT)?;
+    parse_azure_prs(&listed, at).ok_or_else(|| "az printed no list of pull requests".into())
+}
+
+/// Reads a child's pipe to its end on a thread of its own: a long list would fill the pipe and the
+/// child never exit.
+fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut out);
+        }
+        out
+    })
+}
+
+/// A program's output as text. `az` on Windows prints in the system's code page, not UTF-8: read
+/// as Latin-1 then, which gets Western European titles right.
+fn text(out: Vec<u8>) -> String {
+    String::from_utf8(out).unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect())
+}
+
+/// Runs `program` from the login PATH in `root` and returns what it printed, or why there's
+/// nothing. Blocks.
+fn run(root: &str, program: &str, args: &[&str], env: &[(&str, &str)], timeout: Duration) -> Result<String, String> {
+    let path = winfer_backend::env::find_command(program).ok_or_else(|| format!("{program} isn't installed or not on the PATH"))?;
+    let mut cmd = std::process::Command::new(path);
     cmd.args(args)
         .current_dir(root)
         .envs(winfer_backend::env::login_env())
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     winfer_backend::env::no_window(&mut cmd);
-    let mut child = cmd.spawn().ok()?;
-    let mut out = child.stdout.take()?;
-    // Drained while waiting: a long list would fill the pipe and never exit.
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        out.read_to_string(&mut text).map(|_| text)
-    });
-    let deadline = Instant::now() + TIMEOUT;
+    let mut child = cmd.spawn().map_err(|e| format!("couldn't run {program}: {e}"))?;
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let deadline = Instant::now() + timeout;
     let status = loop {
-        if let Some(status) = child.try_wait().ok()? {
+        if let Some(status) = child.try_wait().map_err(|e| format!("couldn't run {program}: {e}"))? {
             break status;
         }
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Err(format!("{program} took longer than {}s", timeout.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let text = reader.join().ok()?.ok()?;
-    status.success().then_some(text)
+    if status.success() {
+        return Ok(text(out.join().unwrap_or_default()));
+    }
+    let said = text(err.join().unwrap_or_default());
+    let said: String = said.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+    Err(format!("{program} failed ({status}): {said}"))
 }
 
 impl Root {
@@ -320,8 +472,8 @@ impl Root {
         let pr = match demo_pr(&pane.id) {
             Some(pr) => pr,
             None => {
-                let (dir, branch) = pane_target(pane, &self.sidebar.heads)?;
-                self.sidebar.prs.get(&dir, &branch)?.clone()
+                let targets = pane_targets(pane, &self.sidebar.heads);
+                targets.iter().find_map(|(dir, branch)| self.sidebar.prs.get(dir, branch))?.clone()
             }
         };
         Some(serde_json::json!({
@@ -422,15 +574,15 @@ mod tests {
         let dirs: HashSet<String> = ["/a/sub", "/b", "/plain"].map(String::from).into();
         let start = Instant::now();
         assert_eq!(cache.due(&dirs, start).as_deref(), Some("/a"));
-        assert!(cache.store("/a".into(), parse_prs(LISTED), start));
+        assert!(cache.store("/a".into(), Ok(parse_prs(LISTED).unwrap()), start));
         assert_eq!(cache.due(&dirs, start).as_deref(), Some("/b"));
-        assert!(!cache.store("/b".into(), None, start), "nothing to redraw");
+        assert!(!cache.store("/b".into(), Err("offline".into()), start), "nothing to redraw");
         assert_eq!(cache.due(&dirs, start + Duration::from_secs(5)), None);
         assert_eq!(cache.due(&dirs, start + REFRESH).as_deref(), Some("/a"));
         assert_eq!(cache.get("/a/sub", "feat/done").map(|p| p.number), Some(3));
         assert_eq!(cache.get("/plain", "feat/done"), None);
         // A failed refresh keeps the last list and backs off.
-        cache.store("/a".into(), None, start + REFRESH);
+        cache.store("/a".into(), Err("offline".into()), start + REFRESH);
         assert_eq!(cache.get("/a/sub", "feat/done").map(|p| p.number), Some(3));
         assert_eq!(cache.due(&dirs, start + REFRESH * 2), None);
         assert!(cache.due(&dirs, start + REFRESH + RETRY).is_some());
@@ -447,6 +599,74 @@ mod tests {
         assert!(wanted_dirs(&s, &heads("feat/x")).contains(&cwd));
         assert!(wanted_dirs(&s, &HashMap::new()).is_empty(), "not a repository, or not read yet");
         let pane = s.pane(&on_root).unwrap();
-        assert_eq!(pane_target(pane, &heads("feat/x")), Some((cwd.clone(), "feat/x".into())));
+        assert_eq!(pane_targets(pane, &heads("feat/x")), [(cwd.clone(), "feat/x".into())]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_worktree_thread_is_looked_up_by_the_branch_checked_out_there_now() {
+        let mut s = AppState::new();
+        let ws = s.create_workspace("api", "/r");
+        let info = crate::model::WorktreeInfo { repo: "/r".into(), path: "/wt/api-1".into(), branch: "agent/api-1".into(), base: "main".into() };
+        let id = s.add_pane("shell", crate::model::AddPane { workspace_id: Some(ws), existing_worktree: Some(info), ..Default::default() });
+        let pane = s.pane(&id).unwrap();
+        let target = |b: &str| ("/r".to_string(), b.to_string());
+        let heads = |b: Option<&str>| HashMap::from([("/wt/api-1".to_string(), b.map(str::to_string))]);
+        assert_eq!(pane_targets(pane, &heads(Some("feature/login"))), [target("feature/login"), target("agent/api-1")]);
+        assert_eq!(pane_targets(pane, &heads(Some("agent/api-1"))), [target("agent/api-1")]);
+        assert_eq!(pane_targets(pane, &heads(None)), [target("agent/api-1")], "its folder is gone");
+        assert_eq!(pane_targets(pane, &HashMap::new()), [target("agent/api-1")], "not read yet");
+    }
+
+    #[::core::prelude::v1::test]
+    fn azure_remotes_are_told_from_others() {
+        let at = |org: &str, project: &str, repo: &str| Some(AzureRepo { org: org.into(), project: project.into(), repo: repo.into() });
+        for (remote, want) in [
+            ("https://contoso@dev.azure.com/contoso/My%20Shop/_git/web", at("contoso", "My Shop", "web")),
+            ("https://dev.azure.com/contoso/_git/web", at("contoso", "web", "web")),
+            ("git@ssh.dev.azure.com:v3/contoso/My%20Shop/web", at("contoso", "My Shop", "web")),
+            ("https://contoso.visualstudio.com/DefaultCollection/Shop/_git/web", at("contoso", "Shop", "web")),
+            ("https://contoso.visualstudio.com/Shop/_git/_optimized/web", at("contoso", "Shop", "web")),
+            ("contoso@vs-ssh.visualstudio.com:v3/contoso/Shop/web", at("contoso", "Shop", "web")),
+            ("https://github.com/o/r.git", None),
+            ("git@github.com:o/r.git", None),
+            ("https://dev.azure.com.evil.example/contoso/Shop/_git/web", None),
+            ("C:\\repos\\web.git", None),
+            ("../web", None),
+        ] {
+            assert_eq!(azure_repo(remote), want, "{remote}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn azure_pull_requests_are_read_and_linked_to_their_page() {
+        let at = AzureRepo { org: "contoso".into(), project: "My Shop".into(), repo: "web".into() };
+        let prs = parse_azure_prs(r#"[
+            {"pullRequestId":31,"status":"active","isDraft":true,"title":"Login","sourceRefName":"refs/heads/feature/login","forkSource":null,"url":"https://dev.azure.com/contoso/_apis/git/repositories/x/pullRequests/31"},
+            {"pullRequestId":30,"status":"completed","title":"Landed","sourceRefName":"refs/heads/feature/done"},
+            {"pullRequestId":29,"status":"abandoned","title":"Old try","sourceRefName":"refs/heads/feature/login"},
+            {"pullRequestId":28,"status":"active","isDraft":false,"title":"Cart","sourceRefName":"refs/heads/feature/cart"}
+        ]"#, &at).unwrap();
+        let shown = |b| pick(&prs, b).map(|p| (p.number, p.state));
+        assert_eq!(shown("feature/login"), Some((31, PrState::Draft)));
+        assert_eq!(shown("feature/done"), Some((30, PrState::Merged)));
+        assert_eq!(shown("feature/cart"), Some((28, PrState::Open)));
+        assert_eq!(prs[0].url, "https://dev.azure.com/contoso/My%20Shop/_git/web/pullrequest/31");
+        assert_eq!(parse_azure_prs("ERROR: Please run 'az login'", &at), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_failed_listing_says_why() {
+        let dir = std::env::temp_dir().display().to_string();
+        let run = |program: &str, args: &[&str]| run(&dir, program, args, &[], GH_TIMEOUT);
+        assert!(run("git", &["--version"]).unwrap().starts_with("git version"));
+        assert_eq!(run("winfer-no-such-program", &[]).unwrap_err(), "winfer-no-such-program isn't installed or not on the PATH");
+        let failed = run("git", &["no-such-command"]).unwrap_err();
+        assert!(failed.starts_with("git failed") && failed.contains("no-such-command"), "{failed}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn output_that_is_not_utf8_is_still_read() {
+        assert_eq!(text("Größe".into()), "Größe");
+        assert_eq!(text(b"Gr\xf6\xdfe".to_vec()), "Größe");
     }
 }

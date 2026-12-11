@@ -97,7 +97,8 @@ fn head_dirs(s: &AppState) -> HashSet<String> {
         .filter(|w| w.remote.is_none())
         .flat_map(|w| {
             let root = w.is_user_workspace().then(|| w.root_dir.clone());
-            root.into_iter().chain(w.panes.iter().filter(|p| p.remote.is_none() && p.worktree.is_none() && !p.archived).map(|p| p.cwd.clone()))
+            let panes = w.panes.iter().filter(|p| p.remote.is_none() && !p.archived);
+            root.into_iter().chain(panes.map(|p| p.worktree.as_ref().map_or_else(|| p.cwd.clone(), |w| w.path.clone())))
         })
         .filter(|d| !d.is_empty())
         .collect()

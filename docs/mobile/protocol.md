@@ -121,7 +121,7 @@ behaves as before; an older phone ignores the new fields and never sends the new
 
 | feature | what |
 |---|---|
-| `pr` | `Pane.pr?: {number, title, url, state: "open"\|"draft"\|"merged"\|"closed", checks: "passed"\|"running"\|"failed"\|null} \| null`: the pull request of the thread's branch (its worktree's, else the folder's checked-out branch; never `main`/`master`/`develop`), from the desktop's `gh pr list` cache (refreshed every 2 min while the sidebar shows or a phone is connected) |
+| `pr` | `Pane.pr?: {number, title, url, state: "open"\|"draft"\|"merged"\|"closed", checks: "passed"\|"running"\|"failed"\|null} \| null`: the pull request of the thread's branch (the one checked out in its worktree or folder, else the one its worktree was made with; never `main`/`master`/`develop`), from the desktop's `gh pr list` cache (`az repos pr list` for Azure DevOps, without checks) (refreshed every 2 min while the sidebar shows or a phone is connected) |
 | `mode` | `config.modeId` (`ask`, `auto-edit`, `plan`, `yolo-plan`, `yolo`; the last two are shown as "Autopilot plan" / "Autopilot": the ids and the `config.yolo` flag keep their old names on the wire, `pane.set`/`pane.new` also take `autopilot-plan` / `autopilot`, and a phone maps the "Yolo" labels of older desktops to "Autopilot"), `config.modes: {id, label, hint}[]`; `pane.set {mode}` changes a WinferCode chat's mode |
 | `ultracode` | `config.ultracode` (on), `config.ultracodeOk` (the model supports it); `pane.set {ultracode: bool}` |
 | `start.worktree` | `pane.new {worktree}` (and `mode`, `attachments` as `send`'s) |

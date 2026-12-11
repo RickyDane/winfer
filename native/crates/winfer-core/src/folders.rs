@@ -58,6 +58,10 @@ pub fn repo_root(dir: &str) -> Option<PathBuf> {
 /// The branch checked out in `dir` or in the repository above it, a short commit when HEAD is
 /// detached; None outside a repository. Only reads `.git`, so it's cheap to ask again and again.
 pub fn head_branch(dir: &str) -> Option<String> {
+    // A removed worktree isn't on the branch of whatever repository its folder was in.
+    if !expand(dir).is_dir() {
+        return None;
+    }
     let at = repo_root(dir)?;
     let dot = at.join(".git");
     // A linked worktree's or submodule's `.git` is a file pointing at its git dir.
@@ -238,6 +242,7 @@ mod tests {
         git(&["switch", "-q", "--detach"]);
         assert_eq!(branch(&repo).map(|b| b.len()), Some(7), "detached: the short commit");
         assert_eq!(super::head_branch(""), None);
+        assert_eq!(branch(&repo.join("removed")), None, "not the repository's around it");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
