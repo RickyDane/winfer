@@ -78,12 +78,12 @@ impl Driver<'_> {
         }
         let at = NSPoint::new(x, self.host.bounds().size.height - y);
         let Some(view) = self.window.contentView().and_then(|c| c.hitTest(at)) else { return };
-        let on_screen = self.window.convertPointToScreen(at);
         let height = objc2_app_kit::NSScreen::screens(MainThreadMarker::new().expect("main thread")).firstObject().map_or(0.0, |s| s.frame().size.height);
         // SAFETY: plain Core Graphics calls on an event made and released here; NSEvent keeps its own.
         unsafe {
             let raw = CGEventCreateScrollWheelEvent2(std::ptr::null(), 0, 1, -dy, 0, 0);
-            CGEventSetLocation(raw, NSPoint::new(on_screen.x, height - on_screen.y));
+            // The event belongs to no window: its place on the screen is taken as one in the view's.
+            CGEventSetLocation(raw, NSPoint::new(at.x, height - at.y));
             let event: Option<objc2::rc::Retained<NSEvent>> = objc2::msg_send![objc2::class!(NSEvent), eventWithCGEvent: raw];
             if let Some(event) = event {
                 view.scrollWheel(&event);
@@ -92,24 +92,34 @@ impl Driver<'_> {
         }
     }
 
-    fn key(&self, code: u16, flags: NSEventModifierFlags, characters: &str) {
+    fn key_event(&self, kind: NSEventType, code: u16, flags: NSEventModifierFlags, characters: &str) -> objc2::rc::Retained<NSEvent> {
         let time = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
         let text = NSString::from_str(characters);
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind,
+            NSPoint::ZERO,
+            flags,
+            time,
+            self.window.windowNumber(),
+            None,
+            &text,
+            &text,
+            false,
+            code,
+        )
+        .expect("key event")
+    }
+
+    fn key(&self, code: u16, flags: NSEventModifierFlags, characters: &str) {
         for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
-            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                kind,
-                NSPoint::ZERO,
-                flags,
-                time,
-                self.window.windowNumber(),
-                None,
-                &text,
-                &text,
-                false,
-                code,
-            )
-            .expect("key event");
-            NSApplication::sharedApplication(MainThreadMarker::new().expect("main thread")).sendEvent(&event);
+            let event = self.key_event(kind, code, flags, characters);
+            let app = NSApplication::sharedApplication(MainThreadMarker::new().expect("main thread"));
+            // AppKit asks only the key window about shortcuts, before the menu.
+            let asks = kind == NSEventType::KeyDown && flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control) && !self.window.isKeyWindow();
+            if asks && (super::view::offer_shortcut(&event) || self.window.performKeyEquivalent(&event) || app.mainMenu().is_some_and(|m| m.performKeyEquivalent(&event))) {
+                continue;
+            }
+            app.sendEvent(&event);
         }
     }
 
@@ -123,9 +133,25 @@ impl Driver<'_> {
     }
 }
 
+/// A key's name as the characters it types.
+fn key_characters(name: &str) -> &str {
+    match name {
+        "up" => "\u{f700}",
+        "down" => "\u{f701}",
+        "left" => "\u{f702}",
+        "right" => "\u{f703}",
+        "enter" => "\r",
+        "tab" => "\t",
+        "escape" => "\u{1b}",
+        "backspace" => "\u{7f}",
+        other => other,
+    }
+}
+
 /// Runs one line in the window of GPUI view `host`, and answers (None: not a line for this):
 /// `move <x> <y>`, `click <x> <y> [left|right] [times]`, `drag <x> <y> <x2> <y2>`,
-/// `wheel <x> <y> <dy>`, `type <text>`, `key <code> [cmd,shift,ctrl,alt] [characters]`, `state`.
+/// `wheel <x> <y> <dy>`, `type <text>`, `key <code> [cmd,shift,ctrl,alt] [characters]`, `menukey <code> <characters>`
+/// (to an open menu), `state`.
 /// Main thread, outside GPUI's updates.
 pub fn run(host: *mut c_void, line: &str) -> Option<String> {
     // SAFETY: the caller's live GPUI view.
@@ -168,18 +194,13 @@ pub fn run(host: *mut c_void, line: &str) -> Option<String> {
                         _ => NSEventModifierFlags::empty(),
                     }
             });
-            let characters = match word(3) {
-                "up" => "\u{f700}",
-                "down" => "\u{f701}",
-                "left" => "\u{f702}",
-                "right" => "\u{f703}",
-                "enter" => "\r",
-                "tab" => "\t",
-                "escape" => "\u{1b}",
-                "backspace" => "\u{7f}",
-                other => other,
-            };
-            driver.key(number(1) as u16, flags, characters);
+            driver.key(number(1) as u16, flags, key_characters(word(3)));
+        }
+        // A key for an open menu, which takes events off the queue itself.
+        "menukey" => {
+            let code = number(1) as u16;
+            let app = NSApplication::sharedApplication(MainThreadMarker::new().expect("main thread"));
+            app.postEvent_atStart(&driver.key_event(NSEventType::KeyDown, code, NSEventModifierFlags::empty(), key_characters(word(2))), false);
         }
         "state" => return Some(driver.state()),
         _ => return None,

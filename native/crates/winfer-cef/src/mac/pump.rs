@@ -4,7 +4,6 @@
 //! the main dispatch queue: a menu or a drag spins a nested run loop inside Chromium's work, and
 //! inside a dispatch block that would stop the queue GPUI draws from until the menu closes.
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -71,10 +70,6 @@ const IDLE: i64 = i64::MAX;
 /// only slower: 30 times a second would keep an idle app awake).
 const AT_LEAST_EVERY_MS: i64 = 100;
 
-thread_local! {
-    static WORKING: Cell<bool> = const { Cell::new(false) };
-}
-
 fn now_ms() -> i64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
@@ -84,8 +79,10 @@ extern "C" fn on_source(_: *mut c_void) {
     run_due();
 }
 
+/// Work runs from the source only: a timer doesn't fire again inside its own callout, so a menu
+/// opened by work that ran in here would leave Chromium without its timer.
 extern "C" fn on_timer(_: CFTypeRef, _: *mut c_void) {
-    run_due();
+    wake();
 }
 
 /// Adds the pump to the main run loop. Main thread, before CEF starts.
@@ -189,11 +186,6 @@ fn run_due() {
     if !RUNNING.load(Ordering::SeqCst) {
         return;
     }
-    // Inside Chromium's own work already (a nested run loop): it isn't reentrant. It is run again
-    // when the outer call returns.
-    if WORKING.get() {
-        return;
-    }
     let wait = DUE.load(Ordering::SeqCst).saturating_sub(now_ms());
     if wait > 0 {
         arm(wait.min(AT_LEAST_EVERY_MS));
@@ -202,14 +194,11 @@ fn run_due() {
     work();
 }
 
-/// One round of Chromium's work.
+/// One round of Chromium's work. An open menu or `<select>` is a run loop inside Chromium's work,
+/// and this runs in there too: pages and agents go on while the menu is open.
 pub fn work() {
-    if WORKING.replace(true) {
-        return;
-    }
     DUE.store(IDLE, Ordering::SeqCst);
     cef::do_message_loop_work();
-    WORKING.set(false);
     // Nothing asked for meanwhile: look again in a while.
     if DUE.compare_exchange(IDLE, now_ms() + AT_LEAST_EVERY_MS, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
         arm(AT_LEAST_EVERY_MS);

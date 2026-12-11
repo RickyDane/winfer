@@ -2355,7 +2355,11 @@ impl BrowserPanel {
             self.flush_resize(cx);
         }
         let radius = if !self.undocked && own.is_none() { theme::R_LG } else { px(0.0) };
-        hole::cut(window, Hole { target: tab, bounds: self.bounds, radius });
+        // A page dialog is drawn by winfer over the page: the view leaves the window
+        // until it is answered, as nothing can paint over a native view.
+        if self.active_dialog().is_none() {
+            hole::cut(window, Hole { target: tab, bounds: self.bounds, radius });
+        }
     }
 
     /// An editing command for the page.

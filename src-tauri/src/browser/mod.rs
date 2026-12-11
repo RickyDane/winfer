@@ -801,8 +801,15 @@ impl Instance {
                         return;
                     }
                 }
+                // A page taken out of the back/forward cache doesn't load again: its icon is read here.
+                let restored = event.params["type"].as_str() == Some("BackForwardCacheRestore");
                 let instance = self.clone();
-                tauri::async_runtime::spawn(async move { instance.refresh_history_state(&session, &target).await });
+                tauri::async_runtime::spawn(async move {
+                    instance.refresh_history_state(&session, &target).await;
+                    if restored {
+                        instance.read_favicon(&session).await;
+                    }
+                });
             }
             // A page (re)loaded: read its icon, early at DOMContentLoaded and again once scripts ran.
             "Page.domContentEventFired" | "Page.loadEventFired" => {

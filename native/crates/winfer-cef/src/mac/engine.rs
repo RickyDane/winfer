@@ -123,6 +123,10 @@ struct Tab {
     container: Option<view::Container>,
     browser: Option<Browser>,
     opened: Option<Opened>,
+    /// The page's address and title, as last told.
+    title: Option<(String, String)>,
+    /// An `alert`, `confirm` or `prompt` that is open. Dropping it answers it with "cancel".
+    dialog: Option<JsdialogCallback>,
     /// Told once the tab has a target.
     ready: Option<Ready>,
     /// Opened by a page: the opener, its popup's number there, and whether it comes to the front.
@@ -134,7 +138,7 @@ struct Tab {
 
 impl Tab {
     fn new(profile: &str, container: view::Container) -> Self {
-        Self { profile: profile.into(), container: Some(container), browser: None, opened: None, ready: None, popup: None, calls: HashMap::new(), _observer: None }
+        Self { profile: profile.into(), container: Some(container), browser: None, opened: None, title: None, dialog: None, ready: None, popup: None, calls: HashMap::new(), _observer: None }
     }
 }
 
@@ -356,6 +360,9 @@ wrap_dev_tools_message_observer! {
                 let (ready, popup, profile) = (tab.ready.take(), tab.popup, tab.profile.clone());
                 if let (Some(bridge), Some(opened)) = (BRIDGE.get(), &opened) {
                     bridge.opened(&profile, &opened.context);
+                    if let Some((url, title)) = &tab.title {
+                        bridge.titled(opened, url, title);
+                    }
                 }
                 let opener = popup.and_then(|p| s.tabs.get(&p.0)?.opened.as_ref().map(|o| o.target.clone()));
                 Some((ready, popup.map(|p| (opener.unwrap_or_default(), p.2))))
@@ -387,6 +394,64 @@ wrap_focus_handler! {
             }
         }
     }
+}
+
+wrap_display_handler! {
+    struct Display { key: TabKey, }
+
+    impl DisplayHandler {
+        fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
+            let url = browser.and_then(|b| b.main_frame()).map(|f| text(&f.url())).unwrap_or_default();
+            let title = title.map(ToString::to_string).unwrap_or_default();
+            STATE.with_borrow_mut(|s| {
+                let Some(tab) = s.tabs.get_mut(&self.key) else { return };
+                if let (Some(bridge), Some(opened)) = (BRIDGE.get(), &tab.opened) {
+                    bridge.titled(opened, &url, &title);
+                }
+                tab.title = Some((url, title));
+            });
+        }
+    }
+}
+
+// The page's dialogs are the app's to show: it hears of them over DevTools and answers there too,
+// as agents do. Only a tab nobody watches gets Chromium's own.
+wrap_jsdialog_handler! {
+    struct Dialogs { key: TabKey, }
+
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _origin_url: Option<&CefString>,
+            _dialog_type: JsdialogType,
+            _message_text: Option<&CefString>,
+            _default_prompt_text: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            _suppress_message: Option<&mut c_int>,
+        ) -> c_int {
+            keep_dialog(self.key, callback)
+        }
+
+        fn on_before_unload_dialog(&self, _browser: Option<&mut Browser>, _message_text: Option<&CefString>, _is_reload: c_int, callback: Option<&mut JsdialogCallback>) -> c_int {
+            keep_dialog(self.key, callback)
+        }
+
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            // Dropped outside of the borrow: that may answer the page.
+            let dialog = STATE.with_borrow_mut(|s| s.tabs.get_mut(&self.key)?.dialog.take());
+            drop(dialog);
+        }
+    }
+}
+
+/// Holds a dialog open until it's answered over DevTools, if somebody there can; 1 if so.
+fn keep_dialog(key: TabKey, callback: Option<&mut JsdialogCallback>) -> c_int {
+    let watched = target_of(key).is_some_and(|t| BRIDGE.get().is_some_and(|b| b.watched(&t)));
+    let (true, Some(callback)) = (watched, callback) else { return 0 };
+    let before = STATE.with_borrow_mut(|s| s.tabs.get_mut(&key)?.dialog.replace(callback.clone()));
+    drop(before);
+    1
 }
 
 wrap_find_handler! {
@@ -610,6 +675,14 @@ wrap_client! {
 
         fn focus_handler(&self) -> Option<FocusHandler> {
             Some(Focus::new(self.key))
+        }
+
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(Display::new(self.key))
+        }
+
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(Dialogs::new(self.key))
         }
 
         fn find_handler(&self) -> Option<FindHandler> {

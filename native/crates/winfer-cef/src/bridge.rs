@@ -53,6 +53,10 @@ struct State {
     /// Contexts that end with the connection that made them.
     temporary: Vec<(u64, String)>,
     connections: HashMap<u64, mpsc::UnboundedSender<Message>>,
+    /// Connections that hear of all targets (`Target.setDiscoverTargets`).
+    discovering: HashSet<u64>,
+    /// Tabs a client gets the page events of (`Page.enable`), its dialogs among them.
+    watched: HashSet<String>,
     /// The newest one for a context decides where its files go.
     downloads: Vec<DownloadRule>,
     /// Permissions set over a connection, undone when it ends: (connection, context, origin, name).
@@ -230,8 +234,15 @@ impl Bridge {
         self.state.lock().unwrap().contexts.insert(context.into(), profile.into());
     }
 
+    /// Whether a client hears of this tab's dialogs, and so answers them.
+    pub(crate) fn watched(&self, target: &str) -> bool {
+        self.state.lock().unwrap().watched.contains(target)
+    }
+
     pub(crate) fn closed(&self, target: &str) {
-        if self.state.lock().unwrap().helpers.contains(target) {
+        let mut state = self.state.lock().unwrap();
+        state.watched.remove(target);
+        if state.helpers.contains(target) {
             self.helped.notify_waiters();
         }
     }
@@ -301,6 +312,19 @@ impl Bridge {
     }
 
     /// Where `profile`'s next download goes; None refuses it.
+    /// A page has a new title, which Chromium itself only tells along with other changes.
+    pub(crate) fn titled(&self, tab: &Opened, url: &str, title: &str) {
+        let state = self.state.lock().unwrap();
+        if state.helpers.contains(&tab.target) {
+            return;
+        }
+        let info = json!({ "targetId": tab.target, "type": "page", "title": title, "url": url, "attached": true, "canAccessOpener": false, "browserContextId": tab.context });
+        let event = json!({ "method": "Target.targetInfoChanged", "params": { "targetInfo": info } }).to_string();
+        for to in state.discovering.iter().filter_map(|id| state.connections.get(id)) {
+            let _ = to.send(Message::text(event.clone()));
+        }
+    }
+
     pub(crate) fn download_dir(&self, profile: &str) -> Option<PathBuf> {
         let state = self.state.lock().unwrap();
         let rule = state.downloads.iter().rev().find(|r| state.contexts.get(&r.context).is_some_and(|p| p == profile))?;
@@ -384,6 +408,7 @@ impl Drop for Ended {
         let (permissions, contexts) = {
             let mut state = bridge.state.lock().unwrap();
             state.connections.remove(&id);
+            state.discovering.remove(&id);
             state.downloads.retain(|r| r.conn != id);
             let (gone, kept) = std::mem::take(&mut state.permissions).into_iter().partition::<Vec<_>, _>(|p| p.0 == id);
             state.permissions = kept;
@@ -429,11 +454,21 @@ impl Command {
 impl Connection {
     /// A command on its way to Chromium.
     fn notice(&self, text: &str) {
-        if method_of(text) == Some("Target.setAutoAttach")
-            && let Ok(v) = serde_json::from_str::<Value>(text)
-            && v["sessionId"].is_null()
-        {
+        let Some(method @ ("Target.setAutoAttach" | "Target.setDiscoverTargets" | "Page.enable")) = method_of(text) else { return };
+        let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+        if method == "Page.enable" {
+            let target = v["sessionId"].as_str().and_then(|s| self.seen.lock().unwrap().sessions.get(s).map(|(target, _)| target.clone()));
+            self.bridge.state.lock().unwrap().watched.extend(target);
+            return;
+        }
+        if !v["sessionId"].is_null() {
+            return;
+        }
+        if method == "Target.setAutoAttach" {
             self.seen.lock().unwrap().auto_attach = v["params"]["autoAttach"] == true;
+        } else {
+            let mut state = self.bridge.state.lock().unwrap();
+            if v["params"]["discover"] == true { state.discovering.insert(self.id) } else { state.discovering.remove(&self.id) };
         }
     }
 

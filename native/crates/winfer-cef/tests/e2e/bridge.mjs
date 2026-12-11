@@ -46,6 +46,25 @@ await check('a tab opens in its context and is told of', async () => {
   await until('told', () => dev.events.some(e => e.method === 'Target.targetCreated' && e.params.targetInfo.targetId === tab && e.params.targetInfo.browserContextId === context));
   await dev.send('Target.createTarget', { url: 'about:blank', browserContextId: 'nope' }).then(() => { throw new Error('opened'); }, e => ok(/Failed to find browser context/.test(e.message), e.message));
 });
+await check('a new title is told', async () => {
+  const p = await dev.attach(tab);
+  await until('loaded', () => p.eval('location.href!=="about:blank"&&document.readyState==="complete"'));
+  await p.eval('document.title="Another title"');
+  await until('told', () => dev.events.some(e => e.method === 'Target.targetInfoChanged' && e.params.targetInfo.targetId === tab && e.params.targetInfo.title === 'Another title'));
+});
+await check('dialogs wait for an answer over DevTools', async () => {
+  const p = await dev.attach(tab);
+  await p.send('Page.enable');
+  for (const [accept, text, answer] of [[true, 'typed', 'typed'], [false, undefined, null]]) {
+    const n = dev.events.length;
+    const said = p.eval('prompt("Name?")');
+    await until('dialog', () => dev.events.slice(n).some(e => e.method === 'Page.javascriptDialogOpening' && e.params.message === 'Name?'));
+    await wait(300);
+    ok(!dev.events.slice(n).some(e => e.method === 'Page.javascriptDialogClosed'));
+    await p.send('Page.handleJavaScriptDialog', { accept, ...(text ? { promptText: text } : {}) });
+    eq(await said, answer);
+  }
+});
 await check('screencast frames of a parked tab', async () => {
   const p = await dev.attach(tab);
   await p.send('Emulation.setFocusEmulationEnabled', { enabled: true });
