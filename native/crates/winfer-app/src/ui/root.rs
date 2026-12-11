@@ -252,6 +252,7 @@ pub fn open_main_window(hidden: bool, cx: &mut App) {
         }),
         focus: !hidden,
         show: !hidden,
+        window_background: super::hole::window_background(),
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
@@ -262,7 +263,7 @@ pub fn open_main_window(hidden: bool, cx: &mut App) {
             }
             root.start_desktop(hidden, window, cx);
         });
-        cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+        cx.new(|cx| gpui_kit::component::Root::new(view, window, cx).bg(transparent_black()))
     })
     .expect("failed to open window");
     if !hidden {
@@ -284,7 +285,7 @@ impl Render for UndockedBrowser {
         let c = theme::colors(&self.state.read(cx).theme);
         div()
             .size_full()
-            .bg(c.panel)
+            .child(super::hole::root_background(c.panel))
             .text_color(c.fg)
             .font_family(crate::fonts::sans(cx))
             // App shortcuts (⌘K, ⌘⇧U, ⌘⇧C, …) work from this window too, unless the browser owns the key.
@@ -1105,6 +1106,7 @@ impl Root {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(360.0), px(300.0))),
             titlebar: Some(TitlebarOptions { title: Some("winfer browser".into()), ..Default::default() }),
+            window_background: super::hole::window_background(),
             ..Default::default()
         };
         let opened = cx.open_window(options, move |window, cx| {
@@ -1126,7 +1128,7 @@ impl Root {
                 }
             });
             let view = cx.new(|_| UndockedBrowser { browser, state, root, main });
-            cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+            cx.new(|cx| gpui_kit::component::Root::new(view, window, cx).bg(transparent_black()))
         });
         if let Ok(handle) = opened {
             self.browser_window = Some(handle.into());
@@ -1453,7 +1455,11 @@ impl Root {
             SidePanel::Terminal => self.render_side_terminal(&c, cx),
             SidePanel::Device => self.android.clone().into_any_element(),
         };
-        div().size_full().flex().flex_col().child(header).child(div().flex_1().min_h_0().rounded_b(px(11.0)).overflow_hidden().bg(c.app).child(body)).into_any_element()
+        div().size_full().flex().flex_col().child(header).child(
+            div().relative().flex_1().min_h_0().rounded_b(px(11.0)).overflow_hidden()
+                .child(super::hole::background(c.app, Corners { bottom_left: px(11.0), bottom_right: px(11.0), ..Default::default() }))
+                .child(body),
+        ).into_any_element()
     }
 
     /// Restarts a pane's process in place (a different model), resuming its session.
@@ -2723,7 +2729,7 @@ impl Render for Root {
             .size_full()
             .flex()
             .flex_col()
-            .bg(c.app)
+            .child(super::hole::root_background(c.app))
             .text_color(c.fg)
             .font_family(crate::fonts::sans(cx))
             .track_focus(&self.focus)
@@ -2811,7 +2817,7 @@ impl Render for Root {
                                 .flex_shrink(1.0)
                                 .overflow_hidden()
                                 .rounded(theme::R_LG)
-                                .bg(c.panel)
+                                .child(super::hole::background(c.panel, Corners::all(theme::R_LG)))
                                 .child(side_panel.take().unwrap())
                                 // Paint the rounded border on top so inner views (browser/terminal/files) can never square off the bottom corners.
                                 .child(div().absolute().top_0().left_0().size_full().rounded(theme::R_LG).border_1().border_color(c.edge)),

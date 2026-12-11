@@ -57,10 +57,14 @@ sha2 = "0.10"
 # nothing GPL is linked. Its build script downloads the static libraries from the sherpa-onnx release.
 [target.'cfg(target_os = "macos")'.dependencies]
 sherpa-onnx = { version = "=2.0.3", optional = true }
+winfer-cef = { path = "../winfer-cef", optional = true }
 
 [features]
 default = ["local-tts"]
 local-tts = ["dep:sherpa-onnx"]
+# The browser panel's pages as native views (macOS). Only the app bundle has the Chromium it needs
+# (native/scripts), so it is off for a plain `cargo run`, which shows a headless one's stream.
+native-browser = ["dep:winfer-cef"]
 
 [target.'cfg(windows)'.dependencies]
 # The Win32 ones are for the updater's UAC prompt (updates.rs).

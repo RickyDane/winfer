@@ -18,10 +18,14 @@ APP="$OUT/winfer.app"
 NAME="winfer-native_${VERSION}_macos-$ARCH"
 # sherpa-onnx's libraries, checked by SHA-256 (the local voice).
 . scripts/sherpa-onnx.sh "$TARGET"
-cargo build --release -p winfer-app --bin winfer-native --target "$TARGET"
+# The browser panel's Chromium, likewise.
+. scripts/cef.sh "$TARGET"
+cargo build --release -p winfer-app --bin winfer-native --features native-browser --target "$TARGET"
+cargo build --release -p winfer-cef --bin winfer-browser-helper --target "$TARGET"
 cargo build --release -p winfer-desktop-helper --bin winfer-desktop-helper --target "$TARGET"
 rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/$TARGET/release/winfer-native" "$APP/Contents/MacOS/winfer"
+bundle_browser "$APP" "target/$TARGET/release"
 cp ../src-tauri/icons/icon.icns "$APP/Contents/Resources/icon.icns"
 cp ThirdPartyNotices.txt "$APP/Contents/Resources/ThirdPartyNotices.txt"
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -85,16 +89,18 @@ cat > "$HELPER_ENTITLEMENTS" <<ENT
 </dict></plist>
 ENT
 
-# The helper first, then the app around it (the app's seal covers the signed helper).
+# What's inside first, then the app around it (its seal covers the signed helpers).
 if [ "$IDENTITY" = "-" ]; then
   # Ad-hoc (an unsigned arm64 binary won't run). Permissions given to ad-hoc builds are tied to
   # this exact build.
+  sign_browser "$APP" -
   codesign --force --sign - "$HELPER"
   codesign --force --sign - "$APP"
 else
   # Developer ID: the hardened runtime and a secure timestamp, which notarization requires; the
   # entitlements keep the microphone (the app) and the calendar (the helper, which alone reads it)
   # working under the hardened runtime.
+  sign_browser "$APP" "$IDENTITY" --options runtime --timestamp
   codesign --force --options runtime --timestamp --entitlements "$HELPER_ENTITLEMENTS" --sign "$IDENTITY" "$HELPER"
   codesign --force --options runtime --timestamp --entitlements scripts/Entitlements.plist --sign "$IDENTITY" "$APP"
 fi

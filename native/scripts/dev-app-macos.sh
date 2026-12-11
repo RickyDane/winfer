@@ -21,11 +21,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build -p winfer-app --bin winfer-native
+# The browser panel's Chromium.
+. scripts/cef.sh "$(rustc -vV | sed -n 's/host: //p')"
+cargo build -p winfer-app --bin winfer-native --features native-browser
+cargo build -p winfer-cef --bin winfer-browser-helper
 cargo build -p winfer-desktop-helper --bin winfer-desktop-helper
 APP="target/debug/winfer-dev.app"
 rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/debug/winfer-native "$APP/Contents/MacOS/winfer"
+bundle_browser "$APP" target/debug
 cp ../src-tauri/icons/icon.icns "$APP/Contents/Resources/icon.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -67,7 +71,8 @@ if [ -z "$IDENTITY" ]; then
   echo "  Run scripts/dev-signing-cert.sh once to create a stable \"winfer dev\" signing identity." >&2
   IDENTITY="-"
 fi
-# The helper first, then the app around it.
+# What's inside first, then the app around it.
+sign_browser "$APP" "$IDENTITY"
 codesign --force --sign "$IDENTITY" "$HELPER"
 codesign --force --sign "$IDENTITY" "$APP"
 

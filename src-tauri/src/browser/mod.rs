@@ -1518,6 +1518,9 @@ impl BrowserManager {
     /// one currently configured.
     #[allow(dead_code)] // used by native app
     pub fn gpu_restart_needed(&self) -> bool {
+        if embedded::active() {
+            return embedded::gpu_changed();
+        }
         let mut browser = self.browser.lock().unwrap();
         let Some(b) = browser.as_mut() else { return false };
         if b.child.try_wait().ok().flatten().is_some() {
@@ -2278,6 +2281,9 @@ pub struct Viewport {
     height: u32,
     device_scale_factor: f64,
     mobile: bool,
+    /// The page keeps the size it has: it's shown natively, and this is only to see it elsewhere.
+    #[serde(default)]
+    keep: bool,
 }
 
 async fn apply_viewport_inner(
@@ -2339,6 +2345,9 @@ impl Instance {
     /// agent's disconnect clears all emulation. Caches Chrome's `windowId` per target and runs
     /// the CDP calls concurrently so resizes take 1 round trip instead of 4.
     async fn apply_viewport(&self, cdp: &Cdp, target_id: &str, session: &str, v: &Viewport, touch_changed: bool) -> Res<()> {
+        if v.keep {
+            return Ok(());
+        }
         let cached = self.window_ids.lock().unwrap().get(target_id).cloned();
         let had_cached = cached.is_some();
         let win_id = apply_viewport_inner(cdp, target_id, session, v, touch_changed, cached).await?;

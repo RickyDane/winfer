@@ -5,6 +5,12 @@ use std::path::{Path, PathBuf};
 /// The framework folder, handed from the app to its child processes.
 pub const FRAMEWORK_SWITCH: &str = "winfer-framework";
 
+/// Whether this macOS can run it: Chromium needs a newer one than winfer does.
+pub fn supported() -> bool {
+    let least = objc2_foundation::NSOperatingSystemVersion { majorVersion: 13, minorVersion: 0, patchVersion: 0 };
+    objc2_foundation::NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(least)
+}
+
 pub fn framework_binary(framework: &Path) -> PathBuf {
     framework.join("Chromium Embedded Framework")
 }

@@ -9,7 +9,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, msg_send, sel};
-use objc2_app_kit::{NSAutoresizingMaskOptions, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask};
+use objc2_app_kit::{NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CACornerMask;
 use std::cell::{Cell, RefCell};
@@ -224,6 +224,17 @@ pub fn set_covered(host: *mut c_void, covered: bool) {
     }
 }
 
+/// Puts a colour behind everything in the window of GPUI view `host`: the hole for a page that has
+/// just moved, or not drawn yet, shows it rather than what is behind the window.
+pub fn set_backdrop(host: *mut c_void, [r, g, b]: [f64; 3]) {
+    // SAFETY: the caller's live GPUI view.
+    let view: &NSView = unsafe { &*(host as *const NSView) };
+    if let Some(window) = view.window() {
+        window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0)));
+        window.setOpaque(true);
+    }
+}
+
 /// A press that the page gets is told to GPUI first, as a click: it closes menus and moves GPUI's
 /// focus to the panel, as a click anywhere else in the window does.
 pub fn tell_host_of_press(event: &NSEvent) {
@@ -348,6 +359,7 @@ pub fn offer_shortcut(event: &NSEvent) -> bool {
 /// Adds the methods above to GPUI's view class. Call before the app's first window: AppKit looks
 /// once, when a view is made, whether its class has a hit test of its own.
 pub fn prepare() {
+    super::pump::install();
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
         let Some(class) = AnyClass::get(c"GPUIView") else {

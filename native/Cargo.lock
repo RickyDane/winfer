@@ -12037,6 +12037,7 @@ dependencies = [
  "url",
  "windows 0.62.2",
  "winfer-backend",
+ "winfer-cef",
  "winfer-connect",
  "winfer-core",
  "winfer-desktop-helper",

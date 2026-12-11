@@ -159,6 +159,22 @@ pub fn on_main(job: impl FnOnce() + Send + 'static) {
     wake();
 }
 
+/// Keeps Chromium and [`on_main`] going until `done`, for work elsewhere that needs them while the
+/// main thread waits for it. Main thread.
+pub fn run_until(done: impl Fn() -> bool) {
+    while !done() {
+        run_jobs();
+        if RUNNING.load(Ordering::SeqCst) {
+            work();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+pub fn is_running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
 /// Runs what [`on_main`] was given. Main thread.
 pub fn run_jobs() {
     loop {

@@ -984,8 +984,11 @@ fn host(target: &str) -> Option<BrowserHost> {
     STATE.with_borrow(|s| s.find(target).and_then(|(_, t)| t.browser.clone())).and_then(|b| b.host())
 }
 
-/// Closes every tab and Chromium itself. Returns once the profiles are on disk.
+/// Closes every tab and Chromium itself, if it runs.
 pub fn stop() {
+    if !pump::is_running() {
+        return;
+    }
     let browsers: Vec<_> = STATE.with_borrow(|s| s.tabs.values().filter_map(|t| t.browser.clone()).collect());
     for host in browsers.iter().filter_map(|b| b.host()) {
         host.close_browser(1);
@@ -1006,4 +1009,4 @@ pub fn stop() {
     shutdown();
 }
 
-pub use view::{Frame as ViewFrame, focus_host, page_has_focus, prepare, set_covered};
+pub use view::{Frame as ViewFrame, focus_host, page_has_focus, prepare, set_backdrop, set_covered};

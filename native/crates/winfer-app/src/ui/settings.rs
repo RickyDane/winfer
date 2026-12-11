@@ -735,7 +735,15 @@ impl Root {
             this.set_rest(BROWSER_SETTINGS_GROUP, "hardwareAcceleration", json!(!gpu_on), cx);
         });
         let restart_needed = crate::backend::app().state::<winfer_backend::browser::BrowserManager>().gpu_restart_needed();
+        // Pages are the app's own views, not a stream, and their Chromium lives as long as the app.
+        let native = crate::ui::browser::native::active();
         let restart = restart_needed.then(|| {
+            if native {
+                return srow(c, "Restart required")
+                    .badge(super::settings_kit::badge(c.warning, "Pending"))
+                    .desc("The browser is running with the previous GPU setting, until winfer restarts.")
+                    .control(plain_button(c, "browser-restart", "Restart winfer").on_click(|_, _, cx| cx.restart()));
+            }
             srow(c, "Restart required")
                 .badge(super::settings_kit::badge(c.warning, "Pending"))
                 .desc("Chromium is running with the previous GPU setting. Restarting saves cookies and closes open tabs.")
@@ -755,12 +763,12 @@ impl Root {
                 })))
         });
         page_col()
-            .child(sect(c, "Streaming").hint("Applied immediately to open tabs.").child(
+            .when(!native, |page| page.child(sect(c, "Streaming").hint("Applied immediately to open tabs.").child(
                 rows(c)
                     .child(srow(c, "Frame rate").desc("Auto follows the page's paint rate. Lower caps reduce CPU and bandwidth usage.").reset(self.reset_button("browser.maxFps", c, cx)).control(fps_control))
                     .child(srow(c, "Image quality").desc("JPEG quality for local browser frames (20–95%). Higher is sharper; lower uses less CPU.").reset(self.reset_button("browser.quality", c, cx)).control(quality_control))
                     .child(srow(c, "Resolution").desc("Display pixel scale. Auto matches your display (2× on Retina); 1× cuts pixel count by 4×.").reset(self.reset_button("browser.scale", c, cx)).control(scale_control)),
-            ))
+            )))
             .child(sect(c, "Paired machines").hint("Applied to remote browser tabs over Winfer Connect.").child(rows(c).child(
                 srow(c, "Remote quality")
                     .desc("Auto adapts JPEG quality to LAN and relay speed (30–80%). Low (45%), Medium (65%) and High (85%) pin the quality.")
@@ -770,7 +778,11 @@ impl Root {
             .child(sect(c, "Engine").hint("Chromium launch flags for this machine's browser.").child(
                 rows(c)
                     .child(srow(c, "Hardware acceleration")
-                        .desc("Use GPU acceleration in headless Chromium. Turn off if pages glitch or to reduce GPU memory. Takes effect after restarting the browser.")
+                        .desc(if native {
+                            "Draw pages with the GPU. Turn off if they glitch or to reduce GPU memory. Takes effect after restarting winfer."
+                        } else {
+                            "Use GPU acceleration in headless Chromium. Turn off if pages glitch or to reduce GPU memory. Takes effect after restarting the browser."
+                        })
                         .reset(self.reset_button("browser.hardwareAcceleration", c, cx))
                         .control(gpu_control))
                     .children(restart),

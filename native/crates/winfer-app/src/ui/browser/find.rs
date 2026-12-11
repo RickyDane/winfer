@@ -9,7 +9,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, Focusable, KeyDownEvent, Modifiers, Subscription, Window, div, px};
 
 use super::shortcuts::primary_mod;
-use super::{BrowserPanel, ops};
+use super::{BrowserPanel, native, ops};
 use crate::theme::Colors;
 
 pub fn is_find_shortcut(key: &str, m: &Modifiers, mac: bool) -> bool {
@@ -51,7 +51,10 @@ impl BrowserPanel {
     }
 
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find.take().is_some() {
+        if let Some(find) = self.find.take() {
+            if !ops::is_remote(&find.target.0) {
+                native::stop_finding(&find.target.1);
+            }
             self.focus.focus(window, cx);
             cx.notify();
         }
@@ -61,14 +64,36 @@ impl BrowserPanel {
         self.find.as_ref().is_some_and(|f| f.input.read(cx).focus_handle(cx).is_focused(window))
     }
 
+    /// What the engine found (the selected match counted from 1).
+    pub(super) fn found(&mut self, tab: &str, count: u64, index: u64) {
+        if let Some(find) = self.find.as_mut().filter(|f| f.target.1 == tab) {
+            (find.count, find.index) = (count, index.saturating_sub(1));
+        }
+    }
+
     fn find_step(&mut self, delta: i64, cx: &mut Context<Self>) {
         let Some(find) = &self.find else { return };
+        if self.is_native() {
+            native::find(&find.target.1, &find.input.read(cx).value(), delta > 0, true);
+            return;
+        }
         let index = (find.count > 0).then(|| find.index as i64 + delta);
         self.search(index, cx);
     }
 
     fn search(&mut self, index: Option<i64>, cx: &mut Context<Self>) {
+        let native = self.is_native();
         let Some(find) = self.find.as_mut() else { return };
+        if native {
+            let query = find.input.read(cx).value();
+            if query.is_empty() {
+                (find.count, find.index) = (0, 0);
+                native::stop_finding(&find.target.1);
+            } else {
+                native::find(&find.target.1, &query, true, false);
+            }
+            return;
+        }
         if find.busy {
             find.queued = Some(index);
             return;

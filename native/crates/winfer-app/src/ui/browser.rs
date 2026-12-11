@@ -6,11 +6,13 @@ mod cursor;
 mod dialogs;
 pub mod find;
 mod ime;
+pub mod native;
 mod selection;
 pub mod shortcuts;
 pub mod zoom;
 
 use crate::theme::{H_BTN, H_BTN_SM, ICON_XS, R_MD, R_SM, SP_2, SP_4, SP_6, T_SM, T_XS};
+use super::hole::{self, Hole};
 use super::kit::icon_button;
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
@@ -414,6 +416,12 @@ pub(crate) mod ops {
     ) -> Res<futures_util::future::BoxFuture<'static, Res<()>>> {
         let app = app();
         browser::browser_input_start(app.clone(), &app.state::<BrowserManager>(), ws, tab, method, params).await
+    }
+
+    /// Sizes a page shown natively: `own`, or as its view.
+    pub async fn size_page(ws: String, tab: String, own: Option<browser::OwnSize>) -> Res<()> {
+        let app = app();
+        browser::browser_size_page(&app, app.state::<BrowserManager>().inner(), &ws, &tab, own).await
     }
 
     pub async fn resize(ws: String, tab: String, viewport: Value) -> Res<()> {
@@ -1242,7 +1250,13 @@ pub struct BrowserPanel {
     /// Coalesced 1-in-flight resize queue (leading edge fires immediately; newer sizes collapse
     /// into `pending_resize` while one is running so resizes never race out of order).
     resize_busy: bool,
-    pending_resize: Option<(String, String, Value)>,
+    pending_resize: Option<(String, String, PageSize)>,
+    /// A page shown natively: its size in its own pixels.
+    page_size: (f32, f32),
+    /// What pages shown natively were last given, by tab id: their size, if it isn't their view's,
+    /// and zoom (with the site it's for; Chromium keeps it by host).
+    page_sizes: HashMap<String, Option<browser::OwnSize>>,
+    page_zooms: HashMap<String, (Option<String>, f32)>,
     /// Whether the panel is currently visible (side panel open on Browser, or undocked window).
     visible: bool,
     buttons: u32,
@@ -1303,6 +1317,8 @@ pub struct BrowserPanel {
     dev_url_opened: bool,
     /// Workspaces where a blank replacement tab was requested after the last tab closed.
     blank_pending: HashSet<String>,
+    /// A tab that a page opened, (workspace, tab), to be shown once it's listed.
+    coming_tab: Option<(String, String)>,
     /// Recently closed tab URLs per workspace (for Cmd/Ctrl+Shift+T reopen).
     closed_tabs: HashMap<String, Vec<String>>,
     /// Paired servers' browsers seen (`‹peer›|‹workspace›` ids): "‹machine› · ‹workspace›".
@@ -1311,9 +1327,25 @@ pub struct BrowserPanel {
     shown_server: Option<String>,
 }
 
+/// A size for a page: of its picture's stream, or (shown natively) its own, if it has one.
+enum PageSize {
+    Stream(Value),
+    Native(Option<browser::OwnSize>),
+}
+
 impl BrowserPanel {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        if let Some(events) = native::events() {
+            cx.spawn(async move |this, cx| {
+                while let Ok(event) = events.recv().await {
+                    if this.update(cx, |this, cx| this.on_native_event(event, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let (input, input_rx) = async_channel::unbounded();
         input_loop(input_rx);
         let (frames, frames_rx) = async_channel::bounded(1);
@@ -1327,6 +1359,7 @@ impl BrowserPanel {
         .detach();
         // Development aid: input for the shown tab from a file (`click x y` / `type text` /
         // `key Enter` / `go url` lines, page pixels), consumed as it's read (`WINFER_NATIVE_BROWSER_INPUT_FILE`).
+        // `ui …`: a person's mouse and keys instead, in the window (`native::drive`).
         #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("WINFER_NATIVE_BROWSER_INPUT_FILE") {
             cx.spawn(async move |this, cx| {
@@ -1334,6 +1367,10 @@ impl BrowserPanel {
                     cx.background_executor().timer(Duration::from_millis(500)).await;
                     let Ok(text) = std::fs::read_to_string(&path) else { continue };
                     let _ = std::fs::remove_file(&path);
+                    if let Some(line) = text.strip_prefix("ui ") {
+                        native::drive(line.trim_end(), format!("{path}.out").into());
+                        continue;
+                    }
                     if this.update(cx, |this, cx| this.dev_input(&text, cx)).is_err() {
                         break;
                     }
@@ -1379,6 +1416,9 @@ impl BrowserPanel {
             frames,
             resize_busy: false,
             pending_resize: None,
+            page_size: (0.0, 0.0),
+            page_sizes: HashMap::new(),
+            page_zooms: HashMap::new(),
             visible: true,
             buttons: 0,
             last_click: 1,
@@ -1418,6 +1458,7 @@ impl BrowserPanel {
             #[cfg(debug_assertions)]
             dev_url_opened: false,
             blank_pending: HashSet::new(),
+            coming_tab: None,
             closed_tabs: HashMap::new(),
             remote_names: HashMap::new(),
             shown_server: None,
@@ -1481,7 +1522,11 @@ impl BrowserPanel {
             }
             "browser://viewport" => {
                 let (Some(tab), Some(w), Some(h)) = (payload["targetId"].as_str(), payload["width"].as_u64(), payload["height"].as_u64()) else { return };
-                self.sizes.insert(tab.to_string(), (w as u32, h as u32));
+                if (w, h) == (0, 0) {
+                    self.sizes.remove(tab);
+                } else {
+                    self.sizes.insert(tab.to_string(), (w as u32, h as u32));
+                }
                 cx.notify();
             }
             "browser://picked" => {
@@ -1572,6 +1617,10 @@ impl BrowserPanel {
                 ) else {
                     return;
                 };
+                // A native one says whether the tab goes in front (`on_native_event`).
+                if native::active() && !ops::is_remote(ws) {
+                    return;
+                }
                 if self.active_tab.get(ws).map(String::as_str) == Some(opener) {
                     self.active_tab.insert(ws.to_string(), target.to_string());
                     if self.workspace.as_deref() == Some(ws) {
@@ -1582,6 +1631,7 @@ impl BrowserPanel {
             "browser://disconnected" => {
                 self.dialogs.retain(|(ws, _), _| payload.as_str() != Some(ws.as_str()));
                 if payload.as_str() == self.workspace.as_deref() {
+                    self.page_sizes.clear();
                     self.detach();
                     cx.notify();
                 }
@@ -1602,7 +1652,42 @@ impl BrowserPanel {
         }
     }
 
+    fn on_native_event(&mut self, event: native::Event, cx: &mut Context<Self>) {
+        match event {
+            native::Event::Popup { target, opener, foreground } => {
+                // Its tab may not be listed yet: the panel shows it once it is.
+                let Some(ws) = self.active_tab.iter().find(|(_, tab)| foreground && **tab == opener).map(|(ws, _)| ws.clone()) else { return };
+                self.coming_tab = Some((ws, target));
+                self.show_coming_tab();
+            }
+            native::Event::Found { target, count, index } => self.found(&target, count, index),
+            native::Event::Menu { target, command, at, info } => {
+                let Some(action) = ContextAction::of(command) else { return };
+                let Some(workspace) = self.tabs.iter().find(|(_, tabs)| tabs.iter().any(|t| t.id == target)).map(|(ws, _)| ws.clone()) else { return };
+                if action == ContextAction::Inspect {
+                    native::show_dev_tools(&target, Some(at));
+                    return;
+                }
+                let (w, h) = (self.bounds.size.width.as_f32().max(1.0), self.bounds.size.height.as_f32().max(1.0));
+                let page = (at.0 / w * self.page_size.0, at.1 / h * self.page_size.1);
+                self.act(action, ContextMenu { workspace, tab: target, at: Point::default(), page, info, active: None, scroll: ScrollHandle::new() }, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Switches to the tab a page opened, once it's there.
+    fn show_coming_tab(&mut self) {
+        if let Some((ws, tab)) = self.coming_tab.take_if(|(ws, tab)| self.tabs.get(ws).is_some_and(|tabs| tabs.iter().any(|t| t.id == *tab))) {
+            self.active_tab.insert(ws, tab);
+        }
+    }
+
     fn set_tabs(&mut self, workspace: String, tabs: Vec<Tab>, cx: &mut Context<Self>) {
+        for gone in self.tabs.get(&workspace).into_iter().flatten().filter(|old| !tabs.iter().any(|t| t.id == old.id)) {
+            self.page_sizes.remove(&gone.id);
+            self.page_zooms.remove(&gone.id);
+        }
         self.dialogs.retain(|(ws, tab), _| *ws != workspace || tabs.iter().any(|t| t.id == *tab));
         let active = self.active_tab.get(&workspace).filter(|id| tabs.iter().any(|t| t.id == **id)).cloned();
         match active.or_else(|| tabs.last().map(|t| t.id.clone())) {
@@ -1615,6 +1700,7 @@ impl BrowserPanel {
         }
         let had_tabs = self.tabs.get(&workspace).is_some_and(|t| !t.is_empty());
         self.tabs.insert(workspace.clone(), tabs);
+        self.show_coming_tab();
         if self.tabs.get(&workspace).is_some_and(|t| !t.is_empty()) {
             self.blank_pending.remove(&workspace);
         }
@@ -2095,11 +2181,17 @@ impl BrowserPanel {
         if self.resize_busy {
             return;
         }
-        let Some((ws, tab, viewport)) = self.pending_resize.take() else { return };
+        let Some((ws, tab, size)) = self.pending_resize.take() else { return };
+        if let PageSize::Native(own) = &size {
+            self.page_sizes.insert(tab.clone(), *own);
+        }
         self.resize_busy = true;
         cx.spawn(async move |this, cx| {
             let _ = tauri::async_runtime::spawn(async move {
-                let _ = ops::resize(ws, tab, viewport).await;
+                let _ = match size {
+                    PageSize::Stream(viewport) => ops::resize(ws, tab, viewport).await,
+                    PageSize::Native(own) => ops::size_page(ws, tab, own).await,
+                };
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -2148,7 +2240,7 @@ impl BrowserPanel {
                 ops::frame_done_sync(&for_workspace, &for_attach);
             }
         });
-        let viewport = json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile });
+        let viewport = json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile, "keep": self.is_native() });
         cx.spawn(async move |this, cx| {
             let attached = tauri::async_runtime::spawn(async move {
                 ops::attach(workspace, tab, viewport, attach_id, quality, max_fps, on_frame).await
@@ -2197,9 +2289,12 @@ impl BrowserPanel {
                     if let Some(a) = self.attachment.as_mut() {
                         (a.width, a.height, a.scale, a.mobile) = (width, height, scale, mobile);
                     }
-                    let viewport = json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile });
-                    self.pending_resize = Some((workspace.clone(), tab.clone(), viewport));
-                    self.flush_resize(cx);
+                    // One shown natively has its size.
+                    if !self.is_native() {
+                        let viewport = json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile });
+                        self.pending_resize = Some((workspace.clone(), tab.clone(), PageSize::Stream(viewport)));
+                        self.flush_resize(cx);
+                    }
                 }
                 if stream_needed {
                     if let Some(a) = self.attachment.as_mut() {
@@ -2216,6 +2311,68 @@ impl BrowserPanel {
         }
     }
 
+    /// Whether the shown page is a native view: this machine's, where the engine runs.
+    fn is_native(&self) -> bool {
+        native::active() && self.workspace.as_ref().is_some_and(|w| !ops::is_remote(w))
+    }
+
+    /// Whether the page's own view gets the mouse: GPUI only hears of it.
+    fn page_has_mouse(&self) -> bool {
+        self.is_native() && !self.picking
+    }
+
+    /// Has the window show the page's own view in the panel's place, sized and zoomed as it should
+    /// be. While the panel lays out.
+    fn show_native(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let scale = window.scale_factor();
+        if super::capture::wanted(super::capture::Source::Browser) {
+            // A plugin records it: it gets a stream, as if the panel showed one.
+            self.sync(bounds, scale.into(), cx);
+        } else if self.attachment.is_some() {
+            self.detach();
+        }
+        let own = self.own_size();
+        self.panel_bounds = bounds;
+        self.bounds = hole::snap(page_rect(bounds, own), scale);
+        let (w, h) = (self.bounds.size.width.as_f32(), self.bounds.size.height.as_f32());
+        let Some((ws, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        if w < 2.0 || h < 2.0 {
+            return;
+        }
+        let zoom = (own.is_none().then(|| self.zoom_origin()).flatten(), if own.is_none() { self.zoom(cx) } else { 1.0 });
+        self.page_size = own.map_or((w / zoom.1, h / zoom.1), |(w, h)| (w as f32, h as f32));
+        if self.page_zooms.get(&tab) != Some(&zoom) {
+            native::set_zoom(&tab, zoom.1);
+            self.page_zooms.insert(tab.clone(), zoom);
+        }
+        let own_size = own.map(|(width, height)| browser::OwnSize { width, height, scale: (w / width.max(1) as f32).into(), mobile: self.is_mobile() });
+        let pending = self.pending_resize.as_ref().and_then(|(_, t, size)| match size {
+            PageSize::Native(own) if *t == tab => Some(own),
+            _ => None,
+        });
+        if pending.or_else(|| self.page_sizes.get(&tab)) != Some(&own_size) {
+            self.pending_resize = Some((ws, tab.clone(), PageSize::Native(own_size)));
+            self.flush_resize(cx);
+        }
+        let radius = if !self.undocked && own.is_none() { theme::R_LG } else { px(0.0) };
+        hole::cut(window, Hole { target: tab, bounds: self.bounds, radius });
+    }
+
+    /// An editing command for the page.
+    fn edit_page(&self, command: native::Edit) {
+        if let Some((_, tab)) = self.active() {
+            native::edit(&tab.id, command);
+        }
+    }
+
+    /// The shown page's size in its own pixels.
+    fn page_css_size(&self) -> Option<(f32, f32)> {
+        if self.is_native() {
+            return Some(self.page_size).filter(|(w, h)| *w > 0.0 && *h > 0.0);
+        }
+        self.attachment.as_ref().map(|a| (a.width.max(1) as f32, a.height.max(1) as f32))
+    }
+
     fn send(&self, method: &str, params: Value) {
         if let Some((workspace, tab)) = self.active() {
             let _ = self.input.try_send((workspace.clone(), tab.id.clone(), method.to_string(), params));
@@ -2225,10 +2382,10 @@ impl BrowserPanel {
     fn page_point(&self, position: Point<Pixels>) -> (f32, f32) {
         let relative = position - self.bounds.origin;
         let (x, y) = (relative.x / px(1.0), relative.y / px(1.0));
-        match &self.attachment {
-            Some(a) if self.bounds.size.width > px(0.0) => (
-                x / (self.bounds.size.width / px(1.0)) * a.width as f32,
-                y / (self.bounds.size.height / px(1.0)) * a.height as f32,
+        match self.page_css_size() {
+            Some((w, h)) if self.bounds.size.width > px(0.0) => (
+                x / (self.bounds.size.width / px(1.0)) * w,
+                y / (self.bounds.size.height / px(1.0)) * h,
             ),
             _ => (x, y),
         }
@@ -2640,6 +2797,16 @@ impl BrowserPanel {
             cx.stop_propagation();
             return;
         }
+        if self.is_native() {
+            if MAC && event.keystroke.key == "i" && m.platform && m.alt
+                && let Some((_, tab)) = self.active()
+            {
+                native::show_dev_tools(&tab.id, None);
+                cx.stop_propagation();
+            }
+            // Everything else is the page's, from its own view.
+            return;
+        }
         if let Some(shortcut) = edit_shortcut(&event.keystroke.key, &m, MAC) {
             match shortcut {
                 Shortcut::Copy => self.copy_selection(cx),
@@ -2711,6 +2878,10 @@ impl BrowserPanel {
     fn run_context_action(&mut self, action: ContextAction, cx: &mut Context<Self>) {
         self.swallowed = true;
         let Some(menu) = self.context_menu.take() else { return };
+        self.act(action, menu, cx);
+    }
+
+    fn act(&mut self, action: ContextAction, menu: ContextMenu, cx: &mut Context<Self>) {
         match action {
             ContextAction::Back => self.history(-1),
             ContextAction::Forward => self.history(1),
@@ -2736,6 +2907,9 @@ impl BrowserPanel {
                 let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
                 self.send_edit_command("x", "cut", &m, cx);
             }
+            ContextAction::Copy if self.is_native() => self.edit_page(native::Edit::Copy),
+            ContextAction::SelectAll if self.is_native() => self.edit_page(native::Edit::SelectAll),
+            ContextAction::Inspect => {}
             ContextAction::Copy => self.copy_selection(cx),
             ContextAction::Paste => self.paste(cx),
             ContextAction::SelectAll => {
@@ -3583,9 +3757,9 @@ impl BrowserPanel {
     fn render_cursor(&self, rect: Bounds<Pixels>, c: Colors) -> Option<AnyElement> {
         let (_, tab) = self.active()?;
         let cursor = self.cursors.get(&tab.id).filter(|k| k.at.elapsed() < CURSOR_IDLE)?;
-        let a = self.attachment.as_ref()?;
+        let (w, h) = self.page_css_size()?;
         let origin = self.panel_bounds.origin;
-        let at = |x: f32, y: f32| (rect.origin.x - origin.x + rect.size.width * (x / a.width.max(1) as f32), rect.origin.y - origin.y + rect.size.height * (y / a.height.max(1) as f32));
+        let at = |x: f32, y: f32| (rect.origin.x - origin.x + rect.size.width * (x / w), rect.origin.y - origin.y + rect.size.height * (y / h));
         let (x, y) = at(cursor.x, cursor.y);
         let ripple = cursor.pressed.filter(|p| p.elapsed() < Duration::from_millis(900)).map(|p| {
             div().absolute().left(x - px(14.0)).top(y - px(14.0)).size(px(28.0)).rounded_full().border_2().border_color(c.accent)
@@ -3600,8 +3774,8 @@ impl BrowserPanel {
     fn render_pick_box(&self, rect: Bounds<Pixels>, c: Colors) -> Option<(AnyElement, [f32; 4])> {
         let (_, tab) = self.active()?;
         let (_, b) = self.pick_box.as_ref().filter(|(t, _)| *t == tab.id && self.picking)?;
-        let a = self.attachment.as_ref()?;
-        let (sx, sy) = (rect.size.width / px(1.0) / a.width.max(1) as f32, rect.size.height / px(1.0) / a.height.max(1) as f32);
+        let (w, h) = self.page_css_size()?;
+        let (sx, sy) = (rect.size.width / px(1.0) / w, rect.size.height / px(1.0) / h);
         // In panel coordinates, cut to the visible page.
         let (page_w, page_h) = (rect.size.width / px(1.0), rect.size.height / px(1.0));
         let left = (b.x as f32 * sx).clamp(0.0, page_w);
@@ -3724,6 +3898,8 @@ impl Render for BrowserPanel {
         let notice = self.notice.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(4)).map(|(t, _)| t.clone());
         let picking = self.picking;
         let undocked = self.undocked;
+        let native = self.is_native();
+        let asks = self.active_dialog().is_some();
         let certs_off = self.workspace.as_ref().is_some_and(|w| self.invalid_certs.contains(w));
         let server_needs = self.workspace.as_ref().filter(|w| self.server_needs.contains(*w)).map(|w| self.remote_names.get(w).cloned().unwrap_or_else(|| "The server".into()));
         let body = if let Some(name) = server_needs {
@@ -3760,31 +3936,49 @@ impl Render for BrowserPanel {
                 // Handle Edit menu / OS actions so macOS menu bar Copy/Cut/Paste/SelectAll/Undo/Redo
                 // work when the browser page has focus.
                 .on_action(cx.listener(|this, _: &gpui_kit::component::input::Copy, _, cx| {
+                    if this.is_native() {
+                        return this.edit_page(native::Edit::Copy);
+                    }
                     this.copy_selection(cx);
                 }))
                 .on_action(cx.listener(|this, _: &gpui_kit::component::input::Cut, _, cx| {
+                    if this.is_native() {
+                        return this.edit_page(native::Edit::Cut);
+                    }
                     let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
                     this.send_edit_command("x", "cut", &m, cx);
                 }))
                 .on_action(cx.listener(|this, _: &gpui_kit::component::input::Paste, _, cx| {
+                    if this.is_native() {
+                        return this.edit_page(native::Edit::Paste);
+                    }
                     this.paste(cx);
                 }))
                 .on_action(cx.listener(|this, _: &gpui_kit::component::input::SelectAll, _, cx| {
+                    if this.is_native() {
+                        return this.edit_page(native::Edit::SelectAll);
+                    }
                     let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
                     this.send_edit_command("a", "selectAll", &m, cx);
                 }))
                 .on_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, _, cx| {
+                    if this.is_native() {
+                        return this.edit_page(native::Edit::Undo);
+                    }
                     let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
                     this.send_edit_command("z", "undo", &m, cx);
                 }))
                 .on_action(cx.listener(|this, _: &gpui_kit::component::input::Redo, _, cx| {
+                    if this.is_native() {
+                        return this.edit_page(native::Edit::Redo);
+                    }
                     let m = if MAC { Modifiers { platform: true, shift: true, ..Default::default() } } else { Modifiers { control: true, shift: true, ..Default::default() } };
                     this.send_edit_command("z", "redo", &m, cx);
                 }))
                 .on_key_down(cx.listener(Self::key_down))
                 .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, _| {
                     // Keys the option list took (or took the press of) aren't the page's.
-                    if this.select_menu.is_some() || this.menu_keys.remove(&e.keystroke.key) || this.composing().is_some() {
+                    if this.select_menu.is_some() || this.menu_keys.remove(&e.keystroke.key) || this.composing().is_some() || this.is_native() {
                         return;
                     }
                     if !e.keystroke.modifiers.platform {
@@ -3793,7 +3987,7 @@ impl Render for BrowserPanel {
                 }))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
-                    if !this.bounds.contains(&e.position) {
+                    if !this.bounds.contains(&e.position) || this.page_has_mouse() {
                         return;
                     }
                     // Cmd+click (macOS) or Ctrl+click (Win/Linux) opens links in a new tab.
@@ -3811,7 +4005,7 @@ impl Render for BrowserPanel {
                 }))
                 .on_mouse_down(MouseButton::Middle, cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
-                    if !this.bounds.contains(&e.position) || this.picking {
+                    if !this.bounds.contains(&e.position) || this.picking || this.page_has_mouse() {
                         return;
                     }
                     cx.stop_propagation();
@@ -3843,6 +4037,9 @@ impl Render for BrowserPanel {
                 }))
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
+                    if this.page_has_mouse() {
+                        return;
+                    }
                     this.buttons |= 2;
                     this.mouse("mousePressed", e.position, "right", 1, &e.modifiers);
                     if this.bounds.contains(&e.position) {
@@ -3884,7 +4081,7 @@ impl Render for BrowserPanel {
                         cx.notify();
                         return;
                     }
-                    if this.select_menu.is_some() {
+                    if this.select_menu.is_some() || this.page_has_mouse() {
                         return;
                     }
                     // If a button was released outside the window, release the drag cleanly so
@@ -3912,7 +4109,7 @@ impl Render for BrowserPanel {
                     }
                 }))
                 .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
-                    if this.select_menu.is_some() {
+                    if this.select_menu.is_some() || this.page_has_mouse() {
                         return;
                     }
                     let delta = e.delta.pixel_delta(px(WHEEL_LINE_PX));
@@ -3932,12 +4129,27 @@ impl Render for BrowserPanel {
                 }))
                 .child(
                     canvas(
-                        move |bounds, _, cx| {
+                        move |bounds, window, cx| {
                             this.update(cx, |this, cx| {
-                                this.sync(bounds, scale, cx);
-                            });
+                                if !native {
+                                    this.sync(bounds, scale, cx);
+                                    return None;
+                                }
+                                this.show_native(bounds, window, cx);
+                                Some((this.active()?.1.id.clone(), window.insert_hitbox(this.bounds, HitboxBehavior::Normal)))
+                            })
                         },
-                        move |bounds, _, window, cx| {
+                        move |bounds, page, window, cx| {
+                            if native {
+                                let Some((tab, hitbox)) = page else { return };
+                                let keys = input_focus.is_focused(window) && !picking && !asks;
+                                native::mouse(window, hitbox, picking || asks);
+                                native::keyboard(window, &tab, keys);
+                                if let Some(pick) = pick_frac {
+                                    outline_pick(page_rect(bounds, own), pick, accent, window);
+                                }
+                                return;
+                            }
                             window.handle_input(&input_focus, ElementInputHandler::new(bounds, input_view.clone()), cx);
                             if let Some(image) = image {
                                 let rect = page_rect(bounds, own);
@@ -3948,11 +4160,8 @@ impl Render for BrowserPanel {
                                 };
                                 let _ = window.paint_image(rect, rect, corners, image, 0, false);
                                 // The picked element's outline, over the page in the same paint.
-                                if let Some([l, t, r, b]) = pick_frac {
-                                    let (w, h) = (rect.size.width, rect.size.height);
-                                    let outline = Bounds::from_corners(point(rect.origin.x + w * l, rect.origin.y + h * t), point(rect.origin.x + w * r, rect.origin.y + h * b));
-                                    window.paint_quad(fill(outline, Hsla { a: 0.18, ..accent }));
-                                    window.paint_quad(gpui_kit::outline(outline, accent, BorderStyle::Solid));
+                                if let Some(pick) = pick_frac {
+                                    outline_pick(rect, pick, accent, window);
                                 }
                             }
                         },
@@ -4006,9 +4215,6 @@ impl Render for BrowserPanel {
             }))
             .child(self.render_tabs(show_all, active_workspace.as_deref(), &workspaces, c, dark, cx))
             .child(self.render_toolbar(c, cx))
-            .when(loading, |d| {
-                d.child(div().h(px(2.0)).w_full().flex_shrink_0().bg(Hsla { a: 0.25, ..c.accent }).child(div().h_full().w_1_2().bg(c.accent)))
-            })
             .children(find_bar)
             .children(self.render_agent_bar(c))
             .when(certs_off || self.cert_prompt, |d| d.child(
@@ -4038,8 +4244,23 @@ impl Render for BrowserPanel {
             })
             .when_some(notice, |d, t| d.child(div().flex_shrink_0().px_3().py_1().text_size(T_XS).text_color(c.fg).bg(c.raised).child(t)))
             .children(console)
-            .child(div().flex_1().min_h_0().relative().when(!undocked, |d| d.rounded_b(px(11.0)).overflow_hidden()).bg(if own.is_some() { c.app } else { hsla(0.0, 0.0, 1.0, 1.0) }).child(body))
+            .child(div().flex_1().min_h_0().relative().when(!undocked, |d| d.rounded_b(px(11.0)).overflow_hidden())
+                // White until a streamed page's first picture.
+                .child(hole::background(if own.is_some() || native { c.app } else { hsla(0.0, 0.0, 1.0, 1.0) }, if undocked { Corners::default() } else { Corners { bottom_left: px(11.0), bottom_right: px(11.0), ..Default::default() } }))
+                .child(body)
+                // Over the page: taking room for it would lay the page out twice for every load.
+                .when(loading, |d| {
+                    d.child(div().absolute().top_0().left_0().h(px(2.0)).w_full().bg(Hsla { a: 0.25, ..c.accent }).child(div().h_full().w_1_2().bg(c.accent)))
+                }))
     }
+}
+
+/// Marks the part `pick` (fractions of left, top, right, bottom) of the page at `rect`.
+fn outline_pick(rect: Bounds<Pixels>, [l, t, r, b]: [f32; 4], accent: Hsla, window: &mut Window) {
+    let (w, h) = (rect.size.width, rect.size.height);
+    let outline = Bounds::from_corners(point(rect.origin.x + w * l, rect.origin.y + h * t), point(rect.origin.x + w * r, rect.origin.y + h * b));
+    window.paint_quad(fill(outline, Hsla { a: 0.18, ..accent }));
+    window.paint_quad(gpui_kit::outline(outline, accent, BorderStyle::Solid));
 }
 
 /// The panel's line about a `browser://download` event.

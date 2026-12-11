@@ -206,6 +206,11 @@ fn sso_hosts(value: &str) -> Result<String, String> {
     Ok(hosts.join(","))
 }
 
+/// The ones the user trusts (`WINFER_BROWSER_SSO_HOSTS`).
+pub(super) fn trusted_hosts() -> Result<String, String> {
+    sso_hosts(&std::env::var("WINFER_BROWSER_SSO_HOSTS").unwrap_or_default())
+}
+
 /// Whether headless Chromium launches with GPU/hardware acceleration enabled (default: true).
 /// Turning it off passes `--disable-gpu` on the next browser launch.
 static HARDWARE_ACCELERATION: AtomicBool = AtomicBool::new(true);
@@ -268,7 +273,7 @@ pub fn launch(exe: &Executable, profile_dir: &Path) -> Result<Launched, String> 
 /// Starts the browser on `port`, first freeing the profile from any browser still on it. Also
 /// used to retry on the same port, so the CDP URL agents already got stays valid.
 pub fn spawn(exe: &Executable, profile_dir: &Path, port: u16) -> Result<Child, String> {
-    let trusted_hosts = sso_hosts(&std::env::var("WINFER_BROWSER_SSO_HOSTS").unwrap_or_default())?;
+    let trusted_hosts = trusted_hosts()?;
     std::fs::create_dir_all(profile_dir).map_err(|e| e.to_string())?;
     // The startup sweep would end this browser as an orphan if it ran after the launch.
     wait_startup_reclaim();

@@ -67,6 +67,7 @@ impl ContextMenu {
     }
 }
 
+/// Their numbers name them in a page's native menu ([`ContextAction::of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextAction {
     Back,
@@ -81,6 +82,14 @@ pub enum ContextAction {
     Copy,
     Paste,
     SelectAll,
+    Inspect,
+}
+
+impl ContextAction {
+    pub fn of(command: i32) -> Option<Self> {
+        use ContextAction::*;
+        [Back, Forward, Reload, OpenLinkNewTab, CopyLink, CopyImage, CopyImageAddress, SaveImage, Cut, Copy, Paste, SelectAll, Inspect].into_iter().find(|a| *a as i32 == command)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +209,22 @@ pub fn build_menu_entries(info: &ContextProbe) -> Vec<MenuItemEntry> {
             disabled: false,
             action: ContextAction::SelectAll,
         });
+    }
+    items
+}
+
+/// The entries of a page's native menu. In a text field Chromium's own for editing follow them.
+#[cfg_attr(not(all(target_os = "macos", feature = "native-browser")), allow(dead_code))]
+pub fn native_entries(info: &ContextProbe) -> Vec<MenuItemEntry> {
+    let mut items = build_menu_entries(info);
+    if info.editable {
+        items.retain(|e| !matches!(e, MenuItemEntry::Action { action: ContextAction::Cut | ContextAction::Copy | ContextAction::Paste | ContextAction::SelectAll, .. }));
+    } else {
+        items.push(MenuItemEntry::Separator);
+    }
+    items.push(MenuItemEntry::Action { id: "ctx-inspect", label: "Inspect element", disabled: false, action: ContextAction::Inspect });
+    if info.editable {
+        items.push(MenuItemEntry::Separator);
     }
     items
 }

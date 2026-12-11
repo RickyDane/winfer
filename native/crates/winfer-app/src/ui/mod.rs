@@ -2,6 +2,7 @@ pub mod android;
 pub mod capture;
 pub mod viewer;
 pub mod browser;
+pub mod hole;
 mod menu_place;
 pub mod root;
 pub mod terminal_view;

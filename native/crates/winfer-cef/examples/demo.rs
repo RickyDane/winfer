@@ -18,8 +18,6 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod mac {
     use gpui_kit::*;
-    use objc2_app_kit::{NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSView};
-    use objc2_foundation::{MainThreadMarker, NSPoint, NSString};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -113,45 +111,6 @@ mod mac {
         Some(h.ns_view.as_ptr() as usize)
     }
 
-    fn host() -> &'static NSView {
-        // SAFETY: the demo's only window lives as long as the app.
-        unsafe { &*(HOST_VIEW.load(Ordering::Relaxed) as *const NSView) }
-    }
-
-    /// `x`, `y` from the window's top left, as a person would point.
-    fn mouse(kind: NSEventType, x: f64, y: f64, clicks: isize) {
-        let window = host().window().unwrap();
-        let at = NSPoint::new(x, host().bounds().size.height - y);
-        let time = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
-        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind, at, NSEventModifierFlags::empty(), time, window.windowNumber(), None, 0, clicks, if clicks > 0 { 1.0 } else { 0.0 },
-        )
-        .unwrap();
-        // Moves reach tracking areas' owners, which a synthesized event doesn't look up.
-        if kind == NSEventType::MouseMoved {
-            host().mouseMoved(&event);
-            let hit = window.contentView().unwrap().hitTest(at);
-            if let Some(view) = hit.filter(|v| !std::ptr::eq(&**v, host())) {
-                view.mouseMoved(&event);
-            }
-            return;
-        }
-        NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
-    }
-
-    fn key(code: u16, flags: NSEventModifierFlags, characters: &str) {
-        let window = host().window().unwrap();
-        let time = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
-        let text = NSString::from_str(characters);
-        for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
-            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                kind, NSPoint::ZERO, flags, time, window.windowNumber(), None, &text, &text, false, code,
-            )
-            .unwrap();
-            NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
-        }
-    }
-
     pub fn main() {
         let args: Vec<String> = std::env::args().collect();
         gpui_kit::application().run(move |cx| {
@@ -238,63 +197,6 @@ mod mac {
                             let c = match c.as_str() { "undo" => Undo, "redo" => Redo, "cut" => Cut, "copy" => Copy, "paste" => Paste, _ => SelectAll };
                             winfer_cef::on_main(move || winfer_cef::edit(&t, c))
                         }
-                        "move" => { let (x, y) = (number(1), number(2)); winfer_cef::on_main(move || mouse(NSEventType::MouseMoved, x, y, 0)) }
-                        "click" => {
-                            let (x, y, right) = (number(1), number(2), word(3) == "right");
-                            let n = number(4).max(1.0) as isize;
-                            winfer_cef::on_main(move || {
-                                mouse(NSEventType::MouseMoved, x, y, 0);
-                                let (down, up) = if right { (NSEventType::RightMouseDown, NSEventType::RightMouseUp) } else { (NSEventType::LeftMouseDown, NSEventType::LeftMouseUp) };
-                                for i in 1..=n {
-                                    mouse(down, x, y, i);
-                                    mouse(up, x, y, i);
-                                }
-                            });
-                        }
-                        "drag" => {
-                            let (x, y, x2, y2) = (number(1), number(2), number(3), number(4));
-                            winfer_cef::on_main(move || {
-                                mouse(NSEventType::MouseMoved, x, y, 0);
-                                mouse(NSEventType::LeftMouseDown, x, y, 1);
-                                for i in 1..=8 {
-                                    let f = i as f64 / 8.0;
-                                    mouse(NSEventType::LeftMouseDragged, x + (x2 - x) * f, y + (y2 - y) * f, 1);
-                                }
-                                mouse(NSEventType::LeftMouseUp, x2, y2, 1);
-                            });
-                        }
-                        "type" => {
-                            let t = rest(1);
-                            winfer_cef::on_main(move || t.chars().for_each(|c| key(0, NSEventModifierFlags::empty(), &c.to_string())));
-                        }
-                        "key" => {
-                            let code = number(1) as u16;
-                            let mut flags = NSEventModifierFlags::empty();
-                            for f in word(2).split(',') {
-                                flags |= match f {
-                                    "cmd" => NSEventModifierFlags::Command,
-                                    "shift" => NSEventModifierFlags::Shift,
-                                    "ctrl" => NSEventModifierFlags::Control,
-                                    "alt" => NSEventModifierFlags::Option,
-                                    _ => NSEventModifierFlags::empty(),
-                                };
-                            }
-                            let c = match word(3).as_str() {
-                                "up" => "\u{f700}".into(), "down" => "\u{f701}".into(), "left" => "\u{f702}".into(), "right" => "\u{f703}".into(),
-                                "enter" => "\r".into(), "tab" => "\t".into(), "escape" => "\u{1b}".into(), "backspace" => "\u{7f}".into(),
-                                other => other.to_string(),
-                            };
-                            winfer_cef::on_main(move || key(code, flags, &c));
-                        }
-                        "state" => winfer_cef::on_main(|| {
-                            let window = host().window().unwrap();
-                            let responder = window.firstResponder().map(|r| format!("{}", r.class().name().to_string_lossy()));
-                            #[allow(deprecated)]
-                            let cursor = NSCursor::currentCursor();
-                            let cursor = if cursor == NSCursor::pointingHandCursor() { "hand" } else if cursor == NSCursor::IBeamCursor() { "ibeam" } else if cursor == NSCursor::arrowCursor() { "arrow" } else { "other" };
-                            let page = winfer_cef::page_has_focus(HOST_VIEW.load(Ordering::Relaxed) as *mut _);
-                            say(format!("ok pageFocus={page} responder={} clicks={} cursor={cursor} key={}", responder.unwrap_or_default(), CLICKS.load(Ordering::Relaxed), window.isKeyWindow()));
-                        }),
                         "quit" => {
                             winfer_cef::on_main(|| {
                                 winfer_cef::stop();
@@ -303,11 +205,17 @@ mod mac {
                             });
                             continue;
                         }
-                        other => say(format!("err unknown {other}")),
+                        _ => {
+                            let line = line.clone();
+                            winfer_cef::on_main(move || match winfer_cef::drive::run(HOST_VIEW.load(Ordering::Relaxed) as *mut _, &line) {
+                                Some(state) if !state.is_empty() => say(format!("ok {state} clicks={}", CLICKS.load(Ordering::Relaxed))),
+                                Some(_) => say("ok".into()),
+                                None => say(format!("err unknown {line}")),
+                            });
+                            continue;
+                        }
                     }
-                    if word(0) != "state" {
-                        winfer_cef::on_main(|| say("ok".into()));
-                    }
+                    winfer_cef::on_main(|| say("ok".into()));
                 }
             })
             .detach();

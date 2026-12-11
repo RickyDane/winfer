@@ -114,7 +114,8 @@ fn main() {
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         ui::root::bind_keys(cx);
+        ui::browser::native::setup(cx);
         ui::root::open_main_window(hidden, cx);
-        cx.on_app_quit(|_| async { backend::shutdown() }).detach();
+        cx.on_app_quit(|_| async { ui::browser::native::shutdown(backend::shutdown) }).detach();
     });
 }

@@ -9,7 +9,7 @@ name = "winfer-browser-helper"
 path = "src/bin/helper.rs"
 
 [dependencies]
-log = "0.4"
+log = { version = "0.4", features = ["std"] }
 futures-util = "0.3.34"
 serde_json.workspace = true
 tokio.workspace = true
