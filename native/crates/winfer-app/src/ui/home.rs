@@ -788,7 +788,8 @@ pub(super) fn home_settings(s: &AppState) -> HomeSettings {
             Some(a) => Some(a),
             None => s.providers.iter().any(|p| p.id == "winfer" && p.installed).then(|| "winfer".to_string()),
         },
-        brief: home.and_then(|h| h["brief"].as_bool()).unwrap_or(true),
+        // Opt-in: Home does nothing on its own unless the user wants it to.
+        brief: home.and_then(|h| h["brief"].as_bool()).unwrap_or(false),
     }
 }
 
@@ -1980,9 +1981,13 @@ impl Root {
         let Some(task) = self.home.remote_calls.remove(id) else { return false };
         if !ok {
             self.home.pending_remote.remove(&task);
+            let home_follows = self.task(&task).is_none_or(HomeTask::managed);
             let title = self.task(&task).map(HomeTask::title).unwrap_or_default();
             self.set_task(&task, Some(Stage::Failed), Some(text), cx);
-            self.queue_for(CONDUCTOR, HomeEvent::remote_said(&title, text).raw, cx);
+            // The user's own thread shows the failure itself.
+            if home_follows {
+                self.queue_for(CONDUCTOR, HomeEvent::remote_said(&title, text).raw, cx);
+            }
         }
         true
     }
@@ -3704,6 +3709,7 @@ mod tests {
         s.rest.insert("home".into(), json!({ "taskAgent": "codex" }));
         assert_eq!(home_settings(&s).task_agent.as_deref(), Some("codex"));
         s.rest.insert("home".into(), json!({ "taskAgent": "auto" }));
+        assert!(!home_settings(&s).brief, "Home stays quiet unless asked to brief");
         assert_eq!(home_settings(&s).task_agent, None);
         // Not installed: the orchestrators pick rather than fail.
         s.rest.clear();

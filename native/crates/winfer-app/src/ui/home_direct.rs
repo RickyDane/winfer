@@ -36,6 +36,16 @@ pub(super) fn users_pane(tasks: &[HomeTask], direct: &[String], pane: &str) -> b
     }
 }
 
+/// Whether Home hears what was meant for `pane` once it's gone: itself, an orchestrator of a task
+/// it follows, or an agent of one. Any other pane (the user's threads, plain panes) isn't Home's.
+pub(super) fn homes_pane(tasks: &[HomeTask], pane: &str) -> bool {
+    match home_pane(pane) {
+        Some(HomePane::Conductor) => true,
+        Some(HomePane::Task(id)) => tasks.iter().any(|t| t.id == id && t.managed()),
+        None => tasks.iter().any(|t| t.managed() && t.panes.iter().any(|p| p == pane)),
+    }
+}
+
 /// The agents the conductor follows again once it starts.
 pub(super) fn conductor_panes(tasks: &[HomeTask]) -> Vec<String> {
     tasks.iter().filter(|t| t.managed() && t.mode == TaskMode::Light && t.stage.open()).flat_map(|t| t.panes.clone()).collect()
@@ -68,6 +78,11 @@ impl Root {
     /// Whether `pane` belongs to a thread the user started themselves.
     pub(in super::super) fn is_users_pane(&self, pane: &str) -> bool {
         users_pane(&self.home.tasks, &self.home.direct, pane)
+    }
+
+    /// Whether news for `pane`, which is gone, goes to Home.
+    pub(in super::super) fn is_homes_pane(&self, pane: &str) -> bool {
+        homes_pane(&self.home.tasks, pane)
     }
 
     /// Remembers the user's own panes (kept after they close).
@@ -138,10 +153,19 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, HomeTask, Stage, TaskMode, conductor_panes, direct_stage, legacy_managed, reported_panes, users_pane};
+    use super::{AgentStatus, HomeTask, Stage, TaskMode, conductor_panes, direct_stage, homes_pane, legacy_managed, reported_panes, users_pane};
 
     fn task(id: &str, mode: TaskMode, managed: Option<bool>, panes: &[&str]) -> HomeTask {
         HomeTask { id: id.into(), goal: "Fix it".into(), mode, stage: Stage::Running, managed_by_home: managed, panes: panes.iter().map(|p| p.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn home_hears_only_of_its_own_gone_panes() {
+        use crate::voice::{CONDUCTOR, task_pane};
+        let tasks = [task("h", TaskMode::Light, Some(true), &["a"]), task("u", TaskMode::Fork, Some(false), &["b"])];
+        assert!(homes_pane(&tasks, CONDUCTOR) && homes_pane(&tasks, "a") && homes_pane(&tasks, &task_pane("h")));
+        assert!(!homes_pane(&tasks, "b") && !homes_pane(&tasks, &task_pane("u")), "the user's own thread");
+        assert!(!homes_pane(&tasks, "plain"), "a pane of no task");
     }
 
     fn reload(t: &HomeTask) -> HomeTask {
