@@ -4,7 +4,9 @@
 //!
 //! Contexts live in memory only, so each workspace's cookies are saved and put back (`cookies`).
 //!
-//! WKWebView has no CDP, which browser-use / Playwright need, hence a real Chromium.
+//! WKWebView has no CDP, which browser-use / Playwright need, hence a real Chromium. Where the app
+//! has one built in (`embedded`), that is the browser, and the panel shows its tabs natively
+//! instead of a screencast.
 
 mod cdp;
 pub mod chrome;
@@ -14,6 +16,7 @@ mod cookies;
 pub mod cursor;
 pub mod dialogs;
 mod downloads;
+pub mod embedded;
 pub mod find;
 pub mod upload;
 pub mod inspect;
@@ -270,6 +273,7 @@ const AGENT_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 struct ViewportEvent {
     workspace_id: String,
     target_id: String,
+    /// 0 × 0: the page fills the panel again.
     width: u32,
     height: u32,
 }
@@ -983,6 +987,15 @@ impl Instance {
                 );
                 return;
             }
+            // The screencast's frames tell of it otherwise (`Sizing`).
+            proxy::Activity::Resized(target, size) => {
+                if embedded::active() && self.has_tab(target) {
+                    let (width, height) = size.unwrap_or_default();
+                    let event = ViewportEvent { workspace_id: self.workspace_id.clone(), target_id: target.to_string(), width, height };
+                    let _ = crate::diagnostics::emit_logged(&self.app, "browser://viewport", event);
+                }
+                return;
+            }
             // Not throttled: the cursor follows every move and click.
             proxy::Activity::Pointer(target, pointer) => {
                 if self.tabs.lock().unwrap().iter().any(|t| t.id == target) {
@@ -1479,6 +1492,9 @@ impl BrowserManager {
     /// The shared browser's DevTools port, launching it if it isn't running (without waiting
     /// for it to come up).
     fn running(&self, app: &AppHandle) -> Res<u16> {
+        if let Some(port) = embedded::port() {
+            return Ok(port);
+        }
         let mut browser = self.browser.lock().unwrap();
         if let Some(b) = browser.as_mut() {
             match b.child.try_wait() {
@@ -1529,6 +1545,9 @@ impl BrowserManager {
 
     /// The running browser's port, if one runs.
     fn port(&self) -> Option<u16> {
+        if embedded::active() {
+            return embedded::port();
+        }
         self.browser.lock().unwrap().as_ref().map(|b| b.port)
     }
 
@@ -1536,7 +1555,8 @@ impl BrowserManager {
     /// that quit because another one held its profile is restarted after that one is ended
     /// (`spawn` reclaims the profile).
     async fn ws_url(&self, app: &AppHandle) -> Res<String> {
-        let mut port = self.running(app)?;
+        // The app's own takes a moment to start.
+        let mut port = tokio::task::block_in_place(|| self.running(app))?;
         let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut retries = 2;
         loop {
@@ -1546,7 +1566,9 @@ impl BrowserManager {
             if let Some(url) = url {
                 return Ok(url);
             }
-            let (current, exited) = {
+            let (current, exited) = if embedded::active() {
+                (port, None)
+            } else {
                 let mut browser = self.browser.lock().unwrap();
                 let b = browser.as_mut().ok_or("the browser was shut down")?;
                 (b.port, b.child.try_wait().ok().flatten())
@@ -1591,7 +1613,7 @@ impl BrowserManager {
 
     /// Whether there's a browser to start (or one runs), without starting it.
     fn available(&self, app: &AppHandle) -> Res<()> {
-        if self.browser.lock().unwrap().is_some() {
+        if embedded::active() || self.browser.lock().unwrap().is_some() {
             return Ok(());
         }
         chrome::find(&managed_dir(app)?).map(drop).ok_or_else(|| "no browser installed".into())
@@ -1779,6 +1801,10 @@ pub struct BrowserStatus {
 
 #[tauri::command]
 pub fn browser_status(app: AppHandle) -> Res<BrowserStatus> {
+    if embedded::active() {
+        let path = std::env::current_exe().map_err(|e| e.to_string())?;
+        return Ok(BrowserStatus { executable: Some(Executable { path, source: "embedded" }) });
+    }
     Ok(BrowserStatus {
         executable: chrome::find(&managed_dir(&app)?),
     })
@@ -2323,6 +2349,31 @@ impl Instance {
         }
         Ok(())
     }
+}
+
+/// A page size of its own for a tab shown natively, drawn at `scale`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OwnSize {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub mobile: bool,
+}
+
+/// Sizes the page of a tab that is shown natively: `own`, or (None) as its view.
+#[allow(dead_code)] // used by the native app
+pub async fn browser_size_page(app: &AppHandle, manager: &BrowserManager, workspace_id: &str, target_id: &str, own: Option<OwnSize>) -> Res<()> {
+    let instance = instance(app, manager, workspace_id).await?;
+    match own {
+        Some(o) => {
+            let metrics = json!({ "width": o.width, "height": o.height, "deviceScaleFactor": 0, "mobile": o.mobile, "scale": o.scale });
+            instance.call_target(target_id, "Emulation.setDeviceMetricsOverride", metrics).await?;
+        }
+        None => _ = instance.call_target(target_id, "Emulation.clearDeviceMetricsOverride", json!({})).await?,
+    }
+    instance.call_target(target_id, "Emulation.setTouchEmulationEnabled", json!({ "enabled": own.is_some_and(|o| o.mobile) })).await?;
+    // Set for pictures of it (`front`); the view has the real focus.
+    instance.call_target(target_id, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false })).await.map(drop)
 }
 
 async fn attach_with_sink(

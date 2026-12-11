@@ -92,6 +92,8 @@ pub enum Activity<'a> {
     Navigated(&'a str),
     /// It moved, pressed or released the mouse in the tab (so the panel can draw its cursor).
     Pointer(&'a str, Pointer),
+    /// It gave the tab's page a size of its own, or (None) took that back.
+    Resized(&'a str, Option<(u32, u32)>),
     /// Connection `.0` set the context's download behaviour; its files land in `.1` under their ids.
     DownloadsSet(u64, Option<std::path::PathBuf>),
     /// A connection that had set it ended.
@@ -116,6 +118,22 @@ impl Pointer {
         let v: Value = serde_json::from_str(text).ok()?;
         let p = &v["params"];
         Some(Self { x: p["x"].as_f64()?, y: p["y"].as_f64()?, kind: p["type"].as_str()?.to_string() })
+    }
+}
+
+/// The page size a command sets, Some(None) when it takes that back.
+fn page_size(text: &str) -> Option<Option<(u32, u32)>> {
+    if !text.contains("\"Emulation.") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(text).ok()?;
+    match v["method"].as_str()? {
+        "Emulation.clearDeviceMetricsOverride" => Some(None),
+        "Emulation.setDeviceMetricsOverride" => {
+            let side = |k: &str| v["params"][k].as_u64().filter(|n| *n > 0).map(|n| n as u32);
+            Some(side("width").zip(side("height")))
+        }
+        _ => None,
     }
 }
 
@@ -360,7 +378,8 @@ async fn websocket(
         .await
         .map_err(|e| format!("connect to the browser: {e}"))?;
 
-    let conn = Arc::new(Mutex::new(Conn { tracker: Tracker::for_path(&path), scope }));
+    let conn = Arc::new(Mutex::new(Conn { tracker: Tracker::for_path(&path), scope, resized: HashSet::new() }));
+    let sized = conn.clone();
     let (mut client_tx, mut client_rx) = client.split();
     let (mut browser_tx, mut browser_rx) = browser_ws.split();
     // Both directions can answer or add messages of their own, so each side has one writer.
@@ -425,6 +444,12 @@ async fn websocket(
                             if let Some(pointer) = Pointer::of(sent) {
                                 on_activity(Activity::Pointer(&target, pointer));
                             }
+                            if let Some(size) = page_size(sent) {
+                                let mut c = conn.lock().unwrap();
+                                if size.is_some() { c.resized.insert(target.clone()) } else { c.resized.remove(&target) };
+                                drop(c);
+                                on_activity(Activity::Resized(&target, size));
+                            }
                         }
                         rewritten.map_or(msg, Message::text)
                     }
@@ -485,6 +510,9 @@ async fn websocket(
     if had_set.load(std::sync::atomic::Ordering::SeqCst) {
         released_by(Activity::DownloadsReleased(number));
     }
+    for target in std::mem::take(&mut sized.lock().unwrap().resized) {
+        released_by(Activity::Resized(&target, None));
+    }
     Ok(())
 }
 
@@ -505,6 +533,8 @@ struct Conn {
     tracker: Tracker,
     /// None on page connections, which are one tab of the workspace anyway.
     scope: Option<Scope>,
+    /// Tabs it gave a size, which end with it.
+    resized: HashSet<String>,
 }
 
 /// What to do with an agent's command.
@@ -1264,6 +1294,14 @@ const { chromium } = require(process.argv[3]);
             let pointer = Pointer { x: 5.0, y: 5.0, kind: "mouseMoved".into() };
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), format!("{:?}", Activity::Pointer(&target, pointer)));
         });
+    }
+
+    #[test]
+    fn page_sizes_are_read_from_emulation() {
+        assert_eq!(page_size(r#"{"id":1,"method":"Emulation.setDeviceMetricsOverride","params":{"width":700,"height":500,"deviceScaleFactor":1,"mobile":false}}"#), Some(Some((700, 500))));
+        assert_eq!(page_size(r#"{"id":1,"method":"Emulation.setDeviceMetricsOverride","params":{"width":0,"height":0,"deviceScaleFactor":2,"mobile":false}}"#), Some(None));
+        assert_eq!(page_size(r#"{"id":1,"method":"Emulation.clearDeviceMetricsOverride"}"#), Some(None));
+        assert_eq!(page_size(r#"{"id":1,"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}}"#), None);
     }
 
     #[test]

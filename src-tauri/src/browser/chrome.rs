@@ -16,7 +16,7 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct Executable {
     pub path: PathBuf,
-    /// "env", "managed" or "system".
+    /// "env", "managed", "system", or "embedded" (the app's own, `embedded`).
     pub source: &'static str,
 }
 
