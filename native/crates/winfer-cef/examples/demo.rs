@@ -206,10 +206,9 @@ mod mac {
                     match word(0).as_str() {
                         "open" => {
                             let name = word(1);
-                            let dir = (!name.starts_with("mem")).then(|| data.join("profiles").join(&name));
                             let url = rest(2);
                             winfer_cef::on_main(move || {
-                                winfer_cef::open_tab(&winfer_cef::Profile { name, dir }, &url, |r| match r {
+                                winfer_cef::open_tab(&name, &url, |r| match r {
                                     Ok(o) => say(format!("ok {} {}", o.target, o.context)),
                                     Err(e) => say(format!("err {e}")),
                                 })

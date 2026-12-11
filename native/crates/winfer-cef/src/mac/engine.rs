@@ -19,18 +19,11 @@ pub struct Config {
     pub framework: PathBuf,
     /// The `winfer-browser-helper` program.
     pub helper: PathBuf,
-    /// Profiles and caches. One running app at a time.
+    /// Chromium's own files; one running app at a time. The tabs' cookies and storage aren't here,
+    /// profiles are in memory.
     pub data_dir: PathBuf,
     pub log_file: PathBuf,
     pub switches: Vec<(String, Option<String>)>,
-}
-
-/// A workspace's own cookies and storage.
-#[derive(Clone, Debug)]
-pub struct Profile {
-    pub name: String,
-    /// Where they are kept, inside `Config::data_dir`; None: in memory.
-    pub dir: Option<PathBuf>,
 }
 
 /// What a new tab is called over DevTools.
@@ -44,7 +37,7 @@ pub struct Opened {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A page opened a tab of its own (a link, `window.open`).
-    Popup { profile: String, opened: Opened, opener: String, foreground: bool },
+    Popup { opened: Opened, opener: String, foreground: bool },
     Closed { target: String },
     /// The page took the keyboard (a click in it).
     Focused { target: String },
@@ -356,14 +349,14 @@ wrap_dev_tools_message_observer! {
                     bridge.opened(&profile, &opened.context);
                 }
                 let opener = popup.and_then(|p| s.tabs.get(&p.0)?.opened.as_ref().map(|o| o.target.clone()));
-                Some((ready, popup.map(|p| (profile, opener.unwrap_or_default(), p.2))))
+                Some((ready, popup.map(|p| (opener.unwrap_or_default(), p.2))))
             });
             let Some((ready, popup)) = told else { return };
             if let Some(ready) = ready {
                 ready(opened.clone().ok_or_else(|| "the tab has no DevTools target".into()));
             }
-            if let (Some((profile, opener, foreground)), Some(opened)) = (popup, opened) {
-                emit(Event::Popup { profile, opened, opener, foreground });
+            if let (Some((opener, foreground)), Some(opened)) = (popup, opened) {
+                emit(Event::Popup { opened, opener, foreground });
             }
         }
     }
@@ -579,10 +572,9 @@ wrap_request_handler! {
             let (Some(url), Some(opener)) = (target_url.map(ToString::to_string), target_of(self.key)) else { return 1 };
             let Some(profile) = STATE.with_borrow(|s| s.tabs.get(&self.key).map(|t| t.profile.clone())) else { return 1 };
             pump::on_main(move || {
-                let name = profile.clone();
                 open_in(&profile, &url, Box::new(move |opened| {
                     if let Ok(opened) = opened {
-                        emit(Event::Popup { profile: name, opened, opener, foreground });
+                        emit(Event::Popup { opened, opener, foreground });
                     }
                 }));
             });
@@ -639,7 +631,7 @@ fn real(path: &std::path::Path) -> PathBuf {
 struct Remote;
 
 impl bridge::Engine for Remote {
-    fn open_tab(&self, profile: Profile, url: String, ready: Ready) {
+    fn open_tab(&self, profile: String, url: String, ready: Ready) {
         pump::on_main(move || open_tab(&profile, &url, ready));
     }
 
@@ -706,7 +698,6 @@ pub fn start(config: Config, host: Arc<dyn Host>) -> Result<u16, String> {
         framework_dir_path: path(&config.framework),
         external_message_pump: 1,
         root_cache_path: path(&real(&config.data_dir)),
-        persist_session_cookies: 1,
         log_file: path(&config.log_file),
         log_severity: LogSeverity::ERROR,
         remote_debugging_port: port.into(),
@@ -719,7 +710,7 @@ pub fn start(config: Config, host: Arc<dyn Host>) -> Result<u16, String> {
         return Err(format!("the browser didn't start (code {})", get_exit_code()));
     }
     pump::set_running(true);
-    let bridge = Bridge::new(Arc::new(Remote), port, real(&config.data_dir));
+    let bridge = Bridge::new(Arc::new(Remote), port);
     let own = bridge.serve().map_err(|e| format!("no port for the browser: {e}"))?;
     let _ = BRIDGE.set(bridge);
     Ok(own)
@@ -746,7 +737,7 @@ pub(crate) const PERMISSIONS: [&str; 11] = [
 
 /// Lets `origin` (None: every page) in `profile` use `permission`, as DevTools names it, or keeps
 /// it from it; None for `allow` goes back to the default. False: not one that can be set.
-pub fn set_permission(profile: &str, origin: Option<&str>, permission: &str, allow: Option<bool>) -> bool {
+fn set_permission(profile: &str, origin: Option<&str>, permission: &str, allow: Option<bool>) -> bool {
     use ContentSettingTypes as T;
     let kind = match permission {
         "geolocation" => T::GEOLOCATION,
@@ -810,20 +801,16 @@ wrap_permission_handler! {
     }
 }
 
-/// Opens a tab in `profile` and says what it's called once it exists.
-pub fn open_tab(profile: &Profile, url: &str, ready: impl FnOnce(Result<Opened, String>) + Send + 'static) {
-    if STATE.with_borrow(|s| !s.contexts.contains_key(&profile.name)) {
-        let settings = RequestContextSettings {
-            cache_path: profile.dir.as_ref().map(|d| CefString::from(real(d).to_string_lossy().as_ref())).unwrap_or_default(),
-            persist_session_cookies: 1,
-            ..Default::default()
-        };
-        let Some(context) = request_context_create_context(Some(&settings), Some(&mut ProfileReady::new())) else {
+/// Opens a tab in `profile`, which has cookies and storage of its own, in memory, and says what
+/// it's called once it exists.
+pub fn open_tab(profile: &str, url: &str, ready: impl FnOnce(Result<Opened, String>) + Send + 'static) {
+    if STATE.with_borrow(|s| !s.contexts.contains_key(profile)) {
+        let Some(context) = request_context_create_context(Some(&RequestContextSettings::default()), Some(&mut ProfileReady::new())) else {
             return ready(Err("couldn't create the browser profile".into()));
         };
-        STATE.with_borrow_mut(|s| s.contexts.insert(profile.name.clone(), context));
+        STATE.with_borrow_mut(|s| s.contexts.insert(profile.to_string(), context));
     }
-    open_in(&profile.name, url, Box::new(ready));
+    open_in(profile, url, Box::new(ready));
 }
 
 fn open_in(profile: &str, url: &str, ready: Ready) {
@@ -943,7 +930,7 @@ pub fn edit(target: &str, command: Edit) {
     }
 }
 
-pub fn cancel_download(guid: &str) {
+fn cancel_download(guid: &str) {
     let callback = STATE.with_borrow_mut(|s| {
         let running = s.downloads.values_mut().find(|d| d.info.guid == guid)?;
         running.cancel = true;

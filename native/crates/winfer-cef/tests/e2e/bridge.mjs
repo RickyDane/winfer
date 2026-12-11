@@ -25,16 +25,14 @@ await check('a web page can\'t use the endpoint', async () => {
 });
 
 let context;
-await check('a workspace\'s context is made once, and hidden helpers stay hidden', async () => {
+await check('a workspace\'s context, whose helper tab stays hidden', async () => {
   await dev.send('Target.setDiscoverTargets', { discover: true });
   const n = dev.events.length;
-  context = (await dev.send('Target.createBrowserContext', { winferProfile: 'ws/1' })).browserContextId;
-  eq((await dev.send('Target.createBrowserContext', { winferProfile: 'ws/1' })).browserContextId, context);
+  context = (await dev.send('Target.createBrowserContext', { disposeOnDetach: false })).browserContextId;
   ok((await dev.send('Target.getBrowserContexts')).browserContextIds.includes(context));
   await wait(200);
   eq(dev.events.slice(n), []);
   eq((await dev.send('Target.getTargets')).targetInfos.filter(t => t.browserContextId === context), []);
-  ok(fs.existsSync(path.join(app.data, 'profiles/workspace-ws_1')));
 });
 await check('cookies of a context without tabs', async () => {
   const n = dev.events.length;
@@ -138,8 +136,7 @@ await browser.close();
 await check('a workspace\'s context can be dropped', async () => {
   await dev.send('Target.disposeBrowserContext', { browserContextId: context });
   await until('gone', async () => !(await dev.send('Target.getTargets')).targetInfos.some(t => t.targetId === tab));
-  const again = (await dev.send('Target.createBrowserContext', { winferProfile: 'ws/1' })).browserContextId;
-  ok((await dev.send('Storage.getCookies', { browserContextId: again })).cookies.some(c => c.name === 'kept'));
+  ok(!(await dev.send('Target.getBrowserContexts')).browserContextIds.includes(context));
 });
 dev.close();
 eq(await app.stop(), 0);

@@ -4,7 +4,7 @@
 //! engine, so that winfer's backend, its agents' proxy and Playwright see an ordinary Chromium.
 //! Everything else passes through untouched.
 
-use crate::{Download, DownloadState, Opened, Profile};
+use crate::{Download, DownloadState, Opened};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -22,7 +22,7 @@ type Res<T> = Result<T, String>;
 
 /// The engine's main-thread calls, as the bridge's tasks make them.
 pub(crate) trait Engine: Send + Sync + 'static {
-    fn open_tab(&self, profile: Profile, url: String, ready: Box<dyn FnOnce(Res<Opened>) + Send>);
+    fn open_tab(&self, profile: String, url: String, ready: Box<dyn FnOnce(Res<Opened>) + Send>);
     fn close_tab(&self, target: String);
     fn close_profile(&self, name: String);
     /// A DevTools command to one of the profile's tabs, without a connection; None: it has no tab.
@@ -63,16 +63,14 @@ pub(crate) struct Bridge {
     engine: Arc<dyn Engine>,
     /// Chromium's own endpoint.
     browser: u16,
-    /// Holds the workspaces' profiles.
-    data_dir: PathBuf,
     state: Mutex<State>,
     /// A helper tab opened or closed.
     helped: Notify,
 }
 
 impl Bridge {
-    pub(crate) fn new(engine: Arc<dyn Engine>, browser: u16, data_dir: PathBuf) -> Arc<Self> {
-        Arc::new(Self { engine, browser, data_dir, state: Mutex::default(), helped: Notify::new() })
+    pub(crate) fn new(engine: Arc<dyn Engine>, browser: u16) -> Arc<Self> {
+        Arc::new(Self { engine, browser, state: Mutex::default(), helped: Notify::new() })
     }
 
     /// Listens on a port of its own, which is returned.
@@ -238,14 +236,14 @@ impl Bridge {
         }
     }
 
-    async fn open(&self, profile: Profile, url: &str) -> Res<Opened> {
+    async fn open(&self, profile: String, url: &str) -> Res<Opened> {
         let (tx, rx) = oneshot::channel();
         self.engine.open_tab(profile, url.into(), Box::new(move |opened| _ = tx.send(opened)));
         tokio::time::timeout(Duration::from_secs(20), rx).await.map_err(|_| "the tab didn't open in time")?.map_err(|_| "the browser went away")?
     }
 
     /// An empty tab for as long as `f` takes: some things only a tab can be asked.
-    async fn with_helper<T>(&self, profile: Profile, f: impl AsyncFnOnce(&Opened) -> T) -> Res<T> {
+    async fn with_helper<T>(&self, profile: String, f: impl AsyncFnOnce(&Opened) -> T) -> Res<T> {
         self.state.lock().unwrap().opening += 1;
         let opened = self.open(profile, "about:blank").await;
         {
@@ -293,8 +291,7 @@ impl Bridge {
         if let Some(answer) = self.ask(profile, method, &params).await? {
             return Ok(answer);
         }
-        let profile = Profile { name: profile.into(), dir: None };
-        self.with_helper(profile.clone(), async |_| self.ask(&profile.name, method, &params).await).await??.ok_or_else(|| "the browser has no tab to ask".into())
+        self.with_helper(profile.into(), async |_| self.ask(profile, method, &params).await).await??.ok_or_else(|| "the browser has no tab to ask".into())
     }
 
     /// Where `profile`'s next download goes; None refuses it.
@@ -497,20 +494,9 @@ impl Connection {
             // About the default context, where no tab ever is; Playwright asks on connecting.
             "Browser.setDownloadBehavior" | "Browser.grantPermissions" | "Browser.setPermission" | "Browser.resetPermissions" if self.context(c).is_err() => Ok(json!({})),
             "Target.createBrowserContext" => {
-                let name = p["winferProfile"].as_str().map(file_name);
-                if let Some(name) = &name
-                    && let Some(id) = bridge.state.lock().unwrap().contexts.iter().find(|(_, p)| *p == name).map(|(id, _)| id.clone())
-                {
-                    return Ok(json!({ "browserContextId": id }));
-                }
-                let temporary = name.is_none() && p["disposeOnDetach"] == true;
-                let profile = match name {
-                    Some(name) => Profile { dir: Some(bridge.data_dir.join(&name)), name },
-                    None => Profile { name: format!("temporary {}", crate::guid()), dir: None },
-                };
                 // Only a tab tells the context's id.
-                let context = bridge.with_helper(profile, async |tab| tab.context.clone()).await?;
-                if temporary {
+                let context = bridge.with_helper(crate::guid(), async |tab| tab.context.clone()).await?;
+                if p["disposeOnDetach"] == true {
                     bridge.state.lock().unwrap().temporary.push((self.id, context.clone()));
                 }
                 Ok(json!({ "browserContextId": context }))
@@ -528,7 +514,7 @@ impl Connection {
             "Target.getBrowserContexts" => Ok(json!({ "browserContextIds": bridge.state.lock().unwrap().contexts.keys().collect::<Vec<_>>() })),
             "Target.createTarget" => {
                 let profile = bridge.profile(&self.context(c)?)?;
-                let opened = bridge.open(Profile { name: profile, dir: None }, p["url"].as_str().unwrap_or("about:blank")).await?;
+                let opened = bridge.open(profile, p["url"].as_str().unwrap_or("about:blank")).await?;
                 self.wait_attached(&opened.target).await;
                 Ok(json!({ "targetId": opened.target }))
             }
@@ -653,12 +639,6 @@ fn permission_type(name: &str) -> Option<&'static str> {
         "midi" => "midi",
         _ => return None,
     })
-}
-
-/// A profile's name as a folder's.
-fn file_name(name: &str) -> String {
-    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    format!("workspace-{name}")
 }
 
 /// The `"method":"…"` value, found without parsing: some commands carry megabytes.
