@@ -20,7 +20,7 @@ const NOTIFY_THROTTLE: Duration = Duration::from_secs(5);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const TERM_REQUESTS: [&str; 4] = ["term.attach", "term.in", "term.resize", "term.detach"];
 const TOOL_REQUESTS: [&str; 1] = ["tool.call"];
-const REQUESTS: [&str; 16] = ["panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry"];
+const REQUESTS: [&str; 17] = ["panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry", "bg.stop"];
 
 #[derive(Clone, Debug)]
 pub struct RemotePane {
@@ -48,6 +48,9 @@ pub struct RemotePane {
     pub setup: Option<winfer_core::setup::ThreadSetup>,
     /// The model spec it runs on there, for its logo (None: unknown, or an older server).
     pub model: Option<String>,
+    /// Its running sub-agents and background shells there (as the phones get them: id, kind,
+    /// title, label, detail, startedAt); empty from a machine that doesn't say.
+    pub background: Vec<Value>,
 }
 
 impl Mirror {
@@ -78,6 +81,7 @@ impl RemotePane {
             parent: v["parent"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
             setup: serde_json::from_value(v["setup"].clone()).ok(),
             model: v["model"].as_str().or_else(|| v["config"]["model"].as_str()).filter(|m| !m.is_empty()).map(str::to_string),
+            background: v["background"].as_array().cloned().unwrap_or_default(),
         })
     }
 }
@@ -2773,6 +2777,10 @@ mod tests {
         assert_eq!(p.provider, "claude");
         assert!(RemotePane::parse(&serde_json::from_str(r#"{"title": "no id"}"#).unwrap()).is_none());
         assert_eq!(parse_status("bogus"), AgentStatus::Idle);
+        assert!(p.background.is_empty());
+        let shells = RemotePane::parse(&serde_json::json!({"id": "p2", "background": [{"id": "bg1", "kind": "shell", "title": "dev server", "label": "shell"}]})).unwrap();
+        assert_eq!(shells.background.len(), 1);
+        assert_eq!(shells.background[0]["title"], "dev server");
     }
 
     #[test]

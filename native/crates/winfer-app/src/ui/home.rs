@@ -3781,7 +3781,7 @@ mod tests {
         assert!(remote_pane_open(&t, None, false), "offline: unknown");
         let mut mirror = Mirror { loaded: true, ..Default::default() };
         assert!(!remote_pane_open(&t, Some(&mirror), false));
-        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None, model: None };
+        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None, model: None, background: Vec::new() };
         mirror.panes.push(pane);
         assert!(remote_pane_open(&t, Some(&mirror), false));
         // Not seen yet: found by its title, or still starting.
@@ -3927,6 +3927,7 @@ mod tests {
             parent: None,
             setup: None,
             model: None,
+            background: Vec::new(),
         };
         assert!(empty.orchestrated_by(&rp));
 

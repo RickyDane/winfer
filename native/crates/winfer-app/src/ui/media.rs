@@ -38,6 +38,17 @@ thread_local! {
     static THEME: RefCell<(String, bool)> = RefCell::default();
     /// Bumped when a snapshot finishes, so rows showing one are measured again.
     static REVISION: Cell<u64> = const { Cell::new(0) };
+    /// Pictures another machine's chat shows, copied here over Winfer Connect: (peer, its path) → state.
+    static FETCHED: RefCell<HashMap<(String, PathBuf), Fetched>> = RefCell::default();
+}
+
+/// A picture of another machine's chat, on its way here.
+#[derive(Clone, Debug)]
+enum Fetched {
+    Loading,
+    Ready(PathBuf),
+    /// When (it is tried again a while later: the machine may have come back).
+    Failed(std::time::Instant),
 }
 
 fn data_dir() -> PathBuf {
@@ -136,6 +147,29 @@ fn opener(env: &Env) -> OpenWith {
 /// A `show_image` call: the picture sized to the column, click to enlarge.
 pub(super) fn image_row(env: &Env, key: &str, s: &Shown) -> AnyElement {
     let c = env.c;
+    // Another machine's chat: its picture is a file over there, shown from the copy fetched here.
+    let here;
+    let s = match (&env.remote, &s.file) {
+        (Some(peer), Some(there)) => match FETCHED.with(|f| f.borrow().get(&(peer.clone(), there.clone())).cloned()) {
+            Some(Fetched::Ready(file)) => {
+                here = Shown { file: Some(file), ..s.clone() };
+                &here
+            }
+            Some(Fetched::Failed(_)) => {
+                here = Shown { file: None, url: None, ..s.clone() };
+                &here
+            }
+            _ => {
+                let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+                let loading = div().flex().items_center().gap_2().px_3().py_2().rounded_lg().border_1().border_color(c.edge).bg(c.raised).text_size(T_SM).text_color(c.muted)
+                    .child(spinner(c.muted, 14.0, SharedString::from(format!("cw-img-spin-{key}"))))
+                    .child(format!("Loading {} from {machine}…", s.label));
+                let row = div().w_full().py(px(if env.compact { 3.0 } else { 6.0 })).flex().flex_col().gap_1p5().items_start();
+                return enter(env, key, row.child(loading).children(caption(c, s.caption.as_deref())));
+            }
+        },
+        _ => s,
+    };
     // In a desktop card (its own opener and height) the picture fills the card, caption below.
     let card = env.open.is_some() && env.height > 0.0;
     let max = if card {
@@ -227,7 +261,7 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
     let title = spec.title.clone().unwrap_or_else(|| "HTML".into());
     // The page itself takes no clicks from us: only the header's button opens it in the side panel.
     // The live page (see `live_html`) lays itself over the snapshot while the row is fully on screen.
-    let live = env.viewport.clone().filter(|_| done && !env.remote).map(|list| {
+    let live = env.viewport.clone().filter(|_| done && env.remote.is_none()).map(|list| {
         let (pane, key, html) = (env.view.entity_id(), key.to_string(), THEME.with(|t| { let t = t.borrow(); media::page(&spec.html, &t.0, t.1) }));
         canvas(move |bounds, window, cx| super::live_html::place(pane, &key, &html, bounds, &list, window, cx), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
     });
@@ -272,6 +306,55 @@ impl CodeView {
             request_snapshot(key, &spec, width, theme.clone(), cx);
         }
     }
+}
+
+impl CodeView {
+    /// Copies the pictures `peer`'s chat shows (files on that machine) here, once each; the view
+    /// is redrawn as each arrives.
+    pub(super) fn request_remote_images(&mut self, items: &[Item], peer: &str, cwd: Option<&str>, cx: &mut Context<Self>) {
+        for item in items {
+            let Item::Tool { name, input, output, ok, .. } = item else { continue };
+            let Some(there) = calc::image_of(name, input, output, *ok, cwd).and_then(|s| s.file) else { continue };
+            let k = (peer.to_string(), there.clone());
+            let retry = |f: &Fetched| matches!(f, Fetched::Failed(at) if at.elapsed() > std::time::Duration::from_secs(15));
+            if FETCHED.with(|f| f.borrow().get(&k).is_some_and(|f| !retry(f))) {
+                continue;
+            }
+            let cache = data_dir().join("chat-remote-images").join(remote_image_name(peer, &there));
+            if cache.is_file() {
+                FETCHED.with(|f| f.borrow_mut().insert(k, Fetched::Ready(cache)));
+                REVISION.with(|r| r.set(r.get() + 1));
+                continue;
+            }
+            FETCHED.with(|f| f.borrow_mut().insert(k.clone(), Fetched::Loading));
+            let (peer, path) = (peer.to_string(), there.to_string_lossy().into_owned());
+            cx.spawn(async move |this, cx| {
+                let read = winfer_core::connect_files::call(&peer, "read_bytes", serde_json::json!({ "path": path })).await;
+                let saved = read.and_then(|v| {
+                    use base64::Engine as _;
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap_or_default()).map_err(|e| e.to_string())?;
+                    image::guess_format(&bytes).map_err(|e| e.to_string())?;
+                    std::fs::create_dir_all(cache.parent().unwrap()).map_err(|e| e.to_string())?;
+                    std::fs::write(&cache, bytes).map_err(|e| e.to_string())?;
+                    Ok(cache)
+                });
+                FETCHED.with(|f| f.borrow_mut().insert(k, saved.map_or_else(|_| Fetched::Failed(std::time::Instant::now()), Fetched::Ready)));
+                REVISION.with(|r| r.set(r.get() + 1));
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+    }
+}
+
+/// The file a picture of `peer`'s (at `there` on it) is kept in here: named by both, its
+/// extension kept so it's opened as what it is.
+fn remote_image_name(peer: &str, there: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (peer, there).hash(&mut h);
+    let ext = there.extension().and_then(|e| e.to_str()).filter(|e| e.len() <= 5 && e.chars().all(char::is_alphanumeric)).unwrap_or("img");
+    format!("{:016x}.{ext}", h.finish())
 }
 
 /// Starts the snapshot a page (`key` names where it's shown) needs at `width` in `theme`, unless

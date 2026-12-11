@@ -51,7 +51,8 @@ pub(super) struct Env {
     pub wg_scrolls: Rc<RefCell<HashMap<String, ScrollHandle>>>,
     pub now: u64,
     pub cwd: Option<String>,
-    pub remote: bool,
+    /// Another machine's chat: that machine (Winfer Connect peer).
+    pub remote: Option<String>,
     /// When each row first appeared (ms), to play its entrance once.
     pub born: Rc<HashMap<String, u64>>,
     /// Width of a transcript row's content, in px.
@@ -2269,7 +2270,7 @@ pub(super) fn link_chips(env: &Env, key: &str, md: TextView) -> TextView {
 
 fn text_row(env: &Env, key: &str, text: &str, _streaming: bool) -> AnyElement {
     let c = env.c;
-    let body = if env.remote {
+    let body = if env.remote.is_some() {
         crate::code::links::linkify_remote(text)
     } else {
         crate::code::links::linkify(text, env.cwd.as_deref())
@@ -3105,7 +3106,7 @@ fn icon_row(env: &Env, item: &Item) -> bool {
         Item::Reasoning { .. } => true,
         Item::Tool { name, input, output, ok, .. } => {
             !is_chart(item)
-                && crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()).filter(|_| !env.remote).is_none()
+                && crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()).is_none()
                 && crate::code::media::html_of(name, input, output, *ok).is_none()
         }
         _ => false,
@@ -3130,7 +3131,7 @@ pub(super) fn render_item(env: &Env, item: &Item, first: bool, prev: Option<&Ite
         Item::Text { key, text, streaming } => text_row(env, key, text, *streaming),
         Item::Reasoning { key, text, streaming, started, ended } => reasoning_row(env, key, text, *streaming, *started, *ended, link_up, link_down),
         Item::Tool { key, .. } if is_chart(item) => report_row(env, key, std::iter::once(item)),
-        Item::Tool { key, name, input, output, ok, .. } if let Some(shown) = crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()).filter(|_| !env.remote) => super::media::image_row(env, key, &shown),
+        Item::Tool { key, name, input, output, ok, .. } if let Some(shown) = crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()) => super::media::image_row(env, key, &shown),
         Item::Tool { key, name, input, output, ok, ended, .. } if let Some(spec) = crate::code::media::html_of(name, input, output, *ok) => super::media::html_row(env, key, &spec, *ok == Some(true) || ended.is_some()),
         Item::Tool { key, name, title, input, output, ok, diff, started, ended } => tool_row(env, key, name, title, input, output, *ok, diff.as_deref(), *started, *ended, link_up, link_down),
         Item::Notice { key, text, error, .. } => notice_row(env, key, text, *error),
@@ -3502,7 +3503,7 @@ impl CodeView {
                 body = body.child(div().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).max_h(px(140.0)).overflow_hidden().whitespace_normal().child(a.detail.clone()));
             }
             if let Some(d) = a.diff.as_deref().filter(|d| !d.trim().is_empty()) {
-                let env = Env { c, mono: mono.clone(), scale: 1.0, compact: true, view: cx.entity().downgrade(), flipped: Rc::new(HashSet::new()), toggled: Rc::new(HashMap::new()), expand_thinking: false, expand_shell: false, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now: 0, cwd: None, remote: false, born: Rc::new(HashMap::new()), width: 600.0, height: self.pane_size.height / px(1.0), refs: None, open: None, viewport: None };
+                let env = Env { c, mono: mono.clone(), scale: 1.0, compact: true, view: cx.entity().downgrade(), flipped: Rc::new(HashSet::new()), toggled: Rc::new(HashMap::new()), expand_thinking: false, expand_shell: false, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now: 0, cwd: None, remote: None, born: Rc::new(HashMap::new()), width: 600.0, height: self.pane_size.height / px(1.0), refs: None, open: None, viewport: None };
                 body = body.child(diff_block(&env, d, 400));
             }
             actions = div().flex().gap_2().child(decide("Allow", "Y", Decision::Allow, true, format!("allow-{id}"), model.clone(), id.clone())).child(decide("Always allow", "A", Decision::Always, false, format!("always-{id}"), model.clone(), id.clone())).child(decide("Deny", "N", Decision::Deny, false, format!("deny-{id}"), model.clone(), id.clone()));
@@ -4300,9 +4301,12 @@ impl Render for CodeView {
             self.list.scroll_to(at);
         }
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
-        let remote = self.app.read(cx).pane(&pane_id).is_some_and(|p| p.remote.is_some());
+        let remote = self.app.read(cx).pane(&pane_id).and_then(|p| p.remote.as_ref()).map(|r| r.peer.clone());
         let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 32.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()) };
         self.request_snapshots(&items, env.width, super::media::page_theme(&c, &fonts::sans(cx), &mono), cx);
+        if let Some(peer) = env.remote.clone() {
+            self.request_remote_images(&items, &peer, env.cwd.clone().as_deref(), cx);
+        }
         let covered = self.has_blocking_modal(cx) || self.popup != 0;
         super::live_html::set_state(cx.entity_id(), covered, self.list.viewport_bounds());
         let rows = self.rows.clone();
