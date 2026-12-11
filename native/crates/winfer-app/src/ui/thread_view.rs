@@ -14,7 +14,7 @@ use super::sidebar::monogram_tile;
 use super::threads::{SubThread, ThreadItem};
 use super::*;
 use crate::code::protocol::{Approval, Cmd, Decision};
-use crate::code::state::{CodeState, CodeTask, Item};
+use crate::code::state::{CodeState, CodeTask};
 use crate::ui::code_view::elapsed;
 use crate::model::AgentStatus;
 use crate::ui::code_view::{Env, spinner};
@@ -110,11 +110,34 @@ pub enum SubStateTone {
     Idle,
 }
 
-/// One "N sub-threads" row of a chat: the turn (user message key) it closes, and what it shows.
+/// One "N sub-threads" row of a chat, and where it goes: after the item `after`, or when that isn't
+/// known at the end of the turn (user message key) `turn`.
 pub(crate) struct TurnCard {
+    pub after: Option<String>,
     pub turn: Option<String>,
     pub key: String,
     pub card: SubThreadsCard,
+    /// From when to when its subagents worked (unix ms); None for panes, whose time is the thread's.
+    span: Option<(u64, u64)>,
+}
+
+impl TurnCard {
+    /// Takes in a card that ends up in the same place.
+    pub(crate) fn absorb(&mut self, mut other: TurnCard) {
+        self.card.rows.append(&mut other.card.rows);
+        self.card.has_asks |= other.card.has_asks;
+        self.card.working_count += other.card.working_count;
+        self.card.waiting_line = self.card.waiting_line.take().or(other.card.waiting_line);
+        if let (Some(a), Some(b)) = (self.span, other.span) {
+            let span = (a.0.min(b.0), a.1.max(b.1));
+            self.card.elapsed = span_text(span);
+            self.span = Some(span);
+        }
+    }
+}
+
+fn span_text((from, to): (u64, u64)) -> String {
+    Some(to.saturating_sub(from)).filter(|ms| *ms >= 1000).map(elapsed).unwrap_or_default()
 }
 
 /// A subagent's logo: by its own model, else (or when it only names an unknown id) the main one's.
@@ -163,59 +186,79 @@ pub(crate) fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64)
     }
 }
 
-fn subagent_card(st: &CodeState, tasks: &[(&CodeTask, usize)], now: u64) -> SubThreadsCard {
+fn subagent_card(st: &CodeState, tasks: &[(&CodeTask, usize)], now: u64) -> (SubThreadsCard, (u64, u64)) {
     let rows: Vec<SubThreadRow> = tasks.iter().map(|(t, depth)| subagent_row(st, t, *depth, now)).collect();
-    let working_count = rows.iter().filter(|r| r.status == AgentStatus::Working).count();
+    let working_count = rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Working).count();
     let has_asks = rows.iter().any(|r| r.asks);
     let first = tasks.iter().map(|(t, _)| t.started_at).min().unwrap_or(now);
-    let end = if working_count > 0 { now } else { tasks.iter().filter_map(|(t, _)| t.ended_at).max().unwrap_or(first) };
-    SubThreadsCard { task_id: String::new(), rows, elapsed: Some(end.saturating_sub(first)).filter(|ms| *ms >= 1000).map(elapsed).unwrap_or_default(), waiting_line: None, has_asks, working_count }
+    let live = rows.iter().any(|r| r.status == AgentStatus::Working);
+    let end = if live { now } else { tasks.iter().filter_map(|(t, _)| t.ended_at).max().unwrap_or(first) };
+    let span = (first, end);
+    (SubThreadsCard { task_id: String::new(), rows, elapsed: span_text(span), waiting_line: None, has_asks, working_count }, span)
 }
 
-/// The sub-threads rows of a chat, one per turn that has some: its subagents, and on the latest
-/// turn also the thread's own sub-thread panes (`panes`).
+/// One card per place subagents started at; nested ones go with their outermost parent in `tasks`.
+fn cards_by_start(st: &CodeState, tasks: Vec<(&CodeTask, usize)>, prefix: &str, now: u64) -> Vec<TurnCard> {
+    type Place = (Option<String>, Option<String>);
+    let mut groups: Vec<(Place, Vec<(&CodeTask, usize)>)> = Vec::new();
+    let mut at = 0;
+    for (task, depth) in tasks {
+        if depth == 0 || groups.is_empty() {
+            let place = (st.subs.get(&task.ev.id).and_then(|s| s.after.clone()), st.sub_turn(&task.ev.id).map(str::to_string));
+            at = groups.iter().position(|g| g.0 == place).unwrap_or_else(|| {
+                groups.push((place, Vec::new()));
+                groups.len() - 1
+            });
+        }
+        groups[at].1.push((task, depth));
+    }
+    groups
+        .into_iter()
+        .map(|((after, turn), tasks)| {
+            let (card, span) = subagent_card(st, &tasks, now);
+            TurnCard { key: format!("{prefix}-{}", after.as_deref().or(turn.as_deref()).unwrap_or("")), after, turn, card, span: Some(span) }
+        })
+        .collect()
+}
+
+/// The sub-threads rows of a chat, one per place some started at: the thread's own sub-thread
+/// panes (`panes`) and its subagents.
 pub(crate) fn turn_cards(st: &CodeState, panes: Option<&SubThreadsCard>, now: u64) -> Vec<TurnCard> {
-    let mut groups: Vec<(Option<String>, Vec<(&CodeTask, usize)>)> = Vec::new();
-    for (task, depth) in st.subagents() {
-        let turn = st.sub_turn(&task.ev.id).map(str::to_string);
-        match groups.iter_mut().find(|g| g.0 == turn) {
-            Some(g) => g.1.push((task, depth)),
-            None => groups.push((turn, vec![(task, depth)])),
+    let mut out: Vec<TurnCard> = Vec::new();
+    for row in panes.iter().flat_map(|p| &p.rows) {
+        let after = st.pane_spots.get(&row.pane_id).cloned();
+        let Some(p) = panes else { break };
+        match out.iter_mut().find(|c| c.after == after) {
+            Some(c) => c.card.rows.push(row.clone()),
+            None => {
+                let key = match &after {
+                    Some(k) if !out.is_empty() => format!("sub-threads-{}-{k}", p.task_id),
+                    _ => format!("sub-threads-{}", p.task_id),
+                };
+                let card = SubThreadsCard { rows: vec![row.clone()], waiting_line: None, ..p.clone() };
+                out.push(TurnCard { after, turn: None, key, card, span: None });
+            }
         }
     }
-    let latest = st.items.iter().rev().find(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string());
-    let panes = panes.filter(|p| !p.rows.is_empty());
-    let mut merged = false;
-    let mut out: Vec<TurnCard> = groups
-        .into_iter()
-        .map(|(turn, tasks)| {
-            let mut card = subagent_card(st, &tasks, now);
-            let mut key = format!("sub-agents-{}", turn.as_deref().unwrap_or(""));
-            if let Some(p) = panes.filter(|_| turn == latest) {
-                merged = true;
-                key = format!("sub-threads-{}", p.task_id);
-                let mut all = p.clone();
-                all.rows.append(&mut card.rows);
-                all.has_asks |= card.has_asks;
-                all.working_count = all.rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Working).count();
-                card = all;
-            }
-            TurnCard { turn, key, card }
-        })
-        .collect();
-    if let Some(p) = panes.filter(|_| !merged) {
-        out.push(TurnCard { turn: None, key: format!("sub-threads-{}", p.task_id), card: p.clone() });
+    for c in &mut out {
+        c.card.has_asks = c.card.rows.iter().any(|r| r.asks);
+        c.card.working_count = c.card.rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Working).count();
     }
+    // What the thread waits for is said once, by its newest row.
+    if let Some(c) = out.last_mut() {
+        c.card.waiting_line = panes.and_then(|p| p.waiting_line.clone());
+    }
+    out.extend(cards_by_start(st, st.subagents(), "sub-agents", now));
     out
 }
 
 /// Inside a subagent's own chat: the ones it started.
-pub(crate) fn nested_card(st: &CodeState, id: &str, now: u64) -> Option<TurnCard> {
+pub(crate) fn nested_cards(st: &CodeState, id: &str, now: u64) -> Vec<TurnCard> {
     let all = st.subagents();
-    let at = all.iter().position(|(t, _)| t.ev.id == id)?;
+    let Some(at) = all.iter().position(|(t, _)| t.ev.id == id) else { return Vec::new() };
     let depth = all[at].1;
     let below: Vec<(&CodeTask, usize)> = all[at + 1..].iter().take_while(|(_, d)| *d > depth).map(|(t, d)| (*t, d - depth - 1)).collect();
-    (!below.is_empty()).then(|| TurnCard { turn: None, key: format!("sub-agents-of-{id}"), card: subagent_card(st, &below, now) })
+    cards_by_start(st, below, &format!("sub-agents-of-{id}"), now)
 }
 
 /// Computes `(shown_discs, overflow_count)` for a stack capped at 3 discs + optional `+N` disc.

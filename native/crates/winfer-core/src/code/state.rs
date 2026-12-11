@@ -115,6 +115,8 @@ pub struct Sub {
     pub items: Vec<Item>,
     /// The user message (by item key) it was started under.
     pub turn: Option<String>,
+    /// The item (by key) of the chat that started it after which it started, where its row shows.
+    pub after: Option<String>,
     /// Known from a saved conversation only: its transcript is still to be asked for.
     pub unloaded: bool,
 }
@@ -292,6 +294,8 @@ pub struct CodeState {
     pub tasks: Vec<CodeTask>,
     /// Subagent transcripts by task id.
     pub subs: std::collections::HashMap<String, Sub>,
+    /// The thread's sub-agents that are panes, by pane id: the item (by key) they started after.
+    pub pane_spots: std::collections::HashMap<String, String>,
     pub todos: Vec<Todo>,
     pub plan_done_at: Option<u64>,
     pub skills: Vec<String>,
@@ -333,7 +337,7 @@ impl Default for CodeState {
             session: None, model: String::new(), actual_model: None, models: Vec::new(), files: None, cwd: None, backend_session: None,
             title: None, branch: None, trim_at: 0, compact_at: 0, mcp: Vec::new(), sessions: None, breakdown: None, btw: Vec::new(),
             sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
-            items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), subs: Default::default(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
+            items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), subs: Default::default(), pane_spots: Default::default(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
             usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, turn_times: Default::default(), turn_from: None, spent: Default::default(), exited: None, paused_until: None, queued: 0,
             account: None,
             account_label: String::new(), outbox: Vec::new(),
@@ -463,6 +467,13 @@ fn close_reasoning(items: &mut [Item]) {
     }
 }
 
+/// Where something starting now belongs in a transcript: after the call that started it, else
+/// after the last item. Thinking is skipped, an empty one is removed when it ends.
+fn spot(items: &[Item], tool_id: Option<&str>) -> Option<String> {
+    let call = tool_id.filter(|id| items.iter().any(|i| i.key() == *id)).map(str::to_string);
+    call.or_else(|| items.iter().rev().find(|i| !matches!(i, Item::Reasoning { .. })).map(|i| i.key().to_string()))
+}
+
 fn find_last(items: &[Item], f: impl Fn(&Item) -> bool) -> Option<usize> {
     items.iter().rposition(f)
 }
@@ -530,6 +541,26 @@ impl CodeState {
             stack.extend(all.iter().rev().filter(|t| parent(t).as_deref() == Some(task.ev.id.as_str())).map(|t| (*t, depth + 1)));
         }
         out
+    }
+
+    /// A sub-agent pane of this chat just started: its row stays at this point of the transcript.
+    pub fn pane_started(&mut self, pane_id: &str) {
+        if let Some(after) = spot(&self.items, None) {
+            self.pane_spots.insert(pane_id.to_string(), after);
+        }
+    }
+
+    /// Panes whose start wasn't seen (a resumed chat, an undone turn) start here, so their row
+    /// moves up with the transcript from now on.
+    pub fn place_panes<'a>(&mut self, panes: impl Iterator<Item = &'a str>) {
+        if !self.items.iter().any(|i| matches!(i, Item::User { .. })) {
+            return;
+        }
+        for id in panes {
+            if !self.pane_spots.get(id).is_some_and(|k| self.items.iter().any(|i| i.key() == k)) {
+                self.pane_started(id);
+            }
+        }
     }
 
     /// The user message (by item key) whose turn a subagent belongs to: its outermost parent's.
@@ -798,7 +829,8 @@ impl CodeState {
             ev @ (Ev::TextDelta { .. } | Ev::Text { .. } | Ev::ReasoningDelta { .. } | Ev::ReasoningEnd { .. } | Ev::ToolStart { .. } | Ev::ToolOutput { .. } | Ev::ToolEnd { .. }) => apply_item(&mut self.items, ev),
             Ev::Sub { task, event } => {
                 let turn = self.last_user_key();
-                let sub = self.subs.entry(task).or_insert_with(|| Sub { turn, ..Default::default() });
+                let after = spot(&self.items, None);
+                let sub = self.subs.entry(task).or_insert_with(|| Sub { turn, after, ..Default::default() });
                 match *event {
                     Ev::Notice { text } => sub.items.push(Item::Notice { key: key(), text, error: false }),
                     event => apply_item(&mut sub.items, event),
@@ -847,7 +879,10 @@ impl CodeState {
                 }
                 if subagent {
                     let turn = self.last_user_key();
-                    let sub = self.subs.entry(t.id).or_insert_with(|| Sub { turn, ..Default::default() });
+                    // Frozen at its start: a later call to it doesn't move its row.
+                    let chat = t.parent.as_deref().filter(|p| *p != t.id).and_then(|p| self.subs.get(p)).map_or(&self.items, |p| &p.items);
+                    let after = spot(chat, t.tool_id.as_deref());
+                    let sub = self.subs.entry(t.id).or_insert_with(|| Sub { turn, after, ..Default::default() });
                     if let Some(prompt) = t.prompt
                         && !sub.items.iter().any(|i| matches!(i, Item::User { .. }))
                     {
@@ -998,6 +1033,7 @@ impl CodeState {
                 self.approvals.clear();
                 self.tasks.clear();
                 self.subs.clear();
+                self.pane_spots.clear();
                 self.todos.clear();
                 self.plan_done_at = None;
                 self.busy = false;
