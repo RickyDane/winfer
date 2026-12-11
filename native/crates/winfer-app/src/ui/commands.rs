@@ -617,7 +617,7 @@ impl Root {
     }
 
     fn pane_in_direction(&self, from: &str, dir: Direction, cx: &App) -> Option<String> {
-        // Navigate the panes as they show (stacked while the side panel is open).
+        // Navigate the panes as they show (reflowed while the side panel is open).
         let (_, tree, _) = self.tile_layout(cx)?;
         let mut rects = Vec::new();
         place(&tree, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
