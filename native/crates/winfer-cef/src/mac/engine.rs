@@ -1066,6 +1066,9 @@ fn host(target: &str) -> Option<BrowserHost> {
     STATE.with_borrow(|s| s.find(target).and_then(|(_, t)| t.browser.clone())).and_then(|b| b.host())
 }
 
+/// How often Chromium gets to work after the last tab closed.
+const SETTLE_TURNS: u32 = 20;
+
 /// Closes every tab and Chromium itself, if it runs.
 pub fn stop() {
     if !pump::is_running() {
@@ -1078,9 +1081,12 @@ pub fn stop() {
     drop(browsers);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while STATE.with_borrow(|s| !s.tabs.is_empty()) && std::time::Instant::now() < until {
-        pump::run_jobs();
-        pump::work();
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        pump::turn();
+    }
+    // A window of Chromium's own that belonged to a tab (its passkey dialog) goes a moment after it.
+    // One that is still there without Chromium takes the app down when AppKit closes it.
+    for _ in 0..SETTLE_TURNS {
+        pump::turn();
     }
     pump::set_running(false);
     let left = STATE.with_borrow_mut(|s| (std::mem::take(&mut s.tabs), std::mem::take(&mut s.contexts), std::mem::take(&mut s.downloads)));

@@ -160,12 +160,20 @@ pub fn on_main(job: impl FnOnce() + Send + 'static) {
 /// main thread waits for it. Main thread.
 pub fn run_until(done: impl Fn() -> bool) {
     while !done() {
+        turn();
+    }
+}
+
+/// One turn of a loop that stands in for the app's own. Like that one it lets go of what AppKit
+/// released meanwhile: a tab only closes once its view is freed.
+pub fn turn() {
+    objc2::rc::autoreleasepool(|_| {
         run_jobs();
         if RUNNING.load(Ordering::SeqCst) {
             work();
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(2));
 }
 
 pub fn is_running() -> bool {
