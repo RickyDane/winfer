@@ -1,0 +1,27 @@
+[package]
+name = "winfer-cef"
+version.workspace = true
+edition.workspace = true
+description = "The browser panel's Chromium (CEF), embedded as native views. macOS only for now; empty elsewhere."
+
+[[bin]]
+name = "winfer-browser-helper"
+path = "src/bin/helper.rs"
+
+[dependencies]
+log = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The exact version pins the Chromium build.
+cef = { version = "=158.1.0", default-features = false, features = ["sandbox"] }
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-quartz-core = "0.3"
+objc2-core-foundation = "0.3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-kit.workspace = true
+raw-window-handle = "0.6"
+flume = "0.11"
