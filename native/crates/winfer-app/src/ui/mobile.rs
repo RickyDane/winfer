@@ -341,6 +341,8 @@ impl Root {
             let st = &m.read(cx).state;
             (!st.approvals.is_empty(), st.busy)
         });
+        // A turn waiting on `ask_user` is busy, but it asks: keep its Needs input.
+        let asking = asking || self.questions.iter().any(|q| q.pane_id == id);
         // The pane's status dot follows the session: asking, working a turn, or idle again (a finished
         // pane keeps its Done until something new happens).
         let want = if asking { AgentStatus::NeedsInput } else if busy { AgentStatus::Working } else { AgentStatus::Idle };

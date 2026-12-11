@@ -702,6 +702,8 @@ pub(super) fn thread_status_pill(item: &ThreadItem, sectioned: bool, c: Colors) 
     }
     let elapsed = (item.summary.elapsed != "live").then(|| item.summary.elapsed.clone());
     match item.status {
+        // Its section says it needs you, not that it's a question rather than a permission.
+        ThreadStatus::NeedsYou if item.question => Some(base.text_color(c.warning).child(Icon::new(IconName::MessageCircleQuestionMark).size(ICON_XS)).child("Question")),
         ThreadStatus::NeedsYou if sectioned => None,
         ThreadStatus::NeedsYou => Some(base.text_color(c.warning).child(div().size(px(6.0)).rounded_full().bg(c.warning)).child("Needs you")),
         ThreadStatus::Failed => Some(base.text_color(c.danger).child(Icon::new(IconName::CircleAlert).size(ICON_XS)).child("Failed")),
@@ -748,6 +750,7 @@ pub(super) enum CompactStatus {
     None,
     Working,
     NeedsYou,
+    Question,
     Failed,
     Ready,
     Merged,
@@ -779,6 +782,7 @@ pub(super) fn compact_status(item: &ThreadItem, sectioned: bool) -> CompactStatu
         return CompactStatus::None;
     }
     match item.status {
+        ThreadStatus::NeedsYou if item.question => CompactStatus::Question,
         ThreadStatus::NeedsYou if sectioned => CompactStatus::None,
         ThreadStatus::NeedsYou => CompactStatus::NeedsYou,
         ThreadStatus::Failed => CompactStatus::Failed,
@@ -816,7 +820,8 @@ pub(super) fn compact_row_slots(item: &ThreadItem, sectioned: bool, pr: Option<u
     CompactSlots { mark: compact_mark(item), pr, time, status }
 }
 
-/// A compact row's status icon: a spinner while working, a dot when it needs you or failed.
+/// A compact row's status icon: a spinner while working, a dot when it needs you or failed, a
+/// question mark when it asks a question.
 pub(super) fn compact_status_icon(item: &ThreadItem, status: CompactStatus, c: Colors) -> Option<AnyElement> {
     let dot = |color: Hsla| div().size(ICON_SM).flex_shrink_0().flex().items_center().justify_center().child(div().size(px(6.0)).rounded_full().bg(color));
     let icon = |name: IconName, color: Hsla| Icon::new(name).size(ICON_XS).flex_shrink_0().text_color(color).into_any_element();
@@ -827,6 +832,7 @@ pub(super) fn compact_status_icon(item: &ThreadItem, status: CompactStatus, c: C
             super::updates_ui::spinning_icon(IconName::LoaderCircle, f32::from(ICON_XS), Some(c.muted), spin_id).into_any_element()
         }
         CompactStatus::NeedsYou => dot(c.warning).into_any_element(),
+        CompactStatus::Question => icon(IconName::MessageCircleQuestionMark, c.warning),
         CompactStatus::Failed => dot(c.danger).into_any_element(),
         CompactStatus::Ready => icon(IconName::Check, c.success),
         CompactStatus::Merged => icon(IconName::GitMerge, c.muted),
@@ -1306,7 +1312,7 @@ impl Root {
                     None => format!("Workspace: {}", item.workspace),
                 };
                 lines.push(where_line);
-                lines.push(format!("Status: {}", item.status_label));
+                lines.push(format!("Status: {}", if item.question { "question" } else { item.status_label }));
                 if let Some(b) = format_branch(item.branch.as_deref()) {
                     lines.push(format!("Branch: {b}"));
                 }
@@ -2867,6 +2873,7 @@ mod tests {
             models: vec![ThreadModel::from_spec("winfer", None)],
             status: ThreadStatus::Working,
             status_label: "running",
+            question: false,
             bucket: LifecycleBucket::Working,
             settled: None,
             sub_threads: vec![SubThread {
@@ -3097,6 +3104,7 @@ mod tests {
             models: vec![ThreadModel::from_spec(provider, None)],
             status,
             status_label: "working",
+            question: false,
             bucket: if status == ThreadStatus::Working { LifecycleBucket::Working } else { LifecycleBucket::Ready },
             settled: None,
             sub_threads: Vec::new(),
@@ -3173,6 +3181,10 @@ mod tests {
         assert_eq!(compact_row_slots(&asks, false, None, 256.0).status, CompactStatus::NeedsYou);
         assert_eq!(compact_row_slots(&asks, true, None, 256.0).status, CompactStatus::None);
         assert_eq!(compact_row_slots(&asks, false, None, 256.0).time, None, "live has no time");
+        // A question says so even in the Needs you section: it isn't a permission.
+        let question = ThreadItem { question: true, ..asks.clone() };
+        assert_eq!(compact_row_slots(&question, true, None, 256.0).status, CompactStatus::Question);
+        assert_eq!(compact_row_slots(&question, false, None, 256.0).status, CompactStatus::Question);
         let failed = pane_item("p3", "claude", ThreadStatus::Failed, "2h");
         assert_eq!(compact_row_slots(&failed, true, None, 256.0).status, CompactStatus::Failed);
         let shell = pane_item("p4", "shell", ThreadStatus::Idle, "3m");
