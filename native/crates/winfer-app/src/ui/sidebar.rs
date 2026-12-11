@@ -439,6 +439,8 @@ pub(super) fn group_panes<'a>(ws: &'a Workspace, tasks: &'a [HomeTask]) -> PaneG
 pub(super) struct ArchivedPane<'a> {
     pub pane: &'a Pane,
     pub task_number: Option<u32>,
+    /// That task's id: numbers repeat among finished tasks.
+    pub task_id: Option<String>,
 }
 
 /// A workspace's archived panes, in workspace order, with their owning task number (if any).
@@ -447,8 +449,10 @@ pub(super) fn archived_panes<'a>(ws: &'a Workspace, tasks: &'a [HomeTask]) -> Ve
         .iter()
         .filter(|p| p.archived)
         .map(|pane| {
-            let task_number = tasks.iter().filter(|t| t.panes.contains(&pane.id)).map(|t| t.number).min();
-            ArchivedPane { pane, task_number }
+            // Another machine's thread: its main pane is the task's, though not among its agents.
+            let main = |t: &HomeTask| pane.remote.as_ref().is_some_and(|r| t.mode == TaskMode::Remote && t.machine.as_deref() == Some(&r.peer) && t.remote_pane.as_deref() == Some(&r.pane));
+            let task = tasks.iter().filter(|t| t.panes.contains(&pane.id) || main(t)).min_by_key(|t| (!t.is_copy(), t.number));
+            ArchivedPane { pane, task_number: task.map(|t| t.number), task_id: task.map(|t| t.id.clone()) }
         })
         .collect()
 }
@@ -554,10 +558,10 @@ pub(super) fn thread_subtitle_branch(thread_branch: Option<&str>, workspace_bran
     format_branch(thread_branch).or_else(|| format_branch(workspace_branch))
 }
 
-/// Keeps the first archived pane of each thread (by its task number); panes of no thread stay.
-pub(super) fn one_per_thread<T>(list: Vec<(String, bool, T, Option<u32>)>) -> Vec<(String, bool, T, Option<u32>)> {
+/// Keeps the first archived pane of each thread (by its task); panes of no thread stay.
+pub(super) fn one_per_thread<T>(list: Vec<T>, task: impl Fn(&T) -> Option<String>) -> Vec<T> {
     let mut seen = HashSet::new();
-    list.into_iter().filter(|(_, _, _, n)| n.is_none_or(|n| seen.insert(n))).collect()
+    list.into_iter().filter(|e| task(e).is_none_or(|id| seen.insert(id))).collect()
 }
 
 /// Collects archived panes across local workspaces, filtered by optional search query and
@@ -1484,13 +1488,7 @@ impl Root {
                     items.push(MenuItem::Separator);
                     items.push(
                         MenuItem::run("Remove from settled", move |this, _, cx| {
-                            if this.home.thread.as_deref() == Some(drop_id.as_str()) {
-                                this.home.thread = None;
-                            }
-                            this.home.tasks.retain(|t| t.id != drop_id);
-                            this.save_home(cx);
-                            this.reconcile_orphan_headless(cx);
-                            cx.notify();
+                            this.forget_thread(&drop_id, cx);
                         })
                         .danger(),
                     );
@@ -2372,12 +2370,11 @@ impl Root {
         let archived_filter = (grouping == ThreadGrouping::Lifecycle).then_some(active_filter.as_deref()).flatten();
         let (archived, archived_open): (Vec<(String, bool, Pane, Option<u32>)>, bool) = {
             let s = self.state.read(cx);
-            let list = filter_archived_panes(s, &self.home.tasks, &query, archived_filter)
+            // One row (and one count) per thread, like the Archived view.
+            let list = one_per_thread(filter_archived_panes(s, &self.home.tasks, &query, archived_filter), |(_, e)| e.task_id.clone())
                 .into_iter()
                 .map(|(ws, entry)| (ws.name.clone(), ws.is_no_project(), entry.pane.clone(), entry.task_number))
                 .collect();
-            // One row (and one count) per thread, like the Archived view.
-            let list = one_per_thread(list);
             (list, searching || section_open(s, "archived", false))
         };
         if !archived.is_empty() {
@@ -2386,7 +2383,7 @@ impl Root {
             let mut rows = Vec::new();
             if archived_open {
                 for (ws_name, is_no_project, pane, task_number) in &archived {
-                    rows.push(self.render_archived_row(ws_name, *is_no_project, &ArchivedPane { pane, task_number: *task_number }, true, c, cx));
+                    rows.push(self.render_archived_row(ws_name, *is_no_project, &ArchivedPane { pane, task_number: *task_number, task_id: None }, true, c, cx));
                 }
             }
             dock.push(DockSection { id: "sidebar-archived-rows", header, rows });
@@ -2741,13 +2738,13 @@ mod tests {
     #[test]
     fn archived_section_lists_and_counts_one_row_per_thread() {
         let list = vec![
-            ("ws".to_string(), false, "a", Some(2)),
-            ("ws".to_string(), false, "b", Some(2)),
-            ("ws".to_string(), false, "c", None),
-            ("ws".to_string(), false, "d", Some(5)),
-            ("ws".to_string(), false, "e", None),
+            ("a", Some("t2")),
+            ("b", Some("t2")),
+            ("c", None),
+            ("d", Some("t5")),
+            ("e", None),
         ];
-        let kept: Vec<&str> = super::one_per_thread(list).into_iter().map(|r| r.2).collect();
+        let kept: Vec<&str> = super::one_per_thread(list, |r| r.1.map(str::to_string)).into_iter().map(|r| r.0).collect();
         assert_eq!(kept, vec!["a", "c", "d", "e"]);
     }
 

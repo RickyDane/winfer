@@ -44,6 +44,8 @@ mod workspace_tab;
 mod dialogs;
 #[path = "settle_ui.rs"]
 mod settle_ui;
+#[path = "thread_sync.rs"]
+pub(crate) mod thread_sync;
 #[path = "setup_ui.rs"]
 mod setup_ui;
 #[path = "settings.rs"]
@@ -1222,7 +1224,7 @@ impl Root {
         });
         // A session on another machine closed here stays closed (it runs on there).
         if let Some(r) = self.state.read(cx).pane(id).and_then(|p| p.remote.as_ref()) {
-            self.connect.dismissed.insert((r.peer.clone(), r.pane.clone()));
+            self.connect.dismissed.insert((r.peer.clone(), r.pane.clone()), std::time::Instant::now());
         }
         terminal::close(id);
         self.terminals.remove(id);
@@ -2291,6 +2293,7 @@ impl Root {
             self.start_schedule(cx);
             self.start_page_on_launch(cx);
             self.start_auto_settle(cx);
+            self.start_sharing(cx);
         }
     }
 
@@ -2301,6 +2304,10 @@ impl Root {
         self.sync_wake(window, cx);
         self.start_launch_services(cx);
         self.sync_mobile(cx);
+        if !crate::connect::subscribers().is_empty() {
+            let threads = self.threads(cx);
+            self.share_threads(&threads, cx);
+        }
     }
 }
 
@@ -2600,6 +2607,7 @@ impl Render for Root {
         // A thread's own agent is a pane among its project's (older saves kept some headless).
         self.tile_own_agents_once(cx);
         let threads = self.threads(cx);
+        self.share_threads(&threads, cx);
         if self.state.read(cx).view() == View::Overview {
             self.sync_thread_overview(&threads, cx);
         }

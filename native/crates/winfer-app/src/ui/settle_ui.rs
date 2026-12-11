@@ -34,7 +34,7 @@ impl Root {
                     || focused.as_deref().is_some_and(|f| panes.contains(&f) || task.zip(super::thread_overview::parse_thread_tile_id(f)).is_some_and(|(id, tile)| id == tile));
                 let background = panes.iter().any(|p| self.bg_tasks.get(*p).is_some_and(|t| t.iter().any(|t| t.status == "running")));
                 let active = matches!(item.status, ThreadStatus::Working | ThreadStatus::NeedsYou) || item.summary.working > 0 || item.summary.asks > 0 || background;
-                // Closed by stage already, a shell, or on another machine (no activity time here).
+                // Closed by stage already, a shell, or on another machine (which settles it itself).
                 let exempt = (item.bucket == LifecycleBucket::Settled && item.settled.is_none()) || item.is_shell() || item.remote_machine.is_some();
                 Candidate { key: item_key(item), exempt, active, viewed }
             })
@@ -124,14 +124,11 @@ impl Root {
         }
         let key = item_key(item);
         if item.settled.is_some() {
-            return Some(MenuItem::run("Move out of settled", move |this, _, cx| this.touch_thread_now(&key, cx)));
+            return Some(MenuItem::run("Move out of settled", move |this, _, cx| this.settle_thread(&key, false, cx)));
         }
         (item.bucket != LifecycleBucket::Settled).then(|| {
             MenuItem::run("Settle", move |this, _, cx| {
-                this.state.update(cx, |s, cx| {
-                    s.thread_marks.settle(&key, now_ms(), false);
-                    cx.notify();
-                });
+                this.settle_thread(&key, true, cx);
             })
         })
     }
@@ -142,23 +139,16 @@ impl Root {
             return None;
         }
         let key = settle::task_key(task_id);
-        if self.state.read(cx).thread_marks.settled(&key).is_some() {
-            Some(MenuItem::run("Move out of settled", move |this, _, cx| this.touch_thread_now(&key, cx)))
+        let settled = match self.task(task_id).and_then(|t| t.copied.as_ref()) {
+            Some(c) => c.settled.is_some(),
+            None => self.state.read(cx).thread_marks.settled(&key).is_some(),
+        };
+        if settled {
+            Some(MenuItem::run("Move out of settled", move |this, _, cx| this.settle_thread(&key, false, cx)))
         } else {
             Some(MenuItem::run("Settle", move |this, _, cx| {
-                this.state.update(cx, |s, cx| {
-                    s.thread_marks.settle(&key, now_ms(), false);
-                    cx.notify();
-                });
+                this.settle_thread(&key, true, cx);
             }))
         }
-    }
-
-    fn touch_thread_now(&mut self, key: &str, cx: &mut Context<Self>) {
-        let now = now_ms();
-        self.state.update(cx, |s, cx| {
-            s.thread_marks.touch(key, now);
-            cx.notify();
-        });
     }
 }

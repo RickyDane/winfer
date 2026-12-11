@@ -503,7 +503,7 @@ impl Root {
         let providers: Vec<Value> = s.providers.iter().filter(|p| p.installed && p.id != "shell").map(|p| json!({ "id": p.id, "name": p.name })).collect();
         let compact_tools = s.rest.get("codeWeb").and_then(|v| v["compactTools"].as_bool()).unwrap_or(true);
         let show_bg_notes = s.rest.get("codeWeb").and_then(|v| v["showBgNotes"].as_bool()).unwrap_or(true);
-        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "theme": theme_json(&s.theme), "compactTools": compact_tools, "showBgNotes": show_bg_notes })
+        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "theme": theme_json(&s.theme), "compactTools": compact_tools, "showBgNotes": show_bg_notes, "threads": self.shared_threads_json(cx) })
     }
 
     /// Live snapshot of a forked task's orchestrator, embedded on its `HomeTask` entry so phones
@@ -588,7 +588,7 @@ impl Root {
                     let panes = t.panes.iter().map(String::as_str).filter(|p| s.pane(p).is_some_and(|p| p.remote.is_none())).collect();
                     let machine = t.machine.as_deref().map(|peer| crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into()));
                     let orch_state = self.task_orchestrator_snapshot(t, cx);
-                    let settled = s.thread_marks.settled(&winfer_core::settle::task_key(&t.id)).is_some() && t.stage.open();
+                    let settled = t.stage.open() && t.copied.as_ref().map_or_else(|| s.thread_marks.settled(&winfer_core::settle::task_key(&t.id)).is_some(), |c| c.settled.is_some());
                     let mut v = task_json(t, panes, machine, orch_state);
                     v["settled"] = json!(settled);
                     v
@@ -813,6 +813,12 @@ impl Root {
                 })
             });
             return;
+        }
+        if matches!(kind.as_str(), "thread.settle" | "thread.archive" | "thread.close") {
+            return reply(match self.on_thread_action(&kind, &req, cx) {
+                Ok(()) => json!({ "t": "ack", "ok": true }),
+                Err(e) => json!({ "t": "ack", "ok": false, "error": e }),
+            });
         }
         if kind == "panes.get" {
             let mut all = self.mobile_mirror(cx);

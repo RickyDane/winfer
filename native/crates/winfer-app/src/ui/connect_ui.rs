@@ -20,9 +20,9 @@ const NOTIFY_THROTTLE: Duration = Duration::from_secs(5);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const TERM_REQUESTS: [&str; 4] = ["term.attach", "term.in", "term.resize", "term.detach"];
 const TOOL_REQUESTS: [&str; 1] = ["tool.call"];
-const REQUESTS: [&str; 17] = ["panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry", "bg.stop"];
+const REQUESTS: [&str; 20] = ["thread.settle", "thread.archive", "thread.close", "panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry", "bg.stop"];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RemotePane {
     pub id: String,
     pub title: String,
@@ -51,12 +51,14 @@ pub struct RemotePane {
     /// Its running sub-agents and background shells there (as the phones get them: id, kind,
     /// title, label, detail, startedAt); empty from a machine that doesn't say.
     pub background: Vec<Value>,
+    /// A forked task's orchestrator there: in no workspace, so never in its numbered pane list.
+    pub orchestrator: bool,
 }
 
 impl Mirror {
     /// Its panes in the order list_remote_panes numbers them.
     pub fn ordered(&self) -> Vec<&RemotePane> {
-        self.workspaces.iter().flat_map(|(ws, _)| self.panes.iter().filter(move |p| &p.workspace_id == ws && !p.archived)).collect()
+        self.workspaces.iter().flat_map(|(ws, _)| self.panes.iter().filter(move |p| &p.workspace_id == ws && !p.archived && !p.orchestrator)).collect()
     }
 }
 
@@ -82,6 +84,7 @@ impl RemotePane {
             setup: serde_json::from_value(v["setup"].clone()).ok(),
             model: v["model"].as_str().or_else(|| v["config"]["model"].as_str()).filter(|m| !m.is_empty()).map(str::to_string),
             background: v["background"].as_array().cloned().unwrap_or_default(),
+            orchestrator: false,
         })
     }
 }
@@ -144,6 +147,10 @@ pub struct Mirror {
     pub loaded: bool,
     /// A winferd's version and the newer release it found.
     pub server: Option<ServerInfo>,
+    /// Its threads as it lists them itself; None from an older winfer, which doesn't say.
+    pub threads: Option<Vec<winfer_core::thread_share::SharedThread>>,
+    /// It shares its threads but is still reading them.
+    pub waits_for_threads: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -197,7 +204,14 @@ impl ServerInfo {
 pub(super) struct ConnectClient {
     pub mirrors: HashMap<String, Mirror>,
     /// Sessions there whose thread was closed here (peer, pane): not listed again while they run.
-    pub dismissed: HashSet<(String, String)>,
+    pub dismissed: HashMap<(String, String), Instant>,
+    /// This machine's threads as the others were last told, and when.
+    pub shared: Option<Vec<winfer_core::thread_share::SharedThread>>,
+    pub shared_at: Option<Instant>,
+    /// A later telling is under way.
+    pub share_waits: bool,
+    /// When a frame (or the timer, when none is drawn) last looked for changes to share.
+    pub share_checked: Option<Instant>,
     /// Workspace removals asked of another machine: request id → what to say once it's done.
     pub removing: HashMap<String, String>,
     seq: u64,
@@ -369,7 +383,7 @@ impl Root {
     pub(super) fn on_term_request(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
         let pane_id = msg["paneId"].as_str().unwrap_or_default().to_string();
         let side = crate::connect::is_phone(peer).then(|| self.side_terminal_pane(&pane_id, cx)).flatten();
-        let pane = self.state.read(cx).pane(&pane_id).cloned().filter(|p| p.remote.is_none()).or(side.clone());
+        let pane = self.state.read(cx).pane(&pane_id).cloned().filter(|p| p.remote.is_none()).or(side.clone()).or_else(|| self.task_chat_for_peer(&pane_id, msg["t"] == "term.attach", cx));
         let Some(pane) = pane else {
             if msg["t"] == "term.attach" {
                 crate::connect::send(peer, json!({"t": "term.exit", "paneId": pane_id, "code": 0, "gone": true}));
@@ -425,6 +439,17 @@ impl Root {
         cx.notify();
     }
 
+    /// A forked task's orchestrator as a pane, for a peer opening its chat: it's in no workspace.
+    /// `open`: starts it (an open task's) when it isn't running.
+    fn task_chat_for_peer(&mut self, pane_id: &str, open: bool, cx: &mut Context<Self>) -> Option<Pane> {
+        let crate::voice::HomePane::Task(id) = crate::voice::home_pane(pane_id)? else { return None };
+        let task = self.task(id).filter(|t| t.stage.open() && t.mode == super::home::TaskMode::Fork).cloned()?;
+        if open {
+            self.open_fork(id, cx).ok()?;
+        }
+        Some(Pane { id: pane_id.to_string(), provider: "winfer".into(), title: task.title(), workspace_id: task.workspace_id.unwrap_or_default(), ..Default::default() })
+    }
+
     // ---- terminals (client) ----
 
     fn on_term_reply(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
@@ -458,7 +483,7 @@ impl Root {
     }
 
     /// A remote pane's status, shown on the tiles that show it here.
-    fn sync_remote_tiles(&mut self, peer: &str, pane: &RemotePane, cx: &mut Context<Self>) {
+    pub(super) fn sync_remote_tiles(&mut self, peer: &str, pane: &RemotePane, cx: &mut Context<Self>) {
         let mut locals = crate::connect_term::locals_of(peer, &pane.id);
         for p in self.state.read(cx).all_panes() {
             if p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane.id) && !locals.contains(&p.id) {
@@ -748,7 +773,7 @@ impl Root {
                         cx.notify();
                     }
                 });
-                let mirror = Mirror {
+                let mut mirror = Mirror {
                     panes: msg["panes"].as_array().into_iter().flatten().filter_map(RemotePane::parse).collect(),
                     workspaces,
                     workspace_roots,
@@ -756,7 +781,10 @@ impl Root {
                     default_provider: msg["defaultProvider"].as_str().map(str::to_string),
                     loaded: true,
                     server: ServerInfo::parse(&msg["server"]),
+                    threads: winfer_core::thread_share::SharedThread::parse_all(&msg["threads"]),
+                    waits_for_threads: msg.get("threads").is_some_and(Value::is_null),
                 };
+                super::thread_sync::add_orchestrators(&mut mirror);
                 let panes_snapshot = mirror.panes.clone();
                 self.connect.mirrors.insert(peer.clone(), mirror);
                 for rp in &panes_snapshot {
@@ -766,6 +794,7 @@ impl Root {
                 self.open_new_terminals(&peer, window, cx);
                 cx.notify();
             }
+            "threads" => self.on_remote_threads(&peer, msg, cx),
             "file.open" => {
                 let path = msg["path"].as_str().unwrap_or_default().trim().to_string();
                 if !path.is_empty() {
@@ -853,6 +882,7 @@ impl Root {
                     {
                         if let Some(t) = self.task_mut(&task_id) {
                             t.remote_pane = Some(rpane.to_string());
+                            t.updated = super::home::now_secs();
                         }
                         self.save_home(cx);
                         let hidden = !self.state.read(cx).open_sub_threads_as_panes();
@@ -1062,6 +1092,9 @@ impl Root {
     /// Archives or restores a remote pane (`pane.archive`), updating the local mirror optimistically
     /// and closing any open local tile when archiving.
     pub(super) fn remote_archive(&mut self, peer: &str, pane: &str, restore: bool, cx: &mut Context<Self>) {
+        if self.archive_copy(peer, pane, restore, cx) {
+            return;
+        }
         let msg = pane_archive_payload(pane, restore);
         let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
         self.connect_request(peer, msg, Some(format!("Couldn't {} on {name}", if restore { "restore" } else { "archive" })));
@@ -1083,6 +1116,12 @@ impl Root {
     pub(super) fn sync_remote_threads(&mut self, peer: &str, cx: &mut Context<Self>) {
         self.load_home(cx);
         let Some(mirror) = self.connect.mirrors.get(peer).filter(|m| m.loaded).cloned() else { return };
+        if mirror.waits_for_threads {
+            return;
+        }
+        if mirror.threads.is_some() {
+            return self.sync_copies(peer, cx);
+        }
         let up = crate::connect::get().is_some_and(|c| c.is_up(peer));
         let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into());
         let open_as_panes = self.state.read(cx).open_sub_threads_as_panes();
@@ -1092,7 +1131,7 @@ impl Root {
             .all_panes()
             .filter_map(|p| p.remote.as_ref().filter(|r| r.peer == peer).map(|r| (p.id.clone(), r.pane.clone(), p.archived)))
             .collect();
-        let dismissed: HashSet<String> = self.connect.dismissed.iter().filter(|(p, _)| p == peer).map(|(_, id)| id.clone()).collect();
+        let dismissed: HashSet<String> = self.connect.dismissed.keys().filter(|(p, _)| p == peer).map(|(_, id)| id.clone()).collect();
         let pending: HashSet<String> = self.home.pending_remote.keys().cloned().collect();
         let plan = plan_remote_sessions(peer, &stubs, &self.home.tasks, &mirror.panes, up, &dismissed, &pending);
 
@@ -1118,7 +1157,6 @@ impl Root {
         }
 
         // 3. Archive / restore / sync stub titles & migrate pre-existing non-headless agent stubs.
-        let suffix = format!(" · {machine}");
         self.update_state(cx, |s| {
             for local in &plan.archive_stubs {
                 s.archive_pane(local);
@@ -1126,24 +1164,9 @@ impl Root {
             for local in &plan.restore_stubs {
                 s.unarchive_pane(local);
             }
-            for (local, remote, _) in &stubs {
-                let Some(rp) = mirror.panes.iter().find(|p| p.id == *remote) else { continue };
-                let title = format!("{}{suffix}", rp.title);
-                if let Some(p) = s.pane_mut(local).filter(|p| p.custom_title.as_deref().is_some_and(|t| t.ends_with(&suffix) && *t != title)) {
-                    p.custom_title = Some(title);
-                }
-                // Migrate legacy non-headless remote agent stubs into headless thread stubs
-                // unless the user explicitly popped them out or prefers tiled sub-threads.
-                if rp.provider != "shell"
-                    && !open_as_panes
-                    && !s.popped_out_panes.contains(local)
-                    && s.pane(local).is_some_and(|p| !p.headless && !p.archived)
-                {
-                    s.fold_back(local);
-                }
-            }
         });
-        self.connect.dismissed.retain(|(p, id)| p != peer || mirror.panes.iter().any(|m| m.id == *id));
+        self.follow_remote_tiles(peer, &mirror, cx);
+        self.connect.dismissed.retain(|(p, id), _| p != peer || mirror.panes.iter().any(|m| m.id == *id));
 
         // 4. Sync existing open TaskMode::Remote tasks with their live mirror pane.
         let mut tasks_changed = false;
@@ -1256,6 +1279,32 @@ impl Root {
         if tasks_changed {
             self.save_home(cx);
         }
+    }
+
+    /// Titles of `peer`'s tiles follow their panes there; legacy tiled agents become thread stubs.
+    pub(super) fn follow_remote_tiles(&mut self, peer: &str, mirror: &Mirror, cx: &mut Context<Self>) {
+        let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into());
+        let suffix = format!(" · {machine}");
+        let open_as_panes = self.state.read(cx).open_sub_threads_as_panes();
+        let stubs: Vec<(String, String)> = self.state.read(cx).all_panes().filter_map(|p| p.remote.as_ref().filter(|r| r.peer == peer).map(|r| (p.id.clone(), r.pane.clone()))).collect();
+        self.update_state(cx, |s| {
+            for (local, remote) in &stubs {
+                let Some(rp) = mirror.panes.iter().find(|p| p.id == *remote) else { continue };
+                let title = format!("{}{suffix}", rp.title);
+                if let Some(p) = s.pane_mut(local).filter(|p| p.custom_title.as_deref().is_some_and(|t| t.ends_with(&suffix) && *t != title)) {
+                    p.custom_title = Some(title);
+                }
+                // Migrate legacy non-headless remote agent stubs into headless thread stubs
+                // unless the user explicitly popped them out or prefers tiled sub-threads.
+                if rp.provider != "shell"
+                    && !open_as_panes
+                    && !s.popped_out_panes.contains(local)
+                    && s.pane(local).is_some_and(|p| !p.headless && !p.archived)
+                {
+                    s.fold_back(local);
+                }
+            }
+        });
     }
 
     /// Whether a remote tile's pane is currently archived in its machine's mirror.

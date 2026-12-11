@@ -464,6 +464,15 @@ fn build_task_item(
     let status_label = if row_label == "ready" && task.stage == Stage::Merged { "merged" } else { row_label };
     let key = winfer_core::settle::task_key(&task.id);
     let (bucket, settled) = settle_bucket(lifecycle_bucket(Some(task.stage), status), status, state.thread_marks.settled(&key), false);
+    // Another machine's thread is where that machine lists it.
+    let (status, status_label, bucket, settled) = match &task.copied {
+        Some(c) => {
+            let (status, label) = c.status();
+            let label = if task.stage == Stage::Merged { "merged" } else { label };
+            (status, label, c.bucket(), c.settled)
+        }
+        None => (status, status_label, bucket, settled),
+    };
 
     let mut models: Vec<ThreadModel> = sub_threads.iter().filter(|s| s.provider != "shell").map(|s| s.model.clone()).collect();
     // Its agents archived or stowed: what they ran last.
@@ -591,6 +600,13 @@ pub fn build_threads(
     let mut items = Vec::new();
     let mut seen_tasks: HashSet<String> = HashSet::new();
 
+    // Agents here of another machine's thread are listed in that one, as everywhere else.
+    let lent = super::thread_sync::lent_panes(state, tasks);
+    if !lent.is_empty() {
+        let only_lent = |t: &&HomeTask| !t.is_copy() && t.mode != TaskMode::Remote && !t.panes.is_empty() && t.panes.iter().all(|p| lent.contains(p.as_str()));
+        seen_tasks.extend(tasks.iter().filter(only_lent).map(|t| t.id.clone()));
+    }
+
     // Archived threads first, so none of the live passes below lists them.
     let mut archived = Vec::new();
     let mut stowed: HashSet<&str> = HashSet::new();
@@ -647,7 +663,7 @@ pub fn build_threads(
             }
             // A remote task's orchestrator on its machine is that task's chat, not a thread of its own.
             let remote = pane.remote.as_ref().map(|r| (r.peer.as_str(), r.pane.as_str()));
-            if remote.is_some() && home_nav::owning_task(tasks, &pane.id, remote).and_then(|id| tasks.iter().find(|t| t.id == id)).is_some_and(|t| t.stage.open()) {
+            if remote.is_some() && home_nav::owning_task(tasks, &pane.id, remote).and_then(|id| tasks.iter().find(|t| t.id == id)).is_some_and(|t| t.stage.open() || t.is_copy()) {
                 continue;
             }
             items.push(build_pane_item(state, ws, pane));

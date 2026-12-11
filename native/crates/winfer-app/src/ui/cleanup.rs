@@ -110,7 +110,7 @@ impl Root {
         let s = self.state.read(cx);
         let exists = |w: &str| std::path::Path::new(w).exists();
         let mut out: Vec<Candidate> = Vec::new();
-        for t in self.home.tasks.iter().filter(|t| !t.stage.open() || all_merged(t, exists)) {
+        for t in self.home.tasks.iter().filter(|t| !t.is_copy() && (!t.stage.open() || all_merged(t, exists))) {
             for pane in t.panes.iter().filter_map(|p| s.pane(p)).filter(|p| p.remote.is_none()) {
                 let Some(w) = &pane.worktree else { continue };
                 let waiting = self.unit_activity(&pane.id, cx) != Some(Activity::Quiet);

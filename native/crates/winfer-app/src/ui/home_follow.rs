@@ -391,7 +391,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn pane(id: &str, provider: &str, status: AgentStatus) -> RemotePane {
-        RemotePane { id: id.into(), title: "web".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: provider.into(), status, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None, model: None, background: Vec::new() }
+        RemotePane { id: id.into(), title: "web".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: provider.into(), status, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None, model: None, background: Vec::new(), orchestrator: false }
     }
 
     fn mirrors(panes: Vec<RemotePane>) -> HashMap<String, Mirror> {

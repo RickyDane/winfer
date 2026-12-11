@@ -100,6 +100,21 @@ replies. A peer that sent `panes.get` gets the `panes`/`status` pushes the phone
 other machines' (remote tiles) are left out. `connect.presence {active: true}` tells the other side the user is at this
 machine (sent at most every 20 s while active), so it holds back its notifications for 2 min.
 
+### Threads
+
+Every machine shows the same threads: the machine a thread belongs to says what it is, the others copy it.
+
+- `panes` has `threads`, the host's own threads (no copies, no terminals); `null` while it still reads its saved
+  ones (wait for the push), missing from older versions (the peer then makes threads of the panes itself).
+- Push `threads {threads}`: the whole list, whenever it changes (also when the host's window isn't drawn).
+- A thread: `{key, title, main?, panes[], away[[machine, pane]], bucket: "ready"|"working"|"settled", settled?,
+  archived, stage?, status, provider, model?, workspace, workspaceId, updated}`. `key` is `task:<id>` or `pane:<id>`,
+  `panes` its sub-agents there, `away` its agents on other machines (listed in this thread everywhere, also on the
+  machine they run on).
+- `thread.settle {key, settled}`, `thread.archive {key, restore}`, `thread.close {key, keepAgents}` → `ack`, then the
+  host pushes its list even if nothing changed. A working thread, or one that asks something, stays live.
+- Only the owner settles idle threads, after its own hours.
+
 ### Terminals and chats
 
 | t | from | fields |
