@@ -2957,7 +2957,7 @@ mod tests {
 
     #[test]
     fn adopts_an_agents_size_but_not_stale_frames() {
-        let v = Viewport { width: 1000, height: 700, device_scale_factor: 2.0, mobile: false };
+        let v = Viewport { width: 1000, height: 700, device_scale_factor: 2.0, mobile: false, keep: false };
         let frame = |w: u32, h: u32| json!({ "deviceWidth": w, "deviceHeight": h });
         let mut sizing = Sizing::new(v.clone());
         assert_eq!(sizing.on_frame(&frame(1000, 700)), FrameAction::Check);
@@ -3238,7 +3238,7 @@ mod tests {
                 cdp.call("Page.enable", json!({}), Some(&session)).await.unwrap();
                 tabs.push((id, session));
             }
-            let v = Viewport { width: 900, height: 600, device_scale_factor: 2.0, mobile: false };
+            let v = Viewport { width: 900, height: 600, device_scale_factor: 2.0, mobile: false, keep: false };
             let mut shown: Option<String> = None;
             let mut device_pixel_frames = 0;
             for round in 0..4 {
@@ -3463,15 +3463,15 @@ mod tests {
 
     #[test]
     fn scroll_capture_cap_reduces_hidpi_and_large_remote_only() {
-        let hidpi = Viewport { width: 1200, height: 800, device_scale_factor: 2.0, mobile: false };
+        let hidpi = Viewport { width: 1200, height: 800, device_scale_factor: 2.0, mobile: false, keep: false };
         assert_eq!(scroll_capture_cap(&hidpi, false), Some((1200, 800)));
         assert_eq!(scroll_capture_cap(&hidpi, true), Some((1200, 800)));
 
-        let lo_res = Viewport { width: 1200, height: 800, device_scale_factor: 1.0, mobile: false };
+        let lo_res = Viewport { width: 1200, height: 800, device_scale_factor: 1.0, mobile: false, keep: false };
         assert_eq!(scroll_capture_cap(&lo_res, false), None);
         assert_eq!(scroll_capture_cap(&lo_res, true), Some((900, 600)));
 
-        let small_remote = Viewport { width: 600, height: 400, device_scale_factor: 1.0, mobile: false };
+        let small_remote = Viewport { width: 600, height: 400, device_scale_factor: 1.0, mobile: false, keep: false };
         assert_eq!(scroll_capture_cap(&small_remote, true), None);
 
         assert_eq!(screencast_start_params(80, None), json!({ "format": "jpeg", "quality": 80, "everyNthFrame": 1 }));
