@@ -4,6 +4,8 @@ use super::{Edit, Event};
 use crate::ui::hole::Hole;
 use gpui_kit::{App, Hitbox, Hsla, Window};
 
+pub fn load() {}
+
 pub fn setup(_: &mut App) {}
 
 pub fn available() -> bool {

@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use tauri::Manager as _;
 use winfer_backend::browser::{embedded, log};
 
 mod guard;
@@ -41,15 +40,35 @@ fn bundled() -> Option<Parts> {
     (parts.framework.is_dir() && parts.helper.is_file()).then_some(parts)
 }
 
+/// What to run, if pages are to be native views here.
+fn parts() -> Option<Parts> {
+    if std::env::var("WINFER_BROWSER_ENGINE").is_ok_and(|v| v == "stream") {
+        return None;
+    }
+    bundled().filter(|_| winfer_cef::supported())
+}
+
+fn dir() -> PathBuf {
+    crate::backend::data_dir().join("browser").join("engine")
+}
+
+/// Loads Chromium, without starting it. Before the app starts any threads: see [`winfer_cef::load`].
+pub fn load() {
+    let Some(parts) = parts() else { return };
+    let dir = dir();
+    if guard::tripped(&dir) || std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    guard::starting(&dir);
+    winfer_cef::load(&parts.framework);
+    guard::loaded(&dir);
+}
+
 /// Offers the engine to the backend, which starts it with the first page. Before the app's first
 /// window opens.
 pub fn setup(cx: &mut App) {
-    if std::env::var("WINFER_BROWSER_ENGINE").is_ok_and(|v| v == "stream") {
-        return;
-    }
-    let Some(parts) = bundled().filter(|_| winfer_cef::supported()) else { return };
-    let Ok(dir) = crate::backend::app().path().app_data_dir() else { return };
-    let dir = dir.join("browser").join("engine");
+    let Some(parts) = parts() else { return };
+    let dir = dir();
     if guard::tripped(&dir) {
         log::write("error", "the browser brought winfer down twice as it started: pages are streamed until the next update");
         return;
@@ -104,9 +123,7 @@ pub fn shutdown(rest: impl FnOnce() + Send + 'static) {
     let until = std::time::Instant::now() + Duration::from_secs(10);
     winfer_cef::run_until(|| rest.is_finished() || std::time::Instant::now() > until);
     winfer_cef::stop();
-    if let Ok(dir) = crate::backend::app().path().app_data_dir() {
-        guard::fine(&dir.join("browser").join("engine"));
-    }
+    guard::fine(&dir());
 }
 
 pub fn events() -> Option<async_channel::Receiver<Event>> {

@@ -102,6 +102,7 @@ fn main() {
         eprintln!("winfer is already running");
         return;
     };
+    ui::browser::native::load();
     telemetry::install_hooks();
     // The phone protocol's extensions this app answers (docs/mobile/protocol.md, "Features").
     winfer_backend::mobile::set_features(&winfer_core::code::mobile::PHONE_FEATURES);

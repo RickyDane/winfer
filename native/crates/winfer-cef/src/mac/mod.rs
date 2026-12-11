@@ -9,7 +9,7 @@ mod view;
 pub use child::{run_child, supported};
 pub use engine::{
     Config, Edit, Event, Host, MenuAt, MenuEntry, Opened, ViewFrame, close, close_profile, edit, find, focus, focus_host,
-    open_tab, page_has_focus, place, prepare, set_backdrop, set_covered, set_zoom, show_dev_tools, start, stop, stop_finding,
+    load, open_tab, page_has_focus, place, prepare, set_backdrop, set_covered, set_zoom, show_dev_tools, start, stop, stop_finding,
 };
 pub(crate) use engine::{Download, DownloadState, PERMISSIONS, guid};
 pub use pump::{is_running, on_main, run_until, work};

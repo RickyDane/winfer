@@ -781,10 +781,18 @@ fn call(profile: &str, method: &str, params: serde_json::Value, ready: Answer) {
     }
 }
 
+/// Loads Chromium, once. While it loads it puts its own memory allocator in place of the system's,
+/// and ends the process if another thread frees something at that moment: call this before the app
+/// has any.
+pub fn load(framework: &std::path::Path) -> bool {
+    static LOADED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOADED.get_or_init(|| child::load_framework(framework))
+}
+
 /// Starts Chromium and returns the port of its DevTools endpoint on 127.0.0.1. Main thread, with
 /// the application running; blocks for a moment.
 pub fn start(config: Config, host: Arc<dyn Host>) -> Result<u16, String> {
-    if !child::load_framework(&config.framework) {
+    if !load(&config.framework) {
         return Err(format!("couldn't load the browser from {}", config.framework.display()));
     }
     api_hash(sys::CEF_API_VERSION_LAST, 0);

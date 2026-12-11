@@ -21,7 +21,16 @@ pub fn tripped(dir: &Path) -> bool {
 }
 
 pub fn starting(dir: &Path) {
-    _ = std::fs::write(file(dir), format!("{} {}", env!("CARGO_PKG_VERSION"), failed(dir) + 1));
+    count(dir, failed(dir) + 1);
+}
+
+/// Takes back one [`starting`]: it got this far, and starts in earnest later.
+pub fn loaded(dir: &Path) {
+    count(dir, failed(dir).saturating_sub(1));
+}
+
+fn count(dir: &Path, failed: u32) {
+    _ = std::fs::write(file(dir), format!("{} {failed}", env!("CARGO_PKG_VERSION")));
 }
 
 /// It runs, or ended as it should.
@@ -40,8 +49,12 @@ mod tests {
         starting(&dir);
         assert!(!tripped(&dir));
         fine(&dir);
+        for _ in 0..2 {
+            starting(&dir);
+            loaded(&dir);
+        }
         starting(&dir);
-        assert!(!tripped(&dir));
+        assert!(!tripped(&dir), "loading it isn't a bad start");
         starting(&dir);
         assert!(tripped(&dir));
         std::fs::write(file(&dir), "0.0.1 5").unwrap();
