@@ -2630,8 +2630,10 @@ fn notice_row(env: &Env, key: &str, text: &str, error: bool) -> AnyElement {
     if let Some(rest) = text.strip_prefix(ANSWERED_PREFIX) {
         // Mockup `.qdone`: "✓ Answered 3 questions  Logos: Brand colour · Icon size: 16 px".
         let (line, summary) = rest.split_once('\n').unwrap_or((rest, ""));
-        return enter(env, key, div().w_full().flex().items_center().gap(ROW_GAP).h(px(ROW_H)).text_size(env.small()).text_color(c.muted)
-            .child(icon_col(Icon::new(IconName::Check).size(ROW_ICON).text_color(c.success)))
+        // In place of an icon, a small arrow bending from the question above into this line.
+        return enter(env, key, div().relative().w_full().flex().items_center().gap(ROW_GAP).h(px(ROW_H)).text_size(env.small()).text_color(c.muted)
+            .child(answer_arrow(c.muted))
+            .child(div().w(ROW_ICON).flex_shrink_0())
             .child(div().flex_shrink_0().child(line.to_string()))
             .when(!summary.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(summary.to_string()))));
     }
@@ -2644,6 +2646,35 @@ fn notice_row(env: &Env, key: &str, text: &str, error: bool) -> AnyElement {
             .child(icon_col(Icon::new(icon).size(ROW_ICON).text_color(color)).mt(px(3.0)))
             .child(div().min_w_0().whitespace_normal().child(first.to_string())))
         .when(!rest.is_empty(), |d| d.child(div().ml(ROW_INDENT).font_family(env.mono.clone()).text_size(T_XS).text_color(c.muted).whitespace_normal().max_h(px(160.0)).overflow_hidden().child(rest.to_string()))))
+}
+
+/// The answered line's arrow, in the icon column: a short stem down, a rounded bend, then right
+/// to a small arrowhead short of the label.
+fn answer_arrow(color: Hsla) -> impl IntoElement {
+    const STROKE: f32 = 1.0;
+    const BEND: f32 = 3.0;
+    const HEAD: f32 = 2.0;
+    let (x, mid) = (6.0, ROW_H / 2.0);
+    let (top, tip) = (mid - 7.0, x + 8.0);
+    canvas(|_, _, _| {}, move |bounds, _, window, _| {
+        let at = |dx: f32, dy: f32| point(bounds.origin.x + px(dx), bounds.origin.y + px(dy));
+        let mut path = PathBuilder::stroke(px(STROKE));
+        path.move_to(at(x, top));
+        path.line_to(at(x, mid - BEND));
+        path.curve_to(at(x + BEND, mid), at(x, mid));
+        path.line_to(at(tip, mid));
+        path.move_to(at(tip - HEAD, mid - HEAD));
+        path.line_to(at(tip, mid));
+        path.line_to(at(tip - HEAD, mid + HEAD));
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    })
+    .absolute()
+    .left_0()
+    .top_0()
+    .w(px(tip + STROKE))
+    .h(px(ROW_H))
 }
 
 fn handoff_row(env: &Env, key: &str, from_model: &str, from_actual: Option<&str>, to_model: &str) -> AnyElement {
