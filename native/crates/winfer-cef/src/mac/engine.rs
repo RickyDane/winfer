@@ -5,7 +5,7 @@ use super::{application, child, pump, view};
 use crate::bridge::{self, Bridge};
 use cef::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -150,8 +150,10 @@ struct State {
     contexts: HashMap<String, RequestContext>,
     downloads: HashMap<u32, Running>,
     menu: MenuAt,
-    /// Profiles and origins that were given the user's location.
-    locatable: Vec<(String, Option<String>)>,
+    /// What pages were let or kept from: profile, origin (None: all), permission, which.
+    permissions: Vec<(String, Option<String>, String, bool)>,
+    /// The sites each profile went to: profiles in memory take no setting for all of them.
+    visited: HashMap<String, HashSet<String>>,
     next_key: TabKey,
     next_call: c_int,
 }
@@ -160,6 +162,12 @@ impl State {
     fn key(&mut self) -> TabKey {
         self.next_key += 1;
         self.next_key
+    }
+
+    /// Whether a page of `profile` (None: any) may have the location.
+    fn locatable(&self, profile: &str, origin: Option<&str>) -> bool {
+        let same = |o: &str| origin.is_none_or(|origin| o.trim_end_matches('/') == origin.trim_end_matches('/'));
+        self.permissions.iter().any(|(p, o, name, allow)| *allow && name == "geolocation" && p == profile && o.as_deref().is_none_or(same))
     }
 
     fn find(&self, target: &str) -> Option<(TabKey, &Tab)> {
@@ -272,13 +280,14 @@ wrap_life_span_handler! {
             let host = browser.host();
             let registration = host.as_ref().and_then(|h| h.add_dev_tools_message_observer(Some(&mut Observer::new(self.key))));
             STATE.with_borrow_mut(|s| {
+                let locatable = s.tabs.get(&self.key).is_some_and(|t| s.locatable(&t.profile, None));
                 if let Some(tab) = s.tabs.get_mut(&self.key) {
                     tab.browser = Some(browser.clone());
                     tab._observer = registration;
                     if let Some(container) = &tab.container {
                         container.filled();
                         // A hidden page's question whether it may have the location isn't asked.
-                        if s.locatable.iter().any(|(p, _)| *p == tab.profile) {
+                        if locatable {
                             container.keep_awake();
                         }
                     }
@@ -556,6 +565,14 @@ wrap_request_handler! {
     struct Requests { key: TabKey, }
 
     impl RequestHandler {
+        fn on_before_browse(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, _user_gesture: c_int, _is_redirect: c_int) -> c_int {
+            let profile = STATE.with_borrow(|s| s.tabs.get(&self.key).map(|t| t.profile.clone()));
+            if let (Some(profile), Some(request)) = (profile, request) {
+                visit(&profile, &text(&request.url()));
+            }
+            0
+        }
+
         /// ⌘-click and middle click on a link.
         fn on_open_urlfrom_tab(
             &self,
@@ -647,8 +664,11 @@ impl bridge::Engine for Remote {
         pump::on_main(move || call(&profile, method, params, ready));
     }
 
-    fn set_permission(&self, profile: String, origin: Option<String>, permission: String, allow: Option<bool>) {
-        pump::on_main(move || _ = set_permission(&profile, origin.as_deref(), &permission, allow));
+    fn set_permission(&self, profile: String, origin: Option<String>, permission: String, allow: Option<bool>, done: Box<dyn FnOnce() + Send>) {
+        pump::on_main(move || {
+            set_permission(&profile, origin.as_deref(), &permission, allow);
+            done();
+        });
     }
 
     fn cancel_download(&self, guid: String) {
@@ -716,30 +736,15 @@ pub fn start(config: Config, host: Arc<dyn Host>) -> Result<u16, String> {
     Ok(own)
 }
 
-wrap_request_context_handler! {
-    struct ProfileReady { }
-
-    impl RequestContextHandler {
-        fn on_request_context_initialized(&self, context: Option<&mut RequestContext>) {
-            // A page's second download would ask, and nothing here asks.
-            if let Some(context) = context {
-                context.set_content_setting(None, None, ContentSettingTypes::AUTOMATIC_DOWNLOADS, ContentSettingValues::ALLOW);
-            }
-        }
-    }
-}
-
 /// What [`set_permission`] can set. Only these: for some others (midi, storageAccess) Chromium ends
 /// the process over the call.
 pub(crate) const PERMISSIONS: [&str; 11] = [
     "geolocation", "notifications", "audioCapture", "videoCapture", "backgroundSync", "sensors", "paymentHandler", "idleDetection", "clipboardReadWrite", "windowManagement", "localFonts",
 ];
 
-/// Lets `origin` (None: every page) in `profile` use `permission`, as DevTools names it, or keeps
-/// it from it; None for `allow` goes back to the default. False: not one that can be set.
-fn set_permission(profile: &str, origin: Option<&str>, permission: &str, allow: Option<bool>) -> bool {
+fn setting(permission: &str) -> Option<ContentSettingTypes> {
     use ContentSettingTypes as T;
-    let kind = match permission {
+    Some(match permission {
         "geolocation" => T::GEOLOCATION,
         "notifications" => T::NOTIFICATIONS,
         "audioCapture" => T::MEDIASTREAM_MIC,
@@ -751,23 +756,55 @@ fn set_permission(profile: &str, origin: Option<&str>, permission: &str, allow: 
         "clipboardReadWrite" => T::CLIPBOARD_READ_WRITE,
         "windowManagement" => T::WINDOW_MANAGEMENT,
         "localFonts" => T::LOCAL_FONTS,
-        _ => return false,
-    };
-    let Some(context) = STATE.with_borrow(|s| s.contexts.get(profile).cloned()) else { return false };
+        _ => return None,
+    })
+}
+
+/// A site is about to load in `profile`: gives it what goes for every page.
+fn visit(profile: &str, url: &str) {
+    let Some((scheme, rest)) = url.split_once("://").filter(|(scheme, _)| scheme.starts_with("http")) else { return };
+    let origin = format!("{scheme}://{}", rest.split(['/', '?', '#']).next().unwrap_or_default());
+    let Some((context, all)) = STATE.with_borrow_mut(|s| {
+        let context = s.contexts.get(profile).cloned()?;
+        s.visited.entry(profile.to_string()).or_default().insert(origin.clone()).then_some(())?;
+        let all: Vec<_> = s.permissions.iter().filter(|(p, o, ..)| p == profile && o.is_none()).map(|(_, _, name, allow)| (name.clone(), *allow)).collect();
+        Some((context, all))
+    }) else { return };
+    // A page's second download would ask, and nothing here asks.
+    context.set_content_setting(Some(&origin.as_str().into()), None, ContentSettingTypes::AUTOMATIC_DOWNLOADS, ContentSettingValues::ALLOW);
+    for (name, allow) in all {
+        if let Some(kind) = setting(&name) {
+            context.set_content_setting(Some(&origin.as_str().into()), None, kind, if allow { ContentSettingValues::ALLOW } else { ContentSettingValues::BLOCK });
+        }
+    }
+}
+
+/// Lets `origin` (None: every page) in `profile` use `permission`, as DevTools names it, or keeps
+/// it from it; None for `allow` goes back to the default. False: not one that can be set.
+fn set_permission(profile: &str, origin: Option<&str>, permission: &str, allow: Option<bool>) -> bool {
+    let Some(kind) = setting(permission) else { return false };
+    let Some((context, origins)) = STATE.with_borrow_mut(|s| {
+        let context = s.contexts.get(profile).cloned()?;
+        s.permissions.retain(|(p, o, n, _)| (p.as_str(), o.as_deref(), n.as_str()) != (profile, origin, permission));
+        if let Some(allow) = allow {
+            s.permissions.push((profile.to_string(), origin.map(str::to_string), permission.to_string(), allow));
+        }
+        if permission == "geolocation" && allow == Some(true) {
+            s.tabs.values().filter(|t| t.profile == profile).filter_map(|t| t.container.as_ref()).for_each(|c| c.keep_awake());
+        }
+        let origins = match origin {
+            Some(origin) => vec![origin.to_string()],
+            None => s.visited.get(profile).into_iter().flatten().cloned().collect(),
+        };
+        Some((context, origins))
+    }) else { return false };
     let value = match allow {
         Some(true) => ContentSettingValues::ALLOW,
         Some(false) => ContentSettingValues::BLOCK,
         None => ContentSettingValues::DEFAULT,
     };
-    context.set_content_setting(origin.map(CefString::from).as_ref(), None, kind, value);
-    if permission == "geolocation" {
-        STATE.with_borrow_mut(|s| {
-            s.locatable.retain(|(p, o)| (p.as_str(), o.as_deref()) != (profile, origin));
-            if allow == Some(true) {
-                s.locatable.push((profile.to_string(), origin.map(str::to_string)));
-                s.tabs.values().filter(|t| t.profile == profile).filter_map(|t| t.container.as_ref()).for_each(|c| c.keep_awake());
-            }
-        });
+    for origin in origins {
+        context.set_content_setting(Some(&origin.as_str().into()), None, kind, value);
     }
     true
 }
@@ -793,7 +830,7 @@ wrap_permission_handler! {
             let let_have = location
                 && STATE.with_borrow(|s| {
                     let Some(tab) = s.tabs.get(&self.key) else { return false };
-                    s.locatable.iter().any(|(p, o)| *p == tab.profile && o.as_ref().is_none_or(|o| o.trim_end_matches('/') == origin.trim_end_matches('/')))
+                    s.locatable(&tab.profile, Some(&origin))
                 });
             callback.cont(if let_have { PermissionRequestResult::ACCEPT } else { PermissionRequestResult::DISMISS });
             1
@@ -805,7 +842,7 @@ wrap_permission_handler! {
 /// it's called once it exists.
 pub fn open_tab(profile: &str, url: &str, ready: impl FnOnce(Result<Opened, String>) + Send + 'static) {
     if STATE.with_borrow(|s| !s.contexts.contains_key(profile)) {
-        let Some(context) = request_context_create_context(Some(&RequestContextSettings::default()), Some(&mut ProfileReady::new())) else {
+        let Some(context) = request_context_create_context(Some(&RequestContextSettings::default()), None) else {
             return ready(Err("couldn't create the browser profile".into()));
         };
         STATE.with_borrow_mut(|s| s.contexts.insert(profile.to_string(), context));
@@ -846,6 +883,8 @@ fn open_in(profile: &str, url: &str, ready: Ready) {
 pub fn close_profile(name: &str) {
     let (browsers, context) = STATE.with_borrow_mut(|s| {
         let browsers: Vec<_> = s.tabs.values().filter(|t| t.profile == name).filter_map(|t| t.browser.clone()).collect();
+        s.permissions.retain(|(p, ..)| p != name);
+        s.visited.remove(name);
         (browsers, s.contexts.remove(name))
     });
     for host in browsers.iter().filter_map(|b| b.host()) {

@@ -27,7 +27,7 @@ pub(crate) trait Engine: Send + Sync + 'static {
     fn close_profile(&self, name: String);
     /// A DevTools command to one of the profile's tabs, without a connection; None: it has no tab.
     fn call(&self, profile: String, method: &'static str, params: Value, ready: Box<dyn FnOnce(Option<Res<Value>>) + Send>);
-    fn set_permission(&self, profile: String, origin: Option<String>, permission: String, allow: Option<bool>);
+    fn set_permission(&self, profile: String, origin: Option<String>, permission: String, allow: Option<bool>, done: Box<dyn FnOnce() + Send>);
     fn cancel_download(&self, guid: String);
 }
 
@@ -294,6 +294,12 @@ impl Bridge {
         self.with_helper(profile.into(), async |_| self.ask(profile, method, &params).await).await??.ok_or_else(|| "the browser has no tab to ask".into())
     }
 
+    async fn set_permission(&self, profile: String, origin: Option<String>, name: String, allow: Option<bool>) {
+        let (tx, rx) = oneshot::channel();
+        self.engine.set_permission(profile, origin, name, allow, Box::new(move || _ = tx.send(())));
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+    }
+
     /// Where `profile`'s next download goes; None refuses it.
     pub(crate) fn download_dir(&self, profile: &str) -> Option<PathBuf> {
         let state = self.state.lock().unwrap();
@@ -387,7 +393,7 @@ impl Drop for Ended {
             (permissions, contexts)
         };
         for (profile, origin, name) in permissions {
-            bridge.engine.set_permission(profile, origin, name, None);
+            bridge.engine.set_permission(profile, origin, name, None, Box::new(|| ()));
         }
         for profile in contexts {
             bridge.engine.close_profile(profile);
@@ -542,7 +548,7 @@ impl Connection {
             }
             "Browser.grantPermissions" => {
                 for name in p["permissions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    self.set_permission(&self.context(c)?, p["origin"].as_str(), name, Some(true))?;
+                    self.set_permission(&self.context(c)?, p["origin"].as_str(), name, Some(true)).await?;
                 }
                 Ok(json!({}))
             }
@@ -553,7 +559,7 @@ impl Connection {
                     Some("denied") => Some(false),
                     _ => None,
                 };
-                self.set_permission(&self.context(c)?, p["origin"].as_str(), permission_type(name).ok_or_else(|| format!("Invalid permission descriptor: {name}"))?, allow)?;
+                self.set_permission(&self.context(c)?, p["origin"].as_str(), permission_type(name).ok_or_else(|| format!("Invalid permission descriptor: {name}"))?, allow).await?;
                 Ok(json!({}))
             }
             "Browser.resetPermissions" => {
@@ -561,7 +567,7 @@ impl Connection {
                 let profile = bridge.profile(&context)?;
                 let set: Vec<_> = bridge.state.lock().unwrap().permissions.extract_if(.., |(_, at, ..)| *at == context).collect();
                 for (_, _, origin, name) in set {
-                    bridge.engine.set_permission(profile.clone(), origin, name, None);
+                    bridge.set_permission(profile.clone(), origin, name, None).await;
                 }
                 Ok(json!({}))
             }
@@ -575,7 +581,7 @@ impl Connection {
         }
     }
 
-    fn set_permission(&self, context: &str, origin: Option<&str>, name: &str, allow: Option<bool>) -> Res<()> {
+    async fn set_permission(&self, context: &str, origin: Option<&str>, name: &str, allow: Option<bool>) -> Res<()> {
         let profile = self.bridge.profile(context)?;
         if !crate::PERMISSIONS.contains(&name) {
             return match name {
@@ -586,13 +592,14 @@ impl Connection {
         }
         let origin = origin.map(str::to_string);
         let entry = (self.id, context.to_string(), origin.clone(), name.to_string());
-        let mut state = self.bridge.state.lock().unwrap();
-        state.permissions.retain(|e| *e != entry);
-        if allow.is_some() {
-            state.permissions.push(entry);
+        {
+            let mut state = self.bridge.state.lock().unwrap();
+            state.permissions.retain(|e| *e != entry);
+            if allow.is_some() {
+                state.permissions.push(entry);
+            }
         }
-        drop(state);
-        self.bridge.engine.set_permission(profile, origin, name.to_string(), allow);
+        self.bridge.set_permission(profile, origin, name.to_string(), allow).await;
         Ok(())
     }
 

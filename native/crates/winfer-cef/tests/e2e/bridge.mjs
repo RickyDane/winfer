@@ -96,6 +96,13 @@ await check('Playwright: a context of its own, separate and thrown away', async 
   await c.grantPermissions(['geolocation', 'clipboard-read', 'clipboard-write'], { origin: site.url });
   await c.setGeolocation({ latitude: 5, longitude: 6 });
   eq(await page.evaluate('new Promise(r=>navigator.geolocation.getCurrentPosition(p=>r(p.coords.latitude),e=>r(e.message)))'), 5);
+  await c.clearPermissions();
+  await c.grantPermissions(['notifications']);
+  eq(await page.evaluate('Notification.permission'), 'granted');
+  await page.goto(site.url.replace('127.0.0.1', 'localhost') + '/other');
+  eq(await page.evaluate('Notification.permission'), 'granted');
+  await c.clearPermissions();
+  eq(await page.evaluate('Notification.permission'), 'default');
   await popup.close();
   eq(c.pages().length, 1);
   eq((await dev.send('Storage.getCookies', { browserContextId: context })).cookies.map(x => x.name).sort(), ['here', 'kept']);
