@@ -1142,6 +1142,19 @@ impl Root {
         }
     }
 
+    /// Shows the browser for a page about to open in it: its own window while it's undocked (the
+    /// side panel stays as it is), else the side panel's Browser tab.
+    pub(super) fn reveal_browser(&mut self, cx: &mut Context<Self>) {
+        if self.browser_window.is_some() {
+            self.raise_browser_window(cx);
+            return;
+        }
+        self.update_state(cx, |s| {
+            s.browser_open = true;
+            s.side_panel = Some(SidePanel::Browser);
+        });
+    }
+
     /// Brings the undocked browser window to the front.
     pub(super) fn raise_browser_window(&self, cx: &mut Context<Self>) {
         let Some(handle) = self.browser_window else { return };
@@ -1298,10 +1311,7 @@ impl Root {
                             let chosen = this.state.read(cx).editor.clone();
                             this.open_in_editor(found, chosen, cx);
                         } else if found.ends_with(".html") || found.ends_with(".htm") || found.ends_with(".svg") {
-                            this.update_state(cx, |s| {
-                                s.browser_open = true;
-                                s.side_panel = Some(SidePanel::Browser);
-                            });
+                            this.reveal_browser(cx);
                             this.browser.update(cx, |b, cx| b.open_url(format!("file://{found}"), crate::ui::browser::OpenMode::ReuseExact, None, cx)).detach();
                         } else {
                             this.viewer.update(cx, |v, cx| v.open(found, line, false, cx));

@@ -1170,10 +1170,7 @@ impl Root {
                 }
             }),
             C::BrowserOpen { url, mode } => {
-                self.update_state(cx, |s| {
-                    s.browser_open = true;
-                    s.side_panel = Some(SidePanel::Browser);
-                });
+                self.reveal_browser(cx);
                 self.browser.update(cx, |b, cx| b.open_url(url, mode, None, cx)).detach();
             }
             C::BrowserNewTab => self.browser.update(cx, |b, cx| b.new_tab(cx)),
@@ -1193,10 +1190,6 @@ impl Root {
             C::ShowReleaseNotes(available) => self.show_release_notes(available, cx),
             C::BrowserUndock => self.toggle_browser_window(window, cx),
             C::BrowserFocusUrl => {
-                self.update_state(cx, |s| {
-                    s.browser_open = true;
-                    s.side_panel = Some(SidePanel::Browser);
-                });
                 if let Some(handle) = self.browser_window {
                     // In its own window: bring that forward and focus the address bar there.
                     let browser = self.browser.clone();
@@ -1207,6 +1200,7 @@ impl Root {
                         });
                     });
                 } else {
+                    self.reveal_browser(cx);
                     self.browser.update(cx, |b, cx| b.focus_address(window, cx));
                 }
             }

@@ -2372,10 +2372,7 @@ impl Root {
     fn show_remote_browser(&mut self, peer: &str, ws: Option<&str>, cx: &mut Context<Self>) {
         let shown = self.browser.update(cx, |b, cx| b.show_server(peer, ws, cx));
         if shown {
-            self.update_state(cx, |s| {
-                s.browser_open = true;
-                s.side_panel = Some(crate::model::SidePanel::Browser);
-            });
+            self.reveal_browser(cx);
         } else {
             self.toast("That machine has no workspace yet.", cx);
         }

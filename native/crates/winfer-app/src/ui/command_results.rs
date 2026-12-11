@@ -813,10 +813,7 @@ impl Root {
         if self.bubble_routes_to_desktop() {
             return Checked::Done(self.desktop_open_url(&url, &Value::Null, cx));
         }
-        self.update_state(cx, |s| {
-            s.browser_open = true;
-            s.side_panel = Some(SidePanel::Browser);
-        });
+        self.reveal_browser(cx);
         let opened = self.browser.update(cx, |b, cx| b.open_url(url.clone(), mode, None, cx));
         Checked::Later(cx.spawn(async move |_, _| match opened.await {
             Ok(Some((title, _))) => Ok(format!("Opened {url} in the browser tab that showed “{title}”.")),
