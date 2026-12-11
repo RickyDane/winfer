@@ -1458,7 +1458,7 @@ impl BrowserPanel {
             "browser://file-chooser" => {
                 let (Some(ws), Some(tab), Some(node)) = (payload["workspaceId"].as_str(), payload["targetId"].as_str(), payload["node"].as_i64()) else { return };
                 // Only for the page the user is looking at.
-                if !self.state.read(cx).browser_open || !self.active().is_some_and(|(w, t)| w == ws && t.id == tab) {
+                if !(self.undocked || self.state.read(cx).browser_open) || !self.active().is_some_and(|(w, t)| w == ws && t.id == tab) {
                     return;
                 }
                 if ops::is_remote(ws) {
@@ -1534,8 +1534,10 @@ impl BrowserPanel {
                 if !self.tabs.contains_key(ws) && !self.blocked(ws) {
                     self.open_workspace(ws.to_string(), cx);
                 }
+                // In its own window it already shows: the side panel stays as it is.
+                let undocked = self.undocked;
                 self.state.update(cx, |s, cx| {
-                    if !s.browser_open || s.side_panel != Some(crate::model::SidePanel::Browser) {
+                    if !undocked && (!s.browser_open || s.side_panel != Some(crate::model::SidePanel::Browser)) {
                         s.side_panel = Some(crate::model::SidePanel::Browser);
                         s.browser_open = true;
                         cx.notify();

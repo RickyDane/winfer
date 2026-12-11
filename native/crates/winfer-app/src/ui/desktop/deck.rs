@@ -848,10 +848,7 @@ impl Root {
                 } else if [".html", ".htm", ".svg"].iter().any(|e| target.to_ascii_lowercase().ends_with(e)) {
                     // A page opens interactive in the browser panel, as from the chat.
                     self.show_main(window, cx);
-                    self.update_state(cx, |s| {
-                        s.browser_open = true;
-                        s.side_panel = Some(SidePanel::Browser);
-                    });
+                    self.reveal_browser(cx);
                     self.browser.update(cx, |b, cx| b.open_url(format!("file://{target}"), crate::ui::browser::OpenMode::ReuseExact, None, cx)).detach();
                 } else {
                     self.show_main(window, cx);
