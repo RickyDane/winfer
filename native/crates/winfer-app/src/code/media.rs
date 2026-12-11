@@ -36,10 +36,31 @@ pub fn image_of(name: &str, input: &Value, output: &str, ok: Option<bool>, cwd: 
 
 /// The page a tool row shows: for a `show_html` call that didn't fail.
 pub fn html_of(name: &str, input: &Value, output: &str, ok: Option<bool>) -> Option<HtmlSpec> {
+    html_at(name, input, output, ok, None)
+}
+
+/// The copy a `show_html` call's page is read from, when it was given by `path` (on the machine
+/// that ran it): None for a page given inline.
+pub fn html_file(name: &str, input: &Value, output: &str, ok: Option<bool>) -> Option<PathBuf> {
     if ok == Some(false) || !is_show_html(name) {
         return None;
     }
-    let args = media::shown_html_args(input, output)?;
+    media::shown_html_args(input, output)?.get("path").and_then(Value::as_str).map(PathBuf::from)
+}
+
+/// `html_of`, with its copy read from `here` (another machine's page, fetched here).
+pub fn html_of_copy(name: &str, input: &Value, output: &str, ok: Option<bool>, here: &Path) -> Option<HtmlSpec> {
+    html_at(name, input, output, ok, Some(here))
+}
+
+fn html_at(name: &str, input: &Value, output: &str, ok: Option<bool>, here: Option<&Path>) -> Option<HtmlSpec> {
+    if ok == Some(false) || !is_show_html(name) {
+        return None;
+    }
+    let mut args = media::shown_html_args(input, output)?;
+    if let (Some(here), Some(_)) = (here, args.get("path")) {
+        args["path"] = Value::from(here.to_string_lossy().into_owned());
+    }
     let Some(copy) = args.get("path").and_then(Value::as_str) else { return HtmlSpec::parse(&args).ok() };
     // Rows are drawn every frame, and a copy is named by its content: read it once.
     thread_local!(static READ: std::cell::RefCell<std::collections::HashMap<String, HtmlSpec>> = Default::default());
@@ -155,6 +176,23 @@ mod tests {
         assert!(html_of("winfer · show_html", &json!({ "html": "x" }), "", Some(false)).is_none());
         assert!(html_of("winfer · show_html", &json!({ "html": "" }), "", None).is_none());
         assert!(is_media("winfer · show_html") && is_media("mcp__winfer__show_image") && !is_media("winfer · visualize"));
+    }
+
+    #[test]
+    fn another_machines_page_is_read_from_its_copy_fetched_here() {
+        let input = json!({ "path": "~/report.html", "title": "Report" });
+        let output = "Shown.\nStored at: /there/data/chat-html-src/ab12.html";
+        let name = "winfer · show_html";
+        assert_eq!(html_file(name, &input, output, Some(true)).as_deref(), Some(Path::new("/there/data/chat-html-src/ab12.html")));
+        assert!(html_file(name, &json!({ "html": "<b>x</b>" }), "", Some(true)).is_none(), "inline: nothing to fetch");
+        assert!(html_file(name, &input, output, Some(false)).is_none());
+        let dir = std::env::temp_dir().join(format!("winfer-remote-page-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let here = dir.join("copy.html");
+        std::fs::write(&here, "<h1>Hi</h1>").unwrap();
+        let spec = html_of_copy(name, &input, output, Some(true), &here).unwrap();
+        assert_eq!((spec.html.as_str(), spec.title.as_deref()), ("<h1>Hi</h1>", Some("Report")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

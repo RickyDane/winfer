@@ -3107,7 +3107,7 @@ fn icon_row(env: &Env, item: &Item) -> bool {
         Item::Tool { name, input, output, ok, .. } => {
             !is_chart(item)
                 && crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()).is_none()
-                && crate::code::media::html_of(name, input, output, *ok).is_none()
+                && super::media::page_of(env.remote.as_deref(), name, input, output, *ok).is_none()
         }
         _ => false,
     }
@@ -3132,7 +3132,10 @@ pub(super) fn render_item(env: &Env, item: &Item, first: bool, prev: Option<&Ite
         Item::Reasoning { key, text, streaming, started, ended } => reasoning_row(env, key, text, *streaming, *started, *ended, link_up, link_down),
         Item::Tool { key, .. } if is_chart(item) => report_row(env, key, std::iter::once(item)),
         Item::Tool { key, name, input, output, ok, .. } if let Some(shown) = crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()) => super::media::image_row(env, key, &shown),
-        Item::Tool { key, name, input, output, ok, ended, .. } if let Some(spec) = crate::code::media::html_of(name, input, output, *ok) => super::media::html_row(env, key, &spec, *ok == Some(true) || ended.is_some()),
+        Item::Tool { key, name, input, output, ok, ended, .. } if let Some(page) = super::media::page_of(env.remote.as_deref(), name, input, output, *ok) => match page {
+            super::media::Page::Ready(spec) => super::media::html_row(env, key, &spec, *ok == Some(true) || ended.is_some()),
+            super::media::Page::Fetching => super::media::fetching_row(env, key, env.remote.as_deref().unwrap_or_default(), "the page", None),
+        },
         Item::Tool { key, name, title, input, output, ok, diff, started, ended } => tool_row(env, key, name, title, input, output, *ok, diff.as_deref(), *started, *ended, link_up, link_down),
         Item::Notice { key, text, error, .. } => notice_row(env, key, text, *error),
         Item::Handoff { key, from_model, from_actual, to_model } => handoff_row(env, key, from_model, from_actual.as_deref(), to_model),
@@ -4303,10 +4306,10 @@ impl Render for CodeView {
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
         let remote = self.app.read(cx).pane(&pane_id).and_then(|p| p.remote.as_ref()).map(|r| r.peer.clone());
         let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 32.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()) };
-        self.request_snapshots(&items, env.width, super::media::page_theme(&c, &fonts::sans(cx), &mono), cx);
         if let Some(peer) = env.remote.clone() {
-            self.request_remote_images(&items, &peer, env.cwd.clone().as_deref(), cx);
+            self.request_remote_media(&items, &peer, env.cwd.clone().as_deref(), cx);
         }
+        self.request_snapshots(&items, env.remote.as_deref(), env.width, super::media::page_theme(&c, &fonts::sans(cx), &mono), cx);
         let covered = self.has_blocking_modal(cx) || self.popup != 0;
         super::live_html::set_state(cx.entity_id(), covered, self.list.viewport_bounds());
         let rows = self.rows.clone();

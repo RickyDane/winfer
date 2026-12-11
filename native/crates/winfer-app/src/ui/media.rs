@@ -144,13 +144,46 @@ fn opener(env: &Env) -> OpenWith {
     })
 }
 
+/// A picture or page of another machine's chat while its file comes over from `peer`.
+pub(super) fn fetching_row(env: &Env, key: &str, peer: &str, label: &str, caption_text: Option<&str>) -> AnyElement {
+    let c = env.c;
+    let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+    let loading = div().flex().items_center().gap_2().px_3().py_2().rounded_lg().border_1().border_color(c.edge).bg(c.raised).text_size(T_SM).text_color(c.muted)
+        .child(spinner(c.muted, 14.0, SharedString::from(format!("cw-fetch-spin-{key}"))))
+        .child(format!("Loading {label} from {machine}…"));
+    let row = div().w_full().py(px(if env.compact { 3.0 } else { 6.0 })).flex().flex_col().gap_1p5().items_start();
+    enter(env, key, row.child(loading).children(caption(c, caption_text)))
+}
+
+/// What a `show_html` row shows.
+pub(super) enum Page {
+    Ready(HtmlSpec),
+    /// Another machine's page, its file on the way here.
+    Fetching,
+}
+
+/// The page a `show_html` call shows in a chat of this machine or of `remote`'s: None when it
+/// shows none (a failed call, or a copy that couldn't be fetched), so it's drawn as a tool row.
+pub(super) fn page_of(remote: Option<&str>, name: &str, input: &serde_json::Value, output: &str, ok: Option<bool>) -> Option<Page> {
+    let (Some(peer), Some(there)) = (remote, calc::html_file(name, input, output, ok)) else { return calc::html_of(name, input, output, ok).map(Page::Ready) };
+    match fetched(peer, &there) {
+        Some(Fetched::Ready(here)) => calc::html_of_copy(name, input, output, ok, &here).map(Page::Ready),
+        Some(Fetched::Failed(_)) => None,
+        Some(Fetched::Loading) | None => Some(Page::Fetching),
+    }
+}
+
+fn fetched(peer: &str, there: &Path) -> Option<Fetched> {
+    FETCHED.with(|f| f.borrow().get(&(peer.to_string(), there.to_path_buf())).cloned())
+}
+
 /// A `show_image` call: the picture sized to the column, click to enlarge.
 pub(super) fn image_row(env: &Env, key: &str, s: &Shown) -> AnyElement {
     let c = env.c;
     // Another machine's chat: its picture is a file over there, shown from the copy fetched here.
     let here;
     let s = match (&env.remote, &s.file) {
-        (Some(peer), Some(there)) => match FETCHED.with(|f| f.borrow().get(&(peer.clone(), there.clone())).cloned()) {
+        (Some(peer), Some(there)) => match fetched(peer, there) {
             Some(Fetched::Ready(file)) => {
                 here = Shown { file: Some(file), ..s.clone() };
                 &here
@@ -159,14 +192,7 @@ pub(super) fn image_row(env: &Env, key: &str, s: &Shown) -> AnyElement {
                 here = Shown { file: None, url: None, ..s.clone() };
                 &here
             }
-            _ => {
-                let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
-                let loading = div().flex().items_center().gap_2().px_3().py_2().rounded_lg().border_1().border_color(c.edge).bg(c.raised).text_size(T_SM).text_color(c.muted)
-                    .child(spinner(c.muted, 14.0, SharedString::from(format!("cw-img-spin-{key}"))))
-                    .child(format!("Loading {} from {machine}…", s.label));
-                let row = div().w_full().py(px(if env.compact { 3.0 } else { 6.0 })).flex().flex_col().gap_1p5().items_start();
-                return enter(env, key, row.child(loading).children(caption(c, s.caption.as_deref())));
-            }
+            _ => return fetching_row(env, key, peer, &s.label, s.caption.as_deref()),
         },
         _ => s,
     };
@@ -299,28 +325,30 @@ pub fn is_chat_page_dir(dir: &Path) -> bool {
 impl CodeView {
     /// Starts the snapshots the chat's finished pages need at `width` in `theme` (from disk when
     /// rendered before).
-    pub(super) fn request_snapshots(&mut self, items: &[Item], width: f32, theme: (String, bool), cx: &mut Context<Self>) {
+    pub(super) fn request_snapshots(&mut self, items: &[Item], remote: Option<&str>, width: f32, theme: (String, bool), cx: &mut Context<Self>) {
         for item in items {
             let Item::Tool { key, name, input, output, ok: Some(true), .. } = item else { continue };
-            let Some(spec) = calc::html_of(name, input, output, Some(true)) else { continue };
+            let Some(Page::Ready(spec)) = page_of(remote, name, input, output, Some(true)) else { continue };
             request_snapshot(key, &spec, width, theme.clone(), cx);
         }
     }
 }
 
 impl CodeView {
-    /// Copies the pictures `peer`'s chat shows (files on that machine) here, once each; the view
-    /// is redrawn as each arrives.
-    pub(super) fn request_remote_images(&mut self, items: &[Item], peer: &str, cwd: Option<&str>, cx: &mut Context<Self>) {
+    /// Copies the pictures and pages `peer`'s chat shows (files on that machine) here, once
+    /// each; the view is redrawn as each arrives.
+    pub(super) fn request_remote_media(&mut self, items: &[Item], peer: &str, cwd: Option<&str>, cx: &mut Context<Self>) {
         for item in items {
             let Item::Tool { name, input, output, ok, .. } = item else { continue };
-            let Some(there) = calc::image_of(name, input, output, *ok, cwd).and_then(|s| s.file) else { continue };
+            let picture = calc::image_of(name, input, output, *ok, cwd).and_then(|s| s.file);
+            let Some(there) = picture.clone().or_else(|| calc::html_file(name, input, output, *ok)) else { continue };
+            let picture = picture.is_some();
             let k = (peer.to_string(), there.clone());
             let retry = |f: &Fetched| matches!(f, Fetched::Failed(at) if at.elapsed() > std::time::Duration::from_secs(15));
             if FETCHED.with(|f| f.borrow().get(&k).is_some_and(|f| !retry(f))) {
                 continue;
             }
-            let cache = data_dir().join("chat-remote-images").join(remote_image_name(peer, &there));
+            let cache = data_dir().join("chat-remote-media").join(remote_file_name(peer, &there));
             if cache.is_file() {
                 FETCHED.with(|f| f.borrow_mut().insert(k, Fetched::Ready(cache)));
                 REVISION.with(|r| r.set(r.get() + 1));
@@ -333,7 +361,9 @@ impl CodeView {
                 let saved = read.and_then(|v| {
                     use base64::Engine as _;
                     let bytes = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap_or_default()).map_err(|e| e.to_string())?;
-                    image::guess_format(&bytes).map_err(|e| e.to_string())?;
+                    if picture {
+                        image::guess_format(&bytes).map_err(|e| e.to_string())?;
+                    }
                     std::fs::create_dir_all(cache.parent().unwrap()).map_err(|e| e.to_string())?;
                     std::fs::write(&cache, bytes).map_err(|e| e.to_string())?;
                     Ok(cache)
@@ -347,9 +377,9 @@ impl CodeView {
     }
 }
 
-/// The file a picture of `peer`'s (at `there` on it) is kept in here: named by both, its
-/// extension kept so it's opened as what it is.
-fn remote_image_name(peer: &str, there: &Path) -> String {
+/// The file a picture or page of `peer`'s (at `there` on it) is kept in here: named by both,
+/// its extension kept so it's opened as what it is.
+fn remote_file_name(peer: &str, there: &Path) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (peer, there).hash(&mut h);
