@@ -4,8 +4,9 @@
 //!   Lifecycle mode project filter: a button next to `+` opening a popover (`All projects`,
 //!   `No project`, per workspace).
 //! - Body: 100% threads (one calm row each, never expanding into pane trees), grouped either by
-//!   Lifecycle (`Needs you` / `Ready` / `Working` / collapsible `Settled`) or by Workspace (+ `Settled`),
-//!   followed by quiet collapsible `Archived` panes and paired remote machines when present.
+//!   Lifecycle (`Needs you` / `Ready` / `Working`) or by Workspace,
+//!   with paired remote machines when present.
+//! - Dock: the collapsible `Settled` and `Archived` sections, at the bottom in both groupings.
 //! - Footer: quiet Sessions / Review / History / Add workspace utility strip above the brand row.
 //! Collapsed, it is a 60 px icon rail.
 
@@ -72,10 +73,6 @@ pub(super) struct SidebarUi {
     reading_heads: bool,
     /// Pull requests of the threads' branches.
     pub(super) prs: super::pull_requests::PrCache,
-    /// Scroll handle for the main sidebar thread list (`#sidebar-list`).
-    list_scroll: ScrollHandle,
-    /// Scroll to the bottom on the next render after expanding a docked "Settled" header.
-    scroll_to_settled: bool,
 }
 
 /// Seconds between looks at those folders for a branch switch.
@@ -103,10 +100,49 @@ fn head_dirs(s: &AppState) -> HashSet<String> {
         .collect()
 }
 
-/// Whether the "Settled" section header should dock to the bottom of the sidebar panel
-/// (above the bottom bar) instead of floating directly under active sections in the scroll list.
-fn dock_collapsed_settled(grouping: ThreadGrouping, settled_count: usize, settled_open: bool) -> bool {
-    grouping == ThreadGrouping::Lifecycle && settled_count > 0 && !settled_open
+/// The most of the sidebar's height its bottom dock takes; longer sections scroll inside it.
+const DOCK_MAX_HEIGHT: f32 = 0.5;
+/// Rows an open docked section keeps when the other one needs the room, and their least height.
+const DOCK_MIN_ROWS: usize = 3;
+const DOCK_MIN_ROW_H: f32 = 28.0;
+
+/// A section ("Settled", "Archived") docked to the bottom of the sidebar; no rows when collapsed.
+struct DockSection {
+    id: &'static str,
+    header: AnyElement,
+    rows: Vec<AnyElement>,
+}
+
+/// The sections docked above the bottom bar: as tall as their rows, so a section opens upwards
+/// from the bottom, until `DOCK_MAX_HEIGHT`, where each one's rows scroll under its header.
+fn render_dock(sections: Vec<DockSection>, row_gap: Pixels) -> Option<AnyElement> {
+    if sections.is_empty() {
+        return None;
+    }
+    let mut dock = div()
+        .id("sidebar-dock")
+        .debug_selector(|| "sidebar-dock".to_string())
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .max_h(relative(DOCK_MAX_HEIGHT))
+        .overflow_hidden()
+        .py_1p5();
+    for DockSection { id, header, rows } in sections {
+        dock = dock.child(div().flex_shrink_0().child(header));
+        if !rows.is_empty() {
+            let min_h = px(rows.len().min(DOCK_MIN_ROWS) as f32 * DOCK_MIN_ROW_H);
+            dock = dock.child(
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .min_h(min_h)
+                    .overflow_y_scroll()
+                    .child(div().flex().flex_col().gap(row_gap).pt(row_gap).children(rows)),
+            );
+        }
+    }
+    Some(dock.into_any_element())
 }
 
 /// Whether a thread row has a third line: it has something to say there, or its folder's branch
@@ -1727,9 +1763,6 @@ impl Root {
             .cursor_pointer()
             .hover(move |d| d.text_color(c.muted))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if persist_key == "settled" && !open {
-                    this.sidebar.scroll_to_settled = true;
-                }
                 this.update_state(cx, |s| toggle_section(s, persist_key, default_open));
             }))
             .on_mouse_down(
@@ -1986,7 +2019,8 @@ impl Root {
         let mut has_leading_content = false;
         let expanded_worktrees = expanded_list(s, EXPANDED_WORKTREES);
         let settled_open = searching || section_open(s, "settled", false);
-        let mut docked_settled: Option<AnyElement> = None;
+        // "Settled" and "Archived" sit at the bottom, below the scrolling list.
+        let mut dock: Vec<DockSection> = Vec::new();
 
         match grouping {
             ThreadGrouping::Lifecycle => {
@@ -2025,7 +2059,6 @@ impl Root {
                 }
                 if !working.is_empty() || (ready.is_empty() && needs.is_empty()) {
                     body = body.child(self.render_section_header("sec-working", "Working", working_n, working_open, "working", true, !has_leading_content, c, cx));
-                    has_leading_content = true;
                     if working_open {
                         if working.is_empty() && ready.is_empty() && needs.is_empty() {
                             let empty = match (&active_filter, searching) {
@@ -2058,24 +2091,14 @@ impl Root {
                     }
                 }
                 if !sections.settled.is_empty() {
-                    if dock_collapsed_settled(grouping, sections.settled.len(), settled_open) {
-                        docked_settled = Some(
-                            div()
-                                .id("sidebar-settled-dock")
-                                .debug_selector(|| "sidebar-settled-dock".to_string())
-                                .flex_shrink_0()
-                                .pt_1p5()
-                                .pb_1p5()
-                                .child(self.render_section_header("sec-settled", "Settled", sections.settled.len(), false, "settled", false, true, c, cx))
-                                .into_any_element(),
-                        );
-                    } else {
-                        body = body.child(self.render_section_header("sec-settled", "Settled", sections.settled.len(), settled_open, "settled", false, !has_leading_content, c, cx));
-                        has_leading_content = true;
+                    let header = self.render_section_header("sec-settled", "Settled", sections.settled.len(), settled_open, "settled", false, true, c, cx);
+                    let mut rows = Vec::new();
+                    if settled_open {
                         for item in &sections.settled {
-                            body = body.children(self.render_thread_entry(item, true, threads, c, cx));
+                            rows.extend(self.render_thread_entry(item, true, threads, c, cx));
                         }
                     }
+                    dock.push(DockSection { id: "sidebar-settled-rows", header, rows });
                 }
                 // Worktrees disclosure when explicitly toggled (Toggle worktrees command).
                 if !searching && !expanded_worktrees.is_empty() {
@@ -2276,20 +2299,19 @@ impl Root {
                 }
                 if any_live_section {
                     body = body.child(cards);
-                    has_leading_content = true;
                 }
                 if !any_live_section && searching {
                     body = body.child(div().px_2p5().py_3().text_size(px(11.5)).text_color(c.subtle).child("No matching threads"));
-                    has_leading_content = true;
                 }
                 if !settled.is_empty() {
-                    body = body.child(self.render_section_header("sec-settled", "Settled", settled.len(), settled_open, "settled", false, !has_leading_content, c, cx));
-                    has_leading_content = true;
+                    let header = self.render_section_header("sec-settled", "Settled", settled.len(), settled_open, "settled", false, true, c, cx);
+                    let mut rows = Vec::new();
                     if settled_open {
                         for item in &settled {
-                            body = body.children(self.render_thread_entry(item, true, threads, c, cx));
+                            rows.extend(self.render_thread_entry(item, true, threads, c, cx));
                         }
                     }
+                    dock.push(DockSection { id: "sidebar-settled-rows", header, rows });
                 }
             }
         }
@@ -2307,17 +2329,17 @@ impl Root {
             (list, searching || section_open(s, "archived", false))
         };
         if !archived.is_empty() {
-            body = body.child(self.render_section_header("sec-archived", "Archived", archived.len(), archived_open, "archived", false, !has_leading_content, c, cx));
+            let below_rows = dock.last().is_some_and(|d| !d.rows.is_empty());
+            let header = self.render_section_header("sec-archived", "Archived", archived.len(), archived_open, "archived", false, !below_rows, c, cx);
+            let mut rows = Vec::new();
             if archived_open {
                 for (ws_name, is_no_project, pane, task_number) in &archived {
-                    body = body.child(self.render_archived_row(ws_name, *is_no_project, &ArchivedPane { pane, task_number: *task_number }, true, c, cx));
+                    rows.push(self.render_archived_row(ws_name, *is_no_project, &ArchivedPane { pane, task_number: *task_number }, true, c, cx));
                 }
             }
+            dock.push(DockSection { id: "sidebar-archived-rows", header, rows });
         }
 
-        if std::mem::take(&mut self.sidebar.scroll_to_settled) {
-            self.sidebar.list_scroll.scroll_to_bottom();
-        }
         let footer = self.render_sidebar_footer(false, review_count, &settings_tip, c, cx);
         let ungroup_zone = self.render_ungroup_zone(c, cx);
         let width = px(self.state.read(cx).sidebar_width as f32);
@@ -2335,7 +2357,6 @@ impl Root {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.sidebar.list_scroll)
                     .pt(px(SIDEBAR_LIST_INSET))
                     .pb_3()
                     // A grouped thread dropped on empty space leaves its group.
@@ -2343,7 +2364,7 @@ impl Root {
                     .child(body)
                     .children(ungroup_zone),
             )
-            .children(docked_settled)
+            .children(render_dock(dock, metrics.row_gap))
             .child(footer)
     }
 
@@ -3009,16 +3030,58 @@ mod tests {
         assert_eq!(section_header_top_pad(false), SIDEBAR_LIST_INSET);
     }
 
-    #[test]
-    fn lifecycle_docks_collapsed_settled_header_at_bottom_only_when_collapsed_and_non_empty() {
-        use super::dock_collapsed_settled;
-        use crate::model::ThreadGrouping;
+    /// The dock under a flexible list in a 600px tall sidebar, as `render_sidebar` lays it out:
+    /// one section per entry of `rows`, each row 40px tall.
+    struct DockHost {
+        settled: usize,
+        archived: usize,
+    }
 
-        assert!(dock_collapsed_settled(ThreadGrouping::Lifecycle, 3, false));
-        assert!(!dock_collapsed_settled(ThreadGrouping::Lifecycle, 0, false));
-        assert!(!dock_collapsed_settled(ThreadGrouping::Lifecycle, 3, true));
-        assert!(!dock_collapsed_settled(ThreadGrouping::Workspace, 3, false));
-        assert!(!dock_collapsed_settled(ThreadGrouping::Workspace, 3, true));
+    impl gpui_kit::Render for DockHost {
+        fn render(&mut self, _: &mut gpui_kit::Window, _: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
+            use gpui_kit::{IntoElement, ParentElement, Styled, div, px};
+            let section = |id, n: usize| super::DockSection {
+                id,
+                header: div().h(px(28.0)).into_any_element(),
+                rows: (0..n).map(|_| div().h(px(40.0)).flex_shrink_0().into_any_element()).collect(),
+            };
+            let sections = vec![section("sidebar-settled-rows", self.settled), section("sidebar-archived-rows", self.archived)];
+            div().w(px(240.0)).h(px(600.0)).flex().flex_col().overflow_hidden()
+                .child(div().flex_1().min_h_0())
+                .children(super::render_dock(sections, px(0.0)))
+        }
+    }
+
+    /// The dock's top, bottom and the heights of its two sections' rows (0 when collapsed).
+    fn dock_layout(cx: &mut gpui_kit::TestAppContext, settled: usize, archived: usize) -> (f32, f32, f32, f32) {
+        let (_, vcx) = cx.add_window_view(|_, _| DockHost { settled, archived });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let dock = vcx.debug_bounds("sidebar-dock").expect("dock drawn");
+        let mut rows = |id| vcx.debug_bounds(id).map_or(0.0, |b| f32::from(b.size.height));
+        let (s, a) = (rows("sidebar-settled-rows"), rows("sidebar-archived-rows"));
+        (f32::from(dock.top()), f32::from(dock.bottom()), s, a)
+    }
+
+    #[gpui_kit::test]
+    fn docked_sections_open_upwards_by_their_rows_and_stop_at_the_cap(cx: &mut gpui_kit::TestAppContext) {
+        let (closed_top, bottom, s, a) = dock_layout(cx, 0, 0);
+        assert_eq!((bottom, s, a), (600.0, 0.0, 0.0), "both headers sit at the bottom");
+
+        // Two rows move the dock's top up by exactly their height.
+        let (top, bottom, _, a) = dock_layout(cx, 0, 2);
+        assert_eq!((top, bottom, a), (closed_top - 80.0, 600.0, 80.0));
+
+        // Many rows stop at half the sidebar.
+        let (top, bottom, _, a) = dock_layout(cx, 0, 50);
+        assert_eq!((top, bottom), (300.0, 600.0));
+        assert!(a < 300.0);
+
+        // A long section leaves the short one its rows.
+        let (top, bottom, s, a) = dock_layout(cx, 2, 100);
+        assert_eq!((top, bottom), (300.0, 600.0));
+        assert!(s >= 56.0 && a >= 84.0, "settled {s}, archived {a}");
     }
 
     fn pane_item(id: &str, provider: &str, status: ThreadStatus, elapsed: &str) -> ThreadItem {
