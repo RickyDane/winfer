@@ -297,6 +297,30 @@ pub fn stacked(root: &LayoutNode) -> LayoutNode {
     split(SplitDir::Col, ids.iter().map(|id| leaf(id)).collect(), None)
 }
 
+/// The panes of `root` in a grid of at most `max_cols` columns (fewer when a squarer grid holds
+/// them all), equal rows in reading order: how a layout too narrow for its area shows. One
+/// column is [`stacked`]. Display only, until the user arranges the grid itself.
+pub fn reflowed(root: &LayoutNode, max_cols: usize) -> LayoutNode {
+    let ids = leaves(root);
+    let cols = max_cols.min((ids.len() as f64).sqrt().ceil() as usize).max(1);
+    if cols == 1 {
+        return stacked(root);
+    }
+    let rows: Vec<LayoutNode> = ids
+        .chunks(cols)
+        .map(|row| if row.len() == 1 { leaf(&row[0]) } else { split(SplitDir::Row, row.iter().map(|id| leaf(id)).collect(), None) })
+        .collect();
+    if rows.len() == 1 { rows.into_iter().next().unwrap() } else { split(SplitDir::Col, rows, None) }
+}
+
+/// Whether `root` shows its panes in a single column (or is a single pane).
+pub fn is_one_column(root: &LayoutNode) -> bool {
+    match root {
+        Leaf { .. } => true,
+        Split { dir, children, .. } => *dir == SplitDir::Col && children.iter().all(is_one_column),
+    }
+}
+
 /// Moves `id` next to `target` on `side`, or swaps the two for `Center`. Joining a split that
 /// already runs in that direction adds a sibling instead of nesting.
 pub fn move_pane(root: &LayoutNode, id: &str, target: &str, side: DropSide) -> LayoutNode {
@@ -411,6 +435,28 @@ mod tests {
         assert!(sizes.iter().all(|s| (s - 1.0 / 3.0).abs() < 1e-9));
         assert_eq!(tree, saved);
         assert_eq!(stacked(&leaf("a")), leaf("a"));
+    }
+
+    #[test]
+    fn reflowing_fills_the_columns_that_fit_in_reading_order() {
+        let ids: Vec<String> = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|s| s.to_string()).collect();
+        let tree = build_preset(Preset::Auto, &ids).unwrap();
+        // Seven panes, room for four columns: a squarer 3-column grid.
+        let grid = reflowed(&tree, 4);
+        let Split { dir: SplitDir::Col, children: rows, .. } = &grid else { panic!() };
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(&rows[0], Split { dir: SplitDir::Row, children, .. } if children.len() == 3));
+        assert_eq!(rows[2], leaf("g"));
+        assert_eq!(leaves(&grid), ids);
+        assert!(!is_one_column(&grid));
+        // Room for two: two columns; room for one: stacked.
+        let Split { children: rows, .. } = reflowed(&tree, 2) else { panic!() };
+        assert_eq!(rows.len(), 4);
+        assert_eq!(reflowed(&tree, 1), stacked(&tree));
+        assert!(is_one_column(&reflowed(&tree, 0)));
+        // Two panes with room for two sit side by side.
+        let two = build_preset(Preset::Rows, &ids[..2]).unwrap();
+        assert_eq!(reflowed(&two, 3), build_preset(Preset::Columns, &ids[..2]).unwrap());
     }
 
     #[test]
