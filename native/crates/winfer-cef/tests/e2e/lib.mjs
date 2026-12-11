@@ -15,9 +15,9 @@ export async function until(what, f, ms = 5000) {
 }
 
 /// `app`: a bundle with the framework in Contents/Frameworks (see README.md).
-export async function start({ app = process.env.DEMO_APP, data = fs.mkdtempSync(path.join(os.tmpdir(), 'winfer-cef-')), port = 9340 + (process.pid % 200) } = {}) {
+export async function start({ app = process.env.DEMO_APP, data = fs.mkdtempSync(path.join(os.tmpdir(), 'winfer-cef-')) } = {}) {
   const c = path.join(app, 'Contents');
-  const child = spawn(path.join(c, 'MacOS/Demo'), [path.join(c, 'Frameworks/Chromium Embedded Framework.framework'), path.join(c, 'winfer-browser-helper'), data, String(port)], { stdio: ['pipe', 'pipe', process.env.VERBOSE ? 'inherit' : 'ignore'] });
+  const child = spawn(path.join(c, 'MacOS/Demo'), [path.join(c, 'Frameworks/Chromium Embedded Framework.framework'), path.join(c, 'winfer-browser-helper'), data], { stdio: ['pipe', 'pipe', process.env.VERBOSE ? 'inherit' : 'ignore'] });
   const events = [], waiting = [];
   let rest = '', exit = null;
   child.on('exit', (code, signal) => { exit = signal ?? code; waiting.splice(0).forEach(w => w[1](new Error(`the app ended (${exit})`))); });
@@ -31,7 +31,7 @@ export async function start({ app = process.env.DEMO_APP, data = fs.mkdtempSync(
     }
   });
   const send = line => new Promise((r, j) => { if (exit !== null) return j(new Error('the app ended')); waiting.push([r, j]); child.stdin.write(line + '\n'); });
-  await until('start', () => events.some(e => e.startsWith('Started')), 20000);
+  const port = Number((await until('start', () => events.find(e => e.startsWith('Started')), 20000)).split(' ')[1]);
   const demo = {
     send, events, data, port, child, exit: () => exit,
     async open(profile, url) { const [target, context] = (await send(`open ${profile} ${url}`)).split(' '); return { target, context }; },

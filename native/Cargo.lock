@@ -12095,6 +12095,7 @@ dependencies = [
  "block2 0.6.2",
  "cef",
  "flume 0.11.1",
+ "futures-util",
  "gpui-kit",
  "log",
  "objc2 0.6.5",
@@ -12103,6 +12104,9 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "raw-window-handle",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

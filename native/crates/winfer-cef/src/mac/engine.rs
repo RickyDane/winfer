@@ -2,6 +2,7 @@
 //! thread, and outside GPUI's own updates (see [`pump::on_main`]).
 
 use super::{application, child, pump, view};
+use crate::bridge::{self, Bridge};
 use cef::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -20,8 +21,6 @@ pub struct Config {
     pub helper: PathBuf,
     /// Profiles and caches. One running app at a time.
     pub data_dir: PathBuf,
-    /// The DevTools endpoint's port on 127.0.0.1.
-    pub port: u16,
     pub log_file: PathBuf,
     pub switches: Vec<(String, Option<String>)>,
 }
@@ -51,16 +50,16 @@ pub enum Event {
     Focused { target: String },
     /// Find in page: how many matches, and which one is selected (from 1).
     Found { target: String, count: i32, index: i32 },
-    Download(Download),
     /// One of the context menu items [`Host::menu`] added was picked.
     Menu { target: String, command: i32, at: MenuAt },
 }
 
+/// What DevTools tells about a download.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Download {
+pub(crate) struct Download {
     pub profile: String,
     pub target: String,
-    /// Names the download, and its file in the folder [`Host::download_dir`] gave.
+    /// Names the download, and its file in the folder [`Bridge::download_dir`] gave.
     pub guid: String,
     pub url: String,
     pub name: String,
@@ -70,7 +69,7 @@ pub struct Download {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DownloadState {
+pub(crate) enum DownloadState {
     Began,
     Running,
     Completed,
@@ -102,19 +101,27 @@ pub enum MenuEntry {
 /// and take anything else elsewhere.
 pub trait Host: Send + Sync {
     fn event(&self, event: Event);
-    /// Where a download's file goes, under its guid; None refuses it.
-    fn download_dir(&self, profile: &str, target: &str) -> Option<PathBuf>;
     /// The context menu, above the editing commands of a text field.
     fn menu(&self, at: &MenuAt) -> Vec<MenuEntry>;
 }
 
 static HOST: OnceLock<Arc<dyn Host>> = OnceLock::new();
+static BRIDGE: OnceLock<Arc<Bridge>> = OnceLock::new();
+
+fn tell(download: &Download) {
+    if let Some(bridge) = BRIDGE.get() {
+        bridge.download(download);
+    }
+}
 
 fn emit(event: Event) {
     if let Some(host) = HOST.get() {
         host.event(event);
     }
 }
+
+/// What a DevTools command was answered.
+pub(crate) type Answer = Box<dyn FnOnce(Option<Result<serde_json::Value, String>>) + Send>;
 
 type Ready = Box<dyn FnOnce(Result<Opened, String>) + Send>;
 
@@ -127,12 +134,14 @@ struct Tab {
     ready: Option<Ready>,
     /// Opened by a page: the opener, its popup's number there, and whether it comes to the front.
     popup: Option<(TabKey, c_int, bool)>,
+    /// DevTools commands under way, by their id.
+    calls: HashMap<c_int, Answer>,
     _observer: Option<Registration>,
 }
 
 impl Tab {
     fn new(profile: &str, container: view::Container) -> Self {
-        Self { profile: profile.into(), container: Some(container), browser: None, opened: None, ready: None, popup: None, _observer: None }
+        Self { profile: profile.into(), container: Some(container), browser: None, opened: None, ready: None, popup: None, calls: HashMap::new(), _observer: None }
     }
 }
 
@@ -151,6 +160,7 @@ struct State {
     /// Profiles and origins that were given the user's location.
     locatable: Vec<(String, Option<String>)>,
     next_key: TabKey,
+    next_call: c_int,
 }
 
 impl State {
@@ -306,6 +316,9 @@ wrap_life_span_handler! {
                 ready(Err("the tab closed before it opened".into()));
             }
             if let Some(opened) = opened {
+                if let Some(bridge) = BRIDGE.get() {
+                    bridge.closed(&opened.target);
+                }
                 emit(Event::Closed { target: opened.target });
             }
         }
@@ -326,6 +339,11 @@ wrap_dev_tools_message_observer! {
             result: Option<&[u8]>,
         ) {
             if message_id != TARGET_INFO {
+                let call = STATE.with_borrow_mut(|s| s.tabs.get_mut(&self.key)?.calls.remove(&message_id));
+                if let Some(call) = call {
+                    let value: serde_json::Value = serde_json::from_slice(result.unwrap_or_default()).unwrap_or_default();
+                    call(Some(if success != 0 { Ok(value) } else { Err(value["message"].as_str().unwrap_or("the browser refused").to_string()) }));
+                }
                 return;
             }
             let json = String::from_utf8_lossy(result.unwrap_or_default()).into_owned();
@@ -334,6 +352,9 @@ wrap_dev_tools_message_observer! {
                 let tab = s.tabs.get_mut(&self.key)?;
                 tab.opened = opened.clone();
                 let (ready, popup, profile) = (tab.ready.take(), tab.popup, tab.profile.clone());
+                if let (Some(bridge), Some(opened)) = (BRIDGE.get(), &opened) {
+                    bridge.opened(&profile, &opened.context);
+                }
                 let opener = popup.and_then(|p| s.tabs.get(&p.0)?.opened.as_ref().map(|o| o.target.clone()));
                 Some((ready, popup.map(|p| (profile, opener.unwrap_or_default(), p.2))))
             });
@@ -404,7 +425,7 @@ wrap_download_handler! {
             let (Some(item), Some(callback)) = (download_item, callback) else { return 0 };
             let tab = STATE.with_borrow(|s| s.tabs.get(&self.key).map(|t| (t.profile.clone(), t.opened.as_ref().map(|o| o.target.clone()).unwrap_or_default())));
             let Some((profile, target)) = tab else { return 1 };
-            let dir = HOST.get().and_then(|h| h.download_dir(&profile, &target));
+            let dir = BRIDGE.get().and_then(|b| b.download_dir(&profile));
             let info = Download {
                 profile,
                 target,
@@ -415,9 +436,9 @@ wrap_download_handler! {
                 total: item.total_bytes().max(0),
                 state: DownloadState::Began,
             };
-            emit(Event::Download(info.clone()));
+            tell(&info);
             let Some(dir) = dir else {
-                emit(Event::Download(Download { state: DownloadState::Canceled, ..info }));
+                tell(&Download { state: DownloadState::Canceled, ..info });
                 return 1;
             };
             let path = dir.join(&info.guid);
@@ -460,13 +481,13 @@ wrap_download_handler! {
                 callback.cancel();
                 return;
             }
-            emit(Event::Download(info));
+            tell(&info);
         }
     }
 }
 
 /// Shaped like Chromium's own download ids.
-fn guid() -> String {
+pub(crate) fn guid() -> String {
     use std::hash::{BuildHasher as _, Hasher as _};
     let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
     let (a, b) = (random(), random());
@@ -614,8 +635,61 @@ fn real(path: &std::path::Path) -> PathBuf {
     }
 }
 
-/// Starts Chromium. Main thread, with the application running; blocks for a moment.
-pub fn start(config: Config, host: Arc<dyn Host>) -> Result<(), String> {
+/// The bridge's way to the main thread.
+struct Remote;
+
+impl bridge::Engine for Remote {
+    fn open_tab(&self, profile: Profile, url: String, ready: Ready) {
+        pump::on_main(move || open_tab(&profile, &url, ready));
+    }
+
+    fn close_tab(&self, target: String) {
+        pump::on_main(move || close(&target));
+    }
+
+    fn close_profile(&self, name: String) {
+        pump::on_main(move || close_profile(&name));
+    }
+
+    fn call(&self, profile: String, method: &'static str, params: serde_json::Value, ready: Answer) {
+        pump::on_main(move || call(&profile, method, params, ready));
+    }
+
+    fn set_permission(&self, profile: String, origin: Option<String>, permission: String, allow: Option<bool>) {
+        pump::on_main(move || _ = set_permission(&profile, origin.as_deref(), &permission, allow));
+    }
+
+    fn cancel_download(&self, guid: String) {
+        pump::on_main(move || cancel_download(&guid));
+    }
+}
+
+/// A DevTools command to one of the profile's tabs; None when it has none.
+fn call(profile: &str, method: &str, params: serde_json::Value, ready: Answer) {
+    let mut ready = Some(ready);
+    let at = STATE.with_borrow_mut(|s| {
+        s.next_call += 1;
+        let id = TARGET_INFO + s.next_call;
+        let tab = s.tabs.values_mut().find(|t| t.profile == profile && t.opened.is_some() && t.container.is_some())?;
+        tab.calls.insert(id, ready.take()?);
+        Some((tab.browser.as_ref()?.host()?, id))
+    });
+    match at {
+        Some((host, id)) => {
+            let message = serde_json::json!({ "id": id, "method": method, "params": params }).to_string();
+            host.send_dev_tools_message(Some(message.as_bytes()));
+        }
+        None => {
+            if let Some(ready) = ready {
+                ready(None);
+            }
+        }
+    }
+}
+
+/// Starts Chromium and returns the port of its DevTools endpoint on 127.0.0.1. Main thread, with
+/// the application running; blocks for a moment.
+pub fn start(config: Config, host: Arc<dyn Host>) -> Result<u16, String> {
     if !child::load_framework(&config.framework) {
         return Err(format!("couldn't load the browser from {}", config.framework.display()));
     }
@@ -624,6 +698,8 @@ pub fn start(config: Config, host: Arc<dyn Host>) -> Result<(), String> {
     application::adopt();
     pump::install();
     std::fs::create_dir_all(&config.data_dir).map_err(|e| format!("no folder for the browser: {e}"))?;
+    // Chromium takes no "any port".
+    let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| format!("no port for the browser: {e}"))?.port();
     let path = |p: &std::path::Path| CefString::from(p.to_string_lossy().as_ref());
     let settings = Settings {
         browser_subprocess_path: path(&config.helper),
@@ -633,7 +709,7 @@ pub fn start(config: Config, host: Arc<dyn Host>) -> Result<(), String> {
         persist_session_cookies: 1,
         log_file: path(&config.log_file),
         log_severity: LogSeverity::ERROR,
-        remote_debugging_port: config.port.into(),
+        remote_debugging_port: port.into(),
         disable_signal_handlers: 1,
         ..Default::default()
     };
@@ -643,7 +719,10 @@ pub fn start(config: Config, host: Arc<dyn Host>) -> Result<(), String> {
         return Err(format!("the browser didn't start (code {})", get_exit_code()));
     }
     pump::set_running(true);
-    Ok(())
+    let bridge = Bridge::new(Arc::new(Remote), port, real(&config.data_dir));
+    let own = bridge.serve().map_err(|e| format!("no port for the browser: {e}"))?;
+    let _ = BRIDGE.set(bridge);
+    Ok(own)
 }
 
 wrap_request_context_handler! {
@@ -659,11 +738,16 @@ wrap_request_context_handler! {
     }
 }
 
+/// What [`set_permission`] can set. Only these: for some others (midi, storageAccess) Chromium ends
+/// the process over the call.
+pub(crate) const PERMISSIONS: [&str; 11] = [
+    "geolocation", "notifications", "audioCapture", "videoCapture", "backgroundSync", "sensors", "paymentHandler", "idleDetection", "clipboardReadWrite", "windowManagement", "localFonts",
+];
+
 /// Lets `origin` (None: every page) in `profile` use `permission`, as DevTools names it, or keeps
 /// it from it; None for `allow` goes back to the default. False: not one that can be set.
 pub fn set_permission(profile: &str, origin: Option<&str>, permission: &str, allow: Option<bool>) -> bool {
     use ContentSettingTypes as T;
-    // Only these: for some others (midi, storageAccess) Chromium ends the process over the call.
     let kind = match permission {
         "geolocation" => T::GEOLOCATION,
         "notifications" => T::NOTIFICATIONS,

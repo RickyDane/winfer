@@ -5,6 +5,8 @@
 //! Chromium's stream instead (`winfer_backend::browser`).
 
 #[cfg(target_os = "macos")]
+mod bridge;
+#[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::*;

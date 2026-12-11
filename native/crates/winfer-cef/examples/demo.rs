@@ -1,11 +1,11 @@
 //! A GPUI window with a page in it, driven by lines on stdin, to try the engine by hand or from
-//! `tests/e2e`. `demo <framework> <helper> <data dir> <port>`; answers and events go to stdout as
+//! `tests/e2e`. `demo <framework> <helper> <data dir>`; answers and events go to stdout as
 //! lines, starting with `ok`, `err` or `event`.
 //!
 //! open <profile> <url> | show <target> | park <target> | close <target> | focus page|app
 //! click <x> <y> [left|right] | move <x> <y> | drag <x> <y> <x2> <y2> | wheel <x> <y> <dy>
 //! type <text> | key <code> [cmd,shift,ctrl,alt] [characters] | menu on|off | find <query> | zoom <factor>
-//! edit copy|paste|... | radius <n> | size <w> <h> | state | cancel <guid> | refuse on|off | quit
+//! edit copy|paste|... | radius <n> | size <w> <h> | state | quit
 
 #[cfg(not(target_os = "macos"))]
 fn main() {}
@@ -25,10 +25,9 @@ mod mac {
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static HOST_VIEW: AtomicUsize = AtomicUsize::new(0);
-    static REFUSE: AtomicBool = AtomicBool::new(false);
     static CLICKS: AtomicUsize = AtomicUsize::new(0);
 
     fn say(line: String) {
@@ -38,14 +37,11 @@ mod mac {
         let _ = out.flush();
     }
 
-    struct Host(PathBuf);
+    struct Host;
 
     impl winfer_cef::Host for Host {
         fn event(&self, event: winfer_cef::Event) {
             say(format!("event {event:?}"));
-        }
-        fn download_dir(&self, _: &str, _: &str) -> Option<PathBuf> {
-            (!REFUSE.load(Ordering::Relaxed)).then(|| self.0.join("downloads"))
         }
         fn menu(&self, at: &winfer_cef::MenuAt) -> Vec<winfer_cef::MenuEntry> {
             say(format!("event Asked {at:?}"));
@@ -161,18 +157,17 @@ mod mac {
         gpui_kit::application().run(move |cx| {
             winfer_cef::prepare();
             let data = PathBuf::from(&args[3]);
-            std::fs::create_dir_all(data.join("downloads")).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
             let config = winfer_cef::Config {
                 framework: args[1].clone().into(),
                 helper: args[2].clone().into(),
                 log_file: data.join("cef.log"),
                 data_dir: data.join("profiles"),
-                port: args[4].parse().unwrap(),
                 switches: ["use-mock-keychain", "disable-component-extensions-with-background-pages", "disable-component-update", "disable-background-networking"].map(|s| (s.into(), None)).into_iter().chain([("disable-features".into(), Some("ApproximateGeolocationPermission".into()))]).collect(),
             };
             let t = std::time::Instant::now();
-            winfer_cef::start(config, Arc::new(Host(data.clone()))).unwrap();
-            say(format!("event Started {:?}", t.elapsed()));
+            let port = winfer_cef::start(config, Arc::new(Host)).unwrap();
+            say(format!("event Started {port} {:?}", t.elapsed()));
             let options = WindowOptions {
                 window_background: WindowBackgroundAppearance::Transparent,
                 window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(120.), px(120.)), size: size(px(1100.), px(760.)) })),
@@ -230,7 +225,6 @@ mod mac {
                         "close" => { let t = word(1); winfer_cef::on_main(move || winfer_cef::close(&t)) }
                         "menu" => { let on = word(1) == "on"; change(cx, Box::new(move |d| d.menu = on)) }
                         "radius" => { let r = number(1); change(cx, Box::new(move |d| d.radius = r)) }
-                        "refuse" => REFUSE.store(word(1) == "on", Ordering::Relaxed),
                         "size" => { let s = size(px(number(1) as f32), px(number(2) as f32)); _ = cx.update_window(window.into(), |_, window, _| window.resize(s)); }
                         "focus" if word(1) == "app" => winfer_cef::on_main(|| winfer_cef::focus_host(HOST_VIEW.load(Ordering::Relaxed) as *mut _)),
                         "focus" => { let t = word(1); winfer_cef::on_main(move || winfer_cef::focus(&t, true)) }
@@ -238,11 +232,6 @@ mod mac {
                         "findnext" => { let (t, q) = (word(1), rest(2)); winfer_cef::on_main(move || winfer_cef::find(&t, &q, true, true)) }
                         "zoom" => { let (t, f) = (word(1), number(2)); winfer_cef::on_main(move || winfer_cef::set_zoom(&t, f)) }
                         "devtools" => { let t = word(1); winfer_cef::on_main(move || winfer_cef::show_dev_tools(&t, None)) }
-                        "cancel" => { let g = word(1); winfer_cef::on_main(move || winfer_cef::cancel_download(&g)) }
-                        "permit" => {
-                            let (p, o, n, a) = (word(1), word(2), word(3), word(4));
-                            winfer_cef::on_main(move || _ = winfer_cef::set_permission(&p, Some(&o).filter(|o| *o != "*").map(|o| o.as_str()), &n, match a.as_str() { "allow" => Some(true), "block" => Some(false), _ => None }));
-                        }
                         "closeprofile" => { let p = word(1); winfer_cef::on_main(move || winfer_cef::close_profile(&p)) }
                         "edit" => {
                             use winfer_cef::Edit::*;

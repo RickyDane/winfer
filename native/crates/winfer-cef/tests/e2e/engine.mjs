@@ -157,24 +157,28 @@ await check('a page with unsaved changes doesn\'t block closing', async () => {
   await app.send(`close ${t.target}`);
   await event(`Closed { target: "${t.target}"`);
 });
+const files = fs.mkdtempSync(path.join(app.data, 'files-'));
+const heard = (method, f = () => true, from = 0) => dev.events.slice(from).filter(e => e.method === `Browser.${method}`).map(e => e.params).find(f);
 await check('downloads', async () => {
+  await dev.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', browserContextId: one.context, downloadPath: files, eventsEnabled: true });
   await page.eval('location.href="/file";1', { userGesture: true });
-  await until('done', () => app.events.some(e => e.startsWith('Download(') && e.includes('Completed')));
-  const e = app.events.find(e => e.includes('Completed'));
-  ok(e.includes('name: "r é.bin"') && e.includes(`target: "${one.target}"`), e);
-  eq(fs.readFileSync(path.join(app.data, 'downloads', e.match(/guid: "([^"]+)"/)[1]), 'utf8'), 'hello');
+  const d = await until('began', () => heard('downloadWillBegin'));
+  eq([d.frameId, d.suggestedFilename, d.url], [one.target, 'r é.bin', site.url + '/file']);
+  const end = await until('done', () => heard('downloadProgress', p => p.guid === d.guid && p.state === 'completed'));
+  eq(end.filePath, path.join(files, d.guid));
+  eq(fs.readFileSync(end.filePath, 'utf8'), 'hello');
 });
 await check('a canceled and a refused download', async () => {
   await page.eval('location.href="/slow";1', { userGesture: true });
-  const e = await until('began', () => app.events.find(e => e.includes('slow.bin') && e.includes('Running'))).catch(e => { throw new Error(app.events.slice(-4).join(' ~ ')); });
-  const guid = e.match(/guid: "([^"]+)"/)[1];
-  await app.send(`cancel ${guid}`);
-  await until('canceled', () => app.events.some(e => e.includes(guid) && e.includes('Canceled')));
-  await app.send('refuse on');
-  const n = app.events.length;
+  const { guid } = await until('began', () => heard('downloadWillBegin', d => d.suggestedFilename === 'slow.bin'));
+  await until('running', () => heard('downloadProgress', p => p.guid === guid && p.receivedBytes > 0));
+  await dev.send('Browser.cancelDownload', { guid });
+  await until('canceled', () => heard('downloadProgress', p => p.guid === guid && p.state === 'canceled'));
+  await dev.send('Browser.setDownloadBehavior', { behavior: 'deny', browserContextId: one.context, eventsEnabled: true });
+  const n = dev.events.length;
   await page.eval('location.href="/file";1', { userGesture: true });
-  await until('refused', () => app.events.slice(n).some(e => e.includes('r é.bin') && e.includes('Canceled')));
-  await app.send('refuse off');
+  await until('refused', () => heard('downloadProgress', p => p.state === 'canceled', n));
+  eq(fs.readdirSync(files).length, 1);
 });
 await check('a profile in memory is dropped with its tabs', async () => {
   const t = await app.open('mem1', site.url + '/cookie');
@@ -192,14 +196,17 @@ await check('cookies over a page session, by profile', async () => {
 });
 await check('permissions', async () => {
   const q = s => s.eval('Notification.permission');
-  for (const [to, want] of [['allow', 'granted'], ['block', 'denied'], ['default', 'default']]) {
-    await app.send(`permit one ${site.url} notifications ${to}`);
+  for (const [setting, want] of [['granted', 'granted'], ['denied', 'denied'], ['prompt', 'default']]) {
+    await dev.send('Browser.setPermission', { permission: { name: 'notifications' }, setting, origin: site.url, browserContextId: one.context });
     await until(want, async () => (await q(page)) === want);
     eq(await q(second), 'default');
   }
   // Every name DevTools has: some crash Chromium when set.
   for (const n of 'geolocation midi midiSysex audioCapture videoCapture backgroundSync sensors paymentHandler idleDetection clipboardReadWrite clipboardSanitizedWrite storageAccess windowManagement localFonts nonsense'.split(' '))
-    for (const o of [site.url, '*']) for (const to of ['allow', 'block', 'default']) await app.send(`permit one ${o} ${n} ${to}`).catch(() => { throw new Error(`crashed: ${n} ${to} ${o}`); });
+    for (const origin of [site.url, undefined]) await dev.send('Browser.grantPermissions', { permissions: [n], origin, browserContextId: one.context }).catch(e => ok(/can't set/.test(e.message) && /midi|nonsense/.test(n), e.message));
+  await until('granted', async () => (await q(page)) === 'default');
+  await dev.send('Browser.resetPermissions', { browserContextId: one.context });
+  eq(await page.eval('1'), 1);
 });
 await check('a made-up location, only where it was let', async () => {
   const where = s => s.eval('new Promise(r=>{navigator.geolocation.getCurrentPosition(p=>r(p.coords.latitude),e=>r(e.code));setTimeout(()=>r("none"),3000)})');
@@ -207,7 +214,7 @@ await check('a made-up location, only where it was let', async () => {
   for (const s of [page, second]) await s.send('Emulation.setGeolocationOverride', at);
   await app.send(`show ${one.target}`);
   eq(await where(page), 1);
-  await app.send(`permit two ${site.url} geolocation allow`);
+  await dev.send('Browser.grantPermissions', { permissions: ['geolocation'], origin: site.url, browserContextId: two.context });
   await second.send('Page.navigate', { url: site.url + '/other?2' });
   await until('loaded', () => second.eval('location.search==="?2"'));
   eq(await where(second), 12);
@@ -219,7 +226,7 @@ await check('no window of Chromium\'s own', async () => {
 dev.close();
 await check('it quits cleanly, and cookies are there after a restart', async () => {
   eq(await app.stop(), 0);
-  app = await start({ data: app.data, port: app.port });
+  app = await start({ data: app.data });
   dev = await cdp(app.port);
   const a = await app.open('one', site.url + '/cookie');
   const p = await dev.attach(a.target);
