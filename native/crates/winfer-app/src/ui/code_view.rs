@@ -280,26 +280,60 @@ fn is_chart(item: &Item) -> bool {
     matches!(item, Item::Tool { name, input, ok, .. } if crate::code::viz::report_of(name, input, *ok).is_some())
 }
 
-/// Adds item `k` as a row of its own. A chart joins the report still `open` (one with only work
-/// since it); anything else closes that report.
-/// Puts each sub-threads row at the end of its turn; one whose turn isn't on screen goes last,
-/// above the working row.
-fn place_sub_rows(items: &[Item], mut rows: Vec<DisplayRow>, cards: Vec<super::root::thread_view::TurnCard>) -> Vec<DisplayRow> {
-    let user = |i: usize| items.get(i).filter(|it| matches!(it, Item::User { .. })).map(Item::key);
-    for card in cards {
-        let starts = |r: &DisplayRow, key: Option<&str>| match r {
-            DisplayRow::Item(i) => user(*i).is_some_and(|k| key.is_none_or(|want| want == k)),
-            DisplayRow::Events { events, .. } => events.iter().any(|e| user(e.0).is_some_and(|k| key.is_none_or(|want| want == k))),
-            _ => false,
-        };
-        let start = card.turn.as_deref().and_then(|k| rows.iter().position(|r| starts(r, Some(k))));
-        let next = start.and_then(|s| rows[s + 1..].iter().position(|r| starts(r, None)).map(|n| s + 1 + n));
-        let end = rows.len() - matches!(rows.last(), Some(DisplayRow::Working)) as usize;
-        rows.insert(next.unwrap_or(end), DisplayRow::SubThreads { key: card.key, card: Rc::new(card.card) });
+/// Puts each sub-threads row right after what started it, so it scrolls with the transcript; under
+/// the fold row when that is folded away. One whose start isn't known goes at the end of its turn,
+/// or last, above the working row. Those that end up in one place are one row.
+fn place_sub_rows(items: &[Item], rows: Vec<DisplayRow>, cards: Vec<super::root::thread_view::TurnCard>) -> Vec<DisplayRow> {
+    if cards.is_empty() {
+        return rows;
     }
-    rows
+    let user = |i: usize| items.get(i).filter(|it| matches!(it, Item::User { .. })).map(Item::key);
+    let starts = |r: &DisplayRow, key: Option<&str>| match r {
+        DisplayRow::Item(i) => user(*i).is_some_and(|k| key.is_none_or(|want| want == k)),
+        DisplayRow::Events { events, .. } => events.iter().any(|e| user(e.0).is_some_and(|k| key.is_none_or(|want| want == k))),
+        _ => false,
+    };
+    let first_item = |r: &DisplayRow| match r {
+        DisplayRow::Item(i) => Some(*i),
+        DisplayRow::WorkGroup { start, .. } => Some(*start),
+        DisplayRow::Report { items, .. } => items.first().copied(),
+        DisplayRow::Events { events, .. } => events.first().map(|e| e.0),
+        _ => None,
+    };
+    let end = rows.len() - matches!(rows.last(), Some(DisplayRow::Working)) as usize;
+    let calls: HashSet<String> = cards.iter().filter_map(|c| c.after.clone()).collect();
+    // By the row each goes before.
+    let mut placed: std::collections::BTreeMap<usize, super::root::thread_view::TurnCard> = Default::default();
+    for card in cards {
+        let after = card.after.as_deref().and_then(|k| items.iter().position(|i| i.key() == k)).map(|mut i| {
+            // Agents started by calls in a row belong together, after the last of them.
+            while items.get(i + 1).is_some_and(|next| calls.contains(next.key())) {
+                i += 1;
+            }
+            let row = rows.iter().rposition(|r| first_item(r).is_some_and(|first| first <= i));
+            row.map_or(0, |r| r + 1 + matches!(rows.get(r + 1), Some(DisplayRow::Turn { .. })) as usize)
+        });
+        let at = after.unwrap_or_else(|| {
+            let start = card.turn.as_deref().and_then(|k| rows.iter().position(|r| starts(r, Some(k))));
+            start.and_then(|s| rows[s + 1..].iter().position(|r| starts(r, None)).map(|n| s + 1 + n)).unwrap_or(end)
+        });
+        match placed.entry(at) {
+            std::collections::btree_map::Entry::Occupied(mut e) => e.get_mut().absorb(card),
+            std::collections::btree_map::Entry::Vacant(e) => { e.insert(card); }
+        }
+    }
+    let mut out = Vec::with_capacity(rows.len() + placed.len());
+    let row = |c: super::root::thread_view::TurnCard| DisplayRow::SubThreads { key: c.key, card: Rc::new(c.card) };
+    for (i, r) in rows.into_iter().enumerate() {
+        out.extend(placed.remove(&i).map(row));
+        out.push(r);
+    }
+    out.extend(placed.into_values().map(row));
+    out
 }
 
+/// Adds item `k` as a row of its own. A chart joins the report still `open` (one with only work
+/// since it); anything else closes that report.
 fn push_row(rows: &mut Vec<DisplayRow>, items: &[Item], k: usize, open: &mut Option<usize>) {
     if !is_chart(&items[k]) {
         *open = None;
@@ -2630,8 +2664,10 @@ fn notice_row(env: &Env, key: &str, text: &str, error: bool) -> AnyElement {
     if let Some(rest) = text.strip_prefix(ANSWERED_PREFIX) {
         // Mockup `.qdone`: "✓ Answered 3 questions  Logos: Brand colour · Icon size: 16 px".
         let (line, summary) = rest.split_once('\n').unwrap_or((rest, ""));
-        return enter(env, key, div().w_full().flex().items_center().gap(ROW_GAP).h(px(ROW_H)).text_size(env.small()).text_color(c.muted)
-            .child(icon_col(Icon::new(IconName::Check).size(ROW_ICON).text_color(c.success)))
+        // In place of an icon, a small arrow bending from the question above into this line.
+        return enter(env, key, div().relative().w_full().flex().items_center().gap(ROW_GAP).h(px(ROW_H)).text_size(env.small()).text_color(c.muted)
+            .child(answer_arrow(c.muted))
+            .child(div().w(ROW_ICON).flex_shrink_0())
             .child(div().flex_shrink_0().child(line.to_string()))
             .when(!summary.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(summary.to_string()))));
     }
@@ -2644,6 +2680,35 @@ fn notice_row(env: &Env, key: &str, text: &str, error: bool) -> AnyElement {
             .child(icon_col(Icon::new(icon).size(ROW_ICON).text_color(color)).mt(px(3.0)))
             .child(div().min_w_0().whitespace_normal().child(first.to_string())))
         .when(!rest.is_empty(), |d| d.child(div().ml(ROW_INDENT).font_family(env.mono.clone()).text_size(T_XS).text_color(c.muted).whitespace_normal().max_h(px(160.0)).overflow_hidden().child(rest.to_string()))))
+}
+
+/// The answered line's arrow, in the icon column: a short stem down, a rounded bend, then right
+/// to a small arrowhead short of the label.
+fn answer_arrow(color: Hsla) -> impl IntoElement {
+    const STROKE: f32 = 1.0;
+    const BEND: f32 = 3.0;
+    const HEAD: f32 = 2.0;
+    let (x, mid) = (6.0, ROW_H / 2.0);
+    let (top, tip) = (mid - 7.0, x + 8.0);
+    canvas(|_, _, _| {}, move |bounds, _, window, _| {
+        let at = |dx: f32, dy: f32| point(bounds.origin.x + px(dx), bounds.origin.y + px(dy));
+        let mut path = PathBuilder::stroke(px(STROKE));
+        path.move_to(at(x, top));
+        path.line_to(at(x, mid - BEND));
+        path.curve_to(at(x + BEND, mid), at(x, mid));
+        path.line_to(at(tip, mid));
+        path.move_to(at(tip - HEAD, mid - HEAD));
+        path.line_to(at(tip, mid));
+        path.line_to(at(tip - HEAD, mid + HEAD));
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    })
+    .absolute()
+    .left_0()
+    .top_0()
+    .w(px(tip + STROKE))
+    .h(px(ROW_H))
 }
 
 fn handoff_row(env: &Env, key: &str, from_model: &str, from_actual: Option<&str>, to_model: &str) -> AnyElement {
@@ -4243,11 +4308,14 @@ impl Render for CodeView {
         if self.sub.as_ref().is_some_and(|id| { let st = &self.model.read(cx).state; !st.subs.contains_key(id) && !st.tasks.iter().any(|t| t.ev.id == *id) }) {
             self.open_sub(None, window, cx);
         }
+        if let Some(card) = self.sub_threads.clone() {
+            self.model.update(cx, |m, _| m.state.place_panes(card.rows.iter().map(|r| r.pane_id.as_str())));
+        }
         let shown_sub = self.sub.clone();
         let (items, approvals, busy, exited, sheet, cards) = {
             let st = &self.model.read(cx).state;
             let (items, busy, cards) = match &shown_sub {
-                Some(id) => (st.sub_transcript(id), st.tasks.iter().any(|t| t.ev.id == *id && t.running()), super::root::thread_view::nested_card(st, id, now).into_iter().collect()),
+                Some(id) => (st.sub_transcript(id), st.tasks.iter().any(|t| t.ev.id == *id && t.running()), super::root::thread_view::nested_cards(st, id, now)),
                 None => (st.items.clone(), st.busy, super::root::thread_view::turn_cards(st, self.sub_threads.as_deref(), now)),
             };
             (items, st.approvals.clone(), busy, st.exited.clone(), st.sheet, cards)
@@ -5445,6 +5513,67 @@ mod tests {
         draw(vcx);
         assert_eq!(view.update(vcx, |v, _| v.sub.clone()), None);
         assert!(vcx.debug_bounds("cw-sub-back").is_none());
+    }
+
+    /// The rows of a chat: `S2` a sub-threads row of two, `turn` a fold, else the item's key.
+    fn rows_with_subs(st: &crate::code::state::CodeState, panes: Option<&crate::ui::root::thread_view::SubThreadsCard>, compact: bool) -> Vec<String> {
+        let rows = super::build_display_rows(&st.items, st.busy, compact);
+        let rows = super::collapse_turns(&st.items, rows, st.busy, &st.turn_times, &Default::default());
+        super::place_sub_rows(&st.items, rows, crate::ui::root::thread_view::turn_cards(st, panes, 10_000)).iter().map(|r| match r {
+            super::DisplayRow::SubThreads { card, .. } => format!("S{}", card.rows.len()),
+            super::DisplayRow::Turn { .. } => "turn".into(),
+            super::DisplayRow::Item(i) if matches!(st.items[*i], crate::code::state::Item::User { .. }) => "user".into(),
+            r => r.key(&st.items).to_string(),
+        }).collect()
+    }
+
+    #[test]
+    fn a_sub_agents_row_stays_where_it_started() {
+        use crate::code::{protocol::parse_line, state::CodeState};
+        use serde_json::json;
+        let mut st = CodeState::default();
+        let feed = |st: &mut CodeState, v: serde_json::Value| { st.apply(parse_line(&v.to_string()).expect("an event")); };
+        feed(&mut st, json!({"type":"user","text":"go"}));
+        st.busy = true;
+        for id in ["t1", "t2"] {
+            feed(&mut st, json!({"type":"tool_start","id":id,"name":"Task","title":id}));
+        }
+        for (id, tool) in [("a", "t1"), ("b", "t2")] {
+            feed(&mut st, json!({"type":"task","id":id,"tool_id":tool,"agent":"Explore","status":"running"}));
+        }
+        assert_eq!(rows_with_subs(&st, None, true), ["user", "wg-t1", "S2"]);
+        feed(&mut st, json!({"type":"text","id":"m1","text":"Meanwhile"}));
+        feed(&mut st, json!({"type":"tool_start","id":"t3","name":"Bash","title":"ls"}));
+        assert_eq!(rows_with_subs(&st, None, true), ["user", "wg-t1", "S2", "m1", "wg-t3"], "the transcript goes on below it");
+        assert_eq!(rows_with_subs(&st, None, false)[..5], ["user", "t1", "t2", "S2", "m1"], "calls in a row share one row");
+        feed(&mut st, json!({"type":"text","id":"m2","text":"One more"}));
+        feed(&mut st, json!({"type":"task","id":"c","agent":"Explore","status":"running"}));
+        feed(&mut st, json!({"type":"text","id":"m3","text":"Done"}));
+        assert_eq!(rows_with_subs(&st, None, true), ["user", "wg-t1", "S2", "m1", "t3", "m2", "S1", "m3", "cw-working"], "a later one gets its own row");
+        st.busy = false;
+        assert_eq!(rows_with_subs(&st, None, true), ["user", "turn", "S3", "m3"], "a folded turn keeps them in one row under its fold");
+    }
+
+    #[test]
+    fn a_sub_agent_panes_row_stays_where_it_started() {
+        use crate::code::{protocol::parse_line, state::CodeState};
+        use crate::model::AgentStatus;
+        use crate::ui::root::thread_view::{SubThreadRow, SubThreadsCard};
+        use serde_json::json;
+        let row = |id: &str| SubThreadRow { pane_id: id.into(), name: id.into(), model_name: String::new(), mark: String::new(), status: AgentStatus::Working, detail: String::new(), asks: false, diff: None, action: None, sub: None, machine: None };
+        let card = SubThreadsCard { task_id: "t".into(), rows: vec![row("p1"), row("p2")], elapsed: String::new(), waiting_line: None, has_asks: false, working_count: 2 };
+        let mut st = CodeState::default();
+        let feed = |st: &mut CodeState, v: serde_json::Value| { st.apply(parse_line(&v.to_string()).expect("an event")); };
+        st.place_panes(["p1"].into_iter());
+        assert!(st.pane_spots.is_empty(), "not before the chat has loaded");
+        feed(&mut st, json!({"type":"user","text":"go"}));
+        feed(&mut st, json!({"type":"text","id":"m1","text":"Starting one"}));
+        st.pane_started("p1");
+        feed(&mut st, json!({"type":"user","text":"more"}));
+        feed(&mut st, json!({"type":"text","id":"m2","text":"Sure"}));
+        st.place_panes(["p1", "p2"].into_iter());
+        feed(&mut st, json!({"type":"user","text":"and now"}));
+        assert_eq!(rows_with_subs(&st, Some(&card), true), ["user", "m1", "S1", "user", "m2", "S1", "user"]);
     }
 
     #[gpui_kit::test]

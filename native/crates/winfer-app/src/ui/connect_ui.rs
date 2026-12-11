@@ -876,10 +876,15 @@ impl Root {
                     self.toast(done, cx);
                 }
                 if let Some(task_id) = self.connect.remote_thread_requests.remove(id) {
-                    self.home.pending_remote.remove(&task_id);
                     if msg["ok"] == true
                         && let Some(rpane) = msg["paneId"].as_str()
                     {
+                        // The answer often comes before the machine's pane list has the new
+                        // session: it stays starting until it shows there (`tick_remote_tasks`),
+                        // or syncing would take it for gone and close the thread just opened.
+                        if self.connect.mirrors.get(&peer).is_some_and(|m| m.panes.iter().any(|p| p.id == rpane)) {
+                            self.home.pending_remote.remove(&task_id);
+                        }
                         if let Some(t) = self.task_mut(&task_id) {
                             t.remote_pane = Some(rpane.to_string());
                             t.updated = super::home::now_secs();
@@ -889,6 +894,7 @@ impl Root {
                         self.remote_tile_for(&peer, rpane, None, hidden, true, cx);
                         self.sync_remote_threads(&peer, cx);
                     } else if msg["ok"] != true {
+                        self.home.pending_remote.remove(&task_id);
                         let why = msg["error"].as_str().unwrap_or("Couldn't start remote thread.");
                         self.set_task(&task_id, Some(super::home::Stage::Failed), Some(why), cx);
                     }
@@ -2545,6 +2551,10 @@ fn plan_remote_sessions(
 
     let stub_by_remote = |rid: &str| stubs.iter().any(|(_, r, _)| r == rid);
     let mut owned_remote: HashSet<String> = HashSet::new();
+    // A thread asked for there that doesn't know its session yet: a new session in the list may
+    // be it (the list can come before the answer naming it), so none is adopted as a thread of
+    // its own until it's known.
+    let mut awaiting = false;
 
     for t in tasks.iter().filter(|t| t.stage.open()) {
         // Any sub-agent stub already listed in an open task's panes is owned.
@@ -2577,6 +2587,8 @@ fn plan_remote_sessions(
             if !rp.archived && !stub_by_remote(&rp.id) {
                 plan.ensure_task_stubs.push(rp.id.clone());
             }
+        } else if pending_remote.contains(&t.id) {
+            awaiting = true;
         }
     }
 
@@ -2602,6 +2614,9 @@ fn plan_remote_sessions(
                 continue;
             }
         }
+        if awaiting {
+            continue;
+        }
         owned_remote.insert(rp.id.clone());
         plan.adopt_tasks.push(rp.id.clone());
     }
@@ -2611,7 +2626,7 @@ fn plan_remote_sessions(
         if owned_remote.contains(&parent_id) {
             owned_remote.insert(child_id.clone());
             plan.adopt_sub_agents.push((child_id, parent_id));
-        } else {
+        } else if !awaiting {
             owned_remote.insert(child_id.clone());
             plan.adopt_tasks.push(child_id);
         }
@@ -3043,6 +3058,45 @@ mod tests {
         let online_gone = plan_remote_sessions("peer-1", &stubs, &[existing_task], &[], true, &none, &none);
         assert_eq!(online_gone.close_tasks, vec!["t1"]);
         assert_eq!(online_gone.close_stubs, vec!["local-main-1", "local-sub-1", "local-sh-1"]);
+    }
+
+    /// A thread the user starts on another machine opens at once; the machine's answer and its
+    /// pane list can come in either order, and neither may close it or adopt its session twice.
+    #[test]
+    fn a_thread_started_on_another_machine_survives_either_order_of_answer_and_pane_list() {
+        use super::{RemotePane, plan_remote_sessions};
+        use super::super::home::{HomeTask, Stage, TaskMode};
+        use std::collections::HashSet;
+
+        let new_session = RemotePane::parse(&serde_json::json!({
+            "id": "p9", "title": "winfer code", "workspaceId": "w1", "workspace": "home", "provider": "winfer", "status": "idle",
+        }))
+        .unwrap();
+        let task = |remote_pane: Option<&str>| HomeTask {
+            id: "t1".into(),
+            number: 1,
+            mode: TaskMode::Remote,
+            stage: Stage::Running,
+            machine: Some("peer-1".into()),
+            remote_pane: remote_pane.map(str::to_string),
+            managed_by_home: Some(false),
+            ..Default::default()
+        };
+        let pending: HashSet<String> = ["t1".to_string()].into();
+        let none = HashSet::new();
+
+        // The answer first: the thread knows its session, the list doesn't have it yet.
+        let early = plan_remote_sessions("peer-1", &[], &[task(Some("p9"))], &[], true, &none, &pending);
+        assert!(early.close_tasks.is_empty(), "a starting thread isn't gone");
+
+        // The list first: its new session isn't adopted as another thread.
+        let listed = plan_remote_sessions("peer-1", &[], &[task(None)], std::slice::from_ref(&new_session), true, &none, &pending);
+        assert!(listed.adopt_tasks.is_empty());
+
+        // Then the answer: the thread owns it and gets its stub.
+        let answered = plan_remote_sessions("peer-1", &[], &[task(Some("p9"))], std::slice::from_ref(&new_session), true, &none, &pending);
+        assert!(answered.adopt_tasks.is_empty());
+        assert_eq!(answered.ensure_task_stubs, vec!["p9"]);
     }
 }
 

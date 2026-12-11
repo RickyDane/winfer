@@ -2313,6 +2313,13 @@ impl Root {
         }
     }
 
+    /// The chat `parent` started the agent in `pane_id`: its row goes at this point of that chat.
+    pub(super) fn mark_sub_start(&self, parent: &str, pane_id: &str, cx: &mut Context<Self>) {
+        if let Some(model) = self.code_models.get(parent).cloned().or_else(|| self.home_model(parent)) {
+            model.update(cx, |m, _| m.state.pane_started(pane_id));
+        }
+    }
+
     /// A task's orchestrator started an agent for it.
     pub(super) fn task_gets_pane(&mut self, task_id: &str, pane_id: &str, cx: &mut Context<Self>) {
         if self.task(task_id).is_none_or(|t| t.panes.iter().any(|p| p == pane_id)) {
