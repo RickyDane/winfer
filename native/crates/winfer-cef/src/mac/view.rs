@@ -54,6 +54,8 @@ const SIZE: NSSize = NSSize::new(1280.0, 800.0);
 
 pub struct Container {
     view: Retained<NSView>,
+    /// Goes on as if shown while it's parked.
+    awake: Cell<bool>,
 }
 
 impl Container {
@@ -61,8 +63,8 @@ impl Container {
         let mtm = MainThreadMarker::new().expect("browser tabs live on the main thread");
         let view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, SIZE));
         view.setWantsLayer(true);
-        park(&view, mtm);
-        Self { view }
+        park(&view, true, mtm);
+        Self { view, awake: Cell::new(false) }
     }
 
     pub fn ptr(&self) -> *mut c_void {
@@ -84,6 +86,11 @@ impl Container {
         }
     }
 
+    pub fn keep_awake(&self) {
+        self.awake.set(true);
+        self.view.setHidden(false);
+    }
+
     fn fit_children(&self) {
         for child in self.view.subviews().iter() {
             child.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
@@ -96,7 +103,7 @@ impl Container {
     pub fn place(&self, at: Option<(*mut c_void, Frame)>) {
         let mtm = MainThreadMarker::new().expect("main thread");
         let Some((host, frame)) = at else {
-            park(&self.view, mtm);
+            park(&self.view, !self.awake.get(), mtm);
             return;
         };
         // SAFETY: the live GPUI view of the window the panel is drawn in.
@@ -106,7 +113,7 @@ impl Container {
         let before = HOLES.with_borrow(|h| h.get(&key(&host)).map(|hole| (hole.container.clone(), hole.covered.get())));
         // The tab shown there until now.
         if let Some((old, _)) = before.as_ref().filter(|(old, _)| !std::ptr::eq(&**old, &*self.view)) {
-            park(old, mtm);
+            park(old, true, mtm);
         }
         let height = content.bounds().size.height;
         let y = if content.isFlipped() { frame.y } else { height - frame.y - frame.height };
@@ -150,7 +157,7 @@ fn key(host: &NSView) -> usize {
 
 /// Into a window that is never shown, hidden: the page keeps its size, and stops drawing unless an
 /// agent keeps it awake.
-fn park(view: &NSView, mtm: MainThreadMarker) {
+fn park(view: &NSView, hide: bool, mtm: MainThreadMarker) {
     give_up_focus(view);
     HOLES.with_borrow_mut(|h| h.retain(|_, hole| !std::ptr::eq(&*hole.container, view)));
     let window = PARKING.with_borrow_mut(|p| {
@@ -170,7 +177,7 @@ fn park(view: &NSView, mtm: MainThreadMarker) {
         })
         .clone()
     });
-    view.setHidden(true);
+    view.setHidden(hide);
     if let Some(content) = window.contentView() {
         content.addSubview(view);
     }

@@ -203,11 +203,14 @@ await check('permissions', async () => {
 });
 await check('a made-up location, only where it was let', async () => {
   const where = s => s.eval('new Promise(r=>{navigator.geolocation.getCurrentPosition(p=>r(p.coords.latitude),e=>r(e.code));setTimeout(()=>r("none"),3000)})');
-  for (const s of [page, second]) await s.send('Emulation.setGeolocationOverride', { latitude: 12, longitude: 2, accuracy: 1 });
+  const at = { latitude: 12, longitude: 2, accuracy: 1 };
+  for (const s of [page, second]) await s.send('Emulation.setGeolocationOverride', at);
+  await app.send(`show ${one.target}`);
   eq(await where(page), 1);
-  await app.send(`permit one ${site.url} geolocation allow`);
-  eq(await where(page), 12);
-  eq(await where(second), 1);
+  await app.send(`permit two ${site.url} geolocation allow`);
+  await second.send('Page.navigate', { url: site.url + '/other?2' });
+  await until('loaded', () => second.eval('location.search==="?2"'));
+  eq(await where(second), 12);
 });
 await check('no window of Chromium\'s own', async () => {
   const r = await page.send('Browser.getWindowForTarget').catch(e => e.message);

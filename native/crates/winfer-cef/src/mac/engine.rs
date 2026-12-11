@@ -274,6 +274,10 @@ wrap_life_span_handler! {
                     tab._observer = registration;
                     if let Some(container) = &tab.container {
                         container.filled();
+                        // A hidden page's question whether it may have the location isn't asked.
+                        if s.locatable.iter().any(|(p, _)| *p == tab.profile) {
+                            container.keep_awake();
+                        }
                     }
                 }
             });
@@ -686,6 +690,7 @@ pub fn set_permission(profile: &str, origin: Option<&str>, permission: &str, all
             s.locatable.retain(|(p, o)| (p.as_str(), o.as_deref()) != (profile, origin));
             if allow == Some(true) {
                 s.locatable.push((profile.to_string(), origin.map(str::to_string)));
+                s.tabs.values().filter(|t| t.profile == profile).filter_map(|t| t.container.as_ref()).for_each(|c| c.keep_awake());
             }
         });
     }
