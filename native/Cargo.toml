@@ -10,7 +10,7 @@ version = "0.1.101"
 edition = "2024"
 
 [workspace.dependencies]
-gpui-kit = { version = "0.9.1", features = ["syntect"] }
+gpui-kit = { version = "0.10.0", features = ["syntect"] }
 tauri = { path = "crates/tauri" }
 tauri-macros = { path = "crates/tauri-macros" }
 tauri-plugin-updater = { path = "crates/tauri-plugin-updater" }
