@@ -34,5 +34,21 @@ jobs:
           path: native/target
           key: native-${{ runner.os }}-${{ hashFiles('native/Cargo.lock') }}
       - name: cargo test
+        if: runner.os != 'macOS'
         working-directory: native
         run: cargo test -p winfer-app
+      # As shipped: with the browser panel's Chromium (scripts/cef.sh).
+      - uses: actions/cache@v4
+        if: runner.os == 'macOS'
+        with:
+          path: ${{ runner.temp }}/cef/*/*.tar.bz2
+          key: cef-${{ runner.arch }}-${{ hashFiles('native/scripts/cef.sh') }}
+      - name: cargo test, with the native browser
+        if: runner.os == 'macOS'
+        working-directory: native
+        env:
+          CEF_PATH: ${{ runner.temp }}/cef
+        run: |
+          for tool in cmake ninja; do command -v $tool >/dev/null || brew install $tool; done
+          . scripts/cef.sh "$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test -p winfer-app -p winfer-cef --features winfer-app/native-browser

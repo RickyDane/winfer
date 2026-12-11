@@ -225,6 +225,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libfontconfig1-dev
 
+      # The browser panel's Chromium (native/scripts/cef.sh, which checks the archive's hash).
+      - uses: actions/cache@v4
+        if: runner.os == 'macOS'
+        with:
+          path: ${{ runner.temp }}/cef/*/*.tar.bz2
+          key: cef-${{ matrix.target }}-${{ hashFiles('native/scripts/cef.sh') }}
+      - name: macOS build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          for tool in cmake ninja; do command -v $tool >/dev/null || brew install $tool; done
+          echo "CEF_PATH=$RUNNER_TEMP/cef" >> "$GITHUB_ENV"
+
       # Developer ID and notarization secrets. The certificate goes into a throwaway keychain for
       # codesign, and bundle-macos.sh signs, notarizes and staples. Without the certificate secrets the
       # build is ad-hoc signed and not notarized.

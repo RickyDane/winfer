@@ -148,4 +148,16 @@ its showcase mode (`?showcase=hero`, `overview`, `review`, `usage`, `sessions`, 
 or `bench`): start `pnpm dev`, then run `scripts/screenshots.sh` (or `scripts/screenshots.sh bench`
 for one scene).
 
+The GPUI app is in `native/`. On macOS its browser panel shows pages as native views of a Chromium
+(CEF) inside the app, which only an app bundle can have:
+
+```sh
+brew install cmake ninja                # CEF's wrapper needs them
+cd native && scripts/dev-app-macos.sh   # a debug bundle; downloads CEF once, checked by hash
+cargo run -p winfer-app                 # without it: pages come as a picture of a headless Chromium
+```
+
+The picture is also what Windows, Linux and other machines' workspaces show. To get it in a
+macOS bundle, start that with `WINFER_BROWSER_ENGINE=stream`.
+
 See [TESTING.md](TESTING.md) for the manual test checklist.

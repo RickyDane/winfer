@@ -85,6 +85,11 @@ Tick what works; note anything that doesn't (what you did, what you expected, wh
 - [ ] Crosshair (⌘⇧C): hover highlights elements; click → element details are pasted into the agent's prompt (not sent).
 - [ ] Console icon shows a red count when the page logs errors; "Send errors to agent" pastes them.
 - [ ] Ask Claude to open a page with its browser (Playwright MCP): the tab appears with an **agent** badge.
+- [ ] macOS app bundle, pages as native views: scrolling has momentum, the cursor changes over links and text, right-click shows the page's menu, a `<select>` opens macOS's own list, and typing with an input method (Japanese, dead keys) works.
+- [ ] ⌘F, ⌘+, ⌘0, ⌘T, ⌘W and ⌘L work with the keyboard in the page; the command palette, menus and tooltips show over it.
+- [ ] A page's `confirm()` shows winfer's dialog; Enter and Escape answer it. "Choose File" opens macOS's picker.
+- [ ] Undock the browser, resize it, dock it again: the page keeps its state. While the window is covered, an agent can still click and take screenshots.
+- [ ] Log in to a site, quit with ⌘Q, start again: still logged in. Activity Monitor shows no `winfer-browser-helper` left after quitting.
 - [ ] Android tab (next to Browser): with no adb installed it says how to get it; with a phone attached (USB debugging on, authorized) or an emulator running, it appears in the list and its screen mirrors live.
 - [ ] Click taps, drag swipes, scroll wheel scrolls, typing goes to the focused field; Back / Home / Recents / Power buttons work; Reconnect restarts the stream.
 - [ ] An emulator that isn't running shows a Start button that boots it.

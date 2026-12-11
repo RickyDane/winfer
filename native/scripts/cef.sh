@@ -41,6 +41,8 @@ bundle_browser() { # <app> <folder with winfer-browser-helper>
   # With its links: codesign wants a framework's layout as it came.
   ditto "$cef_dir/$cef_folder/Chromium Embedded Framework.framework" "$1/Contents/Frameworks/Chromium Embedded Framework.framework"
   cp "$2/winfer-browser-helper" "$1/Contents/MacOS/winfer-browser-helper"
+  mkdir -p "$1/Contents/Resources"
+  cp "$cef_dir/$cef_folder/CREDITS.html" "$1/Contents/Resources/ChromiumCredits.html"
 }
 
 sign_browser() { # <app> <identity> [codesign options]
