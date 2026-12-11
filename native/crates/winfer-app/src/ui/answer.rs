@@ -66,6 +66,22 @@ impl Root {
         })
     }
 
+    /// Whether a pane's agent waits on the user's answer to a question (not on a permission):
+    /// a chat's AskUserQuestion (an orchestrator's too), `ask_user`, or Claude Code's picker.
+    pub(super) fn pane_has_question(&self, id: &str, cx: &App) -> bool {
+        if let Some(m) = self.code_models.get(id).cloned().or_else(|| self.home_model(id))
+            && m.read(cx).state.approvals.first().is_some_and(|a| !a.questions.is_empty())
+        {
+            return true;
+        }
+        if self.questions.iter().any(|q| q.pane_id == id) {
+            return true;
+        }
+        // A terminal's screen is read only while its pane waits on the user.
+        self.state.read(cx).pane(id).is_some_and(|p| p.status == AgentStatus::NeedsInput && p.provider == "claude" && p.remote.is_none() && !self.code_models.contains_key(id))
+            && self.pane_asks(id, cx).is_some()
+    }
+
     /// `answer_agent` on a pane of this machine. `who`: the orchestrator answering.
     pub(super) fn answer_pane(&mut self, id: &str, answers: &Value, who: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
         self.answer_pane_inner(id, answers, Some(who), window, cx)

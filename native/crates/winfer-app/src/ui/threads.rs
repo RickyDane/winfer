@@ -172,6 +172,9 @@ pub struct ThreadItem {
     pub status: ThreadStatus,
     /// Fine-grained status label from `task_row_state` (or `"shell"` / `"ready"` / `"working"`).
     pub status_label: &'static str,
+    /// Something of it waits on the user's answer to a question (AskUserQuestion, `ask_user`,
+    /// Claude Code's picker), not on a permission: the sidebar says "Question".
+    pub question: bool,
     pub bucket: LifecycleBucket,
     /// Settled by the user or on its own (apart from a merged or cancelled task).
     pub settled: Option<winfer_core::settle::Settled>,
@@ -501,6 +504,7 @@ fn build_task_item(
         models,
         status,
         status_label,
+        question: false,
         bucket,
         settled,
         sub_threads,
@@ -546,6 +550,7 @@ fn build_pane_item(state: &AppState, ws: &crate::model::Workspace, pane: &Pane) 
         models: vec![ThreadModel::from_pane(pane)],
         status,
         status_label,
+        question: false,
         bucket,
         settled,
         sub_threads: Vec::new(),
@@ -965,6 +970,14 @@ impl Root {
                 })
                 .collect();
             item.add_subagents(subagents);
+            let mut asking = chats.iter().map(|(p, _)| p.as_str()).chain(item.id.pane_id()).chain(item.sub_threads.iter().map(|s| s.pane_id.as_str()));
+            if asking.any(|p| self.pane_has_question(p, cx)) {
+                item.question = true;
+                // A question waits on the user even where the pane's status lags behind.
+                if item.is_live() {
+                    item.status = ThreadStatus::NeedsYou;
+                }
+            }
         }
         list
     }
@@ -1069,6 +1082,7 @@ mod tests {
             models: Vec::new(),
             status: ThreadStatus::Working,
             status_label: "running",
+            question: false,
             bucket: LifecycleBucket::Working,
             settled: None,
             sub_threads: Vec::new(),
