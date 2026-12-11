@@ -2,7 +2,7 @@
 //! bottom: GPUI's base surface (left empty), the page (a [`winfer_cef::Layer`], WebView2's
 //! visuals), a GPUI surface everything of the window paints on (so the hole's surroundings, menus
 //! and dialogs are above the page, as on macOS), and GPUI's overlay surface (deferred elements).
-//! GPUI hands the page the mouse where nothing of its own took it.
+//! GPUI hands the page the mouse where nothing of its own is over it.
 
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::*;
@@ -71,8 +71,6 @@ fn compose(window: &mut Window) -> anyhow::Result<Composed> {
     layer.set_scale(window.scale_factor().into());
     let composition = window.enable_window_composition()?;
     let page = composition.create_external_gpu_surface(Rc::new(Attach(layer.clone())))?;
-    let host = layer.host() as usize;
-    composition.on_input(page.id(), move |input| forward(host, input))?;
     let content = composition.create_gpui_surface(None)?;
     composition.place_below(content.id(), composition.overlay_surface())?;
     Ok(Composed {
@@ -94,17 +92,17 @@ pub fn frame(window: &Window, bounds: Bounds<Pixels>) {
             return;
         };
         c.layer.set_scale(scale.into());
-        if c.layer.bounds()
-            != (
-                device.origin.x.0,
-                device.origin.y.0,
-                device.size.width.0,
-                device.size.height.0,
-            )
-            && let Ok(surface) = c.page.platform_surface()
-            && let Err(e) = surface.set_bounds(device)
-        {
-            winfer_backend::browser::log::write("warn", &format!("the page's place: {e:#}"));
+        // The layer, not its surface: GPUI Fast would have no GPUI element over the surface hear
+        // the mouse, and the panel's are (`listen`). The platform leaves an external surface's
+        // place to it anyway.
+        let place = (
+            device.origin.x.0,
+            device.origin.y.0,
+            device.size.width.0,
+            device.size.height.0,
+        );
+        if c.layer.bounds() != place {
+            c.layer.set_bounds(place.0, place.1, place.2, place.3);
         }
     });
 }
@@ -126,8 +124,37 @@ pub fn cursor(window: &mut Window, hitbox: &Hitbox) {
     window.set_cursor_style(style, hitbox);
 }
 
+/// Hands the page GPUI's mouse where the page's element has it (nothing of the window's is over
+/// it), unless `keep`. GPUI hears it all the same. While the page's element paints.
+///
+/// Not GPUI Fast's input forwarding: that gives the page nothing a GPUI hitbox is over, and the
+/// panel's own elements are. Its surface has no place of its own for GPUI Fast (see [`frame`]), so
+/// GPUI's hit test is the plain one, as on macOS.
+pub fn listen(window: &mut Window, host: usize, hitbox: &Hitbox, keep: bool) {
+    fn on<E: MouseEvent + Clone>(
+        window: &mut Window,
+        host: usize,
+        hitbox: Hitbox,
+        keep: bool,
+        input: fn(E) -> PlatformInput,
+    ) {
+        window.on_mouse_event(move |e: &E, phase, window, _| {
+            if phase == DispatchPhase::Capture {
+                let hovered = hitbox.is_hovered(window);
+                winfer_cef::set_covered(host as *mut _, keep || !hovered);
+                forward(host, &input(e.clone()));
+            }
+        });
+    }
+    on(window, host, hitbox.clone(), keep, PlatformInput::MouseMove);
+    on(window, host, hitbox.clone(), keep, PlatformInput::MouseDown);
+    on(window, host, hitbox.clone(), keep, PlatformInput::MouseUp);
+    on(window, host, hitbox.clone(), keep, PlatformInput::MouseExited);
+    on(window, host, hitbox.clone(), keep, PlatformInput::Scroll);
+}
+
 /// GPUI's mouse over the page, to the page.
-fn forward(host: usize, input: &PlatformInput) -> DispatchEventResult {
+fn forward(host: usize, input: &PlatformInput) -> bool {
     let button = |b: MouseButton| match b {
         MouseButton::Left => Some(Button::Left),
         MouseButton::Right => Some(Button::Right),
@@ -138,7 +165,7 @@ fn forward(host: usize, input: &PlatformInput) -> DispatchEventResult {
         PlatformInput::MouseMove(e) => (Pointer::Move, e.position, e.modifiers),
         PlatformInput::MouseDown(e) => {
             let Some(button) = button(e.button) else {
-                return DispatchEventResult::default();
+                return false;
             };
             (
                 Pointer::Down {
@@ -151,7 +178,7 @@ fn forward(host: usize, input: &PlatformInput) -> DispatchEventResult {
         }
         PlatformInput::MouseUp(e) => {
             let Some(button) = button(e.button) else {
-                return DispatchEventResult::default();
+                return false;
             };
             (Pointer::Up { button }, e.position, e.modifiers)
         }
@@ -171,23 +198,16 @@ fn forward(host: usize, input: &PlatformInput) -> DispatchEventResult {
             };
             (what, e.position, e.modifiers)
         }
-        _ => return DispatchEventResult::default(),
+        _ => return false,
     };
-    if winfer_cef::pointer(
+    winfer_cef::pointer(
         host as *mut _,
         what,
         at.x.as_f32().into(),
         at.y.as_f32().into(),
         modifiers.shift,
         modifiers.control,
-    ) {
-        DispatchEventResult {
-            propagate: false,
-            default_prevented: true,
-        }
-    } else {
-        DispatchEventResult::default()
-    }
+    )
 }
 
 /// The layer, as GPUI's composition places it.

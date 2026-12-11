@@ -46,6 +46,8 @@ pub(crate) struct Shown {
     pub covered: bool,
     /// Buttons pressed on the page: it keeps the mouse until they're let go.
     pub buttons: u32,
+    /// The page has the mouse over it: it hears when the mouse leaves.
+    pub hovered: bool,
     pub backdrop: [f64; 3],
 }
 
@@ -87,6 +89,7 @@ impl Layer {
             state: RefCell::new(Shown {
                 scale: 1.0,
                 covered: true,
+                hovered: false,
                 ..Default::default()
             }),
         });
@@ -155,6 +158,15 @@ impl Layer {
         (
             ((s.frame.width * s.scale).round() as i32).max(1),
             ((s.frame.height * s.scale).round() as i32).max(1),
+        )
+    }
+
+    /// Where the page is in the window, in device pixels.
+    pub(crate) fn page_origin(&self) -> (i32, i32) {
+        let s = self.state.borrow();
+        (
+            (s.frame.x * s.scale).round() as i32,
+            (s.frame.y * s.scale).round() as i32,
         )
     }
 

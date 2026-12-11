@@ -1267,6 +1267,7 @@ pub fn place(target: &str, at: Option<(*mut c_void, Frame)>) {
     }
     layer.set_frame(frame);
     let (width, height) = layer.page_size();
+    let (left, top) = layer.page_origin();
     let (scale, backdrop) = {
         let mut s = layer.state.borrow_mut();
         s.tab = Some(key);
@@ -1291,11 +1292,13 @@ pub fn place(target: &str, at: Option<(*mut c_void, Frame)>) {
                 B: b,
             });
         }
+        // The page draws at its visual's origin all the same; the place in the window is where
+        // WebView2 puts its own popups (menus, a select's options).
         let _ = controller.SetBounds(RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: height,
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
         });
         let _ = controller.SetIsVisible(true);
     }
@@ -1427,10 +1430,16 @@ pub fn pointer(
         let s = layer.state.borrow();
         (s.covered, s.buttons)
     };
-    // A press that began on the page keeps the mouse there until it ends.
-    if covered && buttons == 0 && what != Pointer::Leave {
+    // A press that began on the page keeps the mouse there until it ends. Otherwise the mouse is
+    // GPUI's: the page hears it left.
+    if !matches!(what, Pointer::Move) {
+        log::debug!("pointer {what:?} covered {covered} buttons {buttons}");
+    }
+    let left = covered && buttons == 0 && what != Pointer::Leave;
+    if left && !layer.state.borrow().hovered {
         return false;
     }
+    let what = if left { Pointer::Leave } else { what };
     let mut buttons = buttons;
     let kind = match what {
         Pointer::Move => COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE,
@@ -1454,7 +1463,11 @@ pub fn pointer(
         }
         Pointer::Wheel { .. } => COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL,
     };
-    layer.state.borrow_mut().buttons = buttons;
+    {
+        let mut s = layer.state.borrow_mut();
+        s.buttons = buttons;
+        s.hovered = what != Pointer::Leave;
+    }
     let mut keys = buttons;
     if shift {
         keys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_SHIFT.0 as u32;
@@ -1504,7 +1517,7 @@ pub fn pointer(
             let _ = composition.SendMouseInput(kind, keys, 0, at);
         }
     }
-    true
+    !left
 }
 
 /// How many lines a notch of the wheel scrolls.

@@ -283,7 +283,10 @@ fn forget(id: WindowId) {
 pub fn mouse(window: &mut Window, hitbox: Hitbox, keep: bool) {
     let Some(host) = host_view(window) else { return };
     #[cfg(windows)]
-    windows::cursor(window, &hitbox);
+    {
+        windows::cursor(window, &hitbox);
+        windows::listen(window, host, &hitbox, keep);
+    }
     let covered = keep || !hitbox.is_hovered(window);
     winfer_cef::on_main(move || winfer_cef::set_covered(host as *mut c_void, covered));
     window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
