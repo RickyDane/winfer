@@ -90,6 +90,7 @@ Tick what works; note anything that doesn't (what you did, what you expected, wh
 - [ ] A page's `confirm()` shows winfer's dialog; Enter and Escape answer it. "Choose File" opens macOS's picker.
 - [ ] Undock the browser, resize it, dock it again: the page keeps its state. While the window is covered, an agent can still click and take screenshots.
 - [ ] Log in to a site, quit with ⌘Q, start again: still logged in. Activity Monitor shows no `winfer-browser-helper` left after quitting.
+- [ ] macOS app bundle: sign in to a Google account. If it asks for a passkey, Chromium's "Passkeys" window offers a QR code for the phone (macOS asks once for Bluetooth) and Cancel goes back to the page; quitting with that window open leaves no crash report.
 - [ ] Android tab (next to Browser): with no adb installed it says how to get it; with a phone attached (USB debugging on, authorized) or an emulator running, it appears in the list and its screen mirrors live.
 - [ ] Click taps, drag swipes, scroll wheel scrolls, typing goes to the focused field; Back / Home / Recents / Power buttons work; Reconnect restarts the stream.
 - [ ] An emulator that isn't running shows a Start button that boots it.

@@ -43,6 +43,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>winfer uses the microphone for voice input and live voice.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>winfer turns what you say into text, on this Mac, when you dictate a message or listen for the wake phrase.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>Websites you sign in to in winfer's browser use Bluetooth to reach the passkey on your phone.</string>
 </dict></plist>
 PLIST
 HELPER="$APP/Contents/Helpers/WinferDesktopHelper.app"
