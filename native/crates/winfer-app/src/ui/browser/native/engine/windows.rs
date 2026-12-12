@@ -173,20 +173,23 @@ pub fn listen(window: &mut Window, host: usize, hitbox: &Hitbox, keep: bool) {
         hitbox: Hitbox,
         keep: bool,
         input: fn(E) -> PlatformInput,
+        held: fn(&E) -> bool,
     ) {
         window.on_mouse_event(move |e: &E, phase, window, _| {
             if phase == DispatchPhase::Capture {
-                let hovered = hitbox.is_hovered(window);
-                winfer_cef::set_covered(host as *mut _, keep || !hovered);
+                // A button held from a press elsewhere: that drag is GPUI's, not the page's (a
+                // press on the page keeps it, whatever this says).
+                let covered = keep || held(e) || !hitbox.is_hovered(window);
+                winfer_cef::set_covered(host as *mut _, covered);
                 forward(host, &input(e.clone()));
             }
         });
     }
-    on(window, host, hitbox.clone(), keep, PlatformInput::MouseMove);
-    on(window, host, hitbox.clone(), keep, PlatformInput::MouseDown);
-    on(window, host, hitbox.clone(), keep, PlatformInput::MouseUp);
-    on(window, host, hitbox.clone(), keep, PlatformInput::MouseExited);
-    on(window, host, hitbox.clone(), keep, PlatformInput::Scroll);
+    on(window, host, hitbox.clone(), keep, PlatformInput::MouseMove, |e: &MouseMoveEvent| e.pressed_button.is_some());
+    on(window, host, hitbox.clone(), keep, PlatformInput::MouseDown, |_| false);
+    on(window, host, hitbox.clone(), keep, PlatformInput::MouseUp, |_| false);
+    on(window, host, hitbox.clone(), keep, PlatformInput::MouseExited, |_| false);
+    on(window, host, hitbox.clone(), keep, PlatformInput::Scroll, |_| false);
 }
 
 /// GPUI's mouse over the page, to the page.

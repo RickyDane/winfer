@@ -1529,6 +1529,12 @@ pub fn pointer(
     };
     // A press that began on the page keeps the mouse there until it ends. Otherwise the mouse is
     // GPUI's: the page hears it left.
+    // The page lets go only of what it was pressed with.
+    if let Pointer::Up { button } = what
+        && buttons & bit(button) == 0
+    {
+        return false;
+    }
     let left = covered && buttons == 0 && what != Pointer::Leave;
     if left && !layer.state.borrow().hovered {
         return false;
