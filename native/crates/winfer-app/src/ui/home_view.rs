@@ -644,6 +644,24 @@ impl Root {
                 div().flex_1().min_h_0().p_2().child(term).into_any_element()
             }
             Who::Remote(..) | Who::Nothing => {
+                // A thread asked for on another machine, not shown there yet: its setup steps, as
+                // they will read once it is (the machine's own then take over).
+                if t.mode == TaskMode::Remote && !t.managed() && self.home.pending_remote.contains_key(&t.id) {
+                    let now = winfer_core::setup::now_ms();
+                    let machine = t.machine.as_deref().and_then(machine_name).unwrap_or_else(|| "the remote machine".into());
+                    let mut setup = if self.home.pending_remote_worktree.contains(&t.id) {
+                        let mut s = winfer_core::setup::ThreadSetup::new_worktree(machine, now);
+                        s.start_step(winfer_core::setup::SetupStepId::FetchBase, now);
+                        s
+                    } else {
+                        let mut s = winfer_core::setup::ThreadSetup::new_direct(machine, now);
+                        s.start_step(winfer_core::setup::SetupStepId::StartAgent, now);
+                        s
+                    };
+                    setup.started_ms = now;
+                    let mono = crate::fonts::mono(cx);
+                    return div().flex_1().min_h_0().child(crate::ui::setup_view::pending_setup_block(&t.id, &setup, c, mono, 720.0, cx)).into_any_element();
+                }
                 let why = match t.mode {
                     TaskMode::Remote if self.home.pending_remote.contains_key(&t.id) => {
                         let machine = t.machine.as_deref().and_then(machine_name).unwrap_or_else(|| "the remote machine".into());
