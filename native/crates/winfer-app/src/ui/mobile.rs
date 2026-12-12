@@ -1257,7 +1257,8 @@ impl Root {
         let what = prompt.as_ref().map_or(String::new(), |p| format!(": {}", p.chars().take(80).collect::<String>()));
         // `worktree` (feature `start.worktree`): a new worktree or the current branch; else the project's setting.
         let worktree = req["worktree"].as_bool().or_else(|| s.workspaces.iter().find(|w| w.id == ws).map(|w| w.use_worktrees));
-        let opts = AddPane { workspace_id: Some(ws.clone()), prompt, attachments, model, effort, mode, worktree, ..Default::default() };
+        let worktree_branch = req["worktreeBranch"].as_str().map(str::trim).filter(|b| !b.is_empty()).map(str::to_string);
+        let opts = AddPane { workspace_id: Some(ws.clone()), prompt, attachments, model, effort, mode, worktree, worktree_branch, ..Default::default() };
         // An agent starts as a thread of the user's own (a shell as a plain pane).
         let id = match self.start_session(&wanted, opts, cx) {
             Ok((_, pane)) => pane,

@@ -60,8 +60,9 @@ enum PaneAsk {
 /// The abilities winferd tells its clients about in the mirror's `server.caps`.
 /// `transcript`: `read_pane` returns a WinferCode pane's chat.
 /// `setup`: reports per-pane worktree/agent setup steps and accepts `pane.setup.cancel` / `pane.setup.retry`.
+/// `worktree_branch`: `pane.new` accepts `worktreeBranch`, the name for the new worktree's branch.
 /// `pane_options`: `pane.new` accepts `mode` and `attachments`, `pane.set`/`send` accept `mode` and `attachments`, and `models.get` reports `defaultMode`.
-pub const SERVER_CAPS: [&str; 3] = ["transcript", "setup", "pane_options"];
+pub const SERVER_CAPS: [&str; 4] = ["transcript", "setup", "pane_options", "worktree_branch"];
 
 impl PaneAsk {
     fn describe(&self) -> String {
@@ -1533,6 +1534,7 @@ fn parse_new_pane_add(req: &Value, ws: String, wanted: &str) -> (AddPane, Option
         .flatten();
     let attachments = if wanted == "winfer" { attachments_from_json(&req["attachments"]) } else { Vec::new() };
     let worktree = req["worktree"].as_bool();
+    let worktree_branch = req["worktreeBranch"].as_str().map(str::trim).filter(|b| !b.is_empty()).map(str::to_string);
     // A desktop's Home started a task orchestrator here: named "Task N · goal" (how Home
     // finds it again, and how it's known as one after a restart).
     let custom_title = req["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(|t| t.chars().take(120).collect::<String>());
@@ -1544,11 +1546,11 @@ fn parse_new_pane_add(req: &Value, ws: String, wanted: &str) -> (AddPane, Option
     let parent_pane = req["parent"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if wanted == "winfer" && (prompt.is_some() || !attachments.is_empty()) {
         // A chat takes its first message as a command once it's up.
-        let add = AddPane { workspace_id: Some(ws), model, effort, mode, worktree, custom_title, parent_pane, ..Default::default() };
+        let add = AddPane { workspace_id: Some(ws), model, effort, mode, worktree, worktree_branch, custom_title, parent_pane, ..Default::default() };
         let first = FirstChatMessage { text: prompt.unwrap_or_default(), attachments };
         (add, Some(first))
     } else {
-        (AddPane { workspace_id: Some(ws), prompt, model, effort, mode, worktree, custom_title, parent_pane, ..Default::default() }, None)
+        (AddPane { workspace_id: Some(ws), prompt, model, effort, mode, worktree, worktree_branch, custom_title, parent_pane, ..Default::default() }, None)
     }
 }
 
@@ -1741,6 +1743,16 @@ mod tests {
         assert_eq!(first.text, "look at this");
         assert_eq!(first.attachments.len(), 2, "an entry without data or path is dropped");
         assert_eq!(first.attachments[1].path.as_deref(), Some("/srv/up/n.txt"));
+    }
+
+    #[test]
+    fn a_named_worktree_branch_reaches_the_new_pane() {
+        let (add, _) = parse_new_pane_add(&json!({"provider": "claude", "worktree": true, "worktreeBranch": " feature/x "}), "ws".into(), "claude");
+        assert_eq!(add.worktree_branch.as_deref(), Some("feature/x"));
+        let (add, _) = parse_new_pane_add(&json!({"provider": "winfer", "text": "hi", "worktreeBranch": "feature/y"}), "ws".into(), "winfer");
+        assert_eq!(add.worktree_branch.as_deref(), Some("feature/y"));
+        let (add, _) = parse_new_pane_add(&json!({"provider": "claude", "worktreeBranch": "  "}), "ws".into(), "claude");
+        assert_eq!(add.worktree_branch, None);
     }
 
     #[test]

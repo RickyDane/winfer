@@ -348,7 +348,7 @@ impl Root {
             self.update_state(cx, |s| s.touch_recent_where(&key));
         }
         if let TargetChoice::Remote(remote) = target_choice {
-            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, "", use_worktree, None, None, FirstMessage::default(), cx) {
+            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, "", Some(use_worktree.unwrap_or(true)), None, None, FirstMessage { worktree_branch, ..Default::default() }, cx) {
                 Ok(task) => {
                     self.sidebar.new_thread = None;
                     self.show_new_remote_thread(&task.id, cx);
@@ -427,7 +427,11 @@ impl Root {
     /// default, or what the Worktree toggle says.
     fn new_thread_worktree(&self, cx: &App) -> bool {
         let Some(nt) = self.sidebar.new_thread.as_ref() else { return false };
-        let TargetChoice::Workspace(id) = &nt.target else { return false };
+        let id = match &nt.target {
+            TargetChoice::Workspace(id) => id,
+            TargetChoice::Remote(_) => return nt.use_worktree.unwrap_or(true),
+            TargetChoice::NoProject => return false,
+        };
         let s = self.state.read(cx);
         s.workspaces.iter().find(|w| &w.id == id && w.is_user_workspace()).is_some_and(|w| nt.use_worktree.unwrap_or(w.use_worktrees))
     }
@@ -502,7 +506,14 @@ impl Root {
             TargetChoice::Remote(r) => Some(r.clone()),
             _ => None,
         };
-        let effective_worktree = selected_ws_info.as_ref().map(|(_, _, def)| use_worktree.unwrap_or(*def)).unwrap_or(false);
+        // A thread on another machine starts in its own worktree unless told otherwise: its project's
+        // setting isn't known here.
+        let effective_worktree = match (&selected_ws_info, &selected_remote) {
+            (Some((_, _, def)), _) => use_worktree.unwrap_or(*def),
+            (None, Some(_)) => use_worktree.unwrap_or(true),
+            (None, None) => false,
+        };
+        let has_git_target = selected_ws_info.is_some() || selected_remote.is_some();
         let is_winfer = selected_provider == "winfer";
         let show_local_options = selected_remote.is_none();
 
@@ -581,7 +592,7 @@ impl Root {
                     .child(Icon::new(if show_other_harnesses { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.0))),
             );
         }
-        if selected_ws_info.is_some() {
+        if has_git_target {
             primary_row = primary_row.child(div().flex_1()).child(
                 div()
                     .id("nt-worktree-btn")
@@ -609,7 +620,7 @@ impl Root {
         }
 
         // ---- Branch: the worktree's branch name (only when the thread gets a worktree) ----
-        let branch_row = (selected_ws_info.is_some() && effective_worktree).then(|| {
+        let branch_row = (has_git_target && effective_worktree).then(|| {
             div()
                 .flex()
                 .flex_col()

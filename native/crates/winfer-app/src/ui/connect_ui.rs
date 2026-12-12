@@ -524,6 +524,12 @@ impl Root {
         caps_support_pane_options(self.connect.mirrors.get(peer).and_then(|m| m.server.as_ref()))
     }
 
+    /// Whether the peer's winferd takes a `worktreeBranch` in `pane.new`. Desktops (no `server`
+    /// info) always do.
+    pub(super) fn peer_supports_worktree_branch(&self, peer: &str) -> bool {
+        self.connect.mirrors.get(peer).and_then(|m| m.server.as_ref()).is_none_or(|sv| sv.caps.iter().any(|c| c == "worktree_branch"))
+    }
+
     /// Opens a paired machine's session: agent sessions open in Focused Thread view as real
     /// threads (never tiled Workspace view), while shells open as workspace panes.
     pub(super) fn open_remote_pane(&mut self, peer: &str, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {

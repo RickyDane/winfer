@@ -2940,6 +2940,9 @@ impl Root {
         if !supported && !first.attachments.is_empty() {
             return Err(format!("{machine} runs an older winferd that can't take attachments. Update it, or remove them."));
         }
+        if first.worktree_branch.is_some() && !self.peer_supports_worktree_branch(peer) {
+            return Err(format!("{machine} runs an older winferd that can't name a branch. Update it, or leave the branch empty."));
+        }
         let first = if supported { first } else { FirstMessage { mode: None, ..first } };
         let ws_id = self
             .connect
@@ -2975,14 +2978,14 @@ impl Root {
         if first.attachments.iter().any(|a| a.path.is_some()) {
             // Local files go to the machine first; the thread starts naming the copies there.
             let (peer_id, machine_name, task_id, files) = (peer.to_string(), machine.to_string(), task.id.clone(), first.attachments.clone());
-            let (mode, ws_id, provider_id, prompt_text, model, effort) = (first.mode.clone(), ws_id.clone(), provider.to_string(), prompt.to_string(), task.model.clone(), task.effort.clone());
+            let (mode, branch, ws_id, provider_id, prompt_text, model, effort) = (first.mode.clone(), first.worktree_branch.clone(), ws_id.clone(), provider.to_string(), prompt.to_string(), task.model.clone(), task.effort.clone());
             self.add_task(task.clone(), cx);
             cx.spawn(async move |this, cx| {
                 let peer_up = peer_id.clone();
                 let uploaded = cx.background_executor().spawn(async move { winfer_core::connect_files::upload_attachments(&peer_up, files, |_, _| {}).await }).await;
                 let _ = this.update(cx, |this, cx| match uploaded {
                     Ok(files) => {
-                        let msg = direct_remote_pane_new_msg(&ws_id, &provider_id, &prompt_text, worktree, model.as_deref(), effort.as_deref(), mode.as_deref(), &files);
+                        let msg = direct_remote_pane_new_msg(&ws_id, &provider_id, &prompt_text, worktree, branch.as_deref(), model.as_deref(), effort.as_deref(), mode.as_deref(), &files);
                         let call = this.connect_request(&peer_id, msg, Some(format!("Couldn't start a thread on {machine_name}")));
                         this.connect.remote_thread_requests.insert(call, task_id);
                     }
@@ -2995,7 +2998,7 @@ impl Root {
             })
             .detach();
         } else {
-            let msg = direct_remote_pane_new_msg(&ws_id, provider, prompt, worktree, task.model.as_deref(), task.effort.as_deref(), first.mode.as_deref(), &first.attachments);
+            let msg = direct_remote_pane_new_msg(&ws_id, provider, prompt, worktree, first.worktree_branch.as_deref(), task.model.as_deref(), task.effort.as_deref(), first.mode.as_deref(), &first.attachments);
             let call = self.connect_request(peer, msg, Some(format!("Couldn't start a thread on {machine}")));
             self.connect.remote_thread_requests.insert(call, task.id.clone());
             self.add_task(task.clone(), cx);
@@ -3232,6 +3235,7 @@ pub(super) fn direct_remote_pane_new_msg(
     provider: &str,
     prompt: &str,
     worktree: Option<bool>,
+    worktree_branch: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
     mode: Option<&str>,
@@ -3248,6 +3252,10 @@ pub(super) fn direct_remote_pane_new_msg(
     }
     if let Some(wt) = worktree {
         msg["worktree"] = json!(wt);
+    }
+    // Only with a worktree of its own: the branch the user named for it.
+    if let Some(b) = worktree_branch.map(str::trim).filter(|b| !b.is_empty()).filter(|_| worktree != Some(false)) {
+        msg["worktreeBranch"] = json!(b);
     }
     if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
         msg["model"] = json!(m);
@@ -3981,11 +3989,13 @@ mod tests {
             "claude",
             "Fix the cache race",
             Some(true),
+            Some("feature/cache"),
             Some("claude/opus"),
             Some("high"),
             Some("yolo"),
             &[],
         );
+        assert_eq!(msg["worktreeBranch"], "feature/cache");
         assert!(msg.get("mode").is_none(), "only WinferCode takes a mode");
         assert_eq!(msg["t"], "pane.new");
         assert_eq!(msg["workspaceId"], "ws-1");
@@ -3997,12 +4007,13 @@ mod tests {
         assert!(msg.get("role").is_none(), "direct remote threads must not force role=task");
 
         // Empty prompt omits text and default effort omits effort.
-        let empty = direct_remote_pane_new_msg("ws-1", "winfer", "   ", Some(false), None, Some("default"), None, &[]);
+        let empty = direct_remote_pane_new_msg("ws-1", "winfer", "   ", Some(false), Some("ignored"), None, Some("default"), None, &[]);
         assert!(empty.get("mode").is_none());
+        assert!(empty.get("worktreeBranch").is_none(), "a shared checkout has no branch to name");
         assert!(empty.get("attachments").is_none());
 
         let att = crate::code::state::Attachment { name: "a.png".into(), mime: "image/png".into(), data: "QUJD".into(), path: None };
-        let rich = direct_remote_pane_new_msg("ws-1", "winfer", "look", None, Some("claude/opus"), Some("high"), Some("plan"), std::slice::from_ref(&att));
+        let rich = direct_remote_pane_new_msg("ws-1", "winfer", "look", None, None, Some("claude/opus"), Some("high"), Some("plan"), std::slice::from_ref(&att));
         assert_eq!(rich["mode"], "plan");
         assert_eq!(rich["attachments"][0]["name"], "a.png");
         assert_eq!(rich["attachments"][0]["data"], "QUJD");
