@@ -659,8 +659,15 @@ impl Root {
         // The workspace the screen shows (a mirrored one too), as opposed to another target.
         let shown = self.state.read(cx).active().filter(|w| target == TargetChoice::Workspace(w.id.clone())).map(|w| (w.id.clone(), w.name.clone()));
         if let TargetChoice::Remote(remote) = &target {
-            let model = self.welcome.model.clone();
-            let effort = self.welcome.effort.clone().filter(|e| !e.is_empty() && e != "default");
+            // The chip shows this machine's default when nothing was picked; the other machine
+            // would start on its own default instead, so send what the chip shows.
+            self.ensure_welcome_models(&provider, cx);
+            let (model, effort) = {
+                let harness = self.welcome.harness_defaults.as_ref();
+                let saved_model = default_model(&provider, &self.state.read(cx).agent_models, harness.and_then(|(m, _)| m.as_deref()));
+                let saved_effort = (provider == "winfer").then(|| harness.and_then(|(_, e)| e.clone())).flatten();
+                (self.welcome.model.clone().or(saved_model), self.welcome.effort.clone().or(saved_effort).filter(|e| !e.is_empty() && e != "default"))
+            };
             let first = FirstMessage { attachments: self.welcome.attachments.iter().map(|(a, _)| a.clone()).collect(), mode: Some(self.welcome_mode(cx).id().to_string()), ..Default::default() };
             match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, &task, Some(true), model, effort, first, cx) {
                 Ok(started) => {
