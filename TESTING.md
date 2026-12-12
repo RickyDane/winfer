@@ -224,11 +224,20 @@ Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it lin
 - [ ] Shortcuts use Ctrl+Shift (Ctrl+Shift+T new pane, Ctrl+Shift+K palette, Ctrl+Shift+/ shortcuts); tooltips and the empty screen show the same keys.
 - [ ] Hold Alt+Space to talk; if another app owns it, Settings says so and the mic button still works.
 - [ ] Native: the title bar shows minimize, maximize/restore and close at the right edge (close turns red on hover); dragging an empty part of the title bar moves the window, double-clicking it maximizes, and dragging to a screen edge snaps.
-- [ ] Native: with no Chrome/Edge installed or one that fails to start, the browser panel shows the error and a Retry button (it doesn't flicker tabs open and closed).
+- [ ] Native browser panel (WebView2): the page sits in the panel with rounded corners, and menus, tooltips and dialogs of winfer's draw over it; at 100%, 150% and 200% scaling it's sharp and in place.
+- [ ] Clicks, typing, the wheel and dragging reach the page; a press that starts on the page and ends outside keeps the drag; the mouse cursor follows the page (text beam, hand).
+- [ ] Right-click: the page's menu opens at the mouse, with Back/Forward/Reload/Copy/Select all/Inspect element; Inspect element opens DevTools in a window of its own (no extra tab in the panel).
+- [ ] With the page focused, Ctrl+L, Ctrl+F, Ctrl+T, Ctrl+W, Ctrl+= / - / 0 do winfer's thing; Ctrl+A/C/V and typing stay with the page; AltGr characters (e.g. @ on a German keyboard) type into the page.
+- [ ] Find (Ctrl+F): typing goes into the find bar and the count reads "1 / 3" etc.; alt-tab away and back with the find bar focused → typing still goes there; with the page focused → still the page.
+- [ ] A link with target=_blank opens a new tab; an agent (Playwright over the CDP endpoint) sees it as a page.
+- [ ] alert/confirm/prompt show winfer's dialog; downloads land in Downloads with a "Saved … to Downloads" bar.
+- [ ] Quitting with DevTools open closes winfer at once and leaves no msedgewebview2 of its own running.
+- [ ] Native: with no WebView2 runtime, the panel uses a Chrome/Edge stream; with no Chrome/Edge either, or one that fails to start, it shows the error and a Retry button (it doesn't flicker tabs open and closed).
 
 ## Known gaps
 - Unsigned build; no auto-update yet.
-- Windows untested; status hooks there are unlikely to work yet.
+- Windows: status hooks are unlikely to work yet.
+- Windows browser panel: an agent's `browser.newPage()` in the default context fails ("browserContextId is missing"), as on macOS; agents use contexts of their own.
 - Browser tabs aren't restored after restart; IME/composed input in the browser isn't supported.
 - No undo for voice actions.
 
