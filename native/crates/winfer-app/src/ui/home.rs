@@ -515,6 +515,8 @@ pub(super) struct Home {
     pub touched_ms: u64,
     /// A task whose orchestrator was asked to start on a paired machine, waiting to see it there.
     pub(super) pending_remote: HashMap<String, Instant>,
+    /// Of those, the ones asked to start in a worktree of their own (their setup steps show while waiting).
+    pub(super) pending_remote_worktree: HashSet<String>,
     /// Tool calls sent to paired machines for remote tasks: request id → task id.
     remote_calls: HashMap<String, String>,
     /// Panes on paired machines the conductor started or messaged.
@@ -1940,6 +1942,7 @@ impl Root {
                 }
                 continue;
             };
+            self.home.pending_remote_worktree.remove(&task.id);
             if self.home.pending_remote.remove(&task.id).is_some() {
                 self.home.poked.insert(task.id.clone(), Instant::now());
             }
@@ -2975,6 +2978,9 @@ impl Root {
             ..Default::default()
         };
         self.home.pending_remote.insert(task.id.clone(), Instant::now());
+        if worktree == Some(true) {
+            self.home.pending_remote_worktree.insert(task.id.clone());
+        }
         if first.attachments.iter().any(|a| a.path.is_some()) {
             // Local files go to the machine first; the thread starts naming the copies there.
             let (peer_id, machine_name, task_id, files) = (peer.to_string(), machine.to_string(), task.id.clone(), first.attachments.clone());

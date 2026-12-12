@@ -75,6 +75,117 @@ pub fn render_setup_block<V: EventEmitter<SetupActionEvent> + 'static>(
     )
 }
 
+/// The step rows of a setup: icon, label, and result per step.
+fn steps_list(pid: &str, setup: &ThreadSetup, c: Colors, mono: SharedString, compact: bool) -> Div {
+    let mut steps_col = div().w_full().flex().flex_col().gap(px(if compact { 3.0 } else { 5.0 }));
+    for (idx, step) in setup.steps.iter().enumerate() {
+        let icon_el: AnyElement = match &step.status {
+            StepStatus::Done { .. } => Icon::new(IconName::Check).size(px(11.5)).text_color(c.success).into_any_element(),
+            StepStatus::Skipped { .. } | StepStatus::Cancelled => {
+                div().text_size(px(11.5)).text_color(c.subtle).child("—").into_any_element()
+            }
+            StepStatus::Pending => {
+                div().text_size(px(10.5)).text_color(Hsla { a: 0.45, ..c.subtle }).child("○").into_any_element()
+            }
+            StepStatus::Running { .. } => {
+                spinner(c.accent, 11.5, SharedString::from(format!("setup-step-spin-{pid}-{idx}"))).into_any_element()
+            }
+            StepStatus::Failed { .. } => Icon::new(IconName::X).size(px(11.5)).text_color(c.danger).into_any_element(),
+        };
+
+        let (label_color, label_weight) = match &step.status {
+            StepStatus::Pending => (Hsla { a: 0.52, ..c.muted }, FontWeight::NORMAL),
+            StepStatus::Running { .. } => (c.fg, FontWeight::MEDIUM),
+            StepStatus::Done { .. } => (c.fg, FontWeight::NORMAL),
+            StepStatus::Skipped { .. } | StepStatus::Cancelled => (c.muted, FontWeight::NORMAL),
+            StepStatus::Failed { .. } => (c.danger, FontWeight::MEDIUM),
+        };
+
+        let err_line = match &step.status {
+            StepStatus::Failed { error, .. } if !error.trim().is_empty() => Some(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(T_XS)
+                    .line_height(px(15.0))
+                    .text_color(Hsla { a: 0.9, ..c.danger })
+                    .child(first_line_preview(error, 220)),
+            ),
+            _ => None,
+        };
+
+        let right_text = step.result_text();
+        let right_color = match &step.status {
+            StepStatus::Failed { .. } => Hsla { a: 0.75, ..c.danger },
+            _ => c.subtle,
+        };
+
+        let row = div()
+            .w_full()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(icon_col(icon_el).h(px(17.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(if compact { 11.5 } else { 12.0 }))
+                                    .line_height(px(17.0))
+                                    .font_weight(label_weight)
+                                    .text_color(label_color)
+                                    .child(step.label.clone()),
+                            )
+                            .children(err_line),
+                    ),
+            )
+            .when_some(right_text, |d, res| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(mono.clone())
+                        .text_size(T_XS)
+                        .line_height(px(17.0))
+                        .text_color(right_color)
+                        .child(res),
+                )
+            });
+
+        steps_col = steps_col.child(row);
+    }
+    steps_col
+}
+
+/// A setup that has no pane yet (a thread asked for on another machine, not shown there yet):
+/// the title and steps only, nothing to click.
+pub fn pending_setup_block(pane_id: &str, setup: &ThreadSetup, c: Colors, mono: SharedString, max_width: f32, cx: &App) -> AnyElement {
+    let header = div()
+        .max_w_full()
+        .self_start()
+        .flex()
+        .items_center()
+        .gap(ROW_GAP)
+        .h(px(28.0))
+        .child(icon_col(spinner(c.accent, 12.5, SharedString::from(format!("setup-hdr-spin-{pane_id}")))))
+        .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(setup.header_title()));
+    let content = div().w_full().min_w_0().max_w(px(max_width)).flex().flex_col().child(header).child(steps_list(pane_id, setup, c, mono, false));
+    div().w_full().flex().justify_center().font_family(crate::fonts::sans(cx)).text_color(c.fg).px_4().pt_3().child(content).into_any_element()
+}
+
 /// The setup progress for `pane_id` filling its column (`line_px` insets the collapsed line), or
 /// `None` if nothing should be displayed (e.g., a shared-folder thread whose agent already
 /// started).
@@ -173,96 +284,7 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
                 .child(hover_chev(&group, "setup", true, None, c))
         });
 
-    let mut steps_col = div().w_full().flex().flex_col().gap(px(if compact { 3.0 } else { 5.0 }));
-    for (idx, step) in setup.steps.iter().enumerate() {
-        let icon_el: AnyElement = match &step.status {
-            StepStatus::Done { .. } => Icon::new(IconName::Check).size(px(11.5)).text_color(c.success).into_any_element(),
-            StepStatus::Skipped { .. } | StepStatus::Cancelled => {
-                div().text_size(px(11.5)).text_color(c.subtle).child("—").into_any_element()
-            }
-            StepStatus::Pending => {
-                div().text_size(px(10.5)).text_color(Hsla { a: 0.45, ..c.subtle }).child("○").into_any_element()
-            }
-            StepStatus::Running { .. } => {
-                spinner(c.accent, 11.5, SharedString::from(format!("setup-step-spin-{pid}-{idx}"))).into_any_element()
-            }
-            StepStatus::Failed { .. } => Icon::new(IconName::X).size(px(11.5)).text_color(c.danger).into_any_element(),
-        };
-
-        let (label_color, label_weight) = match &step.status {
-            StepStatus::Pending => (Hsla { a: 0.52, ..c.muted }, FontWeight::NORMAL),
-            StepStatus::Running { .. } => (c.fg, FontWeight::MEDIUM),
-            StepStatus::Done { .. } => (c.fg, FontWeight::NORMAL),
-            StepStatus::Skipped { .. } | StepStatus::Cancelled => (c.muted, FontWeight::NORMAL),
-            StepStatus::Failed { .. } => (c.danger, FontWeight::MEDIUM),
-        };
-
-        let err_line = match &step.status {
-            StepStatus::Failed { error, .. } if !error.trim().is_empty() => Some(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(T_XS)
-                    .line_height(px(15.0))
-                    .text_color(Hsla { a: 0.9, ..c.danger })
-                    .child(first_line_preview(error, 220)),
-            ),
-            _ => None,
-        };
-
-        let right_text = step.result_text();
-        let right_color = match &step.status {
-            StepStatus::Failed { .. } => Hsla { a: 0.75, ..c.danger },
-            _ => c.subtle,
-        };
-
-        let row = div()
-            .w_full()
-            .flex()
-            .items_start()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(icon_col(icon_el).h(px(17.0)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.5))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(if compact { 11.5 } else { 12.0 }))
-                                    .line_height(px(17.0))
-                                    .font_weight(label_weight)
-                                    .text_color(label_color)
-                                    .child(step.label.clone()),
-                            )
-                            .children(err_line),
-                    ),
-            )
-            .when_some(right_text, |d, res| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(mono.clone())
-                        .text_size(T_XS)
-                        .line_height(px(17.0))
-                        .text_color(right_color)
-                        .child(res),
-                )
-            });
-
-        steps_col = steps_col.child(row);
-    }
+    let steps_col = steps_list(&pid, setup, c, mono.clone(), compact);
 
     let note_el = setup.note.as_ref().map(|note| {
         div()
