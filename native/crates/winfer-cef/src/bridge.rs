@@ -557,6 +557,10 @@ impl Connection {
         let p = &v["params"];
         let str = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let (target, session) = (str(&p["targetInfo"]["targetId"]), str(&p["sessionId"]));
+        // The developer tools are a page of the browser's, but no tab of anyone's.
+        if p["targetInfo"]["url"].as_str().is_some_and(|u| u.starts_with("devtools://")) {
+            self.bridge.state.lock().unwrap().helpers.insert(target.clone());
+        }
         match what {
             "targetCreated" | "targetInfoChanged" if self.bridge.is_helper(&target).await => Heard::Hide,
             "targetDestroyed" if self.bridge.state.lock().unwrap().helpers.contains(p["targetId"].as_str().unwrap_or_default()) => Heard::Hide,
