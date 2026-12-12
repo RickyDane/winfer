@@ -15,6 +15,8 @@ use std::sync::{Arc, OnceLock};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionVisual,
 };
@@ -1304,6 +1306,58 @@ pub(crate) fn park_key(key: TabKey, host: usize) {
     if let Some((controller, composition)) = parts {
         park(&controller, &composition);
     }
+}
+
+/// A PNG of the page layer `host` shows, as it looks now; None when it shows none or the capture
+/// fails. Main thread; `done` runs on it later.
+pub fn still(host: *mut c_void, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+    let webview = layer::find(host)
+        .and_then(|l| l.state.borrow().tab)
+        .and_then(|key| STATE.with_borrow(|s| s.tabs.get(&key)?.webview.clone()));
+    // SAFETY: a stream of our own.
+    let (Some(webview), Some(stream)) = (webview, unsafe { SHCreateMemStream(None) }) else {
+        return done(None);
+    };
+    let done = Rc::new(RefCell::new(Some(done)));
+    let answer = done.clone();
+    let read = stream.clone();
+    let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+        let png = hr.ok().and_then(|_| read_all(&read));
+        if let Some(done) = answer.borrow_mut().take() {
+            done(png);
+        }
+        Ok(())
+    }));
+    // SAFETY: a plain WebView2 call on its thread.
+    let asked = unsafe {
+        webview.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler)
+    };
+    if asked.is_err()
+        && let Some(done) = done.borrow_mut().take()
+    {
+        done(None);
+    }
+}
+
+fn read_all(stream: &IStream) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    // SAFETY: reads into a buffer of ours, as long as it says.
+    unsafe {
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        loop {
+            let mut read = 0u32;
+            stream
+                .Read(chunk.as_mut_ptr().cast(), chunk.len() as u32, Some(&mut read))
+                .ok()
+                .ok()?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read as usize]);
+        }
+    }
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 /// Puts a tab into the window of layer `host` at `frame`, or parks it.

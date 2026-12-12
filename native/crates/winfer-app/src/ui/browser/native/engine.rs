@@ -4,7 +4,7 @@
 use super::super::context_menu::{self, ContextProbe, MenuItemEntry};
 use super::{Edit, Event};
 use crate::ui::hole::Hole;
-use gpui_kit::{App, DispatchPhase, Hitbox, Hsla, MouseMoveEvent, MouseUpEvent, Rgba, Window, WindowId};
+use gpui_kit::{App, Bounds, DispatchPhase, Hitbox, Hsla, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, Window, WindowId};
 #[cfg(target_os = "macos")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
@@ -308,6 +308,16 @@ pub fn mouse(window: &mut Window, hitbox: Hitbox, keep: bool) {
             });
         }
     });
+}
+
+/// Where the page is (`rect`, `hitbox`): what the window paints there, after all else of the page's
+/// element. On Windows the page is above all of it; while something is over the page, it paints a
+/// still of the page there instead.
+pub fn paint_still(window: &mut Window, rect: Bounds<Pixels>, hitbox: &Hitbox) {
+    #[cfg(windows)]
+    windows::paint_still(window, rect, hitbox.clone());
+    #[cfg(not(windows))]
+    let _ = (window, rect, hitbox);
 }
 
 fn shown_in(host: HostView) -> Option<String> {

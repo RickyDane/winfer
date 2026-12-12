@@ -2,7 +2,7 @@
 
 use super::{Edit, Event};
 use crate::ui::hole::Hole;
-use gpui_kit::{App, Hitbox, Hsla, Window};
+use gpui_kit::{App, Bounds, Hitbox, Hsla, Pixels, Window};
 
 pub fn load() {}
 
@@ -27,6 +27,7 @@ pub fn events() -> Option<async_channel::Receiver<Event>> {
 pub fn backdrop(_: &Window, _: Hsla) {}
 pub fn settle(_: &Window, _: Option<Hole>) {}
 pub fn mouse(_: &mut Window, _: Hitbox, _: bool) {}
+pub fn paint_still(_: &mut Window, _: Bounds<Pixels>, _: &Hitbox) {}
 pub fn keyboard(_: &Window, _: &str, _: bool) {}
 pub fn set_zoom(_: &str, _: f32) {}
 pub fn edit(_: &str, _: Edit) {}

@@ -157,6 +157,18 @@ impl Layer {
         }
     }
 
+    /// Shows the page, or hides it while the window paints a still of it in its place: anything
+    /// of GPUI's is under the page, so a still is how something of the app's draws over it.
+    pub fn set_live(&self, live: bool) {
+        // SAFETY: plain DirectComposition calls.
+        unsafe {
+            if let Ok(v) = self.page.cast::<IDCompositionVisual3>() {
+                let _ = v.SetOpacity2(if live { 1.0 } else { 0.0 });
+            }
+            let _ = self.device.Commit();
+        }
+    }
+
     pub(crate) fn set_frame(&self, frame: Frame) {
         self.state.borrow_mut().frame = frame;
         self.arrange();

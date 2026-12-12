@@ -4165,6 +4165,7 @@ impl Render for BrowserPanel {
                             if native {
                                 let Some((tab, hitbox)) = page else { return };
                                 let keys = input_focus.is_focused(window) && !picking && !asks;
+                                native::paint_still(window, page_rect(bounds, own), &hitbox);
                                 native::mouse(window, hitbox, picking || asks);
                                 native::keyboard(window, &tab, keys);
                                 if let Some(pick) = pick_frac {

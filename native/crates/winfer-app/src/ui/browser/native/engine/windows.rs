@@ -1,8 +1,11 @@
 //! Windows: a window that shows a page composes itself from GPUI Fast's surfaces. From the
 //! bottom: GPUI's base surface (left empty), the page (a [`winfer_cef::Layer`], WebView2's
-//! visuals), a GPUI surface everything of the window paints on (so the hole's surroundings, menus
-//! and dialogs are above the page, as on macOS), and GPUI's overlay surface (deferred elements).
-//! GPUI hands the page the mouse where nothing of its own is over it.
+//! visuals), a GPUI surface everything of the window paints on, and GPUI's overlay surface
+//! (deferred elements). GPUI hands the page the mouse where nothing of its own is over it.
+//!
+//! WebView2 shows the page above all of GPUI's surfaces whatever their order, so menus, dialogs
+//! and the palette over the page are drawn over a still of it, the page hidden meanwhile
+//! ([`paint_still`]).
 
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::*;
@@ -10,6 +13,7 @@ use raw_window_handle::RawWindowHandle;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use winfer_cef::{Button, Layer, Pointer};
 
 struct Composed {
@@ -21,6 +25,25 @@ struct Composed {
     content: CompositionSurfaceId,
     /// Below the page: what shows where the window paints nothing.
     base: CompositionSurfaceId,
+    still: Still,
+}
+
+/// The page is above everything GPUI paints. While something of the window's is over it (a menu,
+/// the palette, a tooltip), the window paints a still of the page in its place and hides the page.
+struct Still {
+    /// Something was painted over the page last frame.
+    covered: bool,
+    image: Option<Arc<RenderImage>>,
+    /// Last frame painted the still.
+    painted: bool,
+    /// The page shows.
+    live: bool,
+    /// The capture asked for last.
+    asked: u64,
+    /// A look at the next frame is due.
+    checking: bool,
+    /// The page's hitbox and place, as last painted.
+    page: Option<(Hitbox, Bounds<Pixels>)>,
 }
 
 thread_local! {
@@ -114,6 +137,7 @@ fn compose(window: &mut Window) -> anyhow::Result<Composed> {
         _page: page,
         content: content.id(),
         base: composition.base_surface(),
+        still: Still { covered: false, image: None, painted: false, live: true, asked: 0, checking: false, page: None },
     })
 }
 
@@ -141,6 +165,124 @@ pub fn frame(window: &Window, bounds: Bounds<Pixels>) {
             c.layer.set_bounds(place.0, place.1, place.2, place.3);
         }
     });
+}
+
+/// Paints, where the page is (`rect`), its still while something is over it. While the page's
+/// element paints, after all else it paints; `hitbox` is the page's.
+pub fn paint_still(window: &mut Window, rect: Bounds<Pixels>, hitbox: Hitbox) {
+    let id = window.window_handle().window_id();
+    let image = WINDOWS.with_borrow_mut(|w| {
+        let s = &mut w.get_mut(&id)?.still;
+        s.page = Some((hitbox, rect));
+        s.painted = s.covered && s.image.is_some();
+        s.image.clone().filter(|_| s.painted)
+    });
+    if let Some(image) = image {
+        let _ = window.paint_image(rect, rect, Corners::default(), image, 0, false);
+    }
+}
+
+/// Looks at the frame the window shows after this one, for what is over the page.
+fn watch(window: &mut Window) {
+    let id = window.window_handle().window_id();
+    if !super::PLACED.with_borrow(|p| p.contains_key(&id)) {
+        return;
+    }
+    let due = WINDOWS.with_borrow_mut(|w| {
+        let s = &mut w.get_mut(&id)?.still;
+        Some(!std::mem::replace(&mut s.checking, true))
+    });
+    if due == Some(true) {
+        window.on_next_frame(move |window, cx| check(id, window, cx));
+    }
+}
+
+fn check(id: WindowId, window: &mut Window, cx: &mut App) {
+    let page = WINDOWS.with_borrow(|w| w.get(&id).and_then(|c| c.still.page.clone()));
+    let covered = page.is_some_and(|(hitbox, rect)| covered(window, &hitbox, rect));
+    let mut capture = None;
+    let changed = WINDOWS.with_borrow_mut(|w| {
+        let Some(c) = w.get_mut(&id) else { return false };
+        let s = &mut c.still;
+        s.checking = false;
+        if covered == s.covered {
+            // The still is on screen now: the page makes way.
+            if covered && s.painted && s.live {
+                s.live = false;
+                c.layer.set_live(false);
+            }
+            return false;
+        }
+        s.covered = covered;
+        if covered {
+            s.asked += 1;
+            capture = Some((c.layer.host() as usize, s.asked));
+        } else {
+            s.image = None;
+            s.painted = false;
+            if !s.live {
+                s.live = true;
+                c.layer.set_live(true);
+            }
+        }
+        true
+    });
+    if let Some((host, asked)) = capture {
+        let (tx, rx) = async_channel::bounded(1);
+        winfer_cef::on_main(move || {
+            winfer_cef::still(host as *mut _, move |png| _ = tx.try_send(png));
+        });
+        window
+            .spawn(cx, async move |cx| {
+                let png = rx.recv().await.ok().flatten()?;
+                let image = cx.background_executor().spawn(async move { decode(&png) }).await?;
+                cx.update(|window, _| {
+                    let wanted = WINDOWS.with_borrow_mut(|w| {
+                        let s = &mut w.get_mut(&id)?.still;
+                        (s.asked == asked && s.covered).then(|| s.image = Some(image))
+                    });
+                    if wanted.is_some() {
+                        window.refresh();
+                    }
+                })
+                .ok()
+            })
+            .detach();
+    }
+    if changed {
+        window.refresh();
+    }
+}
+
+/// Whether something of the window's that takes the mouse (a menu, a dialog, the palette) is over
+/// the page in the frame it shows: somewhere on a grid over it, the page's hitbox isn't the one
+/// hovered. Not its edges, which the panel's resize handle reaches over.
+fn covered(window: &Window, hitbox: &Hitbox, rect: Bounds<Pixels>) -> bool {
+    const STEP: f32 = 32.0;
+    const EDGE: f32 = 6.0;
+    let (w, h) = (rect.size.width.as_f32() - EDGE * 2.0, rect.size.height.as_f32() - EDGE * 2.0);
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let (cols, rows) = ((w / STEP).ceil().clamp(1.0, 40.0) as usize, (h / STEP).ceil().clamp(1.0, 40.0) as usize);
+    (0..=rows).any(|r| {
+        (0..=cols).any(|c| {
+            let at = point(
+                rect.origin.x + px(EDGE + w * c as f32 / cols as f32),
+                rect.origin.y + px(EDGE + h * r as f32 / rows as f32),
+            );
+            !hitbox.is_hovered_at(at, window)
+        })
+    })
+}
+
+/// A PNG as GPUI paints images (BGRA).
+fn decode(png: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut rgba = image::load_from_memory(png).ok()?.into_rgba8();
+    for p in rgba.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(rgba)])))
 }
 
 /// The page's mouse cursor, over `hitbox`. While the page's element paints.
@@ -371,6 +513,8 @@ impl Element for OnSurface {
         if let Some((base, color)) = self.backdrop {
             _ = window.with_composition_surface(base, |w| w.paint_quad(fill(bounds, color)));
         }
+        // Painted whenever anything of the window is (the root is drawn again then).
+        watch(window);
         match self.surface {
             Some(s) => _ = window.with_composition_surface(s, |w| self.child.paint(w, cx)),
             None => self.child.paint(window, cx),
