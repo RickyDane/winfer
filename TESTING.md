@@ -224,8 +224,9 @@ Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it lin
 - [ ] Shortcuts use Ctrl+Shift (Ctrl+Shift+T new pane, Ctrl+Shift+K palette, Ctrl+Shift+/ shortcuts); tooltips and the empty screen show the same keys.
 - [ ] Hold Alt+Space to talk; if another app owns it, Settings says so and the mic button still works.
 - [ ] Native: the title bar shows minimize, maximize/restore and close at the right edge (close turns red on hover); dragging an empty part of the title bar moves the window, double-clicking it maximizes, and dragging to a screen edge snaps.
-- [ ] Native browser panel (WebView2): the page sits in the panel with rounded corners, and menus, tooltips and dialogs of winfer's draw over it; at 100%, 150% and 200% scaling it's sharp and in place.
-- [ ] Clicks, typing, the wheel and dragging reach the page; a press that starts on the page and ends outside keeps the drag; the mouse cursor follows the page (text beam, hand).
+- [ ] Native browser panel (WebView2): the page sits in the panel with rounded corners; at 100%, 150% and 250% scaling (also switched while running) it's sharp and in place, and clicks land where they should.
+- [ ] Clicks, typing, the wheel and dragging reach the page; a press that starts on the page and ends outside keeps the drag; one that starts outside and moves over the page isn't the page's; the mouse cursor follows the page (text beam, hand).
+- [ ] Undock the browser, move and maximize its window (page follows, right-click menu at the mouse), then close it with its close button or dock it with the toolbar button: the page comes back with what was typed into it.
 - [ ] Right-click: the page's menu opens at the mouse, with Back/Forward/Reload/Copy/Select all/Inspect element; Inspect element opens DevTools in a window of its own (no extra tab in the panel).
 - [ ] With the page focused, Ctrl+L, Ctrl+F, Ctrl+T, Ctrl+W, Ctrl+= / - / 0 do winfer's thing; Ctrl+A/C/V and typing stay with the page; AltGr characters (e.g. @ on a German keyboard) type into the page.
 - [ ] Find (Ctrl+F): typing goes into the find bar and the count reads "1 / 3" etc.; alt-tab away and back with the find bar focused → typing still goes there; with the page focused → still the page.
@@ -237,6 +238,7 @@ Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it lin
 ## Known gaps
 - Unsigned build; no auto-update yet.
 - Windows: status hooks are unlikely to work yet.
+- Windows browser panel: winfer's own overlays (command palette, menus, tooltips, toasts) draw under the page where they overlap it: WebView2's visual always composites above GPUI's.
 - Windows browser panel: an agent's `browser.newPage()` in the default context fails ("browserContextId is missing"), as on macOS; agents use contexts of their own.
 - Browser tabs aren't restored after restart; IME/composed input in the browser isn't supported.
 - No undo for voice actions.

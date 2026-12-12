@@ -6,8 +6,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_NCDESTROY};
 use windows::core::{IUnknown, Interface as _};
 
 /// A page's place in its window, in GPUI's pixels from the window's top left.
@@ -101,6 +103,10 @@ impl Layer {
             l.retain(|_, w| w.strong_count() > 0);
             l.insert(layer.host() as usize, Rc::downgrade(&layer));
         });
+        // SAFETY: the window is this thread's; the subclass goes with it (WM_NCDESTROY).
+        unsafe {
+            let _ = SetWindowSubclass(HWND(hwnd), Some(on_window), SUBCLASS, 0);
+        }
         Ok(layer)
     }
 
@@ -228,6 +234,44 @@ impl Layer {
         // SAFETY: plain DirectComposition call.
         let _ = unsafe { self.device.Commit() };
     }
+}
+
+const SUBCLASS: usize = 0x5746_4c59;
+
+/// A window going away takes its child windows with it, and a tab whose window that is closes
+/// for good: its tab is parked first, before GPUI lets go of the layer (which is too late).
+extern "system" fn on_window(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if msg == WM_DESTROY {
+        let gone: Vec<Rc<Layer>> = LAYERS
+            .try_with(|l| {
+                let Ok(l) = l.try_borrow() else { return Vec::new() };
+                l.values()
+                    .filter_map(Weak::upgrade)
+                    .filter(|l| l.hwnd == hwnd)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for layer in gone {
+            let tab = layer.state.try_borrow_mut().ok().and_then(|mut s| s.tab.take());
+            if let Some(tab) = tab {
+                super::engine::park_key(tab, layer.host() as usize);
+            }
+        }
+    } else if msg == WM_NCDESTROY {
+        // SAFETY: this window's own subclass.
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(on_window), SUBCLASS);
+        }
+    }
+    // SAFETY: the window's own procedure for everything.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 impl Drop for Layer {
