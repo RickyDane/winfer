@@ -320,6 +320,8 @@ pub fn keyboard(window: &Window, target: &str, wanted: bool) {
     WANTS_KEYS.set(wanted);
     let target = target.to_string();
     winfer_cef::on_main(move || {
+        #[cfg(windows)]
+        winfer_cef::wants_keys(host as *mut c_void, wanted);
         // Meanwhile it may be elsewhere, or the panel may have changed its mind.
         if WANTS_KEYS.get() != wanted || shown_in(host).is_none_or(|t| t != target) {
             return;

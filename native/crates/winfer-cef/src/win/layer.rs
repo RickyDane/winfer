@@ -48,6 +48,10 @@ pub(crate) struct Shown {
     pub buttons: u32,
     /// The page has the mouse over it: it hears when the mouse leaves.
     pub hovered: bool,
+    /// The app wants the keyboard in the page.
+    pub keys: bool,
+    /// When a button last went down on the page.
+    pub pressed: Option<std::time::Instant>,
     pub backdrop: [f64; 3],
 }
 

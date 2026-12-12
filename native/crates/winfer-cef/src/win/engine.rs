@@ -8,21 +8,19 @@ use super::pump;
 use crate::bridge::{self, Bridge};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
-use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionVisual,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_F1, VK_F24, VK_MENU,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW,
-    SystemParametersInfoW, WM_KEYDOWN, WM_SYSKEYDOWN,
+    IsChild, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{BOOL, HSTRING, Interface as _, PCWSTR, PWSTR};
 
@@ -679,6 +677,22 @@ fn adopt(
         controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
                 STATE.with_borrow_mut(|s| s.tabs.get_mut(&key).map(|t| t.focused = true));
+                // Windows hands the page the keyboard as the window is activated, though the
+                // app may have it elsewhere (the find bar, say): unless it was clicked, or the
+                // app wants it there, it goes back.
+                let shown_in = STATE.with_borrow(|s| s.tabs.get(&key).and_then(|t| t.shown_in));
+                let Some(layer) = shown_in.and_then(|h| layer::find(h as *mut c_void)) else {
+                    return Ok(());
+                };
+                let welcome = {
+                    let s = layer.state.borrow();
+                    s.keys || s.pressed.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
+                };
+                if !welcome {
+                    let host = shown_in.unwrap_or_default();
+                    pump::on_main(move || focus_host(host as *mut c_void));
+                    return Ok(());
+                }
                 if let Some(target) = target_of(key) {
                     emit(Event::Focused { target });
                 }
@@ -1147,50 +1161,115 @@ fn context_menu(
     Ok(())
 }
 
+/// A key pressed in a page with Ctrl or Alt held, or a function key, for [`on_shortcut`]: the
+/// app has the first look, as it would have had in its own view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    /// GPUI's name of the key: "l", "f5", "left", "=".
+    pub key: String,
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// The Windows key.
+    pub platform: bool,
+}
+
+type Shortcuts = Rc<dyn Fn(*mut c_void, &Shortcut) -> bool>;
+
+thread_local! {
+    static SHORTCUTS: RefCell<Option<Shortcuts>> = RefCell::default();
+}
+
+/// Asks `used` about each shortcut pressed in a page shown in layer `host`; the page gets the key
+/// only if it says no. On the main thread.
+pub fn on_shortcut(used: impl Fn(*mut c_void, &Shortcut) -> bool + 'static) {
+    SHORTCUTS.set(Some(Rc::new(used)));
+}
+
 /// With the page focused, gives the app the first look at a shortcut (a key with Ctrl or Alt, or
-/// a function key), as GPUI would have had it: the page gets it only if the app didn't use it.
+/// a function key): the page gets it only if the app didn't use it.
 fn offer_shortcut(
     key: TabKey,
     args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>,
 ) -> windows::core::Result<()> {
     let Some(args) = args else { return Ok(()) };
-    let Some(hwnd) = STATE
-        .with_borrow(|s| s.tabs.get(&key).and_then(|t| t.shown_in))
-        .and_then(|h| layer::find(h as *mut c_void))
-        .map(|l| l.hwnd)
-    else {
+    let Some(host) = STATE.with_borrow(|s| s.tabs.get(&key).and_then(|t| t.shown_in)) else {
+        return Ok(());
+    };
+    let Some(used) = SHORTCUTS.with_borrow(|s| s.clone()) else {
         return Ok(());
     };
     // SAFETY: plain WebView2 and Win32 calls on the window's thread.
     unsafe {
         let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
         args.KeyEventKind(&mut kind)?;
-        let message = match kind {
-            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN => WM_KEYDOWN,
-            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN => WM_SYSKEYDOWN,
-            _ => return Ok(()),
-        };
-        let (mut vk, mut lparam) = (0u32, 0i32);
-        args.VirtualKey(&mut vk)?;
-        args.KeyEventLParam(&mut lparam)?;
-        let held = |key: u16| GetKeyState(key as i32) < 0;
-        let function = (VK_F1.0 as u32..=VK_F24.0 as u32).contains(&vk);
-        if !(held(VK_CONTROL.0) || held(VK_MENU.0) || function) {
+        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+            && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        {
             return Ok(());
         }
-        // GPUI's window answers 0 for a key it used.
-        if SendMessageW(
-            hwnd,
-            message,
-            Some(WPARAM(vk as usize)),
-            Some(LPARAM(lparam as isize)),
-        )
-        .0 == 0
-        {
+        let mut vk = 0u32;
+        args.VirtualKey(&mut vk)?;
+        let held = |key: VIRTUAL_KEY| GetKeyState(key.0 as i32) < 0;
+        let function = (VK_F1.0 as u32..=VK_F24.0 as u32).contains(&vk);
+        let (control, alt) = (held(VK_CONTROL), held(VK_MENU));
+        // Ctrl+Alt is AltGr on many layouts: typing, not a shortcut.
+        if !(control ^ alt || function) {
+            return Ok(());
+        }
+        let Some(name) = key_name(vk) else {
+            return Ok(());
+        };
+        let shortcut = Shortcut {
+            key: name,
+            control,
+            alt,
+            shift: held(VK_SHIFT),
+            platform: held(VK_LWIN) || held(VK_RWIN),
+        };
+        let taken = used(host as *mut c_void, &shortcut);
+        log::debug!("shortcut {shortcut:?}: the app's {taken}");
+        if taken {
             args.SetHandled(true)?;
         }
     }
     Ok(())
+}
+
+/// GPUI's name of a key, as its Windows platform names it; None for a modifier.
+fn key_name(vk: u32) -> Option<String> {
+    let named = match VIRTUAL_KEY(vk as u16) {
+        VK_SPACE => "space",
+        VK_BACK => "backspace",
+        VK_RETURN => "enter",
+        VK_TAB => "tab",
+        VK_UP => "up",
+        VK_DOWN => "down",
+        VK_RIGHT => "right",
+        VK_LEFT => "left",
+        VK_HOME => "home",
+        VK_END => "end",
+        VK_PRIOR => "pageup",
+        VK_NEXT => "pagedown",
+        VK_ESCAPE => "escape",
+        VK_INSERT => "insert",
+        VK_DELETE => "delete",
+        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_RCONTROL
+        | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN | VK_CAPITAL => return None,
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.into());
+    }
+    if (VK_F1.0 as u32..=VK_F24.0 as u32).contains(&vk) {
+        return Some(format!("f{}", vk - VK_F1.0 as u32 + 1));
+    }
+    // Letters, digits and punctuation: the character the key types unshifted.
+    // SAFETY: a plain query.
+    let c = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) } & 0xffff;
+    char::from_u32(c)
+        .filter(|c| !c.is_control())
+        .map(|c| c.to_lowercase().to_string())
 }
 
 /// Puts a tab where nobody sees it, still drawing.
@@ -1342,7 +1421,25 @@ pub fn set_covered(host: *mut c_void, covered: bool) {
 }
 
 pub fn page_has_focus(host: *mut c_void) -> bool {
-    STATE.with_borrow(|s| s.shown_in(host as usize).is_some_and(|(_, t)| t.focused))
+    let Some(layer) = layer::find(host) else {
+        return false;
+    };
+    // The window takes the keyboard back as it's activated, without the page hearing of it: the
+    // keyboard is the page's only while in its own window, inside this one.
+    // SAFETY: plain Win32 queries.
+    let inside = unsafe {
+        let focus = GetFocus();
+        !focus.is_invalid() && focus != layer.hwnd && IsChild(layer.hwnd, focus).as_bool()
+    };
+    inside && STATE.with_borrow(|s| s.shown_in(host as usize).is_some_and(|(_, t)| t.focused))
+}
+
+/// Whether the app wants the keyboard in the page shown in layer `host`: if not, the page
+/// can have it only by a click.
+pub fn wants_keys(host: *mut c_void, on: bool) {
+    if let Some(layer) = layer::find(host) {
+        layer.state.borrow_mut().keys = on;
+    }
 }
 
 /// Gives the window's GPUI view the keyboard back.
@@ -1432,9 +1529,6 @@ pub fn pointer(
     };
     // A press that began on the page keeps the mouse there until it ends. Otherwise the mouse is
     // GPUI's: the page hears it left.
-    if !matches!(what, Pointer::Move) {
-        log::debug!("pointer {what:?} covered {covered} buttons {buttons}");
-    }
     let left = covered && buttons == 0 && what != Pointer::Leave;
     if left && !layer.state.borrow().hovered {
         return false;
@@ -1467,6 +1561,9 @@ pub fn pointer(
         let mut s = layer.state.borrow_mut();
         s.buttons = buttons;
         s.hovered = what != Pointer::Leave;
+        if matches!(what, Pointer::Down { .. }) {
+            s.pressed = Some(std::time::Instant::now());
+        }
     }
     let mut keys = buttons;
     if shift {
@@ -1642,7 +1739,7 @@ pub fn find(target: &str, query: &str, forward: bool, again: bool) {
                     emit(Event::Found {
                         target,
                         count,
-                        index: index + 1,
+                        index,
                     });
                 }
                 Ok(())

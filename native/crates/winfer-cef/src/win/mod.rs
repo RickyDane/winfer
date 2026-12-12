@@ -3,9 +3,10 @@ mod layer;
 mod pump;
 
 pub use engine::{
-    Button, Config, Edit, Event, Host, MenuAt, MenuEntry, Opened, Pointer, close, close_profile,
-    cursor, edit, find, focus, focus_host, load, open_tab, page_has_focus, place, pointer, prepare,
-    set_backdrop, set_covered, set_zoom, show_dev_tools, start, stop, stop_finding, supported,
+    Button, Config, Edit, Event, Host, MenuAt, MenuEntry, Opened, Pointer, Shortcut, close,
+    close_profile, cursor, edit, find, focus, focus_host, load, on_shortcut, open_tab,
+    page_has_focus, place, pointer, prepare, set_backdrop, set_covered, set_zoom, show_dev_tools,
+    start, stop, stop_finding, supported, wants_keys,
 };
 pub(crate) use engine::{Download, DownloadState, PERMISSIONS, guid};
 pub use layer::{Frame as ViewFrame, Layer};

@@ -13,8 +13,10 @@ use std::rc::Rc;
 use winfer_cef::{Button, Layer, Pointer};
 
 struct Composed {
+    window: AnyWindowHandle,
     layer: Rc<Layer>,
-    page: WindowCompositionSurface,
+    /// The page's surface, there as long as this is.
+    _page: WindowCompositionSurface,
     /// Where the window paints.
     content: CompositionSurfaceId,
     /// Below the page: what shows where the window paints nothing.
@@ -26,9 +28,42 @@ thread_local! {
     static PENDING: RefCell<HashSet<WindowId>> = RefCell::default();
 }
 
-/// Paints every window on its content surface, once it has one. Before the app's first window.
+/// Paints every window on its content surface, once it has one, and offers it the shortcuts
+/// pressed in its page. Before the app's first window.
 pub fn register(cx: &mut App) {
     Root::register_plugin::<OnContent>(cx, |_, _| OnContent);
+    let app = cx.to_async();
+    winfer_cef::on_shortcut(move |host, shortcut| {
+        let window = WINDOWS.with_borrow(|w| {
+            w.values()
+                .find(|c| c.layer.host() == host)
+                .map(|c| c.window)
+        });
+        let keystroke = Keystroke {
+            modifiers: Modifiers {
+                control: shortcut.control,
+                alt: shortcut.alt,
+                shift: shortcut.shift,
+                platform: shortcut.platform,
+                function: false,
+            },
+            key: shortcut.key.clone(),
+            key_char: None,
+        };
+        // Not while the app is busy (a nested message loop): the page has it then.
+        window.is_some_and(|window| {
+            window
+                .update(&mut app.clone(), |_, window, cx| {
+                    let down = KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    !window.dispatch_event(PlatformInput::KeyDown(down), cx).propagate
+                })
+                .unwrap_or(false)
+        })
+    });
 }
 
 /// The window's layer, once it is composed.
@@ -74,8 +109,9 @@ fn compose(window: &mut Window) -> anyhow::Result<Composed> {
     let content = composition.create_gpui_surface(None)?;
     composition.place_below(content.id(), composition.overlay_surface())?;
     Ok(Composed {
+        window: window.window_handle(),
         layer,
-        page,
+        _page: page,
         content: content.id(),
         base: composition.base_surface(),
     })

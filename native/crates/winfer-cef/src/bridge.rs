@@ -200,13 +200,17 @@ impl Bridge {
                     _ => Heard::Pass,
                 };
                 match heard {
-                    Heard::Pass | Heard::Attached => {
+                    Heard::Pass => {
                         if to_client.send(msg).is_err() {
                             break;
                         }
-                        if matches!(heard, Heard::Attached) {
-                            conn.attached.notify_waiters();
+                    }
+                    Heard::Attached(text) => {
+                        let msg = text.map(Message::text).unwrap_or(msg);
+                        if to_client.send(msg).is_err() {
+                            break;
                         }
+                        conn.attached.notify_waiters();
                     }
                     Heard::Hide => {}
                     Heard::Replace(text) => {
@@ -399,12 +403,25 @@ const RELEASE: u64 = 2_000_000_001;
 
 enum Heard {
     Pass,
-    Attached,
+    /// A session with a target; another message in its place, if any.
+    Attached(Option<String>),
     Hide,
     /// A session with a helper tab, which would keep it waiting for the client.
     Release(String),
     /// Another message in its place.
     Replace(String),
+}
+
+/// WebView2 announces the webview a page's new window opens in as an "other" target until it has
+/// loaded something, and clients pass over those: it is a page. Whether it was.
+fn page_of_popup(info: &mut Value) -> bool {
+    let popup = cfg!(windows)
+        && info["type"] == "other"
+        && info["openerId"].as_str().is_some_and(|o| !o.is_empty());
+    if popup {
+        info["type"] = "page".into();
+    }
+    popup
 }
 
 /// One client's connection.
@@ -535,7 +552,8 @@ impl Connection {
             let hidden = { let seen = self.seen.lock().unwrap(); !seen.hidden.is_empty() && session_of(text).is_some_and(|s| seen.hidden.contains(s)) };
             return if hidden { Heard::Hide } else { Heard::Pass };
         };
-        let Ok(v) = serde_json::from_str::<Value>(text) else { return Heard::Pass };
+        let Ok(mut v) = serde_json::from_str::<Value>(text) else { return Heard::Pass };
+        let paged = page_of_popup(&mut v["params"]["targetInfo"]);
         let p = &v["params"];
         let str = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let (target, session) = (str(&p["targetInfo"]["targetId"]), str(&p["sessionId"]));
@@ -549,13 +567,14 @@ impl Connection {
                     return Heard::Release(session);
                 }
                 self.seen.lock().unwrap().sessions.insert(session, (target, str(&p["targetInfo"]["browserContextId"])));
-                Heard::Attached
+                Heard::Attached(paged.then(|| v.to_string()))
             }
             "detachedFromTarget" => {
                 let mut seen = self.seen.lock().unwrap();
                 seen.sessions.remove(&session);
                 if seen.hidden.remove(&session) { Heard::Hide } else { Heard::Pass }
             }
+            _ if paged => Heard::Replace(v.to_string()),
             _ => Heard::Pass,
         }
     }
