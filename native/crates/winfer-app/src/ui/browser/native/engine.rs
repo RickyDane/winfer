@@ -320,6 +320,14 @@ pub fn paint_still(window: &mut Window, rect: Bounds<Pixels>, hitbox: &Hitbox) {
     let _ = (window, rect, hitbox);
 }
 
+/// After a frame the app's root view drew: whether something is over the page now (Windows).
+pub fn watch(window: &mut Window) {
+    #[cfg(windows)]
+    windows::watch(window);
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 fn shown_in(host: HostView) -> Option<String> {
     PLACED.with_borrow(|p| p.values().find(|p| p.host == host).map(|p| p.target.clone()))
 }

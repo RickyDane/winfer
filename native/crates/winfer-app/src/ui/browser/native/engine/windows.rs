@@ -42,6 +42,8 @@ struct Still {
     asked: u64,
     /// A look at the next frame is due.
     checking: bool,
+    /// A timer looks again while the page is covered.
+    polling: bool,
     /// The page's hitbox and place, as last painted.
     page: Option<(Hitbox, Bounds<Pixels>)>,
 }
@@ -137,7 +139,7 @@ fn compose(window: &mut Window) -> anyhow::Result<Composed> {
         _page: page,
         content: content.id(),
         base: composition.base_surface(),
-        still: Still { covered: false, image: None, painted: false, live: true, asked: 0, checking: false, page: None },
+        still: Still { covered: false, image: None, painted: false, live: true, asked: 0, checking: false, polling: false, page: None },
     })
 }
 
@@ -180,10 +182,14 @@ pub fn paint_still(window: &mut Window, rect: Bounds<Pixels>, hitbox: Hitbox) {
     if let Some(image) = image {
         let _ = window.paint_image(rect, rect, Corners::default(), image, 0, false);
     }
+    watch(window);
 }
 
-/// Looks at the frame the window shows after this one, for what is over the page.
-fn watch(window: &mut Window) {
+/// Looks at the frame the window shows after this one, for what is over the page. GPUI Fast draws
+/// a frame without visiting the views that didn't change, so whatever may change what is over the
+/// page calls this: the window's root, the page's element, and the app's root view (the palette,
+/// menus and dialogs are its). While the page is hidden, it looks again every so often, too.
+pub fn watch(window: &mut Window) {
     let id = window.window_handle().window_id();
     if !super::PLACED.with_borrow(|p| p.contains_key(&id)) {
         return;
@@ -199,7 +205,7 @@ fn watch(window: &mut Window) {
 
 fn check(id: WindowId, window: &mut Window, cx: &mut App) {
     let page = WINDOWS.with_borrow(|w| w.get(&id).and_then(|c| c.still.page.clone()));
-    let covered = page.is_some_and(|(hitbox, rect)| covered(window, &hitbox, rect));
+    let covered = page.as_ref().is_some_and(|(hitbox, rect)| covered(window, hitbox, *rect));
     let mut capture = None;
     let changed = WINDOWS.with_borrow_mut(|w| {
         let Some(c) = w.get_mut(&id) else { return false };
@@ -215,6 +221,9 @@ fn check(id: WindowId, window: &mut Window, cx: &mut App) {
         }
         s.covered = covered;
         if covered {
+            if !std::mem::replace(&mut s.polling, true) {
+                poll(id, window, cx);
+            }
             s.asked += 1;
             capture = Some((c.layer.host() as usize, s.asked));
         } else {
@@ -252,6 +261,31 @@ fn check(id: WindowId, window: &mut Window, cx: &mut App) {
     if changed {
         window.refresh();
     }
+}
+
+/// Looks again in a while, as long as something is over the page: what takes it away may draw no
+/// frame that calls [`watch`].
+fn poll(id: WindowId, window: &mut Window, cx: &mut App) {
+    window
+        .spawn(cx, async move |cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+                let covered = cx
+                    .update(|window, cx| {
+                        check(id, window, cx);
+                        WINDOWS.with_borrow_mut(|w| {
+                            let Some(c) = w.get_mut(&id) else { return false };
+                            c.still.polling = c.still.covered;
+                            c.still.covered
+                        })
+                    })
+                    .unwrap_or(false);
+                if !covered {
+                    break;
+                }
+            }
+        })
+        .detach();
 }
 
 /// Whether something of the window's that takes the mouse (a menu, a dialog, the palette) is over
