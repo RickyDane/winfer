@@ -108,7 +108,7 @@ paying for a second orchestrator on small jobs.
     → checking → ready → merged) and its workspace. Click a card to open its thread.
   - **Fleet**: machines → workspaces → agents, with their status.
   - **Usage**: what's left per account (`usage_status`, `machine_usage`).
-- **Opening brief**: when you open Home after being away, the conductor posts a short summary
+- **Opening brief** (opt-in, Settings → Home): when you open Home after being away, the conductor posts a short summary
   ("2 agents waiting, 3 reviews ready, relay CI failed overnight").
 - **Cards in replies**: pane, diff, review and task cards rendered inline, which you can act on
   or click to jump to.

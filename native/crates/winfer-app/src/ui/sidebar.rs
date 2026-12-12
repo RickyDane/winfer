@@ -116,10 +116,13 @@ struct DockSection {
 
 /// The sections docked above the bottom bar: as tall as their rows, so a section opens upwards
 /// from the bottom, until `DOCK_MAX_HEIGHT`, where each one's rows scroll under its header.
-fn render_dock(sections: Vec<DockSection>, row_gap: Pixels) -> Option<AnyElement> {
+/// A hairline between the dock's top and the list, and between its sections; when a section is
+/// open the dock casts a shadow up onto the list it now covers.
+fn render_dock(sections: Vec<DockSection>, row_gap: Pixels, c: Colors) -> Option<AnyElement> {
     if sections.is_empty() {
         return None;
     }
+    let open = sections.iter().any(|s| !s.rows.is_empty());
     let mut dock = div()
         .id("sidebar-dock")
         .debug_selector(|| "sidebar-dock".to_string())
@@ -128,8 +131,20 @@ fn render_dock(sections: Vec<DockSection>, row_gap: Pixels) -> Option<AnyElement
         .flex_shrink_0()
         .max_h(relative(DOCK_MAX_HEIGHT))
         .overflow_hidden()
+        .bg(c.app)
+        .border_t_1()
+        .border_color(c.border)
+        .when(open, |d| {
+            d.shadow(vec![
+                BoxShadow { color: c.shadow, offset: point(px(0.0), px(-10.0)), blur_radius: px(24.0), spread_radius: px(0.0), inset: false },
+                BoxShadow { color: crate::theme::alpha(c.shadow, 0.6), offset: point(px(0.0), px(-2.0)), blur_radius: px(6.0), spread_radius: px(0.0), inset: false },
+            ])
+        })
         .py_1p5();
-    for DockSection { id, header, rows } in sections {
+    for (i, DockSection { id, header, rows }) in sections.into_iter().enumerate() {
+        if i > 0 {
+            dock = dock.child(section_separator(c).my(px(SIDEBAR_LIST_INSET / 2.0)));
+        }
         dock = dock.child(div().flex_shrink_0().child(header));
         if !rows.is_empty() {
             let min_h = px(rows.len().min(DOCK_MIN_ROWS) as f32 * DOCK_MIN_ROW_H);
@@ -191,6 +206,11 @@ const SIDEBAR_LIST_INSET: f32 = 8.0;
 
 /// Extra top spacing above a collapsible section header (`0` for the first section in the list so
 /// the uniform [`SIDEBAR_LIST_INSET`] isn't doubled; `SIDEBAR_LIST_INSET` for subsequent sections).
+/// The thin line between two sidebar sections.
+fn section_separator(c: Colors) -> Div {
+    div().flex_shrink_0().h(px(1.0)).mx(SP_3).bg(c.border)
+}
+
 fn section_header_top_pad(is_first: bool) -> f32 {
     if is_first { 0.0 } else { SIDEBAR_LIST_INSET }
 }
@@ -419,6 +439,8 @@ pub(super) fn group_panes<'a>(ws: &'a Workspace, tasks: &'a [HomeTask]) -> PaneG
 pub(super) struct ArchivedPane<'a> {
     pub pane: &'a Pane,
     pub task_number: Option<u32>,
+    /// That task's id: numbers repeat among finished tasks.
+    pub task_id: Option<String>,
 }
 
 /// A workspace's archived panes, in workspace order, with their owning task number (if any).
@@ -427,8 +449,10 @@ pub(super) fn archived_panes<'a>(ws: &'a Workspace, tasks: &'a [HomeTask]) -> Ve
         .iter()
         .filter(|p| p.archived)
         .map(|pane| {
-            let task_number = tasks.iter().filter(|t| t.panes.contains(&pane.id)).map(|t| t.number).min();
-            ArchivedPane { pane, task_number }
+            // Another machine's thread: its main pane is the task's, though not among its agents.
+            let main = |t: &HomeTask| pane.remote.as_ref().is_some_and(|r| t.mode == TaskMode::Remote && t.machine.as_deref() == Some(&r.peer) && t.remote_pane.as_deref() == Some(&r.pane));
+            let task = tasks.iter().filter(|t| t.panes.contains(&pane.id) || main(t)).min_by_key(|t| (!t.is_copy(), t.number));
+            ArchivedPane { pane, task_number: task.map(|t| t.number), task_id: task.map(|t| t.id.clone()) }
         })
         .collect()
 }
@@ -534,10 +558,10 @@ pub(super) fn thread_subtitle_branch(thread_branch: Option<&str>, workspace_bran
     format_branch(thread_branch).or_else(|| format_branch(workspace_branch))
 }
 
-/// Keeps the first archived pane of each thread (by its task number); panes of no thread stay.
-pub(super) fn one_per_thread<T>(list: Vec<(String, bool, T, Option<u32>)>) -> Vec<(String, bool, T, Option<u32>)> {
+/// Keeps the first archived pane of each thread (by its task); panes of no thread stay.
+pub(super) fn one_per_thread<T>(list: Vec<T>, task: impl Fn(&T) -> Option<String>) -> Vec<T> {
     let mut seen = HashSet::new();
-    list.into_iter().filter(|(_, _, _, n)| n.is_none_or(|n| seen.insert(n))).collect()
+    list.into_iter().filter(|e| task(e).is_none_or(|id| seen.insert(id))).collect()
 }
 
 /// Collects archived panes across local workspaces, filtered by optional search query and
@@ -1358,6 +1382,14 @@ impl Root {
                 let mut items = if live_panes.len() == 1 {
                     let pane = &live_panes[0];
                     let mut items = self.pane_menu(pane, cx);
+                    // The row shows the thread's title: rename the thread (and its pane with it).
+                    let (rename_tid, rename_pid) = (id.clone(), pane.remote.is_none().then(|| pane.id.clone()));
+                    for i in &mut items {
+                        if matches!(i, MenuItem::Item { label, .. } if label == "Rename…") {
+                            let (tid, pid) = (rename_tid.clone(), rename_pid.clone());
+                            *i = MenuItem::run("Rename…", move |this, window, cx| this.start_rename_task(&tid, pid.clone(), window, cx));
+                        }
+                    }
                     let (thread, agent, open_pane) = (id.clone(), pane.id.clone(), pane.id.clone());
                     let mut first = vec![MenuItem::run("Open thread", move |this, _, cx| this.open_thread(&thread, Some(&agent), cx))];
                     if !pane.headless || pane.archived {
@@ -1439,18 +1471,24 @@ impl Root {
                     tidy.pop();
                 }
                 let mut items = tidy;
+                // Rename in this row, not in a thread header that may not be on screen.
+                for i in &mut items {
+                    if let MenuItem::Item { label, run, .. } = i
+                        && label == "Rename…"
+                    {
+                        let inner = run.clone();
+                        *run = std::rc::Rc::new(move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
+                            inner(this, window, cx);
+                            this.sidebar.rename_in_header = false;
+                        });
+                    }
+                }
                 if !stage.open() {
                     let drop_id = id.clone();
                     items.push(MenuItem::Separator);
                     items.push(
                         MenuItem::run("Remove from settled", move |this, _, cx| {
-                            if this.home.thread.as_deref() == Some(drop_id.as_str()) {
-                                this.home.thread = None;
-                            }
-                            this.home.tasks.retain(|t| t.id != drop_id);
-                            this.save_home(cx);
-                            this.reconcile_orphan_headless(cx);
-                            cx.notify();
+                            this.forget_thread(&drop_id, cx);
                         })
                         .danger(),
                     );
@@ -1478,14 +1516,17 @@ impl Root {
         let tip_item = item.clone();
         let status_pill = thread_status_pill(item, show_workspace, c);
 
-        let pane_id_for_rename = item.id.pane_id();
-        let renaming = pane_id_for_rename.and_then(|pid| {
-            self.sidebar
-                .renaming
-                .as_ref()
-                .filter(|(id, _)| !self.sidebar.renaming_workspace && !self.sidebar.rename_in_header && id == pid)
-                .map(|(_, input)| input.clone())
-        });
+        // A pane row renames its pane; a thread row its thread (`start_rename_task`'s key).
+        let rename_key = match &item.kind {
+            ThreadKind::Pane { pane_id, .. } => pane_id.clone(),
+            ThreadKind::Task { task_id, .. } => super::thread_overview::thread_tile_id(task_id),
+        };
+        let renaming = self
+            .sidebar
+            .renaming
+            .as_ref()
+            .filter(|(id, _)| !self.sidebar.renaming_workspace && !self.sidebar.rename_in_header && *id == rename_key)
+            .map(|(_, input)| input.clone());
         let hover_dir = match &item.kind {
             ThreadKind::Pane { pane_id, .. } => s.pane(pane_id).filter(|p| p.remote.is_none()).map(|p| p.cwd.clone()),
             ThreadKind::Task { .. } => item
@@ -1754,7 +1795,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let m = list_metrics(ThreadDensity::read(self.state.read(cx)));
-        div()
+        // A section below another starts with a hairline, midway in the gap between them.
+        let half_pad = px(section_header_top_pad(first).min(m.section_gap) / 2.0);
+        let header = div()
             .id(id)
             .flex()
             .items_center()
@@ -1762,7 +1805,7 @@ impl Root {
             .h(m.section_h)
             .pl(SP_5)
             .pr(SP_3)
-            .mt(px(section_header_top_pad(first).min(m.section_gap)))
+            .mt(half_pad)
             .rounded(R_SM)
             .text_size(T_XS)
             .font_weight(FontWeight::SEMIBOLD)
@@ -1784,8 +1827,8 @@ impl Root {
                 div().flex().items_center().gap(SP_2).text_size(T_XS).font_weight(FontWeight::MEDIUM)
                     .child(count.to_string())
                     .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(ICON_XS).opacity(0.7)),
-            )
-            .into_any_element()
+            );
+        div().flex().flex_col().mt(half_pad).when(!first, |d| d.child(section_separator(c))).child(header).into_any_element()
     }
 
     /// The sidebar's own menu (right-click on a section header): row density and grouping.
@@ -2327,21 +2370,20 @@ impl Root {
         let archived_filter = (grouping == ThreadGrouping::Lifecycle).then_some(active_filter.as_deref()).flatten();
         let (archived, archived_open): (Vec<(String, bool, Pane, Option<u32>)>, bool) = {
             let s = self.state.read(cx);
-            let list = filter_archived_panes(s, &self.home.tasks, &query, archived_filter)
+            // One row (and one count) per thread, like the Archived view.
+            let list = one_per_thread(filter_archived_panes(s, &self.home.tasks, &query, archived_filter), |(_, e)| e.task_id.clone())
                 .into_iter()
                 .map(|(ws, entry)| (ws.name.clone(), ws.is_no_project(), entry.pane.clone(), entry.task_number))
                 .collect();
-            // One row (and one count) per thread, like the Archived view.
-            let list = one_per_thread(list);
             (list, searching || section_open(s, "archived", false))
         };
         if !archived.is_empty() {
-            let below_rows = dock.last().is_some_and(|d| !d.rows.is_empty());
-            let header = self.render_section_header("sec-archived", "Archived", archived.len(), archived_open, "archived", false, !below_rows, c, cx);
+            // The dock draws the line between it and Settled.
+            let header = self.render_section_header("sec-archived", "Archived", archived.len(), archived_open, "archived", false, true, c, cx);
             let mut rows = Vec::new();
             if archived_open {
                 for (ws_name, is_no_project, pane, task_number) in &archived {
-                    rows.push(self.render_archived_row(ws_name, *is_no_project, &ArchivedPane { pane, task_number: *task_number }, true, c, cx));
+                    rows.push(self.render_archived_row(ws_name, *is_no_project, &ArchivedPane { pane, task_number: *task_number, task_id: None }, true, c, cx));
                 }
             }
             dock.push(DockSection { id: "sidebar-archived-rows", header, rows });
@@ -2371,7 +2413,7 @@ impl Root {
                     .child(body)
                     .children(ungroup_zone),
             )
-            .children(render_dock(dock, metrics.row_gap))
+            .children(render_dock(dock, metrics.row_gap, c))
             .child(footer)
     }
 
@@ -2696,13 +2738,13 @@ mod tests {
     #[test]
     fn archived_section_lists_and_counts_one_row_per_thread() {
         let list = vec![
-            ("ws".to_string(), false, "a", Some(2)),
-            ("ws".to_string(), false, "b", Some(2)),
-            ("ws".to_string(), false, "c", None),
-            ("ws".to_string(), false, "d", Some(5)),
-            ("ws".to_string(), false, "e", None),
+            ("a", Some("t2")),
+            ("b", Some("t2")),
+            ("c", None),
+            ("d", Some("t5")),
+            ("e", None),
         ];
-        let kept: Vec<&str> = super::one_per_thread(list).into_iter().map(|r| r.2).collect();
+        let kept: Vec<&str> = super::one_per_thread(list, |r| r.1.map(str::to_string)).into_iter().map(|r| r.0).collect();
         assert_eq!(kept, vec!["a", "c", "d", "e"]);
     }
 
@@ -3056,7 +3098,7 @@ mod tests {
             let sections = vec![section("sidebar-settled-rows", self.settled), section("sidebar-archived-rows", self.archived)];
             div().w(px(240.0)).h(px(600.0)).flex().flex_col().overflow_hidden()
                 .child(div().flex_1().min_h_0())
-                .children(super::render_dock(sections, px(0.0)))
+                .children(super::render_dock(sections, px(0.0), crate::theme::colors("dark")))
         }
     }
 

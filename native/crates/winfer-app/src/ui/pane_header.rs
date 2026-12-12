@@ -190,6 +190,8 @@ struct HeaderBgItem {
     from_code: bool,
     /// A watcher winfer keeps (see `watchers`): outlives the pane and restarts with winfer.
     persistent: bool,
+    /// Running on another machine, for that machine's pane shown here: (peer, its pane id).
+    remote: Option<(String, String)>,
 }
 
 /// Lines of output an expanded background row shows.
@@ -1838,6 +1840,7 @@ impl Root {
                     log_file: t.ev.output_file.clone(),
                     from_code: true,
                     persistent: false,
+                    remote: None,
                 });
             }
         }
@@ -1858,6 +1861,7 @@ impl Root {
                     log_file: t.log.clone(),
                     from_code: false,
                     persistent: false,
+                    remote: None,
                 });
             }
         }
@@ -1873,14 +1877,47 @@ impl Root {
                 started_at: w.created_at.max(0) as u64,
                 from_code: false,
                 persistent: true,
+                remote: None,
                 id: w.id,
             }));
+        }
+        // Another machine's pane: what runs for it there (its sub-agents also come with its chat).
+        if let Some(r) = self.state.read(cx).pane(pane_id).and_then(|p| p.remote.clone())
+            && let Some(there) = self.connect.mirrors.get(&r.peer).and_then(|m| m.panes.iter().find(|p| p.id == r.pane))
+        {
+            for t in &there.background {
+                let Some(id) = t["id"].as_str().filter(|id| seen.insert(id.to_string())) else { continue };
+                let text = |k: &str| t[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+                let agent = (t["kind"] == "agent").then(|| text("label").unwrap_or_else(|| "agent".into()));
+                out.push(HeaderBgItem {
+                    id: id.to_string(),
+                    title: text("title").unwrap_or_else(|| id.to_string()),
+                    description: if agent.is_some() { None } else { text("detail") },
+                    model: None,
+                    last: text("detail"),
+                    recent_lines: Vec::new(),
+                    started_at: t["startedAt"].as_u64().unwrap_or_else(crate::code::state::now_ms),
+                    log_file: None,
+                    from_code: false,
+                    persistent: t["label"] == "persistent",
+                    remote: Some((r.peer.clone(), r.pane.clone())),
+                    agent,
+                });
+            }
         }
         out
     }
 
     /// Stops a running subagent (`winfer code` task) or background shell (MCP `bg` task) of a pane.
     pub(super) fn stop_bg_item(&mut self, pane_id: &str, id: &str, from_code: bool, cx: &mut Context<Self>) {
+        // Another machine's: that machine stops it, and its next status drops it from the list.
+        if let Some((peer, there)) = self.running_bg_items(pane_id, cx).into_iter().find(|t| t.id == id).and_then(|t| t.remote) {
+            let machine = crate::connect::peer_name(&peer).unwrap_or_else(|| "the other machine".into());
+            self.connect_request(&peer, serde_json::json!({"t": "bg.stop", "paneId": there, "taskId": id}), Some(format!("Couldn't stop it on {machine}")));
+            self.bg_popover = None;
+            cx.notify();
+            return;
+        }
         if from_code {
             if let Some(model) = self.chat_model(pane_id) {
                 let id = id.to_string();

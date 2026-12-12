@@ -209,7 +209,8 @@ mod tests {
         assert_eq!(names(&items), ["home", "quizzy", "home", "api", NO_PROJECT_LABEL, OPEN_FOLDER_LABEL]);
         assert_eq!(items[0].detail, "dane-server");
         assert_eq!(items[0].pick, WherePick::Target(TargetChoice::Remote(far.clone())));
-        assert_eq!(items[1].detail, "/tmp/where/quizzy");
+        // Its folder as shown (Windows puts a drive in front).
+        assert!(items[1].detail.ends_with("/tmp/where/quizzy"), "{}", items[1].detail);
 
         // Searching filters by name, path or machine; the fixed rows only when they match or nothing does.
         assert_eq!(names(&where_items(&s, std::slice::from_ref(&far), "QUIZ")), ["quizzy"]);

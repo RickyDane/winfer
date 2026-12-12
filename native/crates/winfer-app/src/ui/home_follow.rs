@@ -285,6 +285,7 @@ impl Root {
             None => super::home_nav::owning_task(&self.home.tasks, &parent, None).map(str::to_string),
         };
         let Some(stub) = self.remote_tile_for(&peer, &pane, Some(&parent), task.is_some(), true, cx) else { return };
+        self.mark_sub_start(&parent, &stub, cx);
         // A tile of it that was open already learns whose it is.
         self.update_state(cx, |s| {
             if let Some(r) = s.pane_mut(&stub).and_then(|p| p.remote.as_mut()) {
@@ -391,7 +392,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn pane(id: &str, provider: &str, status: AgentStatus) -> RemotePane {
-        RemotePane { id: id.into(), title: "web".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: provider.into(), status, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None, model: None }
+        RemotePane { id: id.into(), title: "web".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: provider.into(), status, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None, model: None, background: Vec::new(), orchestrator: false }
     }
 
     fn mirrors(panes: Vec<RemotePane>) -> HashMap<String, Mirror> {

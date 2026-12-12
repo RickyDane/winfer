@@ -937,9 +937,7 @@ impl Root {
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 if done {
-                    this.home.tasks.retain(|x| x.id != id);
-                    this.save_home(cx);
-                    this.reconcile_orphan_headless(cx);
+                    this.forget_thread(&id, cx);
                 } else {
                     this.home.closing_card = Some(id.clone());
                 }

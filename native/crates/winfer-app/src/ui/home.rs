@@ -177,6 +177,9 @@ pub struct HomeTask {
     /// off with `start_thread` (split_threads.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_from: Option<String>,
+    /// Another machine's thread: what that machine says about it (thread_sync.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copied: Option<super::thread_sync::Copied>,
 }
 
 impl HomeTask {
@@ -188,6 +191,8 @@ impl HomeTask {
     pub fn orchestrated_by(&self, pane: &RemotePane) -> bool {
         match &self.remote_pane {
             Some(id) => pane.id == *id,
+            // Its machine says it has no chat to open anymore.
+            None if self.copied.is_some() => false,
             // Not seen yet: found by its title.
             None => pane.title.starts_with(&format!("{} ·", self.title())) && !self.earlier_panes.contains(&pane.id),
         }
@@ -500,7 +505,7 @@ pub(super) struct Home {
     /// The conductor's latest request came by voice: its answer is spoken.
     pub(super) voice_turn: bool,
     /// Remote tasks' orchestrators, by task id.
-    remote_watch: HashMap<String, Watch>,
+    pub(super) remote_watch: HashMap<String, Watch>,
     last_brief: Option<Instant>,
     /// When the user last looked at Home (for the opening brief).
     pub left_at: Option<Instant>,
@@ -788,7 +793,8 @@ pub(super) fn home_settings(s: &AppState) -> HomeSettings {
             Some(a) => Some(a),
             None => s.providers.iter().any(|p| p.id == "winfer" && p.installed).then(|| "winfer".to_string()),
         },
-        brief: home.and_then(|h| h["brief"].as_bool()).unwrap_or(true),
+        // Opt-in: Home does nothing on its own unless the user wants it to.
+        brief: home.and_then(|h| h["brief"].as_bool()).unwrap_or(false),
     }
 }
 
@@ -887,7 +893,8 @@ impl Root {
         let exists = |w: &str| std::path::Path::new(w).exists();
         let mut changed = false;
         let mut gone = Vec::new();
-        for t in &mut self.home.tasks {
+        // Other machines' threads are theirs to finish.
+        for t in self.home.tasks.iter_mut().filter(|t| !t.is_copy()) {
             changed |= note_worktrees(t, s);
             // An agent still waiting for its worktree has work that isn't merged.
             let unborn = t.panes.iter().filter_map(|p| s.pane(p)).any(|p| p.wants_worktree && p.worktree.is_none());
@@ -1980,9 +1987,13 @@ impl Root {
         let Some(task) = self.home.remote_calls.remove(id) else { return false };
         if !ok {
             self.home.pending_remote.remove(&task);
+            let home_follows = self.task(&task).is_none_or(HomeTask::managed);
             let title = self.task(&task).map(HomeTask::title).unwrap_or_default();
             self.set_task(&task, Some(Stage::Failed), Some(text), cx);
-            self.queue_for(CONDUCTOR, HomeEvent::remote_said(&title, text).raw, cx);
+            // The user's own thread shows the failure itself.
+            if home_follows {
+                self.queue_for(CONDUCTOR, HomeEvent::remote_said(&title, text).raw, cx);
+            }
         }
         true
     }
@@ -2302,6 +2313,13 @@ impl Root {
         }
     }
 
+    /// The chat `parent` started the agent in `pane_id`: its row goes at this point of that chat.
+    pub(super) fn mark_sub_start(&self, parent: &str, pane_id: &str, cx: &mut Context<Self>) {
+        if let Some(model) = self.code_models.get(parent).cloned().or_else(|| self.home_model(parent)) {
+            model.update(cx, |m, _| m.state.pane_started(pane_id));
+        }
+    }
+
     /// A task's orchestrator started an agent for it.
     pub(super) fn task_gets_pane(&mut self, task_id: &str, pane_id: &str, cx: &mut Context<Self>) {
         if self.task(task_id).is_none_or(|t| t.panes.iter().any(|p| p == pane_id)) {
@@ -2538,6 +2556,7 @@ impl Root {
     pub(super) fn close_task(&mut self, id: &str, stage: Stage, cx: &mut Context<Self>) {
         // Read first: a task with nothing left is removed as soon as its stage is set.
         let panes = self.task(id).map(|t| t.panes.clone()).unwrap_or_default();
+        self.settle_remote_task(id, cx);
         self.set_task(id, Some(stage), None, cx);
         self.stop_fork(id, cx);
         if let Some(o) = self.home.conductor.as_mut() {
@@ -2574,6 +2593,9 @@ impl Root {
     /// task (the sidebar lists them under "Other agents", and closing it doesn't tidy them away);
     /// else their panes close too. Their worktrees stay either way, uncommitted work included.
     pub(super) fn close_task_with(&mut self, id: &str, keep_agents: bool, cx: &mut Context<Self>) {
+        if self.close_copy(id, keep_agents, cx) {
+            return;
+        }
         let task_snapshot = self.task(id).cloned();
         let panes = task_snapshot.as_ref().map(|t| t.panes.clone()).unwrap_or_default();
         if keep_agents {
@@ -2623,7 +2645,7 @@ impl Root {
                 self.close_pane(&p, cx);
             }
             for (stub_id, peer, rpane) in remote_stubs {
-                self.connect.dismissed.insert((peer.clone(), rpane.clone()));
+                self.connect.dismissed.insert((peer.clone(), rpane.clone()), Instant::now());
                 if crate::connect::get().is_some_and(|c| c.is_up(&peer)) {
                     self.remote_action(&peer, &rpane, "pane.close", None, cx);
                 }
@@ -3704,6 +3726,7 @@ mod tests {
         s.rest.insert("home".into(), json!({ "taskAgent": "codex" }));
         assert_eq!(home_settings(&s).task_agent.as_deref(), Some("codex"));
         s.rest.insert("home".into(), json!({ "taskAgent": "auto" }));
+        assert!(!home_settings(&s).brief, "Home stays quiet unless asked to brief");
         assert_eq!(home_settings(&s).task_agent, None);
         // Not installed: the orchestrators pick rather than fail.
         s.rest.clear();
@@ -3781,7 +3804,7 @@ mod tests {
         assert!(remote_pane_open(&t, None, false), "offline: unknown");
         let mut mirror = Mirror { loaded: true, ..Default::default() };
         assert!(!remote_pane_open(&t, Some(&mirror), false));
-        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None, model: None };
+        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None, model: None, background: Vec::new(), orchestrator: false };
         mirror.panes.push(pane);
         assert!(remote_pane_open(&t, Some(&mirror), false));
         // Not seen yet: found by its title, or still starting.
@@ -3927,6 +3950,8 @@ mod tests {
             parent: None,
             setup: None,
             model: None,
+            background: Vec::new(),
+            orchestrator: false,
         };
         assert!(empty.orchestrated_by(&rp));
 

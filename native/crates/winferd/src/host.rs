@@ -13,7 +13,8 @@ use winfer_core::code::protocol::{Cmd, Mode};
 use winfer_core::code::state::{Attachment, attachments_from_json, pack_attachments};
 use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Workspace, clean_agent_title, is_task_title};
 use winfer_core::terminal::{self, CodeHooks, Event, SESSIONS, SpawnSettings};
-use winfer_core::{backend, connect, connect_term, status};
+use winfer_core::thread_share::{self, SharedThread};
+use winfer_core::{backend, connect, connect_term, settle, status};
 use winfer_core::question::{self, Asked, PICKER_UNSUPPORTED, Picker};
 
 const MAX_REPLY: usize = 4000;
@@ -36,6 +37,10 @@ pub struct Host {
     /// A chat pane's first message, sent once its process is up.
     first_messages: Mutex<HashMap<String, FirstChatMessage>>,
     ticks: std::sync::atomic::AtomicU64,
+    /// When quiet threads were last looked for (ms since the epoch).
+    settle_checked: Mutex<Option<u64>>,
+    /// The threads as last pushed.
+    threads: Mutex<Option<Vec<SharedThread>>>,
 }
 
 static HOST: OnceLock<Arc<Host>> = OnceLock::new();
@@ -112,6 +117,8 @@ impl Host {
             last_saved: Mutex::default(),
             first_messages: Mutex::default(),
             ticks: Default::default(),
+            settle_checked: Default::default(),
+            threads: Default::default(),
         });
         let _ = HOST.set(host.clone());
         let h = host.clone();
@@ -271,11 +278,62 @@ impl Host {
         for id in &finished {
             crate::review::finished(id);
         }
+        self.settle_threads(n);
         self.push_changes();
         if let Some(host) = HOST.get() {
             crate::review::tick(host);
         }
         self.save();
+    }
+
+    /// Threads at work are touched; now and then the quiet ones settle.
+    fn settle_threads(&self, tick: u64) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let mut s = self.state.lock();
+        let threads = thread_share::pane_threads(&s);
+        thread_share::touch_active(&mut s.thread_marks, &threads, now);
+        if tick % (settle::CHECK_EVERY_MS / 1000) != 20 {
+            return;
+        }
+        let ago = self.settle_checked.lock().replace(now).map(|at| now.saturating_sub(at));
+        let (enabled, hours) = (s.auto_settle, s.auto_settle_hours);
+        s.thread_marks.sweep(&thread_share::candidates(&threads), now, hours, enabled, ago);
+    }
+
+    /// Settles, archives or closes one of this server's threads for a paired machine.
+    fn thread_action(&self, kind: &str, msg: &Value, via: &str) -> Result<(), String> {
+        let key = msg["key"].as_str().unwrap_or_default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        {
+            let mut s = self.state.lock();
+            let thread = thread_share::pane_threads(&s).into_iter().find(|t| t.key == key).ok_or("That thread is gone.")?;
+            let panes: Vec<String> = thread.main.into_iter().chain(thread.panes).collect();
+            match kind {
+                "thread.settle" if msg["settled"] == false => {
+                    s.thread_marks.touch(key, now);
+                }
+                "thread.settle" => s.thread_marks.settle(key, now, false),
+                "thread.archive" => {
+                    let restore = msg["restore"] == true;
+                    for p in &panes {
+                        apply_archive(&mut s, p, restore);
+                    }
+                }
+                _ => {
+                    for p in &panes {
+                        terminal::close(p);
+                        crate::chats::forget(p);
+                        s.remove_pane(p);
+                    }
+                }
+            }
+        }
+        eprintln!("{kind} {key} from {via}");
+        self.save();
+        // Told even if nothing changed: the one who asked already shows it done.
+        *self.threads.lock() = None;
+        self.push_changes();
+        Ok(())
     }
 
     /// Installs `tag` (default: the newest release) over this binary and saves the state; the caller
@@ -358,7 +416,7 @@ impl Host {
             // What this winferd can do that older ones can't (clients fall back without it).
             "caps": SERVER_CAPS,
         });
-        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "server": server })
+        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "server": server, "threads": thread_share::pane_threads(&s) })
     }
 
     fn shape_of(s: &AppState) -> String {
@@ -371,9 +429,9 @@ impl Host {
     /// Sends what changed since the last push: the whole mirror when panes came, went or moved,
     /// else a `status` per changed pane (silent unless its status, message or question changed).
     fn push_changes(&self) {
-        let (shape, panes) = {
+        let (shape, threads, panes) = {
             let s = self.state.lock();
-            (Self::shape_of(&s), s.workspaces.iter().flat_map(ordered).map(|p| (p.id.clone(), Self::pane_json(&s, p))).collect::<Vec<_>>())
+            (Self::shape_of(&s), thread_share::pane_threads(&s), s.workspaces.iter().flat_map(ordered).map(|p| (p.id.clone(), Self::pane_json(&s, p))).collect::<Vec<_>>())
         };
         let mut sent = self.sent.lock();
         let reshaped = *self.shape.lock() != shape;
@@ -395,6 +453,12 @@ impl Host {
             sent.insert(id.clone(), pane.clone());
         }
         sent.retain(|id, _| panes.iter().any(|(p, _)| p == id));
+        // After its panes, so the threads' panes are known.
+        let mut last = self.threads.lock();
+        if last.as_ref() != Some(&threads) {
+            broadcast(json!({"t": "threads", "threads": threads}));
+            *last = Some(threads);
+        }
     }
 
     // ---- requests from paired machines ----
@@ -713,6 +777,10 @@ impl Host {
                     Err(e) => reply(no(&e)),
                 }
             }
+            "thread.settle" | "thread.archive" | "thread.close" => reply(match self.thread_action(kind, msg, &client_name(peer)) {
+                Ok(()) => ok(),
+                Err(e) => no(&e),
+            }),
             "send" | "approve" | "decline" | "interrupt" | "pane.close" | "pane.archive" => {
                 let pane = msg["paneId"].as_str().or_else(|| msg["pane"].as_str()).and_then(|id| self.state.lock().pane(id).cloned());
                 let Some(pane) = pane else { return reply(no("That agent is gone.")) };

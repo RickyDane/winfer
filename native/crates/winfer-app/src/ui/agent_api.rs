@@ -689,6 +689,7 @@ impl Root {
                     if matches!(crate::voice::home_pane(&me.id), Some(HomePane::Task(_))) {
                         self.home_owns(&me.id, &new_id, cx);
                     }
+                    self.mark_sub_start(&me.id, &new_id, cx);
                     self.task_gets_pane(&t, &new_id, cx);
                 } else if self.is_users_pane(&me.id) {
                     // What the user's own agents start is theirs too.
