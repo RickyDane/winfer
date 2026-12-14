@@ -7,7 +7,6 @@ use super::model_badge::pane_mark;
 use super::super::code_view::{dot_spinner, spinner};
 use super::commands::{Command, PaneRef};
 use super::home::{HomeTask, TaskMode};
-use super::home_view::machine_chip;
 use super::menu::MenuItem;
 use super::orchestration::{format_cost, format_tokens};
 use super::review::DiffStats;
@@ -1307,7 +1306,8 @@ impl Root {
                     cx.stop_propagation();
                     this.execute(Command::BrowserOpen { url: open.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx);
                 }))
-                .child("Launch")
+                .when(compact, |d| d.px_0().w(px(24.0)).justify_center())
+                .when(!compact, |d| d.child("Launch"))
                 .child(Icon::new(IconName::ExternalLink).size(px(10.0)))
         });
 
@@ -1549,13 +1549,9 @@ impl Root {
                 .max_w(px(120.0))
                 .flex_shrink_0()
                 .truncate()
-                .rounded_full()
-                .bg(pill_bg)
-                .px_1p5()
-                .py(px(0.5))
                 .text_size(T_XS)
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(c.fg)
+                .text_color(c.muted)
                 .child(w)
         });
         let bar = progress.as_ref().map(|p| {
@@ -1573,38 +1569,6 @@ impl Root {
             AgentStatus::Error => crate::theme::blend(c.raised, c.danger, if c.light { 0.12 } else { 0.13 }),
             _ => c.raised,
         };
-        let meta_row = match status {
-            AgentStatus::NeedsInput => div()
-                .flex()
-                .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .overflow_hidden()
-                .text_size(T_XS)
-                .children(workspace_chip)
-                .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.warning).child("Waiting for your input")),
-            AgentStatus::Error => div()
-                .flex()
-                .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .overflow_hidden()
-                .text_size(T_XS)
-                .children(workspace_chip)
-                .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.danger).child("The process stopped with an error")),
-            _ => div()
-                .flex()
-                .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .overflow_hidden()
-                .text_size(T_XS)
-                .text_color(c.subtle)
-                .children(workspace_chip)
-                .children(split_from)
-                .children(branch_el),
-        };
-
         let diff_chip: Option<AnyElement> = (!compact)
             .then(|| diff_stats.filter(|d| d.adds > 0 || d.dels > 0))
             .flatten()
@@ -1615,10 +1579,8 @@ impl Root {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
-                    .h(px(24.0))
-                    .px_2()
-                    .rounded_full()
-                    .bg(pill_bg)
+                    .px_1()
+                    .rounded_md()
                     .font_family(mono.clone())
                     .text_size(T_XS)
                     .child(div().text_color(c.success).child(format!("+{}", st.adds)))
@@ -1638,11 +1600,63 @@ impl Root {
                 }
             });
 
-        let telemetry = cost.map(|cost| div().flex().flex_shrink_0().items_center().h(px(24.0)).px_2().rounded_full().bg(pill_bg).child(cost));
-        let bg_chip = bg_pane_id.as_deref().and_then(|pid| self.render_bg_chip(pid, c, cx));
+        // The machine a remote thread runs on: plain text in the info line, not a chip.
+        let machine_name = remote_badge.clone();
+        let machine_el = || {
+            machine_name.as_deref().map(|m| {
+                div()
+                    .flex()
+                    .min_w_0()
+                    .max_w(px(140.0))
+                    .items_center()
+                    .gap_1()
+                    .text_color(c.accent)
+                    .child(Icon::new(IconName::Server).size(crate::theme::ICON_XS).flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(m.to_string()))
+            })
+        };
+        let meta_row = match status {
+            AgentStatus::NeedsInput => div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .overflow_hidden()
+                .text_size(T_XS)
+                .children(machine_el())
+                .children(workspace_chip)
+                .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.warning).child("Waiting for your input")),
+            AgentStatus::Error => div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .overflow_hidden()
+                .text_size(T_XS)
+                .children(machine_el())
+                .children(workspace_chip)
+                .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.danger).child("The process stopped with an error")),
+            _ => div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .overflow_hidden()
+                .text_size(T_XS)
+                .text_color(c.subtle)
+                .children(machine_el())
+                .children(workspace_chip)
+                .children(split_from)
+                .children(branch_el)
+                .children(diff_chip)
+                .children(cost),
+        };
+
+        let bg_chip = bg_pane_id.as_deref().filter(|_| !compact).and_then(|pid| self.render_bg_chip(pid, c, cx));
         // The divider only separates the live pills from the actions.
-        let has_pills = bg_chip.is_some() || url_el.is_some() || diff_chip.is_some() || telemetry.is_some();
+        let has_pills = bg_chip.is_some() || url_el.is_some();
         let group_id = SharedString::from(format!("hdr-grp-{id}"));
+        let always_show_actions = matches!(caps.archive, HeaderArchiveKind::Pane { archived: true });
         let dragging = matches!(&self.drag, Some(Drag::Pane { id: drag_id, .. }) if *drag_id == id);
         let focus_on_drag = thread_ctx.is_some();
         let dbl_focus_tid = (!is_renaming).then(|| thread_ctx.as_ref().map(|x| x.0.clone())).flatten();
@@ -1731,8 +1745,7 @@ impl Root {
                             .gap_1p5()
                             .line_height(px(16.0))
                             .min_w(px(40.0))
-                            .child(title)
-                            .children(remote_badge.as_deref().map(|m| machine_chip(m, c))),
+                            .child(title),
                     )
                     .child(meta_row.line_height(px(14.0))),
             )
@@ -1745,8 +1758,6 @@ impl Root {
                     .gap_1p5()
                     .children(bg_chip)
                     .children(url_el)
-                    .children(diff_chip)
-                    .children(telemetry)
                     .when(has_pills, |d| d.child(div().w(px(1.0)).h(px(16.0)).bg(c.border)))
                     .child(
                         div()
@@ -1754,9 +1765,18 @@ impl Root {
                             .flex_shrink_0()
                             .items_center()
                             .gap(px(1.0))
-                            .when(!focused, |d| d.opacity(0.55).group_hover(group_id, |d| d.opacity(1.0)))
+                            .when(!focused, |d| d.opacity(0.55).group_hover(group_id.clone(), |d| d.opacity(1.0)))
                             .child(menu_button)
-                            .children(actions)
+                            // Note, archive, zoom and split show on hover or focus; the "…" menu has them all.
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("hdr-actions-{id}")))
+                                    .items_center()
+                                    .gap(px(1.0))
+                                    .when(always_show_actions || focused, |d| d.flex())
+                                    .when(!(always_show_actions || focused), |d| d.hidden().group_hover(group_id.clone(), |d| d.flex()))
+                                    .children(actions),
+                            )
                             .children(close),
                     ),
             )
