@@ -398,7 +398,8 @@ pub(super) fn request_snapshot<T: 'static>(key: &str, spec: &HtmlSpec, width: f3
     let render_w = calc::render_width(width);
     let want = calc::snapshot_key(&id, &css, render_w);
     let view = (cx.entity_id(), id.clone());
-    WANTED.with(|w| w.borrow_mut().insert(view.clone(), want.clone()));
+    // Another one asked for before, so a resize or new theme: render once it settles.
+    let settle = WANTED.with(|w| w.borrow_mut().insert(view.clone(), want.clone())).is_some_and(|before| before != want);
     let retry = |s: &Snap| matches!(s, Snap::Failed(_, at) if at.elapsed() > std::time::Duration::from_secs(15));
     if SNAPS.with(|s| s.borrow().get(&want).is_some_and(|snap| !retry(snap))) {
         return;
@@ -411,8 +412,6 @@ pub(super) fn request_snapshot<T: 'static>(key: &str, spec: &HtmlSpec, width: f3
     SNAPS.with(|s| s.borrow_mut().insert(want.clone(), Snap::Loading));
     let page = media::page(&spec.html, &css, dark, media::Fit::Width);
     let height = spec.height;
-    // Shown already, so a resize or new theme: wait until it settles (the old one shows meanwhile).
-    let settle = LAST.with(|l| l.borrow().contains_key(&id));
     cx.spawn(async move |this, cx| {
         if settle {
             cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
