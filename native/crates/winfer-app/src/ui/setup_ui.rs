@@ -134,7 +134,7 @@ impl Root {
         }
     }
 
-    fn trigger_setup_retry(&mut self, pane_id: &str, start_anyway: bool, cx: &mut Context<Self>) {
+    pub(super) fn trigger_setup_retry(&mut self, pane_id: &str, start_anyway: bool, cx: &mut Context<Self>) {
         let (pane, settings, setup) = {
             let s = self.state.read(cx);
             let Some(pane) = s.pane(pane_id).cloned() else { return };

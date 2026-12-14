@@ -19,6 +19,7 @@ use crate::ui::code_pickers::{effort_levels, match_model};
 use serde_json::{Value, json};
 use std::time::Instant;
 use winfer_backend::{harness, mobile, providers};
+use winfer_core::setup::{SetupPhase, ThreadSetup};
 
 const MAX_REPLY: usize = 4000;
 
@@ -162,6 +163,21 @@ fn orchestrator_pane_stub(pane_id: &str, task: Option<&HomeTask>) -> Pane {
             ..Default::default()
         },
     }
+}
+
+/// A pane's worktree/agent setup steps for the other machines. A finished one goes without its
+/// steps' output: it would travel with every later status.
+fn setup_json(setup: Option<&ThreadSetup>) -> Value {
+    let Some(setup) = setup else { return Value::Null };
+    if setup.phase != SetupPhase::Done {
+        return json!(setup);
+    }
+    let mut done = setup.clone();
+    for step in &mut done.steps {
+        step.output.clear();
+        step.output_truncated = false;
+    }
+    json!(done)
 }
 
 fn status_text(status: AgentStatus) -> &'static str {
@@ -477,6 +493,7 @@ impl Root {
             "head": pane.worktree.is_none().then(|| self.sidebar.heads.get(&pane.cwd).cloned().flatten()).flatten(),
             "pr": pr, "plan": plan, "stats": stats,
             "settled": settled,
+            "setup": setup_json(s.pane_setups.get(&pane.id)),
         })
     }
 
@@ -1139,6 +1156,26 @@ impl Root {
                 self.mobile_broadcast(&pane.id, true, cx);
                 reply(ok);
             }
+            "pane.setup.cancel" => {
+                let Some(setup) = self.state.read(cx).pane_setups.get(&pane.id).cloned() else {
+                    return reply(json!({ "t": "ack", "ok": false, "error": "No setup in progress for that agent." }));
+                };
+                terminal::cancel_and_cleanup_setup(pane.id.clone(), setup, self.events.clone());
+                reply(ok);
+            }
+            "pane.setup.retry" => {
+                let start_anyway = req["startAnyway"] == true;
+                let error = match self.state.read(cx).pane_setups.get(&pane.id) {
+                    None => Some("No setup record for that agent."),
+                    Some(s) if start_anyway && s.can_start_anyway().is_none() => Some("Can't start anyway from this failed step."),
+                    Some(_) => None,
+                };
+                if let Some(error) = error {
+                    return reply(json!({ "t": "ack", "ok": false, "error": error }));
+                }
+                self.trigger_setup_retry(&pane.id, start_anyway, cx);
+                reply(ok);
+            }
             "bg.stop" => {
                 let id = req["taskId"].as_str().unwrap_or_default();
                 if self.stop_bg_item_by_id(&pane.id, id, cx) {
@@ -1342,7 +1379,7 @@ fn request_pane_id(req: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::agent_api::{Ask, AskOption, PendingQuestions};
-    use super::{HomeAsk, Root, from_task, model_efforts, orchestrator_pane_stub, provider_models_json, question_request, questions_form, queue_asks, task_json};
+    use super::{HomeAsk, Root, SetupPhase, from_task, model_efforts, orchestrator_pane_stub, provider_models_json, question_request, questions_form, queue_asks, setup_json, task_json};
     use serde_json::json;
     use crate::code::protocol::ModelInfo;
     use std::time::Instant;
@@ -1435,6 +1472,24 @@ mod tests {
         let cond = orchestrator_pane_stub(crate::voice::CONDUCTOR, None);
         assert_eq!(cond.id, crate::voice::CONDUCTOR);
         assert_eq!(cond.title, "Home");
+    }
+
+    #[test]
+    fn a_setup_reaches_other_machines_without_its_output_once_done() {
+        use winfer_core::setup::{SetupStepId, ThreadSetup};
+        assert!(setup_json(None).is_null());
+
+        let mut setup = ThreadSetup::new_worktree("/code/web", 100);
+        setup.start_step(SetupStepId::FetchBase, 100);
+        setup.complete_step(SetupStepId::FetchBase, 200, Some("From github.com"));
+        let running: ThreadSetup = serde_json::from_value(setup_json(Some(&setup))).unwrap();
+        assert_eq!(running, setup);
+
+        setup.start_step(SetupStepId::StartAgent, 200);
+        setup.complete_step(SetupStepId::StartAgent, 300, None);
+        let done: ThreadSetup = serde_json::from_value(setup_json(Some(&setup))).unwrap();
+        assert!(done.phase == SetupPhase::Done && done.steps.iter().all(|s| s.output.is_empty()));
+        assert_eq!(done.total_duration_ms(), setup.total_duration_ms());
     }
 
     #[test]

@@ -499,7 +499,9 @@ impl Root {
                 if s.pane(local).is_some_and(|p| p.status != pane.status) {
                     s.set_pane_status(local, pane.status, focused);
                 }
-                sync_remote_setup(s, local, pane.setup.as_ref());
+                // A finished setup with no row here was cleared with the chat (`/clear`): it stays gone.
+                let setup = pane.setup.as_ref().filter(|st| st.phase != winfer_core::setup::SetupPhase::Done || s.pane_setups.contains_key(local));
+                sync_remote_setup(s, local, setup);
                 if pane.model.is_some()
                     && let Some(p) = s.pane_mut(local).filter(|p| p.current_model != pane.model)
                 {
@@ -511,11 +513,7 @@ impl Root {
     }
 
     pub(super) fn peer_supports_setup(&self, peer: &str) -> bool {
-        self.connect
-            .mirrors
-            .get(peer)
-            .and_then(|m| m.server.as_ref())
-            .is_some_and(|s| s.caps.iter().any(|c| c == "setup"))
+        caps_support_setup(self.connect.mirrors.get(peer).and_then(|m| m.server.as_ref()))
     }
 
     /// Whether the peer's winferd takes a mode and attachments in `pane.new` / `send`. Desktops
@@ -2657,6 +2655,12 @@ enum ChatFor {
     Result(String, String),
 }
 
+/// Whether a paired machine takes `pane.setup.cancel` / `pane.setup.retry`: a winferd says so with
+/// the `setup` cap; a desktop (no server info) that sends a setup at all does.
+pub(super) fn caps_support_setup(server: Option<&ServerInfo>) -> bool {
+    server.is_none_or(|s| s.caps.iter().any(|c| c == "setup"))
+}
+
 /// Whether a paired machine takes a mode and attachments in `pane.new` / `send`: a winferd says
 /// so with the `pane_options` cap; a desktop (no server info) always does.
 pub(super) fn caps_support_pane_options(server: Option<&ServerInfo>) -> bool {
@@ -2945,12 +2949,16 @@ mod tests {
 
     #[test]
     fn only_a_server_that_lists_pane_options_takes_a_mode_and_files() {
-        use super::{ServerInfo, caps_support_pane_options};
+        use super::{ServerInfo, caps_support_pane_options, caps_support_setup};
         let server = |caps: &[&str]| ServerInfo { version: "1".into(), caps: caps.iter().map(|c| c.to_string()).collect(), ..Default::default() };
         assert!(!caps_support_pane_options(Some(&server(&["transcript", "setup"]))), "an older winferd ignores them");
         assert!(caps_support_pane_options(Some(&server(&["transcript", "pane_options"]))));
         // A desktop reports no server info and takes them.
         assert!(caps_support_pane_options(None));
+        // Nor a missing cap for the setup actions: a desktop that sends a setup takes them.
+        assert!(caps_support_setup(None));
+        assert!(caps_support_setup(Some(&server(&["setup"]))));
+        assert!(!caps_support_setup(Some(&server(&["transcript"]))));
     }
 
     #[test]
