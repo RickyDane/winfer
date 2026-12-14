@@ -116,6 +116,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 
 ## Development aids (debug builds)
 
+- `scripts/readme-screenshots.sh [scene …]`: captures the README screenshots (docs/screenshots) from these demo modes, each with throwaway data
 - `scripts/dev-app-macos.sh`: builds the debug binary into `target/debug/winfer-dev.app` and opens it, passing on `WINFER_*` variables, with its own data (`dev.winfer.native.dev`). Needed to try dictation: macOS takes the microphone and speech permission texts from the app responsible for the process, so a bare `cargo run` started from Terminal or the installed winfer can't ask for them
 - `WINFER_NATIVE_SPAWN=shell,claude`: opens these panes at launch
 - `WINFER_NATIVE_CODE_WEB=1`: winfer code panes show the chat, whatever the setting

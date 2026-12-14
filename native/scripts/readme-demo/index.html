@@ -1,0 +1,30 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Web OS</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{height:100vh;overflow:hidden;font:13px -apple-system,system-ui,sans-serif;color:#e8e8f0;
+background:radial-gradient(1200px 700px at 20% 10%,#5b3df5 0,transparent 60%),radial-gradient(900px 600px at 90% 90%,#ff6a3d 0,transparent 55%),#14121f}
+.bar{height:26px;display:flex;align-items:center;gap:16px;padding:0 14px;background:rgba(20,18,31,.55);backdrop-filter:blur(20px);font-weight:500}
+.bar b{font-weight:700}.bar .r{margin-left:auto;opacity:.8}
+.win{position:absolute;border-radius:12px;background:rgba(28,26,40,.72);backdrop-filter:blur(30px);border:1px solid rgba(255,255,255,.12);box-shadow:0 30px 60px rgba(0,0,0,.45);overflow:hidden}
+.tb{height:32px;display:flex;align-items:center;gap:7px;padding:0 12px;border-bottom:1px solid rgba(255,255,255,.08)}
+.d{width:11px;height:11px;border-radius:50%}.tb span{margin-left:10px;opacity:.75;font-weight:600}
+.c{padding:14px}
+.notes{left:6%;top:12%;width:38%;height:44%}
+.notes p{line-height:1.7;opacity:.9}.notes h3{margin-bottom:8px}
+.music{left:50%;top:22%;width:40%;height:38%}
+.art{height:110px;border-radius:10px;background:linear-gradient(135deg,#ff6a3d,#5b3df5);margin-bottom:12px}
+.prog{height:4px;border-radius:2px;background:rgba(255,255,255,.15);margin-top:12px}.prog i{display:block;width:42%;height:100%;border-radius:2px;background:#fff}
+.term{left:18%;top:58%;width:36%;height:26%;font:12px ui-monospace,Menlo,monospace}.term .c{color:#9df59d;line-height:1.6}
+.dock{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);display:flex;gap:10px;padding:9px 12px;border-radius:18px;background:rgba(255,255,255,.14);backdrop-filter:blur(24px);border:1px solid rgba(255,255,255,.18)}
+.dock div{width:44px;height:44px;border-radius:11px;display:grid;place-items:center;font-size:22px}
+</style></head><body>
+<div class="bar"><b>◆ WebOS</b><span>File</span><span>Edit</span><span>View</span><span>Window</span><span class="r">Mon 14 Dec · 13:05</span></div>
+<div class="win notes"><div class="tb"><i class="d" style="background:#ff5f57"></i><i class="d" style="background:#febc2e"></i><i class="d" style="background:#28c840"></i><span>Notes</span></div>
+<div class="c"><h3>Launch checklist</h3><p>✓ Desktop and menu bar<br>✓ Dock with app icons<br>✓ Draggable glass windows<br>◻ Window snapping<br>◻ Persist layout between visits</p></div></div>
+<div class="win music"><div class="tb"><i class="d" style="background:#ff5f57"></i><i class="d" style="background:#febc2e"></i><i class="d" style="background:#28c840"></i><span>Music</span></div>
+<div class="c"><div class="art"></div><b>Night Drive</b><div style="opacity:.6;margin-top:3px">Synthwave Radio</div><div class="prog"><i></i></div></div></div>
+<div class="win term"><div class="tb"><i class="d" style="background:#ff5f57"></i><i class="d" style="background:#febc2e"></i><i class="d" style="background:#28c840"></i><span>Terminal</span></div>
+<div class="c">$ npm test<br>✓ 24 passed (1.2s)<br>$ █</div></div>
+<div class="dock"><div style="background:#3b82f6">📁</div><div style="background:#f59e0b">📝</div><div style="background:#ec4899">🎵</div><div style="background:#111">⌨️</div><div style="background:#10b981">🧭</div><div style="background:#8b5cf6">⚙️</div></div>
+</body></html>

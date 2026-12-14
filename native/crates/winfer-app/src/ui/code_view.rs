@@ -4892,6 +4892,11 @@ impl Render for CodeView {
                     // Number keys pick the shown question's options while its own-answer field is empty.
                     this.ask_pick(&a, n - 1, window, cx);
                     cx.stop_propagation();
+                } else if let (true, Some(a)) = (k == "enter" && !e.keystroke.modifiers.modified() && !e.is_held, this.composer_ask(cx).filter(|_| this.model.read(cx).state.sheet.is_none() && this.preview.is_none() && !this.input.read(cx).focus_handle(cx).is_focused(window))) {
+                    // Enter confirms the pick from anywhere in the pane, like the number keys that made it
+                    // (the composer's own Enter comes through `enter`).
+                    this.ask_advance(&a, window, cx);
+                    cx.stop_propagation();
                 } else if this.model.read(cx).state.sheet.is_none() && this.preview.is_none() && this.draft(cx).is_empty() {
                     let first = this.model.read(cx).state.shown_approval(this.sub.as_deref()).filter(|a| a.questions.is_empty()).map(|a| a.id.clone());
                     if let Some(id) = first {
@@ -5374,6 +5379,56 @@ mod tests {
         assert!(vcx.read(|cx| view.read(cx).model.read(cx).state.approvals.is_empty()), "answering clears the questions");
         let line = vcx.read(|cx| view.read(cx).model.read(cx).state.items.iter().rev().find_map(|i| match i { Item::Notice { text, .. } => Some(text.clone()), _ => None }));
         assert_eq!(line.as_deref(), Some(format!("{ANSWERED_PREFIX}Answered 2 questions\nExport scope: Whole report · Columns: Date, Note").as_str()));
+    }
+
+    #[gpui_kit::test]
+    fn number_keys_pick_and_enter_confirms_a_question(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::protocol::{Approval, Question, QuestionOption};
+        use crate::code::session::CodeModel;
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+
+        cx.update(gpui_kit::init);
+        let question = |h: &str| Question { header: h.into(), question: "Which?".into(), options: vec![QuestionOption { label: "A".into(), description: String::new() }, QuestionOption { label: "B".into(), description: String::new() }], multi: false };
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| {
+                let mut m = CodeModel::for_test(app.clone());
+                m.state.approvals = vec![Approval { id: "q".into(), questions: vec![question("One"), question("Two"), question("Three")], ..Default::default() }];
+                m
+            });
+            CodeView::new(model, app, window, cx)
+        });
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let step = |vcx: &mut gpui_kit::VisualTestContext| vcx.read(|cx| view.read(cx).ask_steps.get("q").copied().unwrap_or(0));
+        draw(vcx);
+
+        // Focus on the composer.
+        vcx.update(|window, cx| view.update(cx, |v, cx| v.focus_composer(window, cx)));
+        draw(vcx);
+        vcx.simulate_keystrokes("2");
+        draw(vcx);
+        vcx.simulate_keystrokes("enter");
+        draw(vcx);
+        assert_eq!(step(vcx), 1, "enter in the composer confirms, once");
+
+        // Focus on the pane itself, as after a click in the transcript.
+        vcx.update(|window, cx| view.update(cx, |v, cx| v.focus.clone().focus(window, cx)));
+        draw(vcx);
+        vcx.simulate_keystrokes("1");
+        draw(vcx);
+        vcx.simulate_keystrokes("enter");
+        draw(vcx);
+        assert_eq!(step(vcx), 2, "enter outside the composer confirms too");
+        vcx.simulate_keystrokes("2 enter");
+        draw(vcx);
+        assert!(vcx.read(|cx| view.read(cx).model.read(cx).state.approvals.is_empty()), "enter on the last question sends the answers");
     }
 
     #[gpui_kit::test]
