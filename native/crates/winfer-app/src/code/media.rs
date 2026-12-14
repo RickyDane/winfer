@@ -144,9 +144,12 @@ pub fn transparent_theme_css(vars: &[(&str, String)], dark: bool) -> String {
     format!(":root{{{vars}color-scheme:{scheme}}}html,body{{margin:0;padding:0;background:transparent;color:var(--fg);font-family:var(--font);font-size:13px;line-height:1.5}}a{{color:var(--accent)}}*{{box-sizing:border-box}}")
 }
 
+/// Changed when pages render differently, so snapshots kept on disk from before aren't shown.
+const SNAPSHOT_VERSION: u32 = 2;
+
 /// The name of a page's snapshot: its content, the theme and the width it rendered at.
 pub fn snapshot_key(html_id: &str, theme_css: &str, width: u32) -> String {
-    format!("{html_id}-{}-{width}", &media::hash(theme_css.as_bytes())[..8])
+    format!("{html_id}-{}-{width}-v{SNAPSHOT_VERSION}", &media::hash(theme_css.as_bytes())[..8])
 }
 
 #[cfg(test)]
@@ -211,7 +214,7 @@ mod tests {
         assert_eq!(render_width(703.0), render_width(760.0 - 57.0));
         assert_eq!(render_width(2000.0), 704);
         let key = snapshot_key("abc", ":root{--bg:#000}", 640);
-        assert!(key.starts_with("abc-") && key.ends_with("-640"));
+        assert!(key.starts_with("abc-") && key.ends_with("-640-v2"));
         assert_ne!(key, snapshot_key("abc", ":root{--bg:#fff}", 640));
     }
 
