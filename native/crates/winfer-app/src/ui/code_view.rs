@@ -66,6 +66,8 @@ pub(super) struct Env {
     pub open: Option<OpenWith>,
     /// The chat's transcript list, for pages shown live in it.
     pub viewport: Option<ListState>,
+    /// The chat's parsed messages (`code_md`); without it a message parses its own text.
+    pub md: Option<super::code_md::MdStates>,
 }
 
 impl Env {
@@ -196,6 +198,8 @@ pub struct CodeView {
     /// A clicked step stays current, even where it can't reach the top (near the end), until the
     /// reader scrolls.
     step_pin: Option<String>,
+    /// The parsed markdown of the messages shown (`code_md`), kept while their rows are in the list.
+    md: super::code_md::MdStates,
     /// The composer hint set by `set_placeholder` (None: the default one).
     hint: Option<String>,
     /// When hosted inside an Overview thread tile (`"thread:<task_id>"`), focusing the composer
@@ -640,6 +644,17 @@ fn turn_row(env: &Env, items: &[Item], key: &str, ms: Option<u64>, steps: usize,
         wrap = wrap.child(toggle_body(key, toggled, body));
     }
     enter(env, key, wrap)
+}
+
+/// The items a row draws as messages (`text_row`, `user_row`): itself, a work group's, or an open
+/// turn's.
+fn markdown_items(row: &DisplayRow, out: &mut Vec<usize>) {
+    match row {
+        DisplayRow::Item(ix) => out.push(*ix),
+        DisplayRow::WorkGroup { start, end, .. } => out.extend(*start..=*end),
+        DisplayRow::Turn { body, .. } => body.iter().for_each(|r| markdown_items(r, out)),
+        _ => {}
+    }
 }
 
 /// One transcript row (all but the setup row, which needs the app); `first` is the list's first row.
@@ -1115,7 +1130,7 @@ impl CodeView {
         list.set_follow_mode(FollowMode::Tail);
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None, steps: Vec::new(), step_jump: None, step_pin: None }
+        Self { dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None, steps: Vec::new(), step_jump: None, step_pin: None, md: Default::default() }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -1958,6 +1973,32 @@ impl CodeView {
         cx.notify();
     }
 
+    /// Keeps the parsed markdown of the messages in the shown rows (`code_md`): a message's parse
+    /// starts when its row appears, not when the row is first drawn, and a parse that lands
+    /// measures the row again.
+    fn sync_markdown(&mut self, items: &[Item], env: &Env, cx: &mut Context<Self>) {
+        let lm = (self.hidden > 0) as usize;
+        let rows = self.rows.clone();
+        self.md.borrow_mut().begin(markdown_ctx(env));
+        let mut found = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            found.clear();
+            markdown_items(row, &mut found);
+            for &ix in &found {
+                match items.get(ix) {
+                    Some(Item::Text { key, text, .. }) => {
+                        super::code_md::ensure(&self.md, &self.list, &format!("cw-md-{key}"), text.len(), r + lm, || text_markdown(env, text), cx);
+                    }
+                    Some(Item::User { key, text, .. }) if !display_user_text(text).is_empty() => {
+                        super::code_md::ensure(&self.md, &self.list, &format!("cw-user-{key}"), text.len(), r + lm, || user_markdown(display_user_text(text)), cx);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.md.borrow_mut().end();
+    }
+
     /// Splices what changed since the last frame into the list state.
     #[allow(clippy::too_many_arguments)]
     fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool, turn_times: &HashMap<String, Option<u64>>, cards: Vec<super::root::thread_view::TurnCard>, setup: Option<&ThreadSetup>) {
@@ -2395,6 +2436,7 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
     };
     let top = if first { 0.0 } else if env.compact { 10.0 } else { 22.0 };
     let spoken = text.starts_with(crate::voice::stream::VOICE_PREFIX);
+    let text_len = text.len();
     let text = display_user_text(text);
     let full = list_wraps(text, 13.0 * env.scale, env.width * 0.78 - 28.0);
     let dbg_key = key.to_string();
@@ -2415,7 +2457,12 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
             }))))
             .when(!text.is_empty(), |d| {
                 // Selectable like assistant text (mark, then ⌘/Ctrl+C). Keep the user's line breaks.
-                let said = TextView::markdown(SharedString::from(format!("cw-user-{key}")), SharedString::from(text.replace('\n', "  \n"))).selectable(true);
+                let id = format!("cw-user-{key}");
+                let said = match env.md.as_ref().and_then(|m| m.borrow().get(&id, text_len)) {
+                    Some(state) => TextView::new(&state),
+                    None => TextView::markdown(SharedString::from(id), SharedString::from(user_markdown(text))),
+                }
+                .selectable(true);
                 if !spoken {
                     return d.child(said);
                 }
@@ -2425,6 +2472,11 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
                     .child(div().min_w_0().when(full, |d| d.flex_1()).child(said)))
             }),
     ))
+}
+
+/// A user bubble's markdown: the shown text with the user's line breaks kept.
+fn user_markdown(shown: &str) -> String {
+    shown.replace('\n', "  \n")
 }
 
 /// The text a user bubble shows: the request as typed, without the `User (via voice):` marker that
@@ -2470,19 +2522,34 @@ pub(super) fn link_chips(env: &Env, key: &str, md: TextView) -> TextView {
     md.plugin(super::root::home_nav::LinkChips { key: key.to_string(), colors: env.c, open })
 }
 
-fn text_row(env: &Env, key: &str, text: &str, _streaming: bool) -> AnyElement {
-    let c = env.c;
+/// An answer's markdown: its paths and URLs linked, and in Home its task numbers.
+fn text_markdown(env: &Env, text: &str) -> String {
     let body = if env.remote.is_some() {
         crate::code::links::linkify_remote(text)
     } else {
         crate::code::links::linkify(text, env.cwd.as_deref())
     };
     // In Home: "Task 3" drills in and winfer:// links are chips.
-    let body = match env.refs.as_deref() {
+    match env.refs.as_deref() {
         Some(refs) => super::root::home_nav::link_refs(&body, refs),
         None => body,
+    }
+}
+
+/// What `text_markdown` and `user_markdown` depend on besides the item, for `code_md`.
+fn markdown_ctx(env: &Env) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (env.cwd.as_deref(), env.remote.is_some(), env.refs.as_ref().map(|r| Rc::as_ptr(r) as usize)).hash(&mut h);
+    h.finish()
+}
+
+fn text_row(env: &Env, key: &str, text: &str, _streaming: bool) -> AnyElement {
+    let c = env.c;
+    let id = format!("cw-md-{key}");
+    let md = match env.md.as_ref().and_then(|m| m.borrow().get(&id, text.len())) {
+        Some(state) => TextView::new(&state),
+        None => TextView::markdown(SharedString::from(id), SharedString::from(text_markdown(env, text))),
     };
-    let md = TextView::markdown(SharedString::from(format!("cw-md-{key}")), SharedString::from(body));
     let cwd = env.cwd.clone();
     let md = link_chips(env, key, md).image_source(move |uri| super::media::markdown_image(uri, cwd.as_deref()));
     enter(env, key, div().w_full().py(px(if env.compact { 4.0 } else { 8.0 })).px_0p5().text_size(px(13.5 * env.scale)).line_height(relative(1.62)).text_color(c.fg)
@@ -3739,7 +3806,7 @@ impl CodeView {
                 body = body.child(div().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).max_h(px(140.0)).overflow_hidden().whitespace_normal().child(a.detail.clone()));
             }
             if let Some(d) = a.diff.as_deref().filter(|d| !d.trim().is_empty()) {
-                let env = Env { c, mono: mono.clone(), scale: 1.0, compact: true, view: cx.entity().downgrade(), flipped: Rc::new(HashSet::new()), toggled: Rc::new(HashMap::new()), expand_thinking: false, expand_shell: false, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now: 0, cwd: None, remote: None, born: Rc::new(HashMap::new()), width: 600.0, height: self.pane_size.height / px(1.0), refs: None, open: None, viewport: None };
+                let env = Env { c, mono: mono.clone(), scale: 1.0, compact: true, view: cx.entity().downgrade(), flipped: Rc::new(HashSet::new()), toggled: Rc::new(HashMap::new()), expand_thinking: false, expand_shell: false, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now: 0, cwd: None, remote: None, born: Rc::new(HashMap::new()), width: 600.0, height: self.pane_size.height / px(1.0), refs: None, open: None, viewport: None, md: None };
                 body = body.child(diff_block(&env, d, 400));
             }
             actions = div().flex().gap_2().child(decide("Allow", "Y", Decision::Allow, true, format!("allow-{id}"), model.clone(), id.clone())).child(decide("Always allow", "A", Decision::Always, false, format!("always-{id}"), model.clone(), id.clone())).child(decide("Deny", "N", Decision::Deny, false, format!("deny-{id}"), model.clone(), id.clone()));
@@ -4558,7 +4625,8 @@ impl Render for CodeView {
         }
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
         let remote = self.app.read(cx).pane(&pane_id).and_then(|p| p.remote.as_ref()).map(|r| r.peer.clone());
-        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 32.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()) };
+        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 32.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()), md: Some(self.md.clone()) };
+        self.sync_markdown(&items, &env, cx);
         if let Some(peer) = env.remote.clone() {
             self.request_remote_media(&items, &peer, env.cwd.clone().as_deref(), cx);
         }
@@ -6629,5 +6697,177 @@ mod tests {
             // Home's chats aren't panes: making one the focused pane would have Root focus a terminal for it.
             assert_eq!(vcx.update(|_, cx| app.read(cx).focused_pane_id.clone()).as_deref(), Some(expect), "{pane_id}");
         }
+    }
+
+    /// Scrolling up through a long answer, past the next user message, keeps going into the answer
+    /// above it: the list used to take a long answer measured on its way into the overdraw as ~0 px
+    /// tall (its markdown, over 4 KiB, still parsing) and jumped to its start, or above it.
+    #[gpui_kit::test]
+    fn scrolling_up_past_a_message_does_not_skip_the_long_answer_above(cx: &mut gpui_kit::TestAppContext) {
+        scroll_up_past_the_last_message(cx, 120, false);
+    }
+
+    /// The same with a short last answer: the long one above is in the list's overdraw from the
+    /// first frame, measured before its parse lands, and is measured again once it does.
+    #[gpui_kit::test]
+    fn a_long_answer_measured_before_its_parse_lands_is_measured_again(cx: &mut gpui_kit::TestAppContext) {
+        scroll_up_past_the_last_message(cx, 30, false);
+    }
+
+    /// The same with a long pasted request above instead of an answer.
+    #[gpui_kit::test]
+    fn scrolling_up_past_a_message_does_not_skip_a_long_request_above(cx: &mut gpui_kit::TestAppContext) {
+        scroll_up_past_the_last_message(cx, 30, true);
+    }
+
+    /// Scrolls up from the bottom of [user, long answer (or a long user message), user, answer of
+    /// `last_paras` paragraphs] until the second user message leaves the viewport at the bottom,
+    /// checking it moves with the content and the long message then fills the viewport.
+    fn scroll_up_past_the_last_message(cx: &mut gpui_kit::TestAppContext, last_paras: usize, long_request: bool) {
+        use super::CodeView;
+        use crate::code::session::CodeModel;
+        use crate::code::state::Item;
+        use crate::model::AppState;
+        use gpui_kit::{AppContext, Pixels, ScrollDelta, ScrollEvent, point, px, size};
+
+        let paras = |tag: &str, n: usize| -> String {
+            (0..n).map(|i| format!("{tag} paragraph {i}: the quick brown fox jumps over the lazy dog, again and again.")).collect::<Vec<_>>().join("\n\n")
+        };
+        let (q, a) = (paras("Earlier", 120), paras("Latest", last_paras));
+        assert!(q.len() > 4096, "the earlier message parses in the background");
+        let earlier = if long_request {
+            Item::User { key: "q".into(), text: q, at: 2, images: vec![] }
+        } else {
+            Item::Text { key: "q".into(), text: q, streaming: false }
+        };
+        cx.update(gpui_kit::init);
+        let mut model = None;
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let m = cx.new(|_| {
+                let mut m = CodeModel::for_test(app.clone());
+                m.state.items = vec![Item::User { key: "u0".into(), text: "first question".into(), at: 1, images: vec![] }];
+                m
+            });
+            model = Some(m.clone());
+            CodeView::new(m, app, window, cx)
+        });
+        let model = model.expect("model");
+        vcx.simulate_resize(size(px(900.0), px(700.0)));
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..2 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        draw(vcx);
+        draw(vcx);
+        // The rest arrives once the pane has its size, as in a chat: a width change would measure
+        // every row again anyway.
+        vcx.update(|_, cx| {
+            model.update(cx, |m, cx| {
+                m.state.items.extend([
+                    earlier,
+                    Item::User { key: "u1".into(), text: "second question".into(), at: 3, images: vec![] },
+                    Item::Text { key: "a".into(), text: a, streaming: false },
+                ]);
+                cx.notify();
+            })
+        });
+        draw(vcx);
+        // The second user message's list row, and where the transcript is.
+        let (prompt_ix, viewport) = vcx.read(|cx| {
+            let v = view.read(cx);
+            let step = v.steps.iter().find(|s| s.key == "u1").expect("u1 on the step rail");
+            (step.row - v.hidden + (v.hidden > 0) as usize, v.list.viewport_bounds())
+        });
+        assert!(viewport.size.height > px(200.0), "the transcript is laid out: {viewport:?}");
+        assert_eq!(vcx.read(|cx| view.read(cx).md.borrow().len()), 4, "every message shown keeps its parsed markdown");
+        let prompt_top = |vcx: &mut gpui_kit::VisualTestContext| vcx.read(|cx| view.read(cx).list.bounds_for_item(prompt_ix).map(|b| b.top() - viewport.top()));
+
+        let mut last: Option<Pixels> = None;
+        let mut seen_prompt = false;
+        for step in 0..600 {
+            vcx.simulate_event(ScrollEvent { position: viewport.center(), delta: ScrollDelta::Pixels(point(px(0.0), px(40.0))), ..Default::default() });
+            draw(vcx);
+            let top = prompt_top(vcx);
+            if let (Some(before), Some(now)) = (last, top) {
+                // On screen, the message moves down with the content, 40 px a step.
+                if before > px(-80.0) && before < viewport.size.height {
+                    assert!((now - before - px(40.0)).abs() <= px(1.0), "step {step}: the user message jumped from {before:?} to {now:?}");
+                }
+            }
+            seen_prompt |= top.is_some_and(|t| t >= px(0.0) && t < viewport.size.height);
+            if top.is_some_and(|t| t > viewport.size.height) {
+                break;
+            }
+            last = top;
+        }
+        assert!(seen_prompt, "the user message scrolled through the viewport");
+        let top = vcx.read(|cx| view.read(cx).list.logical_scroll_top());
+        assert_eq!(top.item_ix, prompt_ix - 1, "the earlier message fills the viewport, not what's above it: {top:?}");
+        assert!(top.offset_in_item > px(1000.0), "near the end of the earlier message, not its start: {top:?}");
+    }
+
+    /// A message's parsed markdown follows its item: streamed text extends it, and it's let go once
+    /// the message leaves the transcript.
+    #[gpui_kit::test]
+    fn message_markdown_follows_its_item(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::CodeModel;
+        use crate::code::state::Item;
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+
+        cx.update(gpui_kit::init);
+        let mut model = None;
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let m = cx.new(|_| {
+                let mut m = CodeModel::for_test(app.clone());
+                m.state.items = vec![
+                    Item::User { key: "u0".into(), text: "hello\nthere".into(), at: 1, images: vec![] },
+                    Item::Text { key: "t0".into(), text: "Partial".into(), streaming: true },
+                ];
+                m
+            });
+            model = Some(m.clone());
+            CodeView::new(m, app, window, cx)
+        });
+        let model = model.expect("model");
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..2 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        let rendered = |vcx: &mut gpui_kit::VisualTestContext, id: &str, len: usize| {
+            vcx.read(|cx| view.read(cx).md.borrow().get(id, len).map(|s| s.read(cx).rendered_text().source().to_string()))
+        };
+        draw(vcx);
+        assert_eq!(rendered(vcx, "cw-user-u0", "hello\nthere".len()).as_deref(), Some("hello  \nthere"), "a user message keeps its line breaks");
+        assert_eq!(rendered(vcx, "cw-md-t0", "Partial".len()).as_deref(), Some("Partial"));
+
+        vcx.update(|_, cx| {
+            model.update(cx, |m, cx| {
+                m.state.items[1] = Item::Text { key: "t0".into(), text: "Partial answer, done.".into(), streaming: false };
+                cx.notify();
+            })
+        });
+        draw(vcx);
+        assert_eq!(rendered(vcx, "cw-md-t0", "Partial answer, done.".len()).as_deref(), Some("Partial answer, done."), "streamed text extends the same state");
+
+        vcx.update(|_, cx| {
+            model.update(cx, |m, cx| {
+                m.state.items.truncate(1);
+                cx.notify();
+            })
+        });
+        draw(vcx);
+        assert_eq!(vcx.read(|cx| view.read(cx).md.borrow().len()), 1, "a message that left the transcript lets go of its state");
     }
 }
