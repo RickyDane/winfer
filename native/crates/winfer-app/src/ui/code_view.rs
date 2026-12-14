@@ -3773,17 +3773,22 @@ impl CodeView {
             let sel = picks.contains(&oi) && !typed;
             let (label, recommended) = ask_option_label(&o.label);
             let a2 = a.clone();
-            opts = opts.child(div().id(("cw-q-opt", oi)).debug_selector(move || format!("cw-q-{step}-{oi}")).self_start().max_w_full().min_h(px(30.0)).flex().items_center().gap(SP_5).cursor_pointer().text_size(T_SM).min_w_0()
-                .when(sel, |d| d.text_color(c.fg))
-                .when(!sel, |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
+            // Selected row: accent-tinted bg + border, accent bar on the left edge, filled number badge,
+            // bold title. Rows are full width and top-aligned so long descriptions wrap onto more lines.
+            let tint = c.accent.opacity(0.14);
+            let ring = c.accent.opacity(0.55);
+            opts = opts.child(div().id(("cw-q-opt", oi)).debug_selector(move || format!("cw-q-{step}-{oi}")).relative().w_full().min_h(px(30.0)).flex().items_start().gap(SP_5).px(px(10.0)).py(px(6.0)).rounded(px(8.0)).border_1().cursor_pointer().text_size(T_SM).min_w_0()
+                .when(sel, move |d| d.bg(tint).border_color(ring).text_color(c.fg))
+                .when(!sel, |d| d.border_color(gpui::transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .on_click(cx.listener(move |this, _, window, cx| this.ask_pick(&a2, oi, window, cx)))
-                .child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).border_1().when(sel, |d| d.bg(c.active)).border_color(if sel { c.border_strong } else { c.border }).font_family(mono.clone()).text_size(px(10.5)).text_color(if sel { c.fg } else { c.subtle }).child(if oi < 9 { format!("{}", oi + 1) } else { String::new() }))
-                .when(q.multi, |d| d.child(div().size(px(14.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
+                .when(sel, |d| d.child(div().absolute().left(px(-1.0)).top(px(6.0)).bottom(px(6.0)).w(px(3.0)).rounded(px(2.0)).bg(c.accent)))
+                .child(div().size(px(16.0)).mt(px(1.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).border_1().when(sel, |d| d.bg(c.accent)).border_color(if sel { c.accent } else { c.border }).font_family(mono.clone()).text_size(px(10.5)).when(sel, |d| d.font_weight(FontWeight::SEMIBOLD)).text_color(if sel { c.on_accent } else { c.subtle }).child(if oi < 9 { format!("{}", oi + 1) } else { String::new() }))
+                .when(q.multi, |d| d.child(div().size(px(14.0)).mt(px(2.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
                     .when(sel, |d| d.bg(c.fg).child(Icon::new(IconName::Check).size(px(10.0)).text_color(c.app)))
                     .when(!sel, |d| d.border_1().border_color(c.border_strong))))
-                .child(div().flex_shrink_0().child(label.to_string()))
-                .when(!o.description.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(o.description.clone())))
-                .when(recommended, |d| d.child(div().flex_1()).child(div().flex_shrink_0().text_size(px(10.5)).text_color(c.subtle).child("Recommended"))));
+                .child(div().flex_shrink_0().line_height(px(18.0)).when(sel, |d| d.font_weight(FontWeight::SEMIBOLD)).child(label.to_string()))
+                .child(div().flex_1().min_w_0().line_height(px(18.0)).whitespace_normal().text_size(T_XS).text_color(if sel { c.muted } else { c.subtle }).child(o.description.clone()))
+                .when(recommended, |d| d.child(div().flex_shrink_0().line_height(px(18.0)).text_size(px(10.5)).text_color(if sel { c.fg } else { c.subtle }).child("Recommended"))));
         }
         let kbd = |k: String| div().px(px(5.0)).py(px(1.0)).rounded(px(4.0)).bg(c.hover).text_size(px(10.0)).text_color(c.subtle).child(k);
         let (a_back, a_skip, a_next) = (a.clone(), a.clone(), a.clone());
