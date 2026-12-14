@@ -61,7 +61,7 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 | `models.get` | `provider` (an id from `providers`) | `models` (`provider`, `models: {id, name, detail?, efforts[]}[]`, `defaultModel?`, `defaultEffort?`, `defaultEfforts?`) |
 | `pane.set` | `paneId`, `model?` (a model `id`), `effort?` (one of that model's `efforts`), `mode?` (feature `mode`: an id from `config.modes`), `ultracode?` (feature `ultracode`) | `ack` |
 | `pane.new` | `workspaceId`, `provider?` (an id from `providers`; default: the desktop's default agent), `text?` (first message), `model?`, `effort?`, `mode?` (WinferCode chats: a `Mode` id), `worktree?` (feature `start.worktree`: `true` new worktree, `false` current branch; absent: the project's setting) | `ack` + `paneId` |
-| `usage.get` | `range?` (`24h`/`7d`/`30d`/`90d`) | `usage` (`providers`, `tokens?`, `now`; feature `usage.accounts` adds `autoSwitch` and `accounts[].active`) |
+| `usage.get` | `range?` (`24h`/`7d`/`30d`/`90d`) | `usage` (`providers`, `tokens?`, `now`; feature `usage.accounts` adds `autoSwitch` and `accounts[].active`; `accounts[].machine` names the paired machines an account is on when the desktop isn't signed in to it) |
 | `pane.archive` | `paneId`, `restore?` (default `false`: archive; `true`: restore from archive) | `ack` |
 | `pane.close` | `paneId` | `ack` |
 | `push.subscribe` | `subscription` (PushSubscription JSON) | `ack` |

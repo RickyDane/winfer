@@ -7,6 +7,7 @@ use crate::ui::kit;
 
 use winfer_backend::{accounts, usage};
 pub use winfer_core::usage::*;
+use winfer_core::usage_share::is_foreign;
 
 const WARN_AT: [f64; 2] = [20.0, 5.0];
 pub(super) const MARGIN_MS: f64 = 60_000.0;
@@ -34,6 +35,8 @@ pub struct UsageStore {
     pub redeeming: std::collections::HashSet<String>,
     /// The banked-reset cards are open under their line.
     pub resets_open: bool,
+    /// Paired machines' accounts that aren't here.
+    pub shared: super::usage_shared::SharedUsage,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,6 +196,13 @@ pub(super) fn at_text(ms: f64, now: f64) -> String {
 #[cfg(debug_assertions)]
 static DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub(super) fn is_demo() -> bool {
+    #[cfg(debug_assertions)]
+    return DEMO.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(debug_assertions))]
+    false
+}
+
 /// A short "when": "Mon 21:16" within the week, else the date ("Nov 30 21:16").
 pub(crate) fn short_when(ms: f64, now: f64) -> String {
     let tm = local_tm(ms);
@@ -228,6 +238,7 @@ impl Root {
                 if this.update(cx, |this, cx| {
                     this.deliver_wakes(cx);
                     this.refresh_usage(false, cx);
+                    this.ask_shared_usage(false);
                 }).is_err() {
                     break;
                 }
@@ -299,6 +310,7 @@ impl Root {
     /// accounts first, and deduplicates in-flight calls).
     pub(super) fn refresh_usage_manual(&mut self, cx: &mut Context<Self>) {
         self.refresh_usage(true, cx);
+        self.ask_shared_usage(true);
     }
 
     /// Loads the latest accounts first (avoiding startup races where extra accounts aren't loaded
@@ -309,7 +321,7 @@ impl Root {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let (parsed, cached_claude): (Vec<Account>, Vec<(String, Snapshot)>) = backend::background(|| {
+            let (parsed, cached_claude, who): (Vec<Account>, Vec<(String, Snapshot)>, HashMap<String, String>) = backend::background(|| {
                 let list = serde_json::to_value(accounts::accounts_list()).unwrap_or_default();
                 let parsed: Vec<Account> = serde_json::from_value(list).unwrap_or_default();
                 let mut cached = Vec::new();
@@ -323,7 +335,8 @@ impl Root {
                         cached.push((key, snap));
                     }
                 }
-                (parsed, cached)
+                let who = winfer_core::accounts_sync::who_of(&parsed);
+                (parsed, cached, who)
             })
             .await
             .unwrap_or_default();
@@ -334,6 +347,7 @@ impl Root {
                     return;
                 }
                 this.usage.accounts = parsed;
+                this.on_own_identities(who);
                 let now = now_ms();
                 // Seed from Claude Code's own local cache only when it has unexpired data and is newer than what we have.
                 let mut seeded = false;
@@ -717,6 +731,7 @@ impl Root {
                 let name = s.provider_name(&a.provider);
                 Some((if several(&a.provider) { format!("{name} · {}", a.label) } else { name }, left))
             })
+            .chain(self.shared_left_rows(cx))
             .collect()
     }
 
@@ -725,6 +740,11 @@ impl Root {
         let mut lines = vec![self.usage_report(&provider, &key, cx)];
         if let Some(w) = self.usage.wakes.iter().find(|w| w.pane_id == me.id) {
             lines.push(format!("You are paused: winfer will wake you at {}.", local_time(w.at)));
+        }
+        let shared = self.shared_left_rows(cx);
+        if !shared.is_empty() {
+            lines.push("Accounts only the user's paired machines have (agents here can't use them):".to_string());
+            lines.extend(shared.into_iter().map(|(label, left)| format!("- {label}: {}% left", round1(left))));
         }
         lines.join("\n")
     }
@@ -796,7 +816,8 @@ impl Root {
                 "codex" => "Codex",
                 _ => "Gemini",
             };
-            let several = (accounts > 1).then(|| format!(" · {accounts} accounts")).unwrap_or_default();
+            let on = self.shared_note(&pool_keys(provider, &self.usage.accounts));
+            let several = (accounts > 1).then(|| format!(" · {accounts} accounts")).unwrap_or_default() + &on;
             let (left, color, alert, tip) = match meter {
                 MeterState::Reading { left, has_error } => {
                     let color = if left <= 10.0 { c.danger } else if left < 30.0 { c.warning } else { crate::theme::alpha(c.fg, 0.75) };
@@ -854,7 +875,7 @@ impl Root {
         }
         let now = now_ms();
         // A removed account's cached reading mustn't get a button.
-        let keys: Vec<&String> = keys.iter().filter(|k| !k.contains(':') || self.usage.accounts.iter().any(|a| usage_key(&a.id) == **k)).collect();
+        let keys: Vec<&String> = keys.iter().filter(|k| !is_foreign(k)).filter(|k| !k.contains(':') || self.usage.accounts.iter().any(|a| usage_key(&a.id) == **k)).collect();
         let multi = keys.len() > 1;
         let button = |id: String, label: SharedString, busy: bool| {
             div().id(SharedString::from(id)).flex_shrink_0().h(px(24.0)).flex().items_center().px_2p5().rounded_md().border_1().border_color(c.edge).text_size(px(11.5)).text_color(c.fg)
@@ -980,11 +1001,14 @@ impl Root {
             rows = rows.child(note("no reading".into(), c.subtle));
         }
         let identity = account.map(|a| a.email.clone().unwrap_or_else(|| a.label.clone()));
+        let chips = self.machine_chips(key, now, c);
         div().flex().items_start().gap(SP_3)
             .when_some(num, |d, n| d.child(div().w(SP_7).flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(n.to_string())))
             .child(div().flex_1().min_w_0().flex().flex_col().gap(SP_1)
                 .child(rows)
-                .when_some(identity, |d, e| d.child(div().truncate().pl(LABEL_W + SP_3).text_size(T_XS).text_color(c.subtle).opacity(0.8).child(e))))
+                .when_some(identity, |d, e| d.child(div().flex().items_center().gap(SP_3).pl(LABEL_W + SP_3)
+                    .child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).opacity(0.8).child(e))
+                    .children(chips))))
     }
 
     /// Whether an account still has something left in every limit window.
@@ -996,7 +1020,7 @@ impl Root {
     /// way into Claude Code's /limit-reset. `usage.resets_open` shows the full cards.
     pub(super) fn banked_line(&self, groups: &[(String, Vec<String>)], remote: bool, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
         let now = now_ms();
-        let keys_of = |p: &str| groups.iter().find(|(g, _)| g == p).map(|(_, k)| k.clone()).unwrap_or_default();
+        let keys_of = |p: &str| groups.iter().find(|(g, _)| g == p).map(|(_, k)| k.iter().filter(|k| !is_foreign(k)).cloned().collect::<Vec<_>>()).unwrap_or_default();
         let banked: u64 = keys_of("codex").iter().filter_map(|k| self.usage.snapshots.get(k)).map(|s| s.banked_resets(now) as u64).sum();
         let claude: Vec<String> = keys_of("claude").into_iter()
             .filter(|k| !remote && !self.usage.accounts.iter().any(|a| usage_key(&a.id) == *k && !a.signed_in))
@@ -1127,7 +1151,8 @@ impl Root {
         for card in self.banked_cards(&groups, false, c, cx) {
             options = options.child(card);
         }
-        let at = providers.iter().filter_map(|p| pooled(p, &self.usage.snapshots, &self.usage.accounts, now)).map(|(s, _)| s.at).reduce(f64::min);
+        // How old this machine's own readings are (another's say so themselves).
+        let at = providers.iter().flat_map(|p| pool_keys(p, &self.usage.accounts)).filter(|k| !is_foreign(k)).filter_map(|k| self.usage.snapshots.get(&k)).filter(|s| !s.windows.is_empty()).map(|s| s.at).reduce(f64::min);
         let busy = self.usage.is_refreshing();
         let refresh = kit::icon_button(c, "usage-refresh", true)
             .when(busy, |d| d.opacity(0.6))
@@ -1192,9 +1217,10 @@ impl Root {
             }
             self.usage.snapshots.insert(usage_key(id), snapshot);
         }
-        // `WINFER_NATIVE_USAGE_DEMO=bars|spend`: the Limits tab's Bars view, or the Spend tab.
+        // `WINFER_NATIVE_USAGE_DEMO=bars|spend|shared`: the Limits tab's Bars view, or the Spend tab.
         match std::env::var("WINFER_NATIVE_USAGE_DEMO").as_deref() {
             Ok("bars") => self.set_rest("usagePage", "limitsChart", serde_json::Value::String("bars".into()), cx),
+            Ok("shared") => self.demo_shared_usage(),
             Ok("spend") => self.set_rest("usagePage", "tab", serde_json::Value::String("spend".into()), cx),
             _ => {}
         }

@@ -193,6 +193,7 @@ function AccountRow({ acc }: { acc: UsageAccount }) {
     <div className="usage-acct-row">
       <div className="usage-acct-top">
         <b>{acc.label}</b>
+        {acc.machine && <span className="usage-machine-tag">{acc.machine}</span>}
         {f.stale && <span className="usage-stale-tag">Stale · {f.short}</span>}
       </div>
       <div className="usage-acct-pills">
@@ -234,6 +235,7 @@ function ProviderCard({ p, index, style }: { p: UsageProvider; index: number; st
           <b>{p.name}</b>
           {!multi && p.accounts[0].key.includes(":") && <span>{p.accounts[0].label}</span>}
         </div>
+        {!multi && p.accounts[0].machine && <span className="usage-machine-tag">{p.accounts[0].machine}</span>}
         {f.stale && <span className="usage-stale-tag">Stale · {f.short}</span>}
       </div>
 

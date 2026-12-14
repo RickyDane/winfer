@@ -1,0 +1,101 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Usage limits across machines</title>
+<style>
+  :root { --app:#0f0f11; --panel:#161618; --raised:#1e1e21; --float:#1b1b1e; --line:#2a2a2f; --line2:#3a3a41; --fg:#ececee; --muted:#a1a1aa; --subtle:#71717a; --accent:#8b7cff; --warn:#fbbf24; --bad:#f87171; }
+  * { box-sizing: border-box; margin: 0; }
+  body { background: var(--app); color: var(--fg); font: 12.5px/1.45 -apple-system, system-ui, sans-serif; padding: 20px; }
+  h1 { font-size: 16px; } h2 { font-size: 13px; margin: 26px 0 3px; }
+  p { color: var(--subtle); max-width: 900px; margin-bottom: 10px; }
+  .pair { display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start; }
+  .v > label { display: block; font-size: 11px; font-weight: 600; letter-spacing: .05em; color: var(--accent); margin-bottom: 6px; }
+  .box { background: var(--float); border: 1px solid var(--line2); border-radius: 10px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .sp { flex: 1; }
+  .sub { color: var(--subtle); font-size: 11px; font-weight: 400; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; height: 16px; padding: 0 6px; border-radius: 99px; border: 1px solid var(--line2); color: var(--muted); font-size: 10px; white-space: nowrap; }
+  .chip i { width: 5px; height: 5px; border-radius: 9px; background: #4ade80; }
+  .chip.off i { background: var(--subtle); } .chip.off { color: var(--subtle); }
+  .bar { flex: 1; height: 4px; border-radius: 9px; background: var(--line); overflow: hidden; min-width: 60px; }
+  .bar b { display: block; height: 100%; background: var(--subtle); }
+  .win { display: flex; align-items: center; gap: 8px; font-size: 11px; margin-top: 4px; }
+  .win span:first-child { width: 44px; color: var(--subtle); }
+  .win span:nth-child(3) { width: 56px; text-align: right; color: var(--muted); }
+  .win span:last-child { width: 56px; color: var(--subtle); }
+  .win.warn b { background: var(--warn); } .win.warn span:nth-child(3) { color: var(--warn); }
+  .win.bad b { background: var(--bad); } .win.bad span:nth-child(3) { color: var(--bad); }
+  /* title bar */
+  .title { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; width: 420px; }
+  .ring { width: 24px; height: 24px; border-radius: 99px; display: grid; place-items: center; position: relative; background: conic-gradient(var(--c, #a1a1aa) calc(var(--p) * 1%), var(--line) 0); }
+  .ring::before { content: ""; position: absolute; inset: 3px; border-radius: 99px; background: var(--panel); }
+  .ring em { position: relative; font-style: normal; font-size: 10px; font-weight: 600; }
+  .ring sup { position: absolute; right: -4px; bottom: -3px; min-width: 12px; height: 12px; border-radius: 9px; background: var(--raised); font-size: 8px; display: grid; place-items: center; color: var(--muted); border: 1px solid var(--app); }
+  .tip { font-size: 11px; color: var(--muted); background: var(--raised); border: 1px solid var(--line2); border-radius: 6px; padding: 5px 9px; margin-top: 6px; display: inline-block; }
+  /* popover */
+  .pop { width: 390px; }
+  .hd { height: 38px; padding: 0 12px; border-bottom: 1px solid var(--line); font-weight: 600; }
+  .sec { padding: 11px 14px; border-bottom: 1px solid var(--line); }
+  .sec:last-child { border-bottom: 0; }
+  .acc + .acc { margin-top: 10px; }
+  .acc .row { flex-wrap: wrap; gap: 6px; }
+  .mach { padding: 7px 14px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--subtle); }
+  /* settings */
+  .page { width: 620px; background: var(--app); border: 1px solid var(--line2); border-radius: 10px; padding: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px; margin-top: 8px; }
+  .seg { display: inline-flex; background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 2px; font-size: 11.5px; }
+  .seg span { padding: 1px 9px; border-radius: 5px; color: var(--subtle); } .seg span.on { background: var(--raised); color: var(--fg); }
+  .phone { width: 300px; border-radius: 26px; border: 6px solid #27272a; background: var(--app); padding: 14px 12px; }
+  pre { font: 11px/1.55 ui-monospace, Menlo, monospace; color: var(--muted); padding: 12px 14px; white-space: pre; }
+  .btn { border: 1px solid var(--line2); border-radius: 6px; padding: 1px 8px; font-size: 11px; color: var(--muted); }
+</style>
+<h1>Usage limits across machines</h1>
+<p>A paired machine's limits show only for accounts this Mac isn't signed in to, tagged with the machine. The same account on both shows once, as this Mac's own. Example: a work Mac with a Codex work plan, paired with a private machine that has the same Codex sign-in and a private Claude plan. An offline machine keeps its last reading, marked with its age.</p>
+
+<h2>1 · Title-bar rings</h2>
+<div class="pair" id="s1"></div>
+<h2>2 · Usage popover</h2>
+<div class="pair" id="s2"></div>
+<h2>3 · Settings → Usage &amp; limits → Limits</h2>
+<div class="pair" id="s3"></div>
+<h2>4 · Settings → Accounts</h2>
+<p>Read-only, under this Mac's own accounts.</p>
+<div class="pair" id="s4"></div>
+<h2>5 · Phone → Limits</h2>
+<div class="pair" id="s5"></div>
+<h2>6 · Agent tools</h2>
+<div class="pair" id="s6"></div>
+
+<script>
+const chip = (n, off) => `<span class="chip${off ? ' off' : ''}"><i></i>${n}</span>`;
+const mac = chip('This Mac'), srv = chip('hetzner'), lap = chip('work-laptop · 2h ago', true);
+const win = (l, left, reset) => `<div class="win${left <= 10 ? ' bad' : left <= 30 ? ' warn' : ''}"><span>${l}</span><div class="bar"><b style="width:${100 - left}%"></b></div><span>${left}% left</span><span>${reset}</span></div>`;
+const acc = (name, chips, a, b) => `<div class="acc"><div class="row"><span>${name}</span><span class="sp"></span>${chips}</div>${win('5-hour', a, '2h 30m')}${win('Weekly', b, '2d 12h')}</div>`;
+const rick = c => acc('dane@example.com', c, 22, 64), work = c => acc('work@example.org', c, 71, 88), build = c => acc('ci@example.org', c, 8, 41), codex = c => acc('Codex · dane@example.com', c, 78, 9);
+const prov = (n, state, inner) => `<div class="sec"><div class="row" style="margin-bottom:8px"><b>${n}</b><span class="sp"></span><span class="sub">${state}</span></div>${inner}</div>`;
+const ring = (p, t, n, c) => `<div class="ring" style="--p:${p};${c ? '--c:' + c : ''}"><em>${t}</em>${n ? `<sup>${n}</sup>` : ''}</div>`;
+const title = (rings, tip) => `<div class="title"><span class="sub">winfer — winfer-4</span><span class="sp"></span>${rings}<span class="btn">⚙</span></div><div class="tip">${tip}</div>`;
+const v = (l, h) => `<div class="v"><label>${l}</label>${h}</div>`;
+const home = chip('home-mac'), away = chip('home-mac · 2h ago', true);
+const mine = acc('dane@work.example.com', '', 78, 9), theirs = c => acc('dane@example.com', c, 65, 40);
+
+s1.innerHTML = v('PAIRED', title(ring(40, 'C') + ring(9, 'X', 0, '#f87171'), 'Claude: 40% left · on home-mac'))
+  + v('SAME ACCOUNTS ON BOTH', title(ring(9, 'X', 0, '#f87171'), 'As today: nothing extra'));
+
+const hdr = '<div class="hd row">Usage<span class="sp"></span><span class="sub">Updated just now ↻</span></div>';
+const pop = c => `<div class="box pop">${hdr}${prov('Claude', '', theirs(c))}${prov('Codex', '', mine)}</div>`;
+s2.innerHTML = v('ONLINE', pop(home)) + v('OFFLINE', pop(away));
+
+const card = h => `<div class="card">${h}</div>`;
+s3.innerHTML = v('THIS MAC', `<div class="page"><div class="row"><b style="font-size:15px">Limits</b><span class="sp"></span><span class="btn">This Mac ▾</span></div><div class="row" style="margin-top:12px"><b>Claude</b>${home}</div>${card(theirs(''))}<div class="row" style="margin-top:14px"><b>Codex</b></div>${card(mine)}</div>`);
+
+const arow = (mail, chips, a, b) => `<div class="card"><div class="row"><div style="width:220px"><div>${mail}</div><div class="row" style="margin-top:4px">${chips}</div></div><div style="flex:1">${win('5-hour', a, '2h 30m')}${win('Weekly', b, '2d 12h')}</div></div></div>`;
+s4.innerHTML = v('CLAUDE SECTION', `<div class="page"><b>Claude</b> <span class="sub">1 account · not signed in</span><div class="sub" style="margin-top:12px">Signed in on other machines</div>${arow('dane@example.com', home, 65, 40)}</div>`);
+
+s5.innerHTML = v('PHONE', `<div class="phone"><b style="font-size:15px">Limits</b>${card(theirs(home))}${card(mine)}</div>`);
+
+s6.innerHTML = v('usage_status', `<div class="box"><pre>Codex plan usage (measured just now):
+- 5-hour: 22% used, 78% left
+- Weekly: 91% used, 9% left
+Accounts only the user's paired machines have (agents here can't use them):
+- Claude Code · dane@example.com (only on home-mac): 40% left</pre></div>`);
+</script>

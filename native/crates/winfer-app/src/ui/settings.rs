@@ -1109,11 +1109,15 @@ impl Root {
             "mobile" => self.page_mobile(c, window, cx).into_any_element(),
             "connect" => self.page_connect(c, window, cx).into_any_element(),
             "usage" => {
-                // A paired server's numbers, drawn as this machine's are.
-                self.swap_machine_usage();
-                let page = self.page_usage(c, cx).into_any_element();
-                self.swap_machine_usage();
-                page
+                if self.usage_page.machine.is_some() {
+                    // A paired server's numbers, drawn as this machine's are.
+                    self.swap_machine_usage();
+                    let page = self.page_usage(c, cx).into_any_element();
+                    self.swap_machine_usage();
+                    page
+                } else {
+                    self.with_shared_usage(|this| this.page_usage(c, cx).into_any_element())
+                }
             }
             "updates" => self.page_updates(c, cx).into_any_element(),
             _ => div().text_size(T_SM).text_color(c.subtle).child(format!("The {label} page isn't in the native build yet.")).into_any_element(),

@@ -468,8 +468,10 @@ pub fn start_account(provider: &str, list: &[Account], now: f64) -> Option<Strin
 /// are no other accounts.
 pub fn pool_keys(provider: &str, list: &[Account]) -> Vec<String> {
     let accounts: Vec<&Account> = list.iter().filter(|a| a.provider == provider).collect();
-    if accounts.len() < 2 {
-        return vec![provider.to_string()];
+    match accounts.as_slice() {
+        [] => return vec![provider.to_string()],
+        [one] => return vec![usage_key(&one.id)],
+        _ => {}
     }
     accounts.into_iter().filter(|a| a.enabled && a.signed_in).map(|a| usage_key(&a.id)).collect()
 }

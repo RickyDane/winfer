@@ -351,6 +351,7 @@ impl Root {
         if payload["up"] == true {
             self.connect_request(&peer, json!({"t": "panes.get"}), None);
             self.memory_greet(&peer);
+            self.shared_usage_peer_up(&peer);
             self.viewer.update(cx, |v, cx| v.on_peer_up(&peer, cx));
             // Tiles showing its panes attach again (a new link: nothing was replayed).
             for local in crate::connect_term::locals_of_peer(&peer) {
@@ -367,6 +368,7 @@ impl Root {
         } else {
             crate::connect::unsubscribe(&peer);
             self.memory_peer_down(&peer);
+            self.rebuild_shared_usage();
             for local in crate::connect_term::locals_of_peer(&peer) {
                 if let Some(session) = SESSIONS.get(&local) {
                     session.write_screen(&[]);
@@ -753,7 +755,9 @@ impl Root {
             "review.diff" => self.on_remote_diff(&peer, msg, cx),
             "review.screenshot" => self.on_remote_screenshot(&peer, msg, cx),
             "review.history" => self.on_remote_history(&peer, msg, cx),
-            "usage" => self.on_remote_usage(&peer, msg, cx),
+            "usage" if self.on_shared_usage(&peer, msg, cx) => {}
+            // Not an agent's `machine_usage` answer, which has no `raw`.
+            "usage" if msg["raw"].is_object() => self.on_remote_usage(&peer, msg, cx),
             "mobile.pairing" => self.on_server_pairing(&peer, msg, cx),
             "panes" => {
                 let mut workspace_roots = HashMap::new();

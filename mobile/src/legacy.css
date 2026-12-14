@@ -356,6 +356,9 @@ html[data-nav="tab"]::view-transition-new(root) { animation: vt-fade-in 0.24s va
   padding: 2px 7px; border-radius: 999px;
   background: color-mix(in srgb, var(--warn) 12%, transparent);
 }
+.usage-machine-tag {
+  flex: none; font-size: 10.5px; color: var(--muted); padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border);
+}
 .usage-grid { display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px; }
 .usage-tile {
   display: flex; flex-direction: column; gap: 8px; width: 100%; min-width: 0; padding: 11px 12px;

@@ -826,7 +826,11 @@ impl Root {
             return reply(all);
         }
         if kind == "usage.get" {
-            return self.mobile_usage_get(&req, reply, cx);
+            let machine = crate::connect::peer_of(&device).is_some();
+            if machine && req["limits"] == true {
+                return reply(self.own_limits());
+            }
+            return self.mobile_usage_get(&req, !machine, reply, cx);
         }
         if kind == "usage.set" {
             let Some(on) = req["autoSwitch"].as_bool() else {

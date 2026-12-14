@@ -193,6 +193,16 @@ A server polls its own sign-ins' limits (as the desktop polls its own) and reads
 with `raw: true` also `raw: {snapshots, samples, accounts, rows}`, which a paired desktop's Usage page shows when that
 server is picked ("This Mac ▾" next to the range).
 
+### Limits shared between machines
+
+A desktop asks each paired machine (servers and desktops) once a minute for `usage.get {limits: true, refresh?}` →
+`usage {now, limits: {accounts: {id, provider, label, email?, who?}[], snapshots, samples}}`: that machine's own
+signed-in accounts, never ones it got from others. `who` is the hashed identity of the sign-in (`accounts_sync::who`).
+The desktop shows only the accounts it isn't signed in to itself (compared by `who`, else by email; one that can't be
+told apart is left out), tagged with the machine: title-bar rings, usage popover, Settings → Usage and Accounts, the
+phone's Limits, and `usage_status`. They are never used to start or move an agent (`winfer_core::usage_share`). A
+machine that answers without `limits` is an older winfer, asked again every 30 minutes.
+
 ### Phones paired with a server
 
 A phone can pair with a server directly (`winferd mobile pair` prints the QR code, or Settings → Mobile → Your servers

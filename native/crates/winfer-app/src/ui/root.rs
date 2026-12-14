@@ -54,6 +54,8 @@ mod settings;
 mod review;
 #[path = "usage.rs"]
 pub(crate) mod usage;
+#[path = "usage_shared.rs"]
+mod usage_shared;
 #[path = "new_menu.rs"]
 mod new_menu;
 #[path = "new_thread.rs"]
@@ -1788,7 +1790,7 @@ impl Root {
             )
     }
 
-    fn render_title_bar(&self, live_count: usize, c: &Colors, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&mut self, live_count: usize, c: &Colors, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::theme::{H_TITLEBAR, ICON, ICON_SM, R_MD, R_SM, SP_1, SP_3, SP_5, SP_7};
         // Room for macOS's traffic lights; elsewhere the window controls sit at the right edge.
         let mac = cfg!(target_os = "macos");
@@ -1900,7 +1902,7 @@ impl Root {
                     .child(drag())
                     // Persistent watchers whose pane is gone.
                     .children(self.render_bg_chip(schedule::ORPHANS, c, cx))
-                    .child(self.render_usage_meter(c, cx))
+                    .child(self.with_shared_usage(|this| this.render_usage_meter(c, cx)))
                     .children(self.render_wake_badge(c, cx))
                     .child(voice_pill.unwrap_or_else(|| {
                         icon_btn("live-voice", IconName::AudioLines)
@@ -2685,7 +2687,7 @@ impl Render for Root {
         let recipes = self.render_recipes(&c, cx);
         let sessions = self.render_sessions(&c, cx);
         let agent_bar = self.render_agent_bar(&c, window, cx);
-        let usage_popover = self.render_usage_popover(&c, cx);
+        let usage_popover = self.with_shared_usage(|this| this.render_usage_popover(&c, cx));
         let new_menu = self.render_new_menu(&c, cx);
         let new_thread = self.render_new_thread(&c, window, cx);
         let pane_note = self.render_pane_note(&c, cx);
