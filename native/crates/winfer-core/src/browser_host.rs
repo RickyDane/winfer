@@ -706,6 +706,7 @@ async fn call(host: &Host, client: &str, msg: &Value) -> Result<Value, String> {
         "selection" => browser::browser_selection(app.clone(), manager(), ws, tab).await.map(Value::String).map_err(|e| e.to_string()),
         "selectionInfo" => browser::browser_selection_info(app.clone(), manager(), ws, tab, msg["fireCopy"] != false).await.map_err(|e| e.to_string()),
         "cursorAt" => browser::browser_cursor_at(app.clone(), manager(), ws, tab, f("x"), f("y")).await.map(Value::String).map_err(|e| e.to_string()),
+        "agentTarget" => browser::browser_agent_target(app.clone(), manager(), ws, tab, msg["x"].as_f64().zip(msg["y"].as_f64())).await.map(|v| json!(v)).map_err(|e| e.to_string()),
         "contextAt" => browser::browser_context_at(app.clone(), manager(), ws, tab, f("x"), f("y")).await.map_err(|e| e.to_string()),
         "find" => browser::browser_find(app.clone(), manager(), ws, tab, s(msg, "query"), msg["index"].as_i64()).await.map_err(|e| e.to_string()),
         "dialog" => done(browser::browser_handle_dialog(app.clone(), manager(), ws, tab, msg["accept"] == true, msg["promptText"].as_str().map(str::to_string)).await.map_err(|e| e.to_string())),

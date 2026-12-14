@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::cdp::Cdp;
-use super::{Instance, context, data_dir, log};
+use super::{Instance, Told, context, data_dir, log};
 
 /// An agent counts as driving a tab this long after it last acted on it.
 const DRIVING: Duration = Duration::from_secs(30);
@@ -88,7 +88,7 @@ impl Instance {
         let ours = self.has_tab(frame);
         let by_agent = {
             let seen = self.agent_seen.lock().unwrap();
-            let driving = |at: &Instant| at.elapsed() < DRIVING;
+            let driving = |(at, _): &Told| at.elapsed() < DRIVING;
             // A frame inside a page doesn't name its tab: any driven tab counts then.
             if ours { seen.get(frame).is_some_and(driving) } else { seen.values().any(driving) }
         };

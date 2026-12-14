@@ -1,6 +1,7 @@
 //! The browser side panel: tabs from each workspace's headless Chromium, shown through a CDP
 //! screencast (port of `src/features/browser/BrowserPanel.tsx` and `BrowserView.tsx`).
 
+mod agent;
 mod context_menu;
 mod cursor;
 mod dialogs;
@@ -68,9 +69,6 @@ const MIN_PAGE: u32 = 200;
 const MAX_PAGE: u32 = 4000;
 /// Space around a sized page for its drag handles.
 const HANDLE_ROOM: f32 = 16.0;
-/// How long an agent's cursor stays after its last mouse event, and a click's ripple.
-const CURSOR_IDLE: Duration = Duration::from_millis(2500);
-const AGENT_LINGER: Duration = Duration::from_millis(3500);
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ConsoleEntry {
@@ -83,15 +81,6 @@ pub struct ConsoleEntry {
 /// Panel widths (px) below which the zoom control drops its percentage, and below which it goes.
 const ZOOM_LABEL_MIN: f32 = 440.0;
 const ZOOM_HIDE_BELOW: f32 = 340.0;
-
-/// The agent's mouse in a tab, in page pixels.
-#[derive(Clone, Copy)]
-struct AgentCursor {
-    x: f32,
-    y: f32,
-    at: Instant,
-    pressed: Option<Instant>,
-}
 
 /// A page edge being dragged to size the page.
 #[derive(Clone, Copy)]
@@ -530,6 +519,16 @@ pub(crate) mod ops {
         }
         let app = app();
         browser::inspect::browser_pick_hover(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
+    }
+
+    /// The element at a page point, or without one the focused one.
+    pub async fn agent_target(ws: String, tab: String, point: Option<(f64, f64)>) -> Res<Option<browser::AgentTarget>> {
+        if is_remote(&ws) {
+            let (x, y) = point.unzip();
+            return parse(remote::call(&ws, "agentTarget", json!({"tab": tab, "x": x, "y": y})).await);
+        }
+        let app = app();
+        browser::browser_agent_target(app.clone(), app.state::<BrowserManager>(), ws, tab, point).await
     }
 
     pub async fn select_probe(ws: String, tab: String, x: f64, y: f64) -> Res<Option<Value>> {
@@ -1312,9 +1311,8 @@ pub struct BrowserPanel {
     /// Where the page was last clicked, for the input method's candidate window.
     ime_anchor: Option<Point<Pixels>>,
     size_drag: Option<SizeDrag>,
-    cursors: HashMap<String, AgentCursor>,
-    /// Tabs an agent used lately, by tab id.
-    agent_tabs: HashMap<String, Instant>,
+    /// The agents at work in tabs, as the panel shows them.
+    agents: agent::Agents,
     /// The tab an agent last acted on, per workspace (Jarvis checks the page it acts on).
     agent_tab: HashMap<String, String>,
     favicons: HashMap<(String, usize, bool), Option<Arc<Image>>>,
@@ -1458,8 +1456,7 @@ impl BrowserPanel {
             ime: Default::default(),
             ime_anchor: None,
             size_drag: None,
-            cursors: HashMap::new(),
-            agent_tabs: HashMap::new(),
+            agents: Default::default(),
             agent_tab: HashMap::new(),
             favicons: HashMap::new(),
             panel_bounds: Bounds::default(),
@@ -1566,11 +1563,15 @@ impl BrowserPanel {
             }
             "browser://agent" => {
                 if let Some(tab) = payload["targetId"].as_str() {
-                    self.agent_tabs.insert(tab.to_string(), Instant::now());
                     if let Some(ws) = payload["workspaceId"].as_str() {
                         self.agent_tab.insert(ws.to_string(), tab.to_string());
                     }
-                    self.later(AGENT_LINGER, cx);
+                    let step = payload["step"].as_str().and_then(agent::Step::parse);
+                    self.agents.acted(tab, step, Instant::now());
+                    if step == Some(agent::Step::Type) {
+                        self.find_agent_target(tab, None, cx);
+                    }
+                    self.watch_agents(cx);
                 }
                 if let Some(ws) = payload["workspaceId"].as_str()
                     && !self.tabs.contains_key(ws)
@@ -1608,10 +1609,12 @@ impl BrowserPanel {
             }
             "browser://agent-pointer" => {
                 let (Some(tab), Some(x), Some(y)) = (payload["targetId"].as_str(), payload["x"].as_f64(), payload["y"].as_f64()) else { return };
-                let pressed = (payload["kind"] == "mousePressed").then(Instant::now);
-                let previous = self.cursors.get(tab).and_then(|c| c.pressed);
-                self.cursors.insert(tab.to_string(), AgentCursor { x: x as f32, y: y as f32, at: Instant::now(), pressed: pressed.or(previous) });
-                self.later(CURSOR_IDLE, cx);
+                let delta = |k: &str| payload[k].as_f64().unwrap_or_default() as f32;
+                let mouse = agent::Mouse { at: (x as f32, y as f32), kind: payload["kind"].as_str().unwrap_or_default(), delta: (delta("deltaX"), delta("deltaY")) };
+                if self.agents.mouse(tab, mouse, Instant::now()) {
+                    self.find_agent_target(tab, Some((x, y)), cx);
+                }
+                self.watch_agents(cx);
             }
             "browser://certificate-policy" => {
                 if let Some(ws) = payload["workspaceId"].as_str() {
@@ -1768,6 +1771,47 @@ impl BrowserPanel {
     }
 
     /// Repaints once `after` has passed (for things that time out).
+    /// Shows what agents do in the tabs, now and as time passes, until they're done.
+    fn watch_agents(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if std::mem::replace(&mut self.agents.ticking, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(agent::TICK).await;
+                let more = this.update(cx, |this, cx| {
+                    if this.agents.tick(Instant::now()) {
+                        cx.notify();
+                    }
+                    this.agents.ticking = !this.agents.is_empty();
+                    this.agents.ticking
+                });
+                if !more.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Looks for the element an agent is at in the shown tab, at `point` or with the keyboard, to
+    /// outline it.
+    fn find_agent_target(&self, tab: &str, point: Option<(f64, f64)>, cx: &mut Context<Self>) {
+        let Some(workspace) = self.active().filter(|(_, t)| t.id == tab && self.visible).map(|(w, _)| w.clone()) else { return };
+        let (tab, asked) = (tab.to_string(), Instant::now());
+        cx.spawn(async move |this, cx| {
+            let target = tab.clone();
+            // Only a hint: a page that's loading, or an older winfer there, has no answer.
+            let Ok(Ok(found)) = tauri::async_runtime::spawn(ops::agent_target(workspace, target, point)).await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.agents.found(&tab, found, asked, Instant::now());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn later(&self, after: Duration, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(after + Duration::from_millis(50)).await;
@@ -3392,7 +3436,6 @@ impl BrowserPanel {
         }
         let multi = groups.len() > 1;
         let shown_workspace = self.workspace.clone();
-        let now = Instant::now();
         let active_bg = c.raised; // same surface as the toolbar below, so the tab joins it
         for (group_index, (workspace, workspace_name, tabs)) in groups.into_iter().enumerate() {
             if multi && group_index > 0 {
@@ -3417,7 +3460,7 @@ impl BrowserPanel {
             let active = self.active_tab.get(&workspace).cloned();
             for tab in tabs {
                 let is_active = shown_workspace.as_deref() == Some(workspace.as_str()) && active.as_ref() == Some(&tab.id);
-                let agent = self.agent_tabs.get(&tab.id).is_some_and(|at| now.duration_since(*at) < AGENT_LINGER);
+                let agent = self.agents.using(&tab.id);
                 let icon: AnyElement = if tab.loading {
                     div()
                         .size(px(14.0))
@@ -3525,6 +3568,7 @@ impl BrowserPanel {
                     }))
                     .child(Input::new(&self.address).appearance(false).small()),
             )
+            .children(active_tab.and_then(|t| self.agents.chip(&t.id, self.panel_bounds.size.width, self.page_on_top(), c)))
             .child(
                 div().id("tls").flex_shrink_0().rounded_full().px_1p5().py_0p5().text_size(px(10.0)).cursor_pointer()
                     .text_color(if certs_off { c.danger } else { c.subtle }).when(certs_off, |d| d.bg(Hsla { a: 0.14, ..c.danger }))
@@ -3623,20 +3667,6 @@ impl BrowserPanel {
                     .child(format!("{}%", zoom::percent(zoom))),
             ))
             .child(step("zoom-in", IconName::Plus, zoom::ZoomAction::In, "Zoom in (⌘+)", cx))
-    }
-
-    /// "An agent is driving this tab", while one used it in the last few seconds.
-    fn render_agent_bar(&self, c: Colors) -> Option<AnyElement> {
-        let (_, tab) = self.active()?;
-        let at = self.agent_tabs.get(&tab.id)?;
-        (Instant::now().duration_since(*at) < AGENT_LINGER).then(|| {
-            div().flex().items_center().gap_2().px_3().py_1p5().text_size(T_SM).text_color(c.muted)
-                .bg(Hsla { a: 0.08, ..c.accent })
-                .child(Icon::new(IconName::Bot).size(px(13.0)).text_color(c.accent))
-                .child(div().flex_1().truncate().child(div().text_color(c.fg).child("An agent is using this tab")))
-                .child(div().text_size(T_XS).text_color(c.subtle).child("its cursor shows on the page"))
-                .into_any_element()
-        })
     }
 
     fn render_console(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3784,19 +3814,17 @@ impl BrowserPanel {
         Some(deferred(backdrop).with_priority(2).into_any_element())
     }
 
-    /// The agent's cursor and click ripples over the page.
-    fn render_cursor(&self, rect: Bounds<Pixels>, c: Colors) -> Option<AnyElement> {
-        let (_, tab) = self.active()?;
-        let cursor = self.cursors.get(&tab.id).filter(|k| k.at.elapsed() < CURSOR_IDLE)?;
-        let (w, h) = self.page_css_size()?;
-        let origin = self.panel_bounds.origin;
-        let at = |x: f32, y: f32| (rect.origin.x - origin.x + rect.size.width * (x / w), rect.origin.y - origin.y + rect.size.height * (y / h));
-        let (x, y) = at(cursor.x, cursor.y);
-        let ripple = cursor.pressed.filter(|p| p.elapsed() < Duration::from_millis(900)).map(|p| {
-            div().absolute().left(x - px(14.0)).top(y - px(14.0)).size(px(28.0)).rounded_full().border_2().border_color(c.accent)
-                .with_animation(SharedString::from(format!("ripple-{}", p.elapsed().as_nanos() / 1_000_000_000u128)), Animation::new(Duration::from_millis(700)), |d, t| d.opacity(1.0 - t))
-        });
-        Some(div().absolute().size_full().children(ripple).child(div().absolute().left(x).top(y).child(Icon::new(IconName::MousePointer2).size(px(20.0)).text_color(c.accent))).into_any_element())
+    /// Whether the page shows above what the panel paints over it, as WebView2 does.
+    fn page_on_top(&self) -> bool {
+        cfg!(windows) && self.is_native()
+    }
+
+    /// What an agent does in the shown tab, over its page. Where that wouldn't show, the address
+    /// field says it.
+    fn render_agent(&self, rect: Bounds<Pixels>, c: Colors) -> Option<AnyElement> {
+        let (_, tab) = self.active().filter(|_| !self.page_on_top())?;
+        let radius = if !self.undocked && self.own_size().is_none() { theme::R_LG } else { px(0.0) };
+        self.agents.render(&tab.id, Bounds::new(rect.origin - self.panel_bounds.origin, rect.size), self.page_css_size()?, radius, c)
     }
 
     /// The element under the pointer while picking: a label with its tag and size, and its outline
@@ -3925,7 +3953,7 @@ impl Render for BrowserPanel {
         let context_menu = self.render_context_menu(c, window, cx);
         let dialog = self.render_dialog(c, window, cx);
         let find_bar = self.render_find(c, cx);
-        let cursor = self.render_cursor(rect, c);
+        let agent = self.render_agent(rect, c);
         let (pick_box, pick_frac) = self.render_pick_box(rect, c).unzip();
         let accent = c.accent;
         let dark = theme::theme_by_id(&theme_id).mode != "light";
@@ -4206,7 +4234,7 @@ impl Render for BrowserPanel {
                 )
                 .children(handles)
                 .children(pick_box)
-                .children(cursor)
+                .children(agent)
                 .children(select_menu)
                 .children(context_menu)
                 .when_some(self.message.clone().filter(|_| !has_tab), |d, text| {
@@ -4251,7 +4279,6 @@ impl Render for BrowserPanel {
             .child(self.render_tabs(show_all, active_workspace.as_deref(), &workspaces, c, dark, cx))
             .child(self.render_toolbar(c, cx))
             .children(find_bar)
-            .children(self.render_agent_bar(c))
             .when(certs_off || self.cert_prompt, |d| d.child(
                 div().flex_shrink_0().px_3().py_2().flex().flex_wrap().items_center().gap_2().text_size(T_XS).text_color(c.danger).bg(Hsla { a: 0.1, ..c.danger })
                     .child(if certs_off { "HTTPS certificate checks are off for all tabs in this workspace's browser for this browser session." } else { "Allow untrusted, expired or self-signed HTTPS certificates for all tabs in this workspace's browser? Only use this for sites you trust." })

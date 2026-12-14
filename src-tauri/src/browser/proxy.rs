@@ -86,8 +86,8 @@ fn note_oversized(direction: &str, text: &str, tab: Option<&str>) {
 pub enum Activity<'a> {
     /// It opened the tab itself.
     Opened(&'a str),
-    /// It acted on the tab.
-    Acted(&'a str),
+    /// It acted on the tab: did this, as far as the command tells.
+    Acted(&'a str, Option<Step>),
     /// It navigated the tab to a page (so the panel shows it).
     Navigated(&'a str),
     /// It moved, pressed or released the mouse in the tab (so the panel can draw its cursor).
@@ -100,13 +100,51 @@ pub enum Activity<'a> {
     DownloadsReleased(u64),
 }
 
+/// What an agent does in a tab, for the panel to name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Step {
+    Click,
+    Type,
+    Scroll,
+    Navigate,
+    Screenshot,
+    Read,
+}
+
+impl Step {
+    /// The step a command is, if it says so: most scripts an agent runs in the page don't.
+    fn of(text: &str) -> Option<Self> {
+        match method_of(text)?.as_str() {
+            "Input.dispatchMouseEvent" => match Pointer::of(text)?.kind.as_str() {
+                "mousePressed" => Some(Self::Click),
+                "mouseWheel" => Some(Self::Scroll),
+                _ => None,
+            },
+            "Input.synthesizeTapGesture" => Some(Self::Click),
+            "Input.synthesizeScrollGesture" => Some(Self::Scroll),
+            "Input.insertText" | "Input.dispatchKeyEvent" | "Input.imeSetComposition" => Some(Self::Type),
+            "Page.navigate" | "Page.navigateToHistoryEntry" | "Page.reload" => Some(Self::Navigate),
+            "Page.captureScreenshot" => Some(Self::Screenshot),
+            "Accessibility.getFullAXTree" => Some(Self::Read),
+            // Playwright's page snapshot (`ariaSnapshot`, `incrementalAriaSnapshot`).
+            "Runtime.callFunctionOn" if text.contains("riaSnapshot(") => Some(Self::Read),
+            _ => None,
+        }
+    }
+}
+
 /// An agent's mouse event, in page CSS pixels.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Pointer {
     pub x: f64,
     pub y: f64,
     /// CDP's event type: mouseMoved, mousePressed, mouseReleased or mouseWheel.
     pub kind: String,
+    /// How far a mouseWheel scrolls: right and down.
+    pub delta_x: f64,
+    pub delta_y: f64,
 }
 
 impl Pointer {
@@ -117,7 +155,8 @@ impl Pointer {
         }
         let v: Value = serde_json::from_str(text).ok()?;
         let p = &v["params"];
-        Some(Self { x: p["x"].as_f64()?, y: p["y"].as_f64()?, kind: p["type"].as_str()?.to_string() })
+        let delta = |k: &str| p[k].as_f64().unwrap_or_default();
+        Some(Self { x: p["x"].as_f64()?, y: p["y"].as_f64()?, kind: p["type"].as_str()?.to_string(), delta_x: delta("deltaX"), delta_y: delta("deltaY") })
     }
 }
 
@@ -437,7 +476,7 @@ async fn websocket(
                             on_activity(Activity::DownloadsSet(number, dir));
                         }
                         if let Some(target) = target {
-                            on_activity(Activity::Acted(&target));
+                            on_activity(Activity::Acted(&target, Step::of(sent)));
                             if sent.contains("\"Page.navigate\"") {
                                 on_activity(Activity::Navigated(&target));
                             }
@@ -984,8 +1023,29 @@ mod tests {
     #[test]
     fn reads_an_agents_mouse_events() {
         let click = r#"{"id":4,"sessionId":"S1","method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":120.5,"y":40,"button":"left","clickCount":1}}"#;
-        assert_eq!(Pointer::of(click), Some(Pointer { x: 120.5, y: 40.0, kind: "mousePressed".into() }));
+        assert_eq!(Pointer::of(click), Some(Pointer { x: 120.5, y: 40.0, kind: "mousePressed".into(), ..Default::default() }));
         assert_eq!(Pointer::of(&command("Input.dispatchKeyEvent", Some("S1"))), None);
+        let wheel = r#"{"id":5,"method":"Input.dispatchMouseEvent","params":{"type":"mouseWheel","x":1,"y":2,"deltaX":0,"deltaY":-300}}"#;
+        assert_eq!(Pointer::of(wheel).map(|p| (p.delta_x, p.delta_y)), Some((0.0, -300.0)));
+    }
+
+    #[test]
+    fn names_what_a_command_does() {
+        let mouse = |kind: &str| format!(r#"{{"id":4,"method":"Input.dispatchMouseEvent","params":{{"type":"{kind}","x":1,"y":2}}}}"#);
+        assert_eq!(Step::of(&mouse("mousePressed")), Some(Step::Click));
+        assert_eq!(Step::of(&mouse("mouseWheel")), Some(Step::Scroll));
+        assert_eq!(Step::of(&mouse("mouseMoved")), None);
+        for (method, want) in [
+            ("Input.insertText", Some(Step::Type)),
+            ("Page.navigate", Some(Step::Navigate)),
+            ("Page.captureScreenshot", Some(Step::Screenshot)),
+            ("Accessibility.getFullAXTree", Some(Step::Read)),
+            ("Runtime.callFunctionOn", None),
+        ] {
+            assert_eq!(Step::of(&command(method, Some("S1"))), want, "{method}");
+        }
+        let snapshot = r#"{"id":7,"method":"Runtime.callFunctionOn","params":{"arguments":[{"value":"(injected, o) => injected.incrementalAriaSnapshot(document.body, o)"}]}}"#;
+        assert_eq!(Step::of(snapshot), Some(Step::Read));
     }
 
     /// A workspace for real-browser tests: a context in the browser on `port`.
@@ -1290,8 +1350,8 @@ const { chromium } = require(process.argv[3]);
                 .await
                 .unwrap();
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), format!("Opened({target:?})"));
-            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), format!("Acted({target:?})"));
-            let pointer = Pointer { x: 5.0, y: 5.0, kind: "mouseMoved".into() };
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), format!("{:?}", Activity::Acted(&target, None)));
+            let pointer = Pointer { x: 5.0, y: 5.0, kind: "mouseMoved".into(), ..Default::default() };
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), format!("{:?}", Activity::Pointer(&target, pointer)));
         });
     }

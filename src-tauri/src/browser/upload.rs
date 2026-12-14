@@ -10,7 +10,7 @@
 
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, State};
 
 use super::{BrowserManager, Instance, Res, instance, log, short};
@@ -21,7 +21,7 @@ const DRIVING: Duration = Duration::from_secs(30);
 impl Instance {
     pub(super) fn file_chooser_opened(&self, target: &str, params: &Value) {
         let Some(node) = params["backendNodeId"].as_i64() else { return };
-        if self.agent_seen.lock().unwrap().get(target).is_some_and(|at: &Instant| at.elapsed() < DRIVING) {
+        if self.agent_seen.lock().unwrap().get(target).is_some_and(|(at, _)| at.elapsed() < DRIVING) {
             return;
         }
         self.choosers.lock().unwrap().insert(target.to_string(), node);

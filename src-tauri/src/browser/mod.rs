@@ -8,6 +8,7 @@
 //! has one built in (`embedded`), that is the browser, and the panel shows its tabs natively
 //! instead of a screencast.
 
+mod agent_target;
 mod cdp;
 pub mod chrome;
 pub mod clipboard;
@@ -23,6 +24,7 @@ pub mod inspect;
 pub mod log;
 mod proxy;
 
+pub use agent_target::{AgentTarget, browser_agent_target};
 pub use clipboard::{browser_paste_image, browser_paste_text, browser_selection, browser_selection_info};
 pub use context::browser_context_at;
 pub use cursor::browser_cursor_at;
@@ -253,6 +255,9 @@ struct AgentEvent {
     target_id: String,
     /// The tab wasn't opened by an agent: it took over one that was already open.
     adopted: bool,
+    /// What it does, when its command tells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<proxy::Step>,
 }
 
 /// An agent's mouse event in a tab (see `proxy::Pointer`).
@@ -267,6 +272,15 @@ struct PointerEvent {
 
 /// Agent activity is reported at most this often per tab.
 const AGENT_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What was last told of an agent in a tab: when, and the step it was at.
+type Told = (std::time::Instant, Option<proxy::Step>);
+
+/// Whether an agent's next action in a tab is worth telling: every so often, and each time it
+/// starts something else.
+fn tells(last: Option<Told>, step: Option<proxy::Step>, now: std::time::Instant) -> bool {
+    last.is_none_or(|(at, was)| now - at >= AGENT_EVERY || (step.is_some() && step != was))
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -394,7 +408,7 @@ struct Instance {
     /// they act on.
     proxy: proxy::Proxy,
     /// When an agent last acted on each tab, to throttle `browser://agent`.
-    agent_seen: Mutex<HashMap<String, std::time::Instant>>,
+    agent_seen: Mutex<HashMap<String, Told>>,
     /// Tabs agents opened themselves; acting on any other tab takes it over.
     agent_opened: Mutex<HashSet<String>>,
     /// The JavaScript dialog open on each tab, as sent to the panel.
@@ -973,14 +987,14 @@ impl Instance {
 
     /// An agent acted on a tab: tell the panel (throttled), which highlights it.
     fn on_agent_activity(self: &Arc<Self>, activity: proxy::Activity) {
-        let target = match activity {
+        let (target, step) = match activity {
             proxy::Activity::DownloadsSet(conn, dir) => return self.agent_download_behavior(conn, dir),
             proxy::Activity::DownloadsReleased(conn) => return self.agent_downloads_released(conn),
             proxy::Activity::Opened(target) => {
                 self.agent_opened.lock().unwrap().insert(target.to_string());
                 return;
             }
-            proxy::Activity::Acted(target) => target,
+            proxy::Activity::Acted(target, step) => (target, step),
             // Not throttled: each navigation brings its tab on screen.
             proxy::Activity::Navigated(target) => {
                 let _ = crate::diagnostics::emit_logged(
@@ -990,6 +1004,7 @@ impl Instance {
                         workspace_id: self.workspace_id.clone(),
                         target_id: target.to_string(),
                         adopted: !self.agent_opened.lock().unwrap().contains(target),
+                        step: None,
                     },
                 );
                 return;
@@ -1026,10 +1041,11 @@ impl Instance {
         let now = std::time::Instant::now();
         {
             let mut seen = self.agent_seen.lock().unwrap();
-            if seen.get(target).is_some_and(|at| now - *at < AGENT_EVERY) {
+            let last = seen.get(target).copied();
+            if !tells(last, step, now) {
                 return;
             }
-            seen.insert(target.to_string(), now);
+            seen.insert(target.to_string(), (now, step.or(last.and_then(|(_, was)| was))));
         }
         let _ = crate::diagnostics::emit_logged(
             &self.app,
@@ -1038,6 +1054,7 @@ impl Instance {
                 workspace_id: self.workspace_id.clone(),
                 target_id: target.to_string(),
                 adopted: !self.agent_opened.lock().unwrap().contains(target),
+                step,
             },
         );
     }
@@ -3038,6 +3055,20 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn tells_of_an_agent_now_and_then_and_of_each_new_step() {
+        use proxy::Step::{Click, Type};
+        let start = std::time::Instant::now();
+        let soon = start + Duration::from_millis(100);
+        assert!(tells(None, None, start));
+        assert!(!tells(Some((start, None)), None, soon));
+        assert!(tells(Some((start, None)), Some(Click), soon));
+        assert!(!tells(Some((start, Some(Click))), Some(Click), soon));
+        assert!(!tells(Some((start, Some(Click))), None, soon));
+        assert!(tells(Some((start, Some(Click))), Some(Type), soon));
+        assert!(tells(Some((start, Some(Click))), Some(Click), start + AGENT_EVERY));
+    }
 
     /// The policy is per tab (a page session, so other workspaces' tabs keep it off),
     /// reversible, and supported by real Chrome.
