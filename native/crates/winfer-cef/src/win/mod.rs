@@ -1,7 +1,9 @@
+mod cover;
 mod engine;
 mod layer;
 mod pump;
 
+pub use cover::cover;
 pub use engine::{
     Button, Config, Edit, Event, Host, MenuAt, MenuEntry, Opened, Pointer, Shortcut, close,
     close_profile, cursor, edit, find, focus, focus_host, load, on_shortcut, open_tab,

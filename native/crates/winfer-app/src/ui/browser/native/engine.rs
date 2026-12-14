@@ -19,6 +19,8 @@ use winfer_backend::browser::{embedded, log};
 mod guard;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::cover;
 
 #[cfg(target_os = "macos")]
 const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
@@ -327,6 +329,18 @@ pub fn watch(window: &mut Window) {
     windows::watch(window);
     #[cfg(not(windows))]
     let _ = window;
+}
+
+/// Whether the window's page shows above all the window paints, as it does on Windows but for while
+/// a still stands in for it: what is to show over it goes in a window of its own ([`cover`]).
+pub fn page_on_top(window: &Window) -> bool {
+    #[cfg(windows)]
+    return host_view(window).is_some() && !windows::stilled(window);
+    #[cfg(not(windows))]
+    {
+        _ = window;
+        false
+    }
 }
 
 fn shown_in(host: HostView) -> Option<String> {

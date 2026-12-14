@@ -122,12 +122,27 @@ pub fn forget(id: WindowId) {
     WINDOWS.with_borrow_mut(|w| w.remove(&id));
 }
 
-fn compose(window: &mut Window) -> anyhow::Result<Composed> {
-    let hwnd = match raw_window_handle::HasWindowHandle::window_handle(window)?.as_raw() {
-        RawWindowHandle::Win32(h) => h.hwnd.get() as *mut std::ffi::c_void,
+/// Puts the window `over` on the page `window` shows, above it (WebView2 lets nothing of `window`'s
+/// own be), while the page is live: it shows there, without the mouse or the keyboard.
+pub fn cover(window: WindowId, over: Option<&Window>) {
+    let Some(host) = WINDOWS.with_borrow(|w| w.get(&window).map(|c| c.layer.host())) else { return };
+    winfer_cef::cover(host, over.and_then(|w| hwnd(w).ok()));
+}
+
+/// The window paints a still for the page, as something of its own is over it.
+pub fn stilled(window: &Window) -> bool {
+    WINDOWS.with_borrow(|w| w.get(&window.window_handle().window_id()).is_some_and(|c| c.still.covered))
+}
+
+fn hwnd(window: &Window) -> anyhow::Result<*mut std::ffi::c_void> {
+    match raw_window_handle::HasWindowHandle::window_handle(window)?.as_raw() {
+        RawWindowHandle::Win32(h) => Ok(h.hwnd.get() as *mut _),
         _ => anyhow::bail!("not a Win32 window"),
-    };
-    let layer = Layer::new(hwnd)?;
+    }
+}
+
+fn compose(window: &mut Window) -> anyhow::Result<Composed> {
+    let layer = Layer::new(hwnd(window)?)?;
     layer.set_scale(window.scale_factor().into());
     let composition = window.enable_window_composition()?;
     let page = composition.create_external_gpu_surface(Rc::new(Attach(layer.clone())))?;

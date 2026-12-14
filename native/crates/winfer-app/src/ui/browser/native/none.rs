@@ -28,6 +28,9 @@ pub fn backdrop(_: &Window, _: Hsla) {}
 pub fn settle(_: &Window, _: Option<Hole>) {}
 pub fn mouse(_: &mut Window, _: Hitbox, _: bool) {}
 pub fn watch(_: &mut Window) {}
+pub fn page_on_top(_: &Window) -> bool {
+    false
+}
 pub fn paint_still(_: &mut Window, _: Bounds<Pixels>, _: &Hitbox) {}
 pub fn keyboard(_: &Window, _: &str, _: bool) {}
 pub fn set_zoom(_: &str, _: f32) {}

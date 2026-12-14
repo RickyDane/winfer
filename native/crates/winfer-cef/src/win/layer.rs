@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::System::Ole::RevokeDragDrop;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_NCDESTROY};
+use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_NCDESTROY, WM_WINDOWPOSCHANGED};
 use windows::core::{IUnknown, Interface as _};
 
 /// A page's place in its window, in GPUI's pixels from the window's top left.
@@ -35,6 +35,10 @@ pub struct Layer {
     /// GPUI's placement, in device pixels: the layer's own, and its parent's origin.
     bounds: Cell<(i32, i32, i32, i32)>,
     parent: Cell<(i32, i32)>,
+    /// Not while a still stands in for the page ([`Layer::set_live`]).
+    live: Cell<bool>,
+    /// The app's window over the page ([`super::cover`]).
+    pub(crate) cover: Cell<Option<HWND>>,
     pub(crate) state: RefCell<Shown>,
 }
 
@@ -67,8 +71,13 @@ pub(crate) fn find(host: *mut c_void) -> Option<Rc<Layer>> {
     LAYERS.with_borrow(|l| l.get(&(host as usize))?.upgrade())
 }
 
+/// Every live layer; none while the map is in use or gone (a window's last messages).
 pub(crate) fn all() -> Vec<Rc<Layer>> {
-    LAYERS.with_borrow(|l| l.values().filter_map(Weak::upgrade).collect())
+    LAYERS
+        .try_with(|l| Some(l.try_borrow().ok()?.values().filter_map(Weak::upgrade).collect()))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 impl Layer {
@@ -93,6 +102,8 @@ impl Layer {
             clip,
             bounds: Cell::default(),
             parent: Cell::default(),
+            live: Cell::new(true),
+            cover: Cell::default(),
             state: RefCell::new(Shown {
                 scale: 1.0,
                 covered: true,
@@ -168,11 +179,33 @@ impl Layer {
             }
             let _ = self.device.Commit();
         }
+        self.live.set(live);
+        self.arrange_cover();
+    }
+
+    /// The page is there to see.
+    pub(crate) fn shows_page(&self) -> bool {
+        self.live.get() && self.state.borrow().tab.is_some()
+    }
+
+    /// The tab that is shown, or that none is.
+    pub(crate) fn set_tab(&self, tab: Option<u64>) {
+        self.state.borrow_mut().tab = tab;
+        self.arrange_cover();
+    }
+
+    /// Has the window over the page follow it, if there is one.
+    fn arrange_cover(&self) {
+        if self.cover.get().is_some() {
+            let host = self.host() as usize;
+            super::pump::on_main(move || _ = find(host as *mut c_void).inspect(|l| super::cover::arrange(l)));
+        }
     }
 
     pub(crate) fn set_frame(&self, frame: Frame) {
         self.state.borrow_mut().frame = frame;
         self.arrange();
+        self.arrange_cover();
     }
 
     /// The page's size in device pixels.
@@ -254,7 +287,7 @@ const SUBCLASS: usize = 0x5746_4c59;
 /// For a window being destroyed: GPUI's drop target keeps all of it, with the surfaces it draws
 /// on, until it's revoked, and GPUI does that only for windows it closes itself, not for one that
 /// the user closes or that goes with its owner.
-fn let_go(hwnd: HWND) {
+pub(crate) fn let_go(hwnd: HWND) {
     // SAFETY: a window of this thread's. It fails where GPUI was first.
     unsafe { _ = RevokeDragDrop(hwnd) };
 }
@@ -271,20 +304,15 @@ extern "system" fn on_window(
 ) -> LRESULT {
     if msg == WM_DESTROY {
         let_go(hwnd);
-        let gone: Vec<Rc<Layer>> = LAYERS
-            .try_with(|l| {
-                let Ok(l) = l.try_borrow() else { return Vec::new() };
-                l.values()
-                    .filter_map(Weak::upgrade)
-                    .filter(|l| l.hwnd == hwnd)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for layer in gone {
+        for layer in all().into_iter().filter(|l| l.hwnd == hwnd) {
             let tab = layer.state.try_borrow_mut().ok().and_then(|mut s| s.tab.take());
             if let Some(tab) = tab {
                 super::engine::park_key(tab, layer.host() as usize);
             }
+        }
+    } else if msg == WM_WINDOWPOSCHANGED {
+        for layer in all().iter().filter(|l| l.hwnd == hwnd) {
+            super::cover::arrange(layer);
         }
     } else if msg == WM_NCDESTROY {
         // SAFETY: this window's own subclass.

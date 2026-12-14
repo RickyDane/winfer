@@ -1376,7 +1376,7 @@ pub fn place(target: &str, at: Option<(*mut c_void, Frame)>) {
     let Some((host, frame)) = at else {
         STATE.with_borrow_mut(|s| s.tabs.get_mut(&key).map(|t| t.shown_in = None));
         if let Some(layer) = before.and_then(|h| layer::find(h as *mut c_void)) {
-            layer.state.borrow_mut().tab = None;
+            layer.set_tab(None);
         }
         return park(&controller, &composition);
     };
@@ -1396,14 +1396,14 @@ pub fn place(target: &str, at: Option<(*mut c_void, Frame)>) {
         .filter(|h| *h != host as usize)
         .and_then(|h| layer::find(h as *mut c_void))
     {
-        gone.state.borrow_mut().tab = None;
+        gone.set_tab(None);
     }
     layer.set_frame(frame);
     let (width, height) = layer.page_size();
     let (left, top) = layer.page_origin();
+    layer.set_tab(Some(key));
     let (scale, backdrop) = {
-        let mut s = layer.state.borrow_mut();
-        s.tab = Some(key);
+        let s = layer.state.borrow();
         (s.scale, s.backdrop)
     };
     // SAFETY: plain WebView2 calls on its thread.
@@ -1746,7 +1746,7 @@ fn close_key(key: TabKey) {
     };
     log::debug!("tab {key}: closing {:?}", tab.opened);
     if let Some(layer) = tab.shown_in.and_then(|h| layer::find(h as *mut c_void)) {
-        layer.state.borrow_mut().tab = None;
+        layer.set_tab(None);
     }
     if let Some(controller) = tab.controller.take() {
         // SAFETY: plain WebView2 call.
@@ -1938,6 +1938,6 @@ pub fn stop() {
     let left = STATE.with_borrow_mut(std::mem::take);
     drop(left);
     for layer in layer::all() {
-        layer.state.borrow_mut().tab = None;
+        layer.set_tab(None);
     }
 }
