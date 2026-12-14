@@ -107,6 +107,17 @@ struct Dictating {
     _wake: crate::wake::Pause,
 }
 
+/// A user message on the step rail.
+#[derive(Clone)]
+struct Step {
+    key: String,
+    /// The first line, cut short: the tick's tooltip.
+    label: String,
+    /// Its index in the full row list; the list index is this minus the hidden rows (plus the
+    /// "Load more" row), and it isn't in the list while hidden.
+    row: usize,
+}
+
 pub struct CodeView {
     dictation: Option<Dictating>,
     /// Voice mode's strip on the composer, with the shortcut shown on its button.
@@ -178,6 +189,13 @@ pub struct CodeView {
     /// Where the conversation was left for it (None: at the end), with the rows it showed.
     main_place: Option<(Option<ListOffset>, usize, usize)>,
     scroll_restore: Option<ListOffset>,
+    /// The step rail: one tick per user message, to jump to its start (`render_steps`).
+    steps: Vec<Step>,
+    /// A clicked step whose rows aren't loaded yet: scrolled to once they are.
+    step_jump: Option<String>,
+    /// A clicked step stays current, even where it can't reach the top (near the end), until the
+    /// reader scrolls.
+    step_pin: Option<String>,
     /// The composer hint set by `set_placeholder` (None: the default one).
     hint: Option<String>,
     /// When hosted inside an Overview thread tile (`"thread:<task_id>"`), focusing the composer
@@ -1097,7 +1115,7 @@ impl CodeView {
         list.set_follow_mode(FollowMode::Tail);
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
+        Self { dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None, steps: Vec::new(), step_jump: None, step_pin: None }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -1496,7 +1514,85 @@ impl CodeView {
         cx.notify();
     }
 
+    /// The step that's current: the last user message whose start is above a line near the top of
+    /// the transcript, the last one at the end, or the one just clicked.
+    fn active_step(&self) -> Option<usize> {
+        if let Some(n) = self.step_pin.as_ref().and_then(|k| self.steps.iter().position(|s| &s.key == k)) {
+            return Some(n);
+        }
+        let lm = (self.hidden > 0) as usize;
+        let vb = self.list.viewport_bounds();
+        let line = vb.top() + (vb.size.height * 0.3).min(px(120.0));
+        let at_end = self.list.is_scrolled_to_end() == Some(true);
+        let mut current = (!self.steps.is_empty()).then_some(0);
+        for (n, s) in self.steps.iter().enumerate() {
+            // Hidden rows are above everything shown.
+            let above = s.row < self.hidden || at_end || {
+                let ix = s.row - self.hidden + lm;
+                match self.list.bounds_for_item(ix) {
+                    Some(b) => b.top() <= line,
+                    None => self.list.item_is_above_viewport(ix) == Some(true),
+                }
+            };
+            if !above {
+                break;
+            }
+            current = Some(n);
+        }
+        current
+    }
+
+    fn jump_step(&mut self, key: String, cx: &mut Context<Self>) {
+        self.step_pin = Some(key.clone());
+        self.step_jump = Some(key);
+        cx.notify();
+    }
+
+    /// The step rail on the transcript's left edge: a short line per user message, the current one
+    /// longer and brighter; a click jumps to the start of that message, hovering shows its text.
+    fn render_steps(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.active_step();
+        let ticks = self.steps.iter().enumerate().map(|(n, s)| {
+            let on = active == Some(n);
+            let key = s.key.clone();
+            let group: SharedString = format!("cw-step-{n}").into();
+            div()
+                .id(("cw-step", n))
+                .group(group.clone())
+                .w(px(22.0))
+                .h(px(10.0))
+                .min_h(px(3.0))
+                .flex_shrink(1.0)
+                .flex()
+                .items_center()
+                .pl(px(4.0))
+                .cursor_pointer()
+                .tooltip(tip(s.label.clone()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| this.jump_step(key.clone(), cx)))
+                .child(
+                    div()
+                        .h(px(2.0))
+                        .rounded(px(1.0))
+                        .w(px(if on { 10.0 } else { 6.0 }))
+                        .bg(if on { c.fg } else { alpha(c.subtle, 0.55) })
+                        .when(!on, |d| d.group_hover(group, move |d| d.w(px(9.0)).bg(c.muted))),
+                )
+        });
+        div()
+            .absolute()
+            .top(px(24.0))
+            .bottom(px(24.0))
+            .left_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(div().flex().flex_col().max_h_full().py_1().children(ticks))
+            .into_any_element()
+    }
+
     fn scroll_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        self.step_pin = None;
         let state = &self.model.read(cx).state;
         if state.items.is_empty() || state.sheet.is_some() || self.preview.is_some() {
             return false;
@@ -1895,6 +1991,25 @@ impl CodeView {
             self.seen_items = items.len();
             self.visible = PAGE_ROWS;
             self.load_pending = false;
+        }
+        self.steps = rows.iter().enumerate().filter_map(|(r, row)| match row {
+            DisplayRow::Item(i) => match items.get(*i) {
+                Some(Item::User { key, text, images, .. }) => {
+                    let line = text.trim().lines().next().unwrap_or("").trim();
+                    let label = if line.is_empty() && !images.is_empty() { "Image".to_string() } else { truncate_chars(line, 90) };
+                    Some(Step { key: key.clone(), label, row: r })
+                }
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        // A clicked step in the hidden rows: show everything from it on.
+        if let Some(step) = self.step_jump.as_ref().and_then(|k| self.steps.iter().find(|s| &s.key == k)) {
+            let need = rows.len() - step.row;
+            if need > self.visible {
+                self.visible = need;
+                self.load_pending = true;
+            }
         }
         let (old_hidden, old_lm) = (self.hidden, (self.hidden > 0) as usize);
         let hidden = rows.len().saturating_sub(self.visible);
@@ -4420,6 +4535,7 @@ impl Render for CodeView {
         if last_user != self.last_user {
             if last_user.is_some() {
                 self.list.scroll_to_end();
+                self.step_pin = None;
             }
             self.last_user = last_user;
         }
@@ -4428,6 +4544,17 @@ impl Render for CodeView {
         }
         if let Some(at) = self.scroll_restore.take() {
             self.list.scroll_to(at);
+        }
+        if let Some(key) = self.step_jump.take() {
+            match self.steps.iter().find(|s| s.key == key) {
+                Some(s) if s.row >= self.hidden => {
+                    let lm = (self.hidden > 0) as usize;
+                    self.list.scroll_to(ListOffset { item_ix: s.row - self.hidden + lm, offset_in_item: px(0.0) });
+                }
+                // Not shown yet: the next frame has its rows.
+                Some(_) => self.step_jump = Some(key),
+                None => self.step_pin = None,
+            }
         }
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
         let remote = self.app.read(cx).pane(&pane_id).and_then(|p| p.remote.as_ref()).map(|r| r.peer.clone());
@@ -4495,12 +4622,14 @@ impl Render for CodeView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.list.scroll_to_end();
+                        this.step_pin = None;
                         cx.notify();
                     }))
                     .child(Icon::new(IconName::ArrowDown).size(px(16.0)).text_color(c.fg))
                     .with_animation("cw-jump-in", Animation::new(Duration::from_millis(180)), |d, t| d.opacity(ease_out(t)).mt(px(6.0 * (1.0 - ease_out(t))))),
             )
         });
+        let steps_rail = (self.steps.len() > 1).then(|| self.render_steps(c, cx));
         let text = self.draft(cx);
         let popup = self.render_popup(&text, c, cx);
         let plan = if show_plan { self.render_plan(c, cx) } else { None };
@@ -4715,12 +4844,19 @@ impl Render for CodeView {
                 this.focus_composer(window, cx);
             }))
             .children(sub_header)
-            .child(div().flex_1().min_h_0().relative().overflow_hidden().debug_selector(|| "cw-transcript".to_string()).child(transcript)
+            .child(div().flex_1().min_h_0().relative().overflow_hidden().debug_selector(|| "cw-transcript".to_string())
+                // Scrolling moves off a clicked step, and the rail follows what's on screen.
+                .on_scroll(cx.listener(|this, _, _, cx| {
+                    this.step_pin = None;
+                    cx.notify();
+                }))
+                .child(transcript)
                 // After the rows: pages whose rows weren't laid out this frame (scrolled away) are hidden.
                 .child({
                     let pane = cx.entity_id();
                     canvas(move |_, window, _| super::live_html::end_frame(pane, window.window_handle().window_id()), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
                 })
+                .children(steps_rail)
                 .children(jump))
             // The composer and the strips attached to it share the transcript's column.
             .child(div().w_full().flex_shrink_0().flex().justify_center().child(

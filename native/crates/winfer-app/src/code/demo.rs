@@ -302,6 +302,24 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             steps.push((200, Ev(json!({ "type": "text", "id": "a1", "text": "Done: the route is now `/new` and the tests pass." }))));
             steps.push((200, Ev(json!({ "type": "turn_done" }))));
         }
+        // Several finished turns with long answers, so the step rail has ticks to jump between.
+        "steps" => {
+            steps.truncate(2);
+            let asks = [
+                "Explain how the retry helper works\r",
+                "Add exponential backoff with jitter\r",
+                "Write tests for the new backoff\r",
+                "Make the max delay configurable\r",
+                "Summarize everything we changed\r",
+            ];
+            for (n, ask) in asks.iter().enumerate() {
+                steps.push((300, Type(ask)));
+                steps.push((200, Ev(json!({ "type": "turn_start" }))));
+                let body: String = (1..=8).map(|p| format!("Paragraph {p} of answer {}: the retry loop calls the function, waits, and tries again until it runs out of attempts. Each wait doubles, with a little jitter so many clients don't retry in lockstep.\n\n", n + 1)).collect();
+                steps.push((200, Ev(json!({ "type": "text", "id": format!("a{n}"), "text": body }))));
+                steps.push((200, Ev(json!({ "type": "turn_done" }))));
+            }
+        }
         // The pickers open right after the model list arrives, so they can be checked on their own.
         "model" | "mode" | "effort" => {
             steps.truncate(2);
