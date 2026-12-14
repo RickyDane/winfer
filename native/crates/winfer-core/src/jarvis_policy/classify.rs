@@ -175,6 +175,7 @@ fn classify_tool(t: &ToolCall) -> Assessment {
             _ => Assessment::new(A::Safe, Change),
         },
         "remote_pane_action" => match s("action") {
+            "close" if a.get("remove_worktree") == Some(&Value::Bool(true)) => Assessment::new(A::Safe, Change).with(A::Delete, "closes a remote pane and deletes its worktree"),
             "close" => Assessment::new(A::Safe, Change).with(A::Disruptive, "closes a remote pane"),
             _ => Assessment::new(A::Safe, Change),
         },

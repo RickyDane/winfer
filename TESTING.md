@@ -168,6 +168,9 @@ Settings → Connect → Relay URL to `http://127.0.0.1:8799` on both. `WINFER_C
   command pairs a new server with no click; `push_sign_in` (test account only).
 - [ ] An agent on a server: `list_machines`, `spawn_remote_agent` on the desktop, `send_to_pane`/`remote_pane_action` on
   `"<desktop>:<n>"`, `list_reviews`/`review_action` for the server's own reviews.
+- [ ] Close a thread of another machine that runs in a worktree (a desktop's and a server's): the dialog names the folder,
+  branch and machine; "Close and remove worktree" deletes both there, "keep worktree" leaves them. A pane's "Close on that
+  machine" offers the same; a machine on an older winfer offers only the plain close.
 - [ ] Unpair on one side: the other side drops the pairing too.
 
 ## 6d. winferd (servers)

@@ -32,6 +32,7 @@ pub mod settle;
 pub mod setup;
 pub mod thread_share;
 pub mod usage;
+pub mod usage_share;
 pub mod status;
 pub mod terminal;
 pub mod theme;

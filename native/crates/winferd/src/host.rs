@@ -11,7 +11,7 @@ use tauri::Manager;
 use winfer_backend::{mcp, providers, pty, store};
 use winfer_core::code::protocol::{Cmd, Mode};
 use winfer_core::code::state::{Attachment, attachments_from_json, pack_attachments};
-use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Workspace, clean_agent_title, is_task_title};
+use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Workspace, WorktreeInfo, clean_agent_title, is_task_title};
 use winfer_core::terminal::{self, CodeHooks, Event, SESSIONS, SpawnSettings};
 use winfer_core::thread_share::{self, SharedThread};
 use winfer_core::{backend, connect, connect_term, settle, status};
@@ -301,10 +301,12 @@ impl Host {
         s.thread_marks.sweep(&thread_share::candidates(&threads), now, hours, enabled, ago);
     }
 
-    /// Settles, archives or closes one of this server's threads for a paired machine.
-    fn thread_action(&self, kind: &str, msg: &Value, via: &str) -> Result<(), String> {
+    /// Settles, archives or closes one of this server's threads for a paired machine. Returns the
+    /// closed agents' worktrees still to remove (`removeWorktree`).
+    fn thread_action(&self, kind: &str, msg: &Value, via: &str) -> Result<Vec<WorktreeInfo>, String> {
         let key = msg["key"].as_str().unwrap_or_default();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let (mut trees, mut closed) = (Vec::new(), Vec::new());
         {
             let mut s = self.state.lock();
             let thread = thread_share::pane_threads(&s).into_iter().find(|t| t.key == key).ok_or("That thread is gone.")?;
@@ -321,20 +323,27 @@ impl Host {
                     }
                 }
                 _ => {
+                    if removes_worktree(msg) {
+                        trees = worktrees_of(&s, &panes);
+                    }
                     for p in &panes {
                         terminal::close(p);
                         crate::chats::forget(p);
                         s.remove_pane(p);
                     }
+                    closed = panes;
                 }
             }
+        }
+        if !trees.is_empty() {
+            closed.iter().for_each(|p| crate::review::drop_for_pane(p));
         }
         eprintln!("{kind} {key} from {via}");
         self.save();
         // Told even if nothing changed: the one who asked already shows it done.
         *self.threads.lock() = None;
         self.push_changes();
-        Ok(())
+        Ok(trees)
     }
 
     /// Installs `tag` (default: the newest release) over this binary and saves the state; the caller
@@ -399,6 +408,7 @@ impl Host {
             "model": crate::chats::running_model(&pane.id).or_else(|| pane.current_model.clone()).or_else(|| pane.model.clone()),
             // Its own worktree's branch (none: it works in the project folder).
             "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
+            "worktreePath": pane.worktree.as_ref().map(|w| w.path.clone()),
             "head": pane.worktree.is_none().then(|| winfer_core::folders::head_branch(&pane.cwd)).flatten(),
             "parent": pane.parent_pane,
             "setup": s.pane_setups.get(&pane.id),
@@ -417,7 +427,7 @@ impl Host {
             // What this winferd can do that older ones can't (clients fall back without it).
             "caps": SERVER_CAPS,
         });
-        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "server": server, "threads": thread_share::pane_threads(&s) })
+        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "server": server, "closesWorktrees": true, "threads": thread_share::pane_threads(&s) })
     }
 
     fn shape_of(s: &AppState) -> String {
@@ -517,6 +527,18 @@ impl Host {
                 std::thread::spawn(move || {
                     let Some(host) = HOST.get() else { return };
                     let (ok, text) = match host.workspace_add(&msg["args"]) {
+                        Ok(t) => (true, t),
+                        Err(t) => (false, t),
+                    };
+                    send_to(&peer, json!({"t": "tool.result", "id": msg["id"], "ok": ok, "text": text}));
+                });
+            }
+            "tool.call" if msg["name"] == "pane_action" && msg["args"]["remove_worktree"] == true => {
+                // Deleting a worktree takes git a while: answered from its own thread.
+                let (peer, msg) = (peer.to_string(), msg.clone());
+                std::thread::spawn(move || {
+                    let Some(host) = HOST.get() else { return };
+                    let (ok, text) = match host.remote_tool(&peer, "pane_action", &msg["args"]) {
                         Ok(t) => (true, t),
                         Err(t) => (false, t),
                     };
@@ -779,7 +801,8 @@ impl Host {
                 }
             }
             "thread.settle" | "thread.archive" | "thread.close" => reply(match self.thread_action(kind, msg, &client_name(peer)) {
-                Ok(()) => ok(),
+                Ok(trees) if !trees.is_empty() => return remove_worktrees(trees, peer, msg["id"].clone()),
+                Ok(_) => ok(),
                 Err(e) => no(&e),
             }),
             "send" | "approve" | "decline" | "interrupt" | "pane.close" | "pane.archive" => {
@@ -851,11 +874,13 @@ impl Host {
                             self.push_changes();
                         }
                     }
-                    _ => {
-                        terminal::close(&pane.id);
-                        crate::chats::forget(&pane.id);
-                        self.state.lock().remove_pane(&pane.id);
-                    }
+                    _ => match pane.worktree.clone().filter(|_| removes_worktree(msg)) {
+                        Some(tree) => {
+                            self.close_discarding(&pane, &tree.branch, &via);
+                            return remove_worktrees(vec![tree], peer, msg["id"].clone());
+                        }
+                        None => self.close_pane(&pane.id),
+                    },
                 }
                 reply(ok());
             }
@@ -863,6 +888,19 @@ impl Host {
             other if !msg["id"].is_null() => reply(json!({"t": "error", "error": format!("unknown request {other}")})),
             _ => {}
         }
+    }
+
+    fn close_pane(&self, id: &str) {
+        terminal::close(id);
+        crate::chats::forget(id);
+        self.state.lock().remove_pane(id);
+    }
+
+    /// Closes a pane whose worktree on `branch` is about to be removed.
+    fn close_discarding(&self, pane: &Pane, branch: &str, via: &str) {
+        self.log(pane, format!("Closed and discarded {branch} from {via}"));
+        self.close_pane(&pane.id);
+        crate::review::drop_for_pane(&pane.id);
     }
 
     /// A workspace for a folder on this server (the one already there, if any).
@@ -1153,6 +1191,14 @@ impl Host {
                     .collect();
                 Ok(format!("{me} (online) · workspaces: {spaces}:\n{}", if rows.is_empty() { "(no panes)".into() } else { rows.join("\n") }))
             }
+            "pane_action" if a["action"] == "close" && a["remove_worktree"] == true => {
+                let pane = self.state.lock().pane(a["pane"].as_str().unwrap_or_default()).cloned().ok_or("No such pane on this machine.")?;
+                let tree = pane.worktree.clone().ok_or("Not closed: that pane has no worktree of its own. Close it without remove_worktree.")?;
+                let branch = tree.branch.clone();
+                self.close_discarding(&pane, &branch, &client_name(peer));
+                winfer_core::worktree_cleanup::discard(&[tree]).map_err(|e| format!("Closed the pane, but couldn't remove its worktree: {e}"))?;
+                Ok(format!("Closed the pane and deleted its worktree and the branch {branch}."))
+            }
             "pane_action" => {
                 let (kind, restore) = match a["action"].as_str().unwrap_or_default() {
                     "approve" => ("approve", None),
@@ -1298,7 +1344,7 @@ impl Host {
             }
             "remote_pane_action" => {
                 let Some((machine, n)) = pane_ref else { return Some(Some(Err("Give the pane as \"<machine>:<number>\" (list_remote_panes).".into()))) };
-                return Some(self.forward(call, machine, "pane_action", json!({"pane": n.trim(), "action": a["action"]}), &caller()));
+                return Some(self.forward(call, machine, "pane_action", json!({"pane": n.trim(), "action": a["action"], "remove_worktree": a["remove_worktree"] == true}), &caller()));
             }
             "list_reviews" => {
                 let msg = crate::review::message();
@@ -1689,7 +1735,8 @@ fn server_tools() -> Vec<Value> {
             "workspace": {"type": "string", "description": "Workspace name on that machine (default: its first)"}
         }, "required": ["machine", "provider"]}}),
         json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, archive or restore it, or close the pane.", "inputSchema": {"type": "object", "properties": {
-            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "archive", "restore", "close"]}
+            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "archive", "restore", "close"]},
+            "remove_worktree": {"type": "boolean", "description": "With close: also delete its worktree and branch there (unmerged work is lost). Default: they stay"}
         }, "required": ["pane", "action"]}}),
         json!({"name": "add_workspace", "description": "Open a workspace on this machine: an existing folder (path), or a git repository it clones first (git_url, optional branch and parent folder). Only for project work in a folder that isn't open yet; running commands needs no new workspace.", "inputSchema": {"type": "object", "properties": workspace_props(None)}}),
         json!({"name": "remove_workspace", "description": "Remove a workspace from this machine: its sessions close; the folder and worktrees stay. Not the one you run in.", "inputSchema": {"type": "object", "properties": {"workspace": {"type": "string", "description": "Workspace name"}}, "required": ["workspace"]}}),
@@ -1832,6 +1879,22 @@ mod tests {
     }
 
     #[test]
+    fn closing_removes_worktrees_only_when_asked_and_the_agents_go() {
+        assert!(super::removes_worktree(&json!({"t": "pane.close", "removeWorktree": true})));
+        assert!(!super::removes_worktree(&json!({"t": "pane.close"})));
+        assert!(!super::removes_worktree(&json!({"t": "thread.close", "keepAgents": true, "removeWorktree": true})));
+
+        let mut s = AppState::default();
+        let ws = s.workspace_for_folder("/srv/api", "api");
+        let folder = s.add_pane("claude", AddPane { workspace_id: Some(ws.clone()), worktree: Some(false), ..Default::default() });
+        let tree = winfer_core::model::WorktreeInfo { repo: "/srv/api".into(), path: "/srv/trees/x".into(), branch: "agent/x".into(), base: "main".into() };
+        let own = s.add_pane("claude", AddPane { workspace_id: Some(ws), existing_worktree: Some(tree.clone()), ..Default::default() });
+        assert_eq!(super::worktrees_of(&s, &[folder.clone(), own.clone()]), vec![tree]);
+        assert_eq!(super::Host::pane_json(&s, s.pane(&own).unwrap())["worktreePath"], "/srv/trees/x");
+        assert!(super::Host::pane_json(&s, s.pane(&folder).unwrap())["worktreePath"].is_null());
+    }
+
+    #[test]
     fn pane_json_includes_parent_pane_and_roundtrips_through_snapshot() {
         let mut s = AppState::default();
         let ws = s.workspace_for_folder("/srv/api", "api");
@@ -1848,6 +1911,32 @@ mod tests {
         restored.hydrate(snap);
         assert_eq!(restored.pane(&child).unwrap().parent_pane.as_deref(), Some(parent.as_str()));
     }
+}
+
+/// Whether a `pane.close` or `thread.close` also deletes the agents' worktrees and branches. Never
+/// when the agents stay.
+fn removes_worktree(msg: &Value) -> bool {
+    msg["removeWorktree"] == true && msg["keepAgents"] != true
+}
+
+fn worktrees_of(s: &AppState, panes: &[String]) -> Vec<WorktreeInfo> {
+    panes.iter().filter_map(|p| s.pane(p)?.worktree.clone()).collect()
+}
+
+/// Deletes the worktrees of agents just closed, off the event thread (git takes a while), then
+/// answers the request.
+fn remove_worktrees(trees: Vec<WorktreeInfo>, peer: &str, id: Value) {
+    let peer = peer.to_string();
+    std::thread::spawn(move || {
+        let mut answer = match winfer_core::worktree_cleanup::discard(&trees) {
+            Ok(()) => json!({"t": "ack", "ok": true}),
+            Err(e) => json!({"t": "ack", "ok": false, "error": format!("closed, but couldn't remove its worktree: {e}")}),
+        };
+        if !id.is_null() {
+            answer["id"] = id;
+            send_to(&peer, answer);
+        }
+    });
 }
 
 fn apply_archive(s: &mut AppState, pane_id: &str, restore: bool) -> bool {

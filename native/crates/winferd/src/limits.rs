@@ -102,10 +102,17 @@ fn rows(fresh: bool) -> Vec<Value> {
     rows
 }
 
-/// `usage.get {range?, refresh?, raw?}` → `usage {providers, now, tokens[, raw]}`.
+/// `usage.get {range?, refresh?, raw?}` → `usage {providers, now, tokens[, raw]}`; with `limits`
+/// only `usage {now, limits}`, for a paired desktop to show next to its own.
 pub fn answer(host: &Host, msg: &Value) -> Value {
     if msg["refresh"] == true {
         poll(true);
+    }
+    if msg["limits"] == true {
+        let accounts = POLLER.lock().accounts.clone();
+        let who = winfer_core::accounts_sync::who_of(&accounts);
+        let p = POLLER.lock();
+        return json!({"t": "usage", "now": now_ms(), "limits": winfer_core::usage_share::share(&p.accounts, &p.snapshots, &p.samples, &who)});
     }
     let range = msg["range"].as_str().and_then(Range::parse).unwrap_or(Range::Week);
     let rows = rows(msg["refresh"] == true);

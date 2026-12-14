@@ -659,7 +659,7 @@ export class MockClient extends BaseClient {
               pooled: { at: now - 5 * 60_000, windows: [win("session", "5-hour", 88, 3.9 * h), win("week", "Weekly", 54, 96 * h)] },
               accounts: [
                 { key: "codex", label: "Default", at: now - 5 * 60_000, active: true, windows: [win("session", "5-hour", 100, 4.5 * h), win("week", "Weekly", 71, 100 * h)] },
-                { key: "codex:b", label: "Work", at: now - 14 * 60_000, active: false, windows: [win("session", "5-hour", 76, 3.3 * h), win("week", "Weekly", 37, 92 * h)] },
+                { key: "codex:@studio/default", label: "me@studio.example", machine: "studio", at: now - 14 * 60_000, active: false, windows: [win("session", "5-hour", 76, 3.3 * h), win("week", "Weekly", 37, 92 * h)] },
               ],
             },
           ],

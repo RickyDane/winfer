@@ -63,6 +63,20 @@ pub(super) struct Failover {
     seconds: u64,
 }
 
+/// A plan limit on the Accounts page: label, a bar of what's used, "34% left" and the time to its reset.
+pub(super) fn account_limit(w: &super::usage::UsageWindow, now: f64, c: Colors) -> Div {
+    use crate::theme::{SP_5, T_XS};
+    let left = left_now(w, now);
+    let color = if left <= 10.0 { c.danger } else if left <= 30.0 { c.warning } else { c.muted };
+    let used = (100.0 - left) / 100.0;
+    let reset = w.resets_at.filter(|r| *r > now).map(|r| super::usage::duration(r - now)).unwrap_or_default();
+    div().flex().items_center().gap(SP_5).text_size(T_XS)
+        .child(div().w(px(40.0)).flex_shrink_0().truncate().text_color(c.subtle).child(w.label.clone()))
+        .child(div().flex_1().min_w_0().h(px(4.0)).rounded_full().bg(c.active).child(div().h_full().w(relative(used as f32)).rounded_full().bg(if left <= 30.0 { color } else { c.subtle })))
+        .child(div().w(px(60.0)).flex_shrink_0().flex().justify_end().text_color(color).child(format!("{}% left", left.round())))
+        .child(div().w(px(52.0)).flex_shrink_0().flex().justify_end().text_color(c.subtle).child(reset))
+}
+
 impl Root {
     pub(super) fn account_label(&self, id: &str) -> String {
         self.usage.accounts.iter().find(|a| a.id == id).map_or_else(|| if is_default(id) { "Default".into() } else { id.to_string() }, |a| a.label.clone())
@@ -406,10 +420,15 @@ impl Root {
 
     pub(super) fn reload_accounts(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let list = backend::background(|| serde_json::to_value(backend_accounts::accounts_list()).unwrap_or_default()).await.unwrap_or_default();
-            let parsed: Vec<Account> = serde_json::from_value(list).unwrap_or_default();
+            let (parsed, who) = backend::background(|| {
+                let list = serde_json::to_value(backend_accounts::accounts_list()).unwrap_or_default();
+                let parsed: Vec<Account> = serde_json::from_value(list).unwrap_or_default();
+                let who = winfer_core::accounts_sync::who_of(&parsed);
+                (parsed, who)
+            }).await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 this.usage.accounts = parsed;
+                this.on_own_identities(who);
                 cx.notify();
             });
         })
@@ -605,15 +624,7 @@ impl Root {
                     windows.truncate(2);
                     let mut lims = div().flex().flex_col().gap(SP_2);
                     for w in windows {
-                        let left = left_now(w, now);
-                        let color = if left <= 10.0 { c.danger } else if left <= 30.0 { c.warning } else { c.muted };
-                        let used = (100.0 - left) / 100.0;
-                        let reset = w.resets_at.filter(|r| *r > now).map(|r| super::usage::duration(r - now)).unwrap_or_default();
-                        lims = lims.child(div().flex().items_center().gap(SP_5).text_size(T_XS)
-                            .child(div().w(px(40.0)).flex_shrink_0().truncate().text_color(c.subtle).child(w.label.clone()))
-                            .child(div().flex_1().min_w_0().h(px(4.0)).rounded_full().bg(c.active).child(div().h_full().w(relative(used as f32)).rounded_full().bg(if left <= 30.0 { color } else { c.subtle })))
-                            .child(div().w(px(60.0)).flex_shrink_0().flex().justify_end().text_color(color).child(format!("{}% left", left.round())))
-                            .child(div().w(px(52.0)).flex_shrink_0().flex().justify_end().text_color(c.subtle).child(reset)));
+                        lims = lims.child(account_limit(w, now, c));
                     }
                     lims
                 } else {
@@ -722,6 +733,9 @@ impl Root {
                 rows = rows.child(div().flex().items_center().gap(SP_3).pt(SP_5).text_size(T_XS).text_color(c.subtle)
                     .child(Icon::new(IconName::CornerDownRight).size(ICON_XS))
                     .child(footer));
+            }
+            if let Some(shared) = self.shared_account_rows(provider, now, c) {
+                rows = rows.child(shared);
             }
             let add_provider = provider.to_string();
             let hint = if list.len() == 1 && ready.is_empty() && list.iter().all(|a| !a.signed_in) {

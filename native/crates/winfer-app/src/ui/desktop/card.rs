@@ -44,7 +44,7 @@ pub(super) struct CardModel {
 /// directly over the desktop unless the HTML sets its own background.
 pub(super) fn desktop_html_page(html: &str, c: &Colors, sans: &str, mono: &str) -> String {
     let (css, dark) = crate::ui::media::desktop_page_theme(c, sans, mono);
-    winfer_backend::media::page(html, &css, dark)
+    winfer_backend::media::page(html, &css, dark, winfer_backend::media::Fit::Whole)
 }
 
 /// The content, read once.

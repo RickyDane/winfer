@@ -284,6 +284,8 @@ export interface UsageAccount {
   windows: UsageWindow[];
   /** Feature `usage.accounts`: the account new sessions use. */
   active?: boolean;
+  /** The paired machines this account is on, when the desktop itself isn't signed in to it. */
+  machine?: string;
 }
 
 /** An agent's plan limits: `pooled` (several accounts combined) and each account's. */

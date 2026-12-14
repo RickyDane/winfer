@@ -8,6 +8,7 @@ use super::usage::{limit_row, reset_short, short_window_label};
 use super::dialogs::relative_time;
 use super::orchestration::{format_cost, format_tokens};
 use winfer_core::usage::*;
+use winfer_core::usage_share::is_foreign;
 use super::*;
 use gpui_kit::component::tooltip::Tooltip;
 use serde_json::Value;
@@ -923,7 +924,10 @@ impl Root {
             } else {
                 keys[0].contains(':').then(|| account_name(&keys[0], &self.usage.accounts))
             };
-            let stale = now - agg.at > 600_000.0;
+            // Another machine's reading says how old it is itself.
+            let at = counted.iter().filter(|k| !is_foreign(k)).filter_map(|k| self.usage.snapshots.get(k)).map(|s| s.at).reduce(f64::min).unwrap_or(agg.at);
+            let stale = now - at > 600_000.0;
+            let chips = (!multi).then(|| self.machine_chips(&keys[0], now, &c)).flatten();
             let toggled = provider.clone();
             let ident = div().flex().items_center().gap(SP_4).min_w_0()
                 .child(div().w(SP_7).flex_shrink_0().text_color(c.subtle)
@@ -931,7 +935,8 @@ impl Root {
                 .child(crate::ui::code_pickers::mark(c, &provider, 18.0, 1.0))
                 .child(div().flex().flex_col().min_w_0()
                     .child(div().flex().items_center().gap(SP_4).text_size(T_MD).text_color(c.fg).child(name)
-                        .when(stale, |d| d.child(div().flex().items_center().gap_1().text_size(T_XS).text_color(c.warning).child(Icon::new(IconName::Clock).size(ICON_XS)).child(format!("Stale · {} ago", duration(now - agg.at))))))
+                        .when(stale, |d| d.child(div().flex().items_center().gap_1().text_size(T_XS).text_color(c.warning).child(Icon::new(IconName::Clock).size(ICON_XS)).child(format!("Stale · {} ago", duration(now - at)))))
+                        .children(chips))
                     .when_some(sub, |d, s| d.child(div().truncate().text_size(T_XS).text_color(c.subtle).child(s))));
             let mut head = div().id(SharedString::from(format!("limits-head-{provider}"))).flex().items_center().gap(SP_6).px(SP_6).py(SP_5)
                 .when(multi, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
@@ -998,6 +1003,7 @@ impl Root {
             .child(div().w(SP_7).flex_shrink_0().text_size(T_XS).text_color(c.subtle).child((idx + 1).to_string()))
             .child(div().flex_1().min_w_0().flex().flex_col()
                 .child(div().truncate().text_size(T_SM).text_color(c.muted).child(identity))
+                .children(self.machine_chips(key, now, &c).map(|chips| div().flex().child(chips)))
                 .when(stale, |d| d.child(div().text_size(T_XS).text_color(c.warning).child(format!("Stale · {} ago", duration(now - snap.at))))));
         let cells = if line {
             let spark = match flat.first() {
@@ -1069,7 +1075,18 @@ impl Root {
     }
 
     /// The Limits tab for the phone (`usage.get`): per agent, the pooled limits and each account's.
-    pub(super) fn mobile_usage(&self, cx: &App) -> Value {
+    fn mobile_usage(&mut self, shared: bool, cx: &App) -> Value {
+        if shared {
+            return self.with_shared_usage(|this| {
+                let mut usage = this.mobile_usage(false, cx);
+                for a in usage["providers"].as_array_mut().into_iter().flatten().filter_map(|p| p["accounts"].as_array_mut()).flatten() {
+                    if let Some(name) = a["key"].as_str().and_then(|k| this.usage.shared.foreign.machine_names(k)) {
+                        a["machine"] = serde_json::json!(name);
+                    }
+                }
+                usage
+            });
+        }
         let s = self.state.read(cx);
         limits_json(&self.usage.snapshots, &self.usage.accounts, &self.usage.samples, &|p| s.provider_name(p), now_ms())
     }
@@ -1081,7 +1098,8 @@ impl Root {
     }
 
     /// Serves `usage.get` for the phone with both plan limits and actual token/cost usage.
-    pub(super) fn mobile_usage_get(&mut self, req: &Value, reply: impl Fn(Value) + Send + Sync + 'static, cx: &mut Context<Self>) {
+    /// `shared`: with the accounts only paired machines have (not for those machines themselves).
+    pub(super) fn mobile_usage_get(&mut self, req: &Value, shared: bool, reply: impl Fn(Value) + Send + Sync + 'static, cx: &mut Context<Self>) {
         // Feature `usage.accounts`: which account is in use and the auto-switch setting, read
         // from the accounts file off the UI thread.
         let reply = std::sync::Arc::new(reply);
@@ -1093,7 +1111,7 @@ impl Root {
         let fresh = self.usage_page.rows.is_some()
             && self.usage_page.history_at.is_some_and(|at| now_ms() - at < 60_000.0);
         if fresh {
-            let mut usage = self.mobile_usage(cx);
+            let mut usage = self.mobile_usage(shared, cx);
             let now = usage["now"].as_f64().unwrap_or_else(now_ms);
             if let Some(rows) = self.usage_page.rows.as_deref() {
                 usage["tokens"] = self.mobile_tokens(rows, range, now, cx);
@@ -1114,7 +1132,7 @@ impl Root {
                     this.usage_page.rows = Some(arr);
                     this.usage_page.history_at = Some(now_ms());
                 }
-                let mut usage = this.mobile_usage(cx);
+                let mut usage = this.mobile_usage(shared, cx);
                 let now = usage["now"].as_f64().unwrap_or_else(now_ms);
                 if let Some(rows) = this.usage_page.rows.as_deref() {
                     usage["tokens"] = this.mobile_tokens(rows, range, now, cx);

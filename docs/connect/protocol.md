@@ -111,8 +111,12 @@ Every machine shows the same threads: the machine a thread belongs to says what 
   archived, stage?, status, provider, model?, workspace, workspaceId, updated}`. `key` is `task:<id>` or `pane:<id>`,
   `panes` its sub-agents there, `away` its agents on other machines (listed in this thread everywhere, also on the
   machine they run on).
-- `thread.settle {key, settled}`, `thread.archive {key, restore}`, `thread.close {key, keepAgents}` → `ack`, then the
+- `thread.settle {key, settled}`, `thread.archive {key, restore}`, `thread.close {key, keepAgents, removeWorktree?}` → `ack`, then the
   host pushes its list even if nothing changed. A working thread, or one that asks something, stays live.
+- `removeWorktree: true` on `thread.close` and `pane.close` also deletes the closed agents' worktrees and branches there
+  (ignored with `keepAgents`); the `ack` comes once they're gone, `ok: false` when one couldn't be removed. Only a host
+  whose `panes` has `closesWorktrees: true` does this; an older one ignores the field and keeps them, so clients offer it
+  for panes with a `worktreePath` on such a host only.
 - Only the owner settles idle threads, after its own hours.
 
 ### Terminals and chats
@@ -192,6 +196,16 @@ A server polls its own sign-ins' limits (as the desktop polls its own) and reads
 `usage.get {range?, refresh?, raw?}` → `usage {providers, now, tokens}`, the same answer the desktop gives its phone;
 with `raw: true` also `raw: {snapshots, samples, accounts, rows}`, which a paired desktop's Usage page shows when that
 server is picked ("This Mac ▾" next to the range).
+
+### Limits shared between machines
+
+A desktop asks each paired machine (servers and desktops) once a minute for `usage.get {limits: true, refresh?}` →
+`usage {now, limits: {accounts: {id, provider, label, email?, who?}[], snapshots, samples}}`: that machine's own
+signed-in accounts, never ones it got from others. `who` is the hashed identity of the sign-in (`accounts_sync::who`).
+The desktop shows only the accounts it isn't signed in to itself (compared by `who`, else by email; one that can't be
+told apart is left out), tagged with the machine: title-bar rings, usage popover, Settings → Usage and Accounts, the
+phone's Limits, and `usage_status`. They are never used to start or move an agent (`winfer_core::usage_share`). A
+machine that answers without `limits` is an older winfer, asked again every 30 minutes.
 
 ### Phones paired with a server
 

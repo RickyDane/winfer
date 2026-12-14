@@ -1171,7 +1171,8 @@ impl Root {
             let rename = pane.id.clone();
             items.push(MenuItem::run("Rename…", move |this, window, cx| this.start_rename(&rename, window, cx)));
             items.push(MenuItem::Separator);
-            items.extend(super::connect_ui::remote_pane_menu(&r.peer, &r.pane, pane.status, self.remote_pane_archived(r).unwrap_or(pane.archived)));
+            let branch = self.remote_worktree(&r.peer, &r.pane).map(|(_, branch)| branch);
+            items.extend(super::connect_ui::remote_pane_menu(&r.peer, &r.pane, pane.status, self.remote_pane_archived(r).unwrap_or(pane.archived), branch.as_deref()));
             return items;
         }
         if pane.archived {

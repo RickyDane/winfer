@@ -261,6 +261,18 @@ fn identity_here(id: &str) -> Option<String> {
     }
 }
 
+/// [`identity_here`], hashed: lets a paired machine tell whether it has the same sign-in without
+/// being told whose it is (`usage.get {limits}`). Blocks (reads the sign-in's files).
+pub fn who(id: &str) -> Option<String> {
+    let who = identity_here(id)?;
+    Some(Sha256::digest(format!("{}\n{who}", accounts::provider_of(id))).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// [`who`] of each signed-in account, by its id.
+pub fn who_of(accounts: &[crate::usage::Account]) -> std::collections::HashMap<String, String> {
+    accounts.iter().filter(|a| a.signed_in).filter_map(|a| Some((a.id.clone(), who(&a.id)?))).collect()
+}
+
 /// This machine's accounts that can be pushed to `peer`, in failover order: signed in, and not
 /// a copy `peer` pushed here (that one is kept in step already).
 pub fn shareable(peer: &str) -> Vec<String> {
