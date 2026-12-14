@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::System::Ole::RevokeDragDrop;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_NCDESTROY};
 use windows::core::{IUnknown, Interface as _};
@@ -250,6 +251,14 @@ impl Layer {
 
 const SUBCLASS: usize = 0x5746_4c59;
 
+/// For a window being destroyed: GPUI's drop target keeps all of it, with the surfaces it draws
+/// on, until it's revoked, and GPUI does that only for windows it closes itself, not for one that
+/// the user closes or that goes with its owner.
+fn let_go(hwnd: HWND) {
+    // SAFETY: a window of this thread's. It fails where GPUI was first.
+    unsafe { _ = RevokeDragDrop(hwnd) };
+}
+
 /// A window going away takes its child windows with it, and a tab whose window that is closes
 /// for good: its tab is parked first, before GPUI lets go of the layer (which is too late).
 extern "system" fn on_window(
@@ -261,6 +270,7 @@ extern "system" fn on_window(
     _: usize,
 ) -> LRESULT {
     if msg == WM_DESTROY {
+        let_go(hwnd);
         let gone: Vec<Rc<Layer>> = LAYERS
             .try_with(|l| {
                 let Ok(l) = l.try_borrow() else { return Vec::new() };
