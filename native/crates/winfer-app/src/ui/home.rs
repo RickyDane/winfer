@@ -1165,6 +1165,7 @@ impl Root {
         };
         let session = SESSIONS.get_or_create(&pane.id, &self.events);
         session.resize(200, 50);
+        self.keep_settled_down(pane_id, &session, cx);
         let (events, app) = (self.events.clone(), self.state.clone());
         let model = cx.new(|cx| CodeModel::new(pane, settings, session, events, app, cx));
         if let Some(excerpt) = excerpt {
@@ -1236,6 +1237,25 @@ impl Root {
             self.home_owns(&task_pane(task_id), p, cx);
         }
         Ok(model)
+    }
+
+    pub(super) fn home_loaded(&self) -> bool {
+        self.home.loaded
+    }
+
+    /// Tasks whose orchestrator is open here.
+    pub(super) fn open_forks(&self) -> Vec<String> {
+        self.home.forks.keys().cloned().collect()
+    }
+
+    /// Whether events wait for the task's orchestrator.
+    pub(super) fn fork_queued(&self, task_id: &str) -> bool {
+        self.home.forks.get(task_id).is_some_and(|o| o.busy || !o.queue.is_empty())
+    }
+
+    /// The session a task's orchestrator continues.
+    pub(super) fn fork_session(&self, task_id: &str) -> Option<String> {
+        self.home.forks.get(task_id).and_then(|o| o.session.clone()).or_else(|| self.task(task_id)?.session.clone()).filter(|s| !s.is_empty())
     }
 
     /// Starts (or resumes) a forked task's orchestrator, e.g. when the user opens its thread.

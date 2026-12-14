@@ -4,6 +4,7 @@
 
 use crate::backend;
 use crate::model::Pane;
+use crate::standby;
 use crate::theme;
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -16,7 +17,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use winfer_backend::pty;
@@ -39,6 +40,10 @@ pub enum Event {
     Setup { pane_id: String, setup: crate::setup::ThreadSetup },
     /// Safe cancel/retry cleanup removed a half-made worktree; restores `cwd` and clears `worktree`.
     SetupClearedWorktree { pane_id: String, cwd: String },
+    /// The pane's agent stands by: it has no process (see `standby`).
+    Standby(String),
+    /// Someone wrote to a pane whose agent stands by.
+    Wake(String),
     Backend(String, serde_json::Value),
     OpenLink { pane_id: String, link: Link, editor: bool },
 }
@@ -213,6 +218,21 @@ pub struct Session {
     typed: Mutex<String>,
     events: Events,
     resize_tx: mpsc::Sender<(u16, u16)>,
+    /// What the process was last started with, to start it again the same way.
+    launch: Mutex<Option<(Pane, SpawnSettings)>>,
+    /// Its thread is settled: no process, until `wake`.
+    standby: AtomicBool,
+    /// From `wake` until what was held went in.
+    waking: AtomicBool,
+    /// Input that came while there was no process to take it.
+    held: Mutex<Vec<String>>,
+    /// Processes `stand_by` ended: their exits are no news.
+    ended: Mutex<Vec<Option<u32>>>,
+    /// Since when the last of those is on its way out.
+    ending: Mutex<Option<Instant>>,
+    /// The pane shows its conversation, so a resumed chat needn't replay it.
+    has_history: AtomicBool,
+    replay: Mutex<Option<standby::ReplayFilter>>,
 }
 
 fn is_hover_report(data: &str) -> bool {
@@ -282,6 +302,14 @@ impl Session {
             typed: Mutex::new(String::new()),
             events,
             resize_tx,
+            launch: Mutex::new(None),
+            standby: AtomicBool::new(false),
+            waking: AtomicBool::new(false),
+            held: Mutex::new(Vec::new()),
+            ended: Mutex::new(Vec::new()),
+            ending: Mutex::new(None),
+            has_history: AtomicBool::new(false),
+            replay: Mutex::new(None),
         })
     }
 
@@ -305,6 +333,20 @@ impl Session {
 
     /// Output from the process (or, for a remote tile, from the other machine).
     pub fn on_output(self: &Arc<Self>, bytes: &[u8]) {
+        // The last words of a process that was ended: what the pane shows stays.
+        if self.is_standby() {
+            return;
+        }
+        let filtered = {
+            let mut replay = self.replay.lock();
+            let out = replay.as_mut().map(|r| r.feed(bytes));
+            if replay.as_ref().is_some_and(standby::ReplayFilter::done) {
+                *replay = None;
+            }
+            out
+        };
+        let bytes = filtered.as_deref().unwrap_or(bytes);
+        self.has_history.store(true, Ordering::Relaxed);
         crate::connect_term::tap(&self.pane_id, bytes, self.is_code());
         let first = self.last_output.swap(now_ms(), Ordering::Relaxed) == 0;
         if first {
@@ -370,6 +412,9 @@ impl Session {
     /// Writes protocol bytes to the process, bypassing the chat's input hook. Sent messages and
     /// answered approvals/questions go to the machines showing this chat.
     pub fn write_process(&self, data: &str) -> bool {
+        if self.hold(data) {
+            return true;
+        }
         if self.ready.load(Ordering::Acquire) && !self.exited.load(Ordering::Relaxed) {
             let _ = self.input.send(data.to_string());
             let echo = crate::connect_term::chat_echo(data);
@@ -386,7 +431,12 @@ impl Session {
     /// order with each other and with what's typed here (no chat input hook). A chat's messages
     /// and approval/question answers from `peer` show here and on the other machines showing it.
     pub fn write_remote(&self, data: &str, peer: &str) {
-        let _ = self.input.send(data.to_string());
+        if !self.hold_for(data, Some(peer)) {
+            let _ = self.input.send(data.to_string());
+        } else if self.is_code() {
+            // It was shown when it was taken.
+            return;
+        }
         let Some(code) = self.code.lock().clone() else { return };
         let echo = crate::connect_term::chat_echo(data);
         if !echo.is_empty() {
@@ -406,6 +456,9 @@ impl Session {
     pub fn send(&self, data: &str) {
         if let Some(code) = self.code.lock().clone() {
             (code.input)(data);
+            return;
+        }
+        if self.hold(data) {
             return;
         }
         if self.spawned.load(Ordering::Relaxed) && !self.exited.load(Ordering::Relaxed) {
@@ -506,6 +559,179 @@ impl Session {
         drop(term);
         self.mark_dirty();
         Some((index, matches.len()))
+    }
+
+    // ---- standing by (see `standby`) ----
+
+    /// Its process is up and takes input.
+    pub fn running(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && !self.exited.load(Ordering::Relaxed) && !self.is_standby()
+    }
+
+    pub fn is_standby(&self) -> bool {
+        self.standby.load(Ordering::Acquire)
+    }
+
+    /// On its way back up, or with input still to go in.
+    pub fn is_waking(&self) -> bool {
+        self.waking.load(Ordering::Acquire)
+    }
+
+    /// A session not started yet won't start a process: its thread is settled.
+    pub fn keep_down(&self) {
+        if !self.spawned.load(Ordering::Acquire) {
+            self.standby.store(true, Ordering::Release);
+        }
+    }
+
+    /// What the process was last started with (or would have been, standing by).
+    pub fn launched(&self) -> Option<(Pane, SpawnSettings)> {
+        self.launch.lock().clone()
+    }
+
+    /// Text typed but not sent; it is only in the process.
+    pub fn has_unsent(&self) -> bool {
+        !self.typed.lock().trim().is_empty()
+    }
+
+    /// Takes input meant for a process that stands by; `false` when there is one to take it.
+    pub fn hold(&self, data: &str) -> bool {
+        self.hold_for(data, None)
+    }
+
+    /// `hold`; `peer`: the machine it comes from, which shows its own messages already.
+    fn hold_for(&self, data: &str, peer: Option<&str>) -> bool {
+        let mut held = self.held.lock();
+        let asleep = self.is_standby();
+        if !asleep && !self.is_waking() {
+            return false;
+        }
+        let chat = self.is_code();
+        let what = standby::held(data, chat, !asleep || !held.is_empty());
+        if what == standby::Held::Drop {
+            return true;
+        }
+        held.push(data.to_string());
+        drop(held);
+        let echo = if chat { crate::connect_term::chat_echo(data) } else { String::new() };
+        if !echo.is_empty() {
+            crate::connect_term::tap_except(&self.pane_id, echo.as_bytes(), true, peer);
+            if let Some(code) = peer.and_then(|_| self.code.lock().clone()) {
+                (code.tap)(echo.as_bytes());
+            }
+        }
+        if asleep && what == standby::Held::Wake {
+            let _ = self.events.try_send(Event::Wake(self.pane_id.clone()));
+        }
+        true
+    }
+
+    /// Shows `bytes` as if the process had put them out, without counting as activity.
+    fn show(&self, bytes: &[u8]) {
+        crate::connect_term::tap(&self.pane_id, bytes, self.is_code());
+        match self.code.lock().clone() {
+            Some(code) => (code.tap)(bytes),
+            None => self.write_screen(bytes),
+        }
+    }
+
+    /// The conversation of a pane that stands by without having run here; nothing once it wakes.
+    fn show_history(&self, bytes: &[u8]) {
+        let _gate = self.replay.lock();
+        if self.is_standby() && !self.has_history.swap(true, Ordering::Relaxed) {
+            self.show(bytes);
+        }
+    }
+
+    /// The process is about to be ended: from here on its output and exit are no news. `false`
+    /// when there's none to end.
+    fn fall_asleep(&self) -> bool {
+        if !self.running() || self.is_waking() || crate::connect_term::is_remote(&self.pane_id) {
+            return false;
+        }
+        {
+            let _held = self.held.lock();
+            self.standby.store(true, Ordering::Release);
+        }
+        self.ready.store(false, Ordering::Release);
+        self.ended.lock().push(self.pid.lock().take().flatten());
+        *self.ending.lock() = Some(Instant::now());
+        self.show(if self.is_code() { standby::chat_note() } else { standby::terminal_note() }.as_bytes());
+        true
+    }
+
+    /// Readies a session that stands by for a new process.
+    fn wake_up(&self) -> bool {
+        {
+            // Input is held throughout: by `waking` from here on.
+            let _held = self.held.lock();
+            if !self.is_standby() {
+                return false;
+            }
+            self.waking.store(true, Ordering::Release);
+        }
+        {
+            let mut replay = self.replay.lock();
+            *replay = (self.is_code() && self.has_history.load(Ordering::Relaxed)).then(Default::default);
+            self.standby.store(false, Ordering::Release);
+        }
+        if !self.is_code() {
+            self.show(standby::terminal_reset().as_bytes());
+        }
+        self.ready.store(false, Ordering::Release);
+        self.exited.store(false, Ordering::Relaxed);
+        self.last_output.store(0, Ordering::Relaxed);
+        *self.pid.lock() = None;
+        self.early_exits.lock().clear();
+        self.typed.lock().clear();
+        self.spawned.store(false, Ordering::Release);
+        true
+    }
+
+    /// Whether the exit of `pid` is one `stand_by` brought about.
+    fn claim_ended(&self, pid: Option<u32>) -> bool {
+        let mut ended = self.ended.lock();
+        let Some(i) = ended.iter().position(|e| *e == pid) else { return false };
+        ended.remove(i);
+        *self.ending.lock() = None;
+        true
+    }
+
+    /// Puts in what was held, once the process takes input. Blocks.
+    fn release_held(&self) {
+        let nap = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let up = |s: &Self| s.ready.load(Ordering::Acquire);
+        let gone = |s: &Self| s.exited.load(Ordering::Relaxed) || s.is_standby();
+        while !up(self) && !gone(self) {
+            nap(50);
+        }
+        // A terminal agent reads its input once it has drawn; its history takes a moment.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.is_code() && !gone(self) && Instant::now() < deadline && (self.last_output.load(Ordering::Relaxed) == 0 || self.output_age_ms() < 1500) {
+            nap(100);
+        }
+        // Keys now would pick an answer: the user does that first.
+        let deadline = Instant::now() + Duration::from_secs(600);
+        while !self.is_code() && !gone(self) && Instant::now() < deadline && standby::shows_picker(&self.read_text(30)) {
+            nap(500);
+        }
+        loop {
+            let keys = {
+                let mut held = self.held.lock();
+                let keys = std::mem::take(&mut *held);
+                if keys.is_empty() || gone(self) {
+                    self.waking.store(false, Ordering::Release);
+                    return;
+                }
+                keys
+            };
+            for data in if self.is_code() { keys } else { standby::keystrokes(keys) } {
+                let _ = self.input.send(data);
+                if !self.is_code() {
+                    nap(200);
+                }
+            }
+        }
     }
 
     pub fn write_note(&self, text: &str) {
@@ -686,7 +912,52 @@ pub fn on_exit(pane_id: &str, code: u32, pid: Option<u32>) -> bool {
     SESSIONS.get(pane_id).is_some_and(|s| s.claim_exit(code, pid))
 }
 
+/// Whether the pane's agent stands by.
+pub fn is_standby(pane_id: &str) -> bool {
+    SESSIONS.get(pane_id).is_some_and(|s| s.is_standby())
+}
+
+/// Whether a `pty://exit` is that of a process `stand_by` ended: nothing to tell anyone.
+pub fn stood_down(pane_id: &str, pid: Option<u32>) -> bool {
+    SESSIONS.get(pane_id).is_some_and(|s| s.claim_ended(pid))
+}
+
+/// Ends the pane's process and what it started, and keeps everything else: the session, what it
+/// shows, and its watchers on other machines. `false` when no process is up.
+pub fn stand_by(pane_id: &str) -> bool {
+    if !SESSIONS.get(pane_id).is_some_and(|s| s.fall_asleep()) {
+        return false;
+    }
+    let id = pane_id.to_string();
+    backend::background(move || pty::pty_kill(backend::app().state(), id));
+    true
+}
+
+/// Starts the process of a pane that stands by again, resuming its session, with `pane` and
+/// `settings` as they are now. `false` when it doesn't stand by.
+pub fn wake(pane_id: &str, mut pane: Pane, settings: SpawnSettings, events: Events) -> bool {
+    let Some(session) = SESSIONS.get(pane_id).filter(|s| s.wake_up()) else { return false };
+    pane.resume |= pane.session_id.as_ref().is_some_and(|s| !s.is_empty());
+    // Both went in when it first started.
+    pane.prompt = None;
+    pane.attachments.clear();
+    std::thread::spawn(move || {
+        // The kill goes by pane: it must be through before there's a new process to hit.
+        while session.ending.lock().is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Closed or restarted meanwhile.
+        if !SESSIONS.get(&session.pane_id).is_some_and(|s| Arc::ptr_eq(&s, &session)) {
+            return;
+        }
+        spawn(session.clone(), pane, settings, events);
+        session.release_held();
+    });
+    true
+}
+
 /// What `pty_spawn` needs to know, from the app's state at the moment the pane starts.
+#[derive(Clone)]
 pub struct SpawnSettings {
     pub auto_approve: bool,
     pub system_prompt: String,
@@ -786,6 +1057,16 @@ pub fn spawn(session: Arc<Session>, pane: Pane, settings: SpawnSettings, events:
         crate::connect::send(&remote.peer, json!({"t": "term.attach", "paneId": remote.pane, "cols": size.cols, "rows": size.rows}));
         let _ = events.try_send(Event::Spawned { pane_id: pane.id.clone(), busy: false, task: None });
         let _ = settings;
+        return;
+    }
+    *session.launch.lock() = Some((pane.clone(), settings.clone()));
+    // Its thread is settled: no process, but what was said so far.
+    if session.is_standby() {
+        let _ = events.try_send(Event::Standby(pane.id.clone()));
+        backend::background(move || {
+            let past = standby::history(&pane, session.is_code());
+            session.show_history(&past);
+        });
         return;
     }
     run_setup_pipeline(session, pane, settings, None, None, events);
@@ -1429,6 +1710,99 @@ mod tests {
         assert!(session.write_process("{\"type\":\"set_mode\",\"mode\":\"yolo\"}\n"));
         session.exited.store(true, Ordering::Release);
         assert!(!session.write_process("{\"type\":\"set_mode\",\"mode\":\"ask\"}\n"));
+    }
+
+    /// A session whose process `pid` is up, with what it was told and what it reports.
+    fn running_session(id: &str, pid: u32) -> (Arc<Session>, async_channel::Receiver<Event>) {
+        let (tx, rx) = async_channel::unbounded();
+        let session = SESSIONS.get_or_create(id, &tx);
+        session.spawned.store(true, Ordering::Release);
+        session.ready.store(true, Ordering::Release);
+        *session.pid.lock() = Some(Some(pid));
+        (session, rx)
+    }
+
+    fn wakes(rx: &async_channel::Receiver<Event>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| matches!(e, Event::Wake(_))).count()
+    }
+
+    #[test]
+    fn standing_by_keeps_the_screen_and_its_end_is_no_exit() {
+        let (session, rx) = running_session("standby-exit", 41);
+        session.resize(140, 10);
+        session.on_output(b"all done here\r\n");
+        assert!(session.fall_asleep());
+        assert!(!session.fall_asleep(), "only once");
+        assert!(!session.running() && is_standby("standby-exit"));
+        session.on_output(b"\x1b[2J\x1b[Hbye");
+        let shown = session.read_text(20);
+        assert!(shown.contains("all done here") && shown.contains(standby::NOTE) && !shown.contains("bye"), "{shown}");
+        assert!(!stood_down("standby-exit", Some(7)), "another process' exit");
+        assert!(stood_down("standby-exit", Some(41)));
+        assert!(!session.exited.load(Ordering::Relaxed) && !session.read_text(20).contains("exited"));
+        assert_eq!(wakes(&rx), 0);
+    }
+
+    #[test]
+    fn writing_to_a_pane_that_stands_by_wakes_it_and_is_kept() {
+        let (session, rx) = running_session("standby-keys", 42);
+        assert!(session.fall_asleep());
+        session.send("\x1b[<35;1;1M");
+        session.send("\r");
+        assert_eq!((wakes(&rx), session.held.lock().len()), (0, 0));
+        session.send("go on");
+        session.send("\r");
+        assert_eq!(wakes(&rx), 1);
+        // Up again: an exit of the old process that comes late still isn't the new one's.
+        assert!(session.wake_up());
+        assert!(!session.wake_up());
+        *session.pid.lock() = Some(Some(43));
+        assert!(stood_down("standby-keys", Some(42)));
+        assert!(on_exit("standby-keys", 0, Some(43)), "the new one's counts");
+        assert_eq!(*session.held.lock(), ["go on", "\r"]);
+    }
+
+    #[test]
+    fn a_chat_that_stands_by_takes_messages_and_shows_its_history_once() {
+        let (session, rx) = running_session("standby-chat", 44);
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = seen.clone();
+        session.attach_code(CodeHooks { tap: Box::new(move |b| sink.lock().extend_from_slice(b)), input: Box::new(|_| {}) });
+        let shown = || String::from_utf8(seen.lock().clone()).unwrap();
+        session.on_output(b"{\"type\":\"text\",\"id\":\"a\",\"text\":\"hi\"}\n");
+        assert!(session.fall_asleep());
+        assert!(shown().contains(standby::NOTE));
+        assert!(session.write_process("{\"type\":\"set_mode\",\"mode\":\"plan\"}\n"));
+        assert_eq!(wakes(&rx), 0, "changing a setting doesn't start it");
+        session.write_remote("{\"type\":\"send\",\"text\":\"more\"}\n", "peer-a");
+        assert_eq!(wakes(&rx), 1);
+        assert!(shown().contains("more"), "another machine's message shows here");
+        assert!(session.wake_up());
+        // Still on its way up: later messages wait their turn.
+        assert!(session.write_process("{\"type\":\"send\",\"text\":\"last\"}\n"));
+        session.on_output(b"{\"type\":\"restore\",\"transcript\":[]}\n{\"type\":\"turn_start\"}\n");
+        assert!(!shown().contains("restore") && shown().contains("turn_start"));
+        session.ready.store(true, Ordering::Release);
+        session.release_held();
+        assert!(!session.is_waking() && session.held.lock().is_empty() && session.running());
+    }
+
+    #[test]
+    fn a_settled_thread_opened_after_a_restart_shows_its_past_without_a_process() {
+        let (tx, _rx) = async_channel::unbounded();
+        let session = Session::new("standby-cold", tx);
+        session.keep_down();
+        assert!(session.is_standby() && !session.running());
+        session.show_history(b"what was said\r\n");
+        session.show_history(b"twice\r\n");
+        let shown = session.read_text(10);
+        assert!(shown.contains("what was said") && !shown.contains("twice"), "{shown}");
+        assert!(session.wake_up());
+        assert_eq!(session.read_text(10).trim(), "", "the resumed agent draws it itself");
+        // One that runs isn't taken down this way.
+        session.spawned.store(true, Ordering::Release);
+        session.keep_down();
+        assert!(!session.is_standby());
     }
 
     #[test]

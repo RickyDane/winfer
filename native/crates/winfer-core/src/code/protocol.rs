@@ -325,7 +325,8 @@ pub enum Ev {
     TaskLog { id: String, #[serde(default)] text: Option<String>, #[serde(default)] file: Option<String> },
     Models { models: Vec<ModelInfo> },
     Files { files: Vec<String> },
-    Restore { transcript: Vec<Restored>, #[serde(default)] subagents: Vec<SubRecord> },
+    /// `quiet`: only shown, not resumed (a settled thread's agent stands by).
+    Restore { transcript: Vec<Restored>, #[serde(default)] subagents: Vec<SubRecord>, #[serde(default)] quiet: bool },
     /// Something one subagent did: not part of the conversation itself.
     Sub { task: String, event: Box<Ev> },
     /// A subagent's saved transcript, asked for with [`Cmd::SubLog`].

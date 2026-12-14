@@ -82,7 +82,10 @@ impl Root {
     }
 
     /// The thread a pane belongs to, as a key.
-    fn pane_thread_key(&self, pane: &str) -> String {
+    pub(super) fn pane_thread_key(&self, pane: &str) -> String {
+        if let Some(crate::voice::HomePane::Task(task)) = crate::voice::home_pane(pane) {
+            return settle::task_key(task);
+        }
         match super::home_nav::owning_task(&self.home.tasks, pane, None) {
             Some(task) => settle::task_key(task),
             None => settle::pane_key(pane),
@@ -103,10 +106,14 @@ impl Root {
 
     /// Output of a terminal pane.
     pub(super) fn note_pane_output(&mut self, pane: &str, cx: &mut Context<Self>) {
+        // What it still said as it was put on standby.
+        if terminal::is_standby(pane) {
+            return;
+        }
         self.touch_thread(&self.pane_thread_key(pane), cx);
     }
 
-    fn touch_thread(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub(super) fn touch_thread(&mut self, key: &str, cx: &mut Context<Self>) {
         let now = now_ms();
         if !self.state.read(cx).thread_marks.stale(key, now) {
             return;

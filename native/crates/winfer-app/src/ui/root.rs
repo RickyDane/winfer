@@ -44,6 +44,8 @@ mod workspace_tab;
 mod dialogs;
 #[path = "settle_ui.rs"]
 mod settle_ui;
+#[path = "standby_ui.rs"]
+mod standby_ui;
 #[path = "thread_sync.rs"]
 pub(crate) mod thread_sync;
 #[path = "setup_ui.rs"]
@@ -544,6 +546,7 @@ pub struct Root {
     bg_tasks: HashMap<String, Vec<pane_header::BgTask>>,
     /// When the thread auto-settle check last ran (ms).
     settle_checked: Option<u64>,
+    standby: standby_ui::StandbyUi,
     bg_popover: Option<(String, Point<Pixels>)>,
     bg_ticking: bool,
     /// Background items (by id) whose output shows inline in the popover.
@@ -677,6 +680,7 @@ impl Root {
                     this.tick_failover(cx);
                     this.deliver_bg_notes(cx);
                     this.tick_home(cx);
+                    this.tick_standby(cx);
                     this.tick_thread_diffs(cx);
                     this.tick_heads(cx);
                     this.tick_prs(cx);
@@ -782,7 +786,7 @@ impl Root {
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -866,6 +870,11 @@ impl Root {
                 s.starting.remove(&id);
                 cx.notify();
             }),
+            SessionEvent::Standby(id) => self.state.update(cx, |s, cx| {
+                s.starting.remove(&id);
+                cx.notify();
+            }),
+            SessionEvent::Wake(id) => self.on_standby_input(&id, cx),
             SessionEvent::StartingProcess(id) => self.state.update(cx, |s, cx| {
                 s.starting.insert(id, "process");
                 cx.notify();
@@ -942,6 +951,10 @@ impl Root {
                     let id = payload["paneId"].as_str().unwrap_or_default().to_string();
                     let code = payload["code"].as_u64().unwrap_or(0) as u32;
                     let pid = payload["pid"].as_u64().map(|p| p as u32);
+                    // Put on standby: not over, and the machines showing it keep following it.
+                    if terminal::stood_down(&id, pid) {
+                        return;
+                    }
                     crate::connect_term::exited(&id, code);
                     if terminal::on_exit(&id, code, pid) && !self.orchestrator_exited(&id, code, cx) {
                         if let Some(model) = self.code_models.get(&id) {
@@ -968,6 +981,7 @@ impl Root {
             return view.clone();
         }
         let session = SESSIONS.get_or_create(id, &self.events);
+        self.keep_settled_down(id, &session, cx);
         let (state, events) = (self.state.clone(), self.events.clone());
         let account = self.state.read(cx).pane(id).and_then(|p| self.account_for_start(&p.provider));
         let view = cx.new(|cx| {
@@ -1013,6 +1027,7 @@ impl Root {
         }
         let session = SESSIONS.get_or_create(id, &self.events);
         session.resize(200, 50);
+        self.keep_settled_down(id, &session, cx);
         let (events, app) = (self.events.clone(), self.state.clone());
         let phase = if pane.wants_worktree && pane.worktree.is_none() { "worktree" } else { "process" };
         self.state.update(cx, |s, cx| {

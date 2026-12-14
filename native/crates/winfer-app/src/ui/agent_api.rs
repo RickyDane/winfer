@@ -826,6 +826,7 @@ impl Root {
         }
         let session = SESSIONS.get_or_create(id, &self.events);
         session.resize(120, 32);
+        self.keep_settled_down(id, &session, cx);
         terminal::spawn(session, pane, settings, self.events.clone());
     }
 
