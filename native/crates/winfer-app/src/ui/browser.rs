@@ -287,13 +287,17 @@ fn plan_open_tab(tabs: &[Tab], current: Option<&str>, url: &str, mode: OpenMode)
     }
 }
 
-/// The paired server of a `‹peer›|‹workspace›` browser id.
+/// The paired machine of a `‹peer›|‹workspace›` browser id.
 fn remote_peer(id: &str) -> Option<&str> {
     winfer_core::connect_browser::split(id).map(|(peer, _)| peer)
 }
 
+fn is_server(peer: &str) -> bool {
+    crate::connect::get().is_some_and(|c| c.peers().iter().any(|p| p.peer_id == peer && p.kind == winfer_connect::pairing::Kind::Server))
+}
+
 /// The panel's calls into a workspace's browser: this machine's backend, or for a paired
-/// server's `‹peer›|‹workspace›` ids, that server's over Connect (`winfer_core::connect_browser`).
+/// machine's `‹peer›|‹workspace›` ids, that machine's over Connect (`winfer_core::connect_browser`).
 pub(crate) mod ops {
     use super::{BrowserManager, PickHover, backend, browser};
     use serde_json::{Value, json};
@@ -1324,7 +1328,7 @@ pub struct BrowserPanel {
     coming_tab: Option<(String, String)>,
     /// Recently closed tab URLs per workspace (for Cmd/Ctrl+Shift+T reopen).
     closed_tabs: HashMap<String, Vec<String>>,
-    /// Paired servers' browsers seen (`‹peer›|‹workspace›` ids): "‹machine› · ‹workspace›".
+    /// Paired machines' browsers seen (`‹peer›|‹workspace›` ids): "‹machine› · ‹workspace›".
     remote_names: HashMap<String, String>,
     /// A paired server whose browser was asked for (its row's menu), shown in any workspace.
     shown_server: Option<String>,
@@ -1507,7 +1511,7 @@ impl BrowserPanel {
                     return;
                 }
                 if ops::is_remote(ws) {
-                    let text = "Uploading files to a server's browser isn't supported yet.".to_string();
+                    let text = "Uploading files to another machine's browser isn't supported yet.".to_string();
                     self.downloads.insert(ws.to_string(), (String::new(), text));
                     cx.notify();
                     return;
@@ -1534,6 +1538,10 @@ impl BrowserPanel {
                 cx.notify();
             }
             "browser://picked" => {
+                if !self.picking {
+                    // Picked by someone watching the tab from another machine.
+                    return;
+                }
                 self.stop_picking();
                 let line = |k: &str| payload[k].as_str().unwrap_or_default().to_string();
                 let mut lines = vec![format!("Element on {}", line("url")), format!("selector: {}", line("selector"))];
@@ -1550,6 +1558,9 @@ impl BrowserPanel {
                 self.send_to_agent(format!("{}\n", lines.join("\n")), &what, cx);
             }
             "browser://pick-error" => {
+                if !self.picking {
+                    return;
+                }
                 self.stop_picking();
                 self.flash(format!("Couldn't read that element: {}", payload.as_str().unwrap_or_default()), cx);
             }
@@ -1573,8 +1584,9 @@ impl BrowserPanel {
                 self.active_tab.insert(ws.to_string(), tab.to_string());
                 let show_all = self.state.read(cx).view() != View::Workspace;
                 let linked = self.linked_peers(cx);
-                if ops::is_remote(ws) && !show_all && !remote_peer(ws).is_some_and(|p| linked.contains(p)) {
-                    // A server agent of a workspace that isn't in front: nothing to show here.
+                if remote_peer(ws).is_some_and(|p| !linked.contains(p) && !(show_all && is_server(p))) {
+                    // An agent there of a workspace that isn't in front: nothing to show here. A
+                    // desktop's agents have their own panel to show up in.
                     return;
                 }
                 if show_all || ops::is_remote(ws) {
@@ -1645,7 +1657,7 @@ impl BrowserPanel {
     }
 
     fn ensure_blank_tab(&mut self, workspace: String) {
-        // A server's browser only shows while it has tabs.
+        // Another machine's browser only shows while it has tabs.
         if ops::is_remote(&workspace) {
             return;
         }
@@ -2006,7 +2018,7 @@ impl BrowserPanel {
         }
     }
 
-    /// Shows a paired server's browser: its first open one, else it starts the one of `workspace`
+    /// Shows a paired machine's browser: its first open one, else it starts the one of `workspace`
     /// there.
     pub fn show_server(&mut self, peer: &str, workspace: Option<&str>, cx: &mut Context<Self>) -> bool {
         let mut ids: Vec<&String> = self.tabs.iter().filter(|(id, t)| !t.is_empty() && remote_peer(id) == Some(peer)).map(|(id, _)| id).collect();
@@ -2015,7 +2027,7 @@ impl BrowserPanel {
             (Some(id), _) => id.to_string(),
             (None, Some(ws)) => {
                 let id = winfer_core::connect_browser::remote_id(peer, ws);
-                self.remote_names.entry(id.clone()).or_insert_with(|| crate::connect::peer_name(peer).unwrap_or_else(|| "Server".into()));
+                self.remote_names.entry(id.clone()).or_insert_with(|| crate::connect::peer_name(peer).unwrap_or_else(|| "Another machine".into()));
                 // Listed without tabs (its browser isn't running) or failed before: start it now.
                 if self.tabs.get(&id).is_some_and(|t| t.is_empty()) {
                     self.tabs.remove(&id);
@@ -2133,7 +2145,7 @@ impl BrowserPanel {
         if !self.server_installing.insert(ws.clone()) {
             return;
         }
-        let name = self.remote_names.get(&ws).cloned().unwrap_or_else(|| "the server".into());
+        let name = self.remote_names.get(&ws).cloned().unwrap_or_else(|| "that machine".into());
         self.message = Some(format!("Downloading the browser on {name} (about 100 MB)…").into());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -3371,7 +3383,7 @@ impl BrowserPanel {
         let mut previous_active = None;
         let mut groups = visible_tab_groups(show_all, if show_all { self.workspace.as_deref() } else { active_workspace }, workspaces, &self.tabs);
         if !show_all {
-            // The servers' browsers this workspace has tiles of, after its own tabs.
+            // The browsers of the machines this workspace has tiles of, after its own tabs.
             for (id, name) in workspaces.iter().filter(|(id, _)| ops::is_remote(id)) {
                 if let Some(list) = self.tabs.get(id).filter(|l| !l.is_empty()) {
                     groups.push((id.clone(), name.clone(), list.clone()));
@@ -3387,10 +3399,11 @@ impl BrowserPanel {
                 previous_active = None;
                 strip = strip.child(div().mx(SP_2).mb(px(9.0)).h(px(14.0)).w(px(1.0)).flex_shrink_0().bg(c.border_strong));
             }
-            if multi && !workspace_name.is_empty() {
+            // On its own, another machine's still says whose it is.
+            if (multi || ops::is_remote(&workspace)) && !workspace_name.is_empty() {
                 strip = strip.child(
                     div()
-                        .max_w(px(96.0))
+                        .max_w(px(if ops::is_remote(&workspace) { 160.0 } else { 96.0 }))
                         .flex_shrink_0()
                         .truncate()
                         .px_0p5()
@@ -3850,7 +3863,7 @@ impl Render for BrowserPanel {
             (s.theme.clone(), s.view(), s.active().map(|w| w.id.clone()), ws_list)
         };
         let show_all = view != View::Workspace;
-        // Paired servers' browsers: all in Overview; in a workspace, those of the servers it has
+        // Paired machines' browsers: all in Overview; in a workspace, those of the machines it has
         // tiles of.
         let linked = self.linked_peers(cx);
         // With tabs, or starting, needing Chromium or failed (so its state shows, not this
@@ -3858,7 +3871,7 @@ impl Render for BrowserPanel {
         let listed = self.tabs.iter().filter(|(_, tabs)| !tabs.is_empty()).map(|(id, _)| id).chain(&self.opening).chain(&self.server_needs).chain(&self.failed);
         let mut remote: Vec<(String, String)> = listed
             .filter(|id| remote_peer(id).is_some_and(|p| show_all || linked.contains(p) || self.shown_server.as_deref() == Some(p)))
-            .map(|id| (id.clone(), self.remote_names.get(id).cloned().unwrap_or_else(|| "Server".into())))
+            .map(|id| (id.clone(), self.remote_names.get(id).cloned().unwrap_or_else(|| "Another machine".into())))
             .collect();
         remote.sort();
         remote.dedup();
@@ -3923,7 +3936,7 @@ impl Render for BrowserPanel {
         let native = self.is_native();
         let asks = self.active_dialog().is_some();
         let certs_off = self.workspace.as_ref().is_some_and(|w| self.invalid_certs.contains(w));
-        let server_needs = self.workspace.as_ref().filter(|w| self.server_needs.contains(*w)).map(|w| self.remote_names.get(w).cloned().unwrap_or_else(|| "The server".into()));
+        let server_needs = self.workspace.as_ref().filter(|w| self.server_needs.contains(*w)).map(|w| self.remote_names.get(w).cloned().unwrap_or_else(|| "That machine".into()));
         let body = if let Some(name) = server_needs {
             let busy = self.workspace.as_ref().is_some_and(|w| self.server_installing.contains(w));
             div().size_full().flex().flex_col().items_center().justify_center().gap_2().px_4().text_xs().text_color(c.muted)
@@ -4293,7 +4306,7 @@ fn download_text(payload: &Value, remote: bool) -> String {
     match payload["state"].as_str() {
         Some("progress") if total > 0.0 => format!("Downloading {name}: {:.0}%", (received / total * 100.0).min(100.0)),
         Some("progress") => format!("Downloading {name}: {:.1} MB", received / 1_048_576.0),
-        Some("saved") if remote => format!("Saved {name} to the server's Downloads folder"),
+        Some("saved") if remote => format!("Saved {name} to the Downloads folder there"),
         Some("saved") => format!("Saved {name} to Downloads"),
         _ => format!("{name}: {}", payload["message"].as_str().unwrap_or("the download failed")),
     }
@@ -4305,7 +4318,7 @@ mod tests {
     fn download_lines() {
         let line = |state: &str, remote| super::download_text(&serde_json::json!({"name": "a.zip", "state": state, "received": 1.0, "total": 4.0}), remote);
         assert_eq!(line("progress", false), "Downloading a.zip: 25%");
-        assert_eq!(line("saved", true), "Saved a.zip to the server's Downloads folder");
+        assert_eq!(line("saved", true), "Saved a.zip to the Downloads folder there");
     }
 
     #[test]

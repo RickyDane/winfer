@@ -221,26 +221,33 @@ The mirror's `server.phones` lists the phones (`[{deviceId, name, push}]`); a de
 to unpair one. `server.key` → `server.key {key}`: the server's ssh deploy key (made on first use, also
 `winferd deploy-key`), which its git clones offer.
 
-### Browser on a server
+### Browser on another machine
 
-Each server workspace has the headless Chromium its agents drive (Debian's `chromium` in the image, else
-`WINFER_CHROME` or the downloaded headless shell; run as root it gets `--no-sandbox`). A paired desktop's browser panel
-shows it under the id `‹peer›|‹workspace›`: as a tab group after the workspace's own tabs when the workspace has a tile
-of that server, and with the other groups in Overview. Frames are JPEG, each acknowledged before the next is sent, so
-the frame rate follows the link (LAN or relay).
+Every workspace has the Chromium its agents drive (on a server, Debian's `chromium` in the image, else `WINFER_CHROME`
+or the downloaded headless shell; run as root it gets `--no-sandbox`). Servers and desktops alike answer for theirs
+(`native/crates/winfer-core/src/browser_host.rs`). A paired desktop's browser panel shows it under the id
+`‹peer›|‹workspace›`: as a tab group after the workspace's own tabs when the workspace has a tile of that machine or
+"Show its browser" was picked in its menu, and with the other groups in Overview. Frames are JPEG, each acknowledged
+before the next is sent, so the frame rate follows the link (LAN or relay).
+
+A server streams a tab's screencast at the size the desktop asks for. A desktop has its own panel, which has the
+workspace's one screencast: it sends pictures of the tab instead, taken in a DevTools session of their own so neither
+that panel nor an agent's page size changes. A headless tab that panel isn't showing gets the size asked for; any other
+keeps its own, which the watching desktop is told with `browser://viewport`. A desktop tells only of the workspaces in
+its sidebar, and never passes on tabs it shows of other machines. One on an older winfer doesn't answer.
 
 | t | from | fields |
 |---|---|---|
-| `browser.call` | desktop | `op`, `workspaceId` (the server's), op fields; with an `id`, answered by `ack {ok, value?, error?}`. `input` and `frameDone` come without one and aren't answered |
-| `browser.frame` | server | `attachId`, `data` (JPEG, base64), to the desktop that attached |
-| `browser.event` | server | `event` (a `browser://…` name), `payload` (with `workspace`, the workspace's name); to every paired desktop, `browser://console` only to the one watching that workspace |
+| `browser.call` | watching desktop | `op`, `workspaceId` (the other machine's), op fields; with an `id`, answered by `ack {ok, value?, error?}`. `input` and `frameDone` come without one and aren't answered |
+| `browser.frame` | the tab's machine | `attachId`, `data` (JPEG, base64), to the desktop that attached |
+| `browser.event` | the tab's machine | `event` (a `browser://…` name), `payload` (with `workspace`, the workspace's name); to every paired desktop, but `browser://console`, `agent-pointer`, `file-chooser`, `picked` and `pick-error` only to those watching that workspace |
 
 Ops: `list` (every open workspace browser: `[{workspaceId, workspace, tabs}]`), `status`, `install`, `open` (tabs,
 starting the browser), `newTab {url}` (tab id), `closeTab`, `navigate {tab, url}`, `history {tab, delta}`,
 `attach {tab, viewport, attachId, quality?, maxFps?}`, `stream {attachId, quality?, maxFps?}` (fire-and-forget; `quality: null` returns to adaptive), `frameDone {attachId}`, `detach {attachId}`, `resize {tab, viewport}`,
 `input {tab, method, params}` (applied in order), `certs {allow}`, `consoleClear`, `pickStart`/`pickCancel`/
 `pickHover {tab, x, y}`, `selectProbe {tab, x, y}`, `selectPick {tab, index}`, `selection`, `imageAt {tab, x, y,
-withData}`, `pasteImage {tab, data, mime}`. A desktop asks for `list` when a server's link comes up; its tabs leave the
+withData}`, `pasteImage {tab, data, mime}`. A desktop asks for `list` when a machine's link comes up; its tabs leave the
 panel when it goes down.
 
 ### Devices (phones, emulators, iOS Simulators)

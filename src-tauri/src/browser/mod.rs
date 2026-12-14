@@ -1704,6 +1704,12 @@ impl BrowserManager {
         instances.iter().map(|i| (i.workspace_id.clone(), serde_json::to_value(&*i.tabs.lock().unwrap()).unwrap_or_default())).collect()
     }
 
+    /// Whether the tab is open (starts nothing).
+    #[allow(dead_code)] // used by the native app, not the Tauri app
+    pub fn has_tab(&self, workspace_id: &str, target_id: &str) -> bool {
+        self.instances.lock().unwrap().get(workspace_id).is_some_and(|i| i.has_tab(target_id))
+    }
+
     /// Saves every workspace's cookies, then ends the browser. Not left to `Drop`: tasks may
     /// still hold it when the app exits, and the browser would outlive winfer.
     pub fn shutdown(&self) {
@@ -2713,6 +2719,44 @@ pub async fn browser_front(app: &AppHandle, manager: &BrowserManager, workspace_
     Ok(())
 }
 
+/// Another machine starts watching a tab: it takes typing, and goes in front unless that would
+/// hide the one this machine's panel shows (pictures of a tab behind it come out all the same).
+/// Answers as [`browser_watched_size`].
+#[allow(dead_code)] // used by the native app, not the Tauri app
+pub async fn browser_watched(app: &AppHandle, manager: &BrowserManager, workspace_id: &str, target_id: &str, viewport: Viewport) -> Res<bool> {
+    let instance = instance(app, manager, workspace_id).await?;
+    instance.resend_dialog(target_id);
+    {
+        let _guard = instance.attach_lock.lock().await;
+        let shows_another = instance.screencast.lock().unwrap().as_ref().is_some_and(|sc| sc.target_id != target_id);
+        if embedded::active() || shows_another {
+            instance.call_target(target_id, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })).await?;
+        } else {
+            let session = instance.session(target_id).await?;
+            front(&*instance.cdp().await?, target_id, &session, workspace_id).await;
+        }
+    }
+    browser_watched_size(app, manager, workspace_id, target_id, viewport).await
+}
+
+/// Sizes a tab another machine watches as it's shown there. False: this machine's own panel has
+/// it, at its size, which it keeps.
+#[allow(dead_code)] // used by the native app, not the Tauri app
+pub async fn browser_watched_size(app: &AppHandle, manager: &BrowserManager, workspace_id: &str, target_id: &str, viewport: Viewport) -> Res<bool> {
+    if embedded::active() {
+        return Ok(false);
+    }
+    let instance = instance(app, manager, workspace_id).await?;
+    let session = instance.session(target_id).await?;
+    let cdp = instance.cdp().await?;
+    let _guard = instance.attach_lock.lock().await;
+    if instance.screencast.lock().unwrap().as_ref().is_some_and(|sc| sc.target_id == target_id) {
+        return Ok(false);
+    }
+    instance.apply_viewport(&cdp, target_id, &session, &viewport, true).await?;
+    Ok(true)
+}
+
 /// A phone's picture of a tab: what its viewport shows, as JPEG at most `max_width` pixels wide,
 /// with the viewport's size in CSS pixels (where the phone's taps land).
 #[allow(dead_code)] // used by the native app's phone bridge, not the Tauri app
@@ -2737,6 +2781,72 @@ pub async fn browser_capture(app: &AppHandle, manager: &BrowserManager, workspac
         .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
         .ok_or("the screenshot came back empty")?;
     Ok((bytes, width, height))
+}
+
+/// Takes pictures of a tab for another desktop, leaving the page as it is. A picture taken in a
+/// DevTools session that sized the page puts that size back afterwards, over an agent's, and shows
+/// in that session's screencast at another scale: these are taken in a session of their own.
+#[allow(dead_code)] // used by the native app, not the Tauri app
+pub struct TabPictures {
+    instance: Arc<Instance>,
+    target_id: String,
+    session: Option<String>,
+}
+
+#[allow(dead_code)] // used by the native app, not the Tauri app
+impl TabPictures {
+    pub async fn new(app: &AppHandle, manager: &BrowserManager, workspace_id: &str, target_id: &str) -> Res<Self> {
+        Ok(Self { instance: instance(app, manager, workspace_id).await?, target_id: target_id.to_string(), session: None })
+    }
+
+    /// What the tab's viewport shows, as base64 JPEG, with its size in CSS pixels.
+    pub async fn take(&mut self, max_width: u32, quality: u8) -> Res<(String, f64, f64)> {
+        let cdp = self.instance.cdp().await?;
+        let session = match &self.session {
+            Some(session) => session.clone(),
+            None => {
+                let res = cdp.call("Target.attachToTarget", json!({ "targetId": self.target_id, "flatten": true }), None).await?;
+                let session = res["sessionId"].as_str().ok_or("attach returned no session")?.to_string();
+                self.session = Some(session.clone());
+                session
+            }
+        };
+        let taken = Self::shoot(&cdp, &session, max_width, quality).await;
+        if taken.is_err() {
+            // The session may be gone (the browser restarted): the next one takes a new one.
+            self.end().await;
+        }
+        taken
+    }
+
+    async fn shoot(cdp: &Cdp, session: &str, max_width: u32, quality: u8) -> Res<(String, f64, f64)> {
+        let metrics = cdp.call("Page.getLayoutMetrics", json!({}), Some(session)).await?;
+        let view = &metrics["cssVisualViewport"];
+        let (width, height) = (view["clientWidth"].as_f64().unwrap_or(0.0), view["clientHeight"].as_f64().unwrap_or(0.0));
+        if width < 1.0 || height < 1.0 {
+            return Err("the page has no size yet".into());
+        }
+        let mut params = json!({ "format": "jpeg", "quality": clamp_quality(quality), "optimizeForSpeed": true });
+        // A native view is pictured in the screen's pixels, which can be many more than are shown
+        // there. Not for a headless page: a clip would reset its emulated pixel ratio.
+        let ratio = (metrics["visualViewport"]["clientWidth"].as_f64().unwrap_or(width) / width).max(1.0);
+        let scale = max_width.max(200) as f64 / (width * ratio);
+        if embedded::active() && scale < 1.0 {
+            params["clip"] = json!({ "x": view["pageX"].as_f64().unwrap_or(0.0), "y": view["pageY"].as_f64().unwrap_or(0.0), "width": width, "height": height, "scale": scale });
+        }
+        let mut shot = cdp.call("Page.captureScreenshot", params, Some(session)).await?;
+        match shot["data"].take() {
+            Value::String(data) if !data.is_empty() => Ok((data, width, height)),
+            _ => Err("the screenshot came back empty".into()),
+        }
+    }
+
+    /// Lets go of the tab.
+    pub async fn end(&mut self) {
+        if let (Some(session), Some(cdp)) = (self.session.take(), self.instance.live_cdp()) {
+            let _ = cdp.call("Target.detachFromTarget", json!({ "sessionId": session }), None).await;
+        }
+    }
 }
 
 /// Types a plugin's secret into the field matching `selector` (replacing its contents) without

@@ -2,6 +2,7 @@
 
 pub mod accounts_sync;
 pub mod backend;
+pub mod browser_host;
 pub mod change_summary;
 pub mod connect;
 pub mod connect_browser;

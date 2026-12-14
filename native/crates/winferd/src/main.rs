@@ -1,7 +1,6 @@
 //! `winferd`: winfer for servers. Runs agents and terminals without a window and serves them to the
 //! winfer instances it's paired with (Winfer Connect). See docs/plans/winfer-connect.md (headless).
 
-mod browser;
 mod chats;
 mod control;
 mod host;
@@ -127,7 +126,7 @@ fn run(args: &[String]) {
     phone::name_bridge();
     let host = host::Host::start();
     limits::start();
-    browser::start(host::Host::get());
+    winfer_core::browser_host::start(false, || host::Host::get().with_state(|s| s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect()));
     update::watch();
     if let Some(link) = flag(args, "--pair").or_else(|| std::env::var("WINFERD_PAIR").ok()).filter(|l| !l.trim().is_empty()) {
         control::request_pair(&link);

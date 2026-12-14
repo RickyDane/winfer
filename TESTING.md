@@ -171,6 +171,12 @@ Settings → Connect → Relay URL to `http://127.0.0.1:8799` on both. `WINFER_C
 - [ ] Close a thread of another machine that runs in a worktree (a desktop's and a server's): the dialog names the folder,
   branch and machine; "Close and remove worktree" deletes both there, "keep worktree" leaves them. A pane's "Close on that
   machine" offers the same; a machine on an older winfer offers only the plain close.
+- [ ] Browser tabs of the other desktop: open a page in its browser panel; here right-click the machine (or its
+  workspace) → "Show its browser" → the panel shows that tab under "‹machine› · ‹workspace›"; Overview lists its tabs too.
+  Click, type, go back, open and close a tab. The other machine's own panel keeps showing the page, at its size, all
+  the while (narrow its window: the page here follows); with that panel closed the page fills this one (headless) or
+  keeps its size (native). An agent there resizing the page: both show the new size. Quit the other: its tabs leave.
+  Dev aid: `WINFER_NATIVE_CONNECT_BROWSER=1`, and `WINFER_NATIVE_LAYER=browser` on the other.
 - [ ] Unpair on one side: the other side drops the pairing too.
 
 ## 6d. winferd (servers)

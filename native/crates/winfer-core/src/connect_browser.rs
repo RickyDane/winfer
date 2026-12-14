@@ -1,4 +1,4 @@
-//! A paired server's browser on this desktop (the server's side is `winferd/src/browser.rs`).
+//! A paired machine's browser on this desktop (that machine's side is `browser_host.rs`).
 //! Its workspaces' browsers show in the browser panel under the ids `‹peer›|‹workspace›`: their
 //! `browser.event`s come back as the local `browser://…` events with those ids, their screencast
 //! frames go to the panel's frame sink, and the panel's calls go out as `browser.call`.
@@ -15,11 +15,17 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 type Sink = std::sync::Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
+struct Waiting {
+    by: Instant,
+    peer: String,
+    tx: async_channel::Sender<Result<Value, String>>,
+}
+
 #[derive(Default)]
 struct Shared {
     seq: u64,
-    /// Calls waiting on an answer: (answer by, where it goes).
-    waiting: HashMap<String, (Instant, async_channel::Sender<Result<Value, String>>)>,
+    /// Calls waiting on an answer.
+    waiting: HashMap<String, Waiting>,
     frames: HashMap<String, Sink>,
     /// Remote workspaces with a browser seen, by peer.
     seen: HashMap<String, HashSet<String>>,
@@ -28,7 +34,7 @@ struct Shared {
 
 static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(Default::default);
 
-/// The browser panel's id for a server's workspace.
+/// The browser panel's id for a paired machine's workspace.
 pub fn remote_id(peer: &str, workspace: &str) -> String {
     format!("{peer}|{workspace}")
 }
@@ -45,13 +51,13 @@ pub async fn call(id: &str, op: &str, args: Value) -> Result<Value, String> {
 
 /// `call` for what takes longer than most calls (downloading Chromium there).
 pub async fn call_within(id: &str, op: &str, mut args: Value, timeout: Duration) -> Result<Value, String> {
-    let (peer, ws) = split(id).ok_or("not a server's browser")?;
+    let (peer, ws) = split(id).ok_or("not another machine's browser")?;
     let (tx, rx) = async_channel::bounded(1);
     let rid = {
         let mut s = SHARED.lock();
         s.seq += 1;
         let rid = format!("b{}", s.seq);
-        s.waiting.insert(rid.clone(), (Instant::now() + timeout, tx));
+        s.waiting.insert(rid.clone(), Waiting { by: Instant::now() + timeout, peer: peer.to_string(), tx });
         if !std::mem::replace(&mut s.sweeping, true) {
             std::thread::spawn(sweep);
         }
@@ -84,13 +90,13 @@ pub fn fire(id: &str, op: &str, mut args: Value) {
 fn sweep() {
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let late: Vec<async_channel::Sender<Result<Value, String>>> = {
+        let late: Vec<Waiting> = {
             let mut s = SHARED.lock();
-            let ids: Vec<String> = s.waiting.iter().filter(|(_, (by, _))| Instant::now() > *by).map(|(id, _)| id.clone()).collect();
-            ids.iter().filter_map(|id| s.waiting.remove(id)).map(|(_, tx)| tx).collect()
+            let ids: Vec<String> = s.waiting.iter().filter(|(_, w)| Instant::now() > w.by).map(|(id, _)| id.clone()).collect();
+            ids.iter().filter_map(|id| s.waiting.remove(id)).collect()
         };
-        for tx in late {
-            let _ = tx.try_send(Err("The server didn't answer.".into()));
+        for w in late {
+            let _ = w.tx.try_send(Err(format!("{} didn't answer: it may need a winfer update.", name(&w.peer, None))));
         }
     }
 }
@@ -109,8 +115,8 @@ pub fn intercept(app: &tauri::AppHandle, peer: &str, msg: &Value) -> bool {
     match msg["t"].as_str().unwrap_or_default() {
         "ack" => {
             let Some(id) = msg["id"].as_str().filter(|id| id.starts_with('b')) else { return false };
-            let Some((_, tx)) = SHARED.lock().waiting.remove(id) else { return false };
-            let _ = tx.try_send(if msg["ok"] == true { Ok(msg["value"].clone()) } else { Err(msg["error"].as_str().unwrap_or("failed").to_string()) });
+            let Some(w) = SHARED.lock().waiting.remove(id) else { return false };
+            let _ = w.tx.try_send(if msg["ok"] == true { Ok(msg["value"].clone()) } else { Err(msg["error"].as_str().unwrap_or("failed").to_string()) });
             true
         }
         "browser.frame" => {
@@ -128,7 +134,7 @@ pub fn intercept(app: &tauri::AppHandle, peer: &str, msg: &Value) -> bool {
             if !event.starts_with("browser://") {
                 return true;
             }
-            if let Some(ws) = payload.as_str().map(str::to_string) {
+            if let Some(ws) = payload.as_str().filter(|_| event == "browser://disconnected").map(str::to_string) {
                 payload = json!(remote_id(peer, &ws));
             } else if let Some(ws) = payload["workspaceId"].as_str().map(str::to_string) {
                 SHARED.lock().seen.entry(peer.to_string()).or_default().insert(ws.clone());
@@ -144,19 +150,15 @@ pub fn intercept(app: &tauri::AppHandle, peer: &str, msg: &Value) -> bool {
 
 /// "‹machine› · ‹workspace›".
 pub fn name(peer: &str, workspace: Option<&str>) -> String {
-    let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "server".into());
+    let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "That machine".into());
     match workspace.filter(|w| !w.is_empty()) {
         Some(w) => format!("{machine} · {w}"),
         None => machine,
     }
 }
 
-/// A server's link came up: its browsers that are open already show.
+/// A machine's link came up: its browsers that are open already show.
 pub fn peer_up(app: &tauri::AppHandle, peer: &str) {
-    let is_server = crate::connect::get().is_some_and(|c| c.peers().iter().any(|p| p.peer_id == peer && p.kind == winfer_connect::pairing::Kind::Server));
-    if !is_server {
-        return;
-    }
     let (app, peer) = (app.clone(), peer.to_string());
     tauri::async_runtime::spawn(async move {
         let Ok(list) = call(&remote_id(&peer, ""), "list", json!({})).await else { return };
@@ -168,9 +170,16 @@ pub fn peer_up(app: &tauri::AppHandle, peer: &str) {
     });
 }
 
-/// A server's link went down: its browsers leave the panel, and calls waiting on it fail.
+/// A machine's link went down: its browsers leave the panel, and calls waiting on it fail.
 pub fn peer_down(app: &tauri::AppHandle, peer: &str) {
-    let seen = SHARED.lock().seen.remove(peer).unwrap_or_default();
+    let (seen, calls) = {
+        let mut s = SHARED.lock();
+        let ids: Vec<String> = s.waiting.iter().filter(|(_, w)| w.peer == peer).map(|(id, _)| id.clone()).collect();
+        (s.seen.remove(peer).unwrap_or_default(), ids.iter().filter_map(|id| s.waiting.remove(id)).collect::<Vec<_>>())
+    };
+    for w in calls {
+        let _ = w.tx.try_send(Err(format!("Lost the link to {}.", name(peer, None))));
+    }
     for ws in seen {
         let id = remote_id(peer, &ws);
         let _ = app.emit("browser://disconnected", json!(id));

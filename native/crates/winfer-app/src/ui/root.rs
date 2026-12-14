@@ -618,7 +618,12 @@ impl Root {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
         let (tx, rx) = async_channel::unbounded::<SessionEvent>();
         let state = cx.new(|_| AppState::new());
-        cx.observe(&state, |this, _, cx| {
+        // Paired desktops show this machine's browser tabs (not what it shows of other machines).
+        let shared_workspaces = Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
+        let lookup = shared_workspaces.clone();
+        winfer_core::browser_host::start(true, move || lookup.lock().clone());
+        cx.observe(&state, move |this, _, cx| {
+            *shared_workspaces.lock() = this.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| (w.id.clone(), w.name.clone())).collect();
             winfer_backend::browser::chrome::set_hardware_acceleration(this.state.read(cx).browser_settings().hardware_acceleration);
             this.schedule_save(cx);
             cx.notify();

@@ -251,7 +251,6 @@ impl Host {
                 self.on_message(&peer, &payload["msg"]);
             }
             "mcp://call" => self.on_mcp_call(payload),
-            "connect://peer" if payload["up"] == false => crate::browser::drop_client(payload["peer"].as_str().unwrap_or_default()),
             // A phone paired with this server asks what a paired machine would.
             "mobile://request" => {
                 let device = payload["device"].as_str().unwrap_or_default();
@@ -515,11 +514,6 @@ impl Host {
                     answer["id"] = msg["id"].clone();
                     send_to(&peer, answer);
                 });
-            }
-            "browser.call" if !peer.starts_with("phone:") => {
-                if let Some(host) = HOST.get() {
-                    crate::browser::on_request(host, peer, msg);
-                }
             }
             "tool.call" if msg["name"] == "add_workspace" => {
                 // A clone takes a while: answered from its own thread.
