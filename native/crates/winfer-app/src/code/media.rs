@@ -86,20 +86,16 @@ pub fn fit(natural: (f32, f32), max: (f32, f32)) -> (f32, f32) {
     ((w * scale).round().max(1.0), (h * scale).round().max(1.0))
 }
 
-/// Widest an image or page gets in the chat.
+/// Widest an image gets in the chat (a page fills the column).
 pub const MAX_WIDTH: f32 = 760.0;
 /// Tallest an image gets before it's shown smaller.
 pub const MAX_IMAGE_HEIGHT: f32 = 520.0;
 /// Tallest a page's preview fits its content to.
 pub const MAX_HTML_HEIGHT: u32 = 900;
-/// A page renders at widths in steps of this, so resizing doesn't re-render at every pixel.
-pub const WIDTH_STEP: u32 = 64;
-
-/// The width a page renders at for a column of `width` px: in `WIDTH_STEP`s (rounded down, so
-/// the preview never overflows), from 320 px up to `MAX_WIDTH`.
+/// The width a page renders at for a column of `width` px: the column's own (rounded down, so
+/// the preview never overflows), so it fills it, within 320–4096 px.
 pub fn render_width(width: f32) -> u32 {
-    let w = width.clamp(320.0, MAX_WIDTH) as u32;
-    (w / WIDTH_STEP * WIDTH_STEP).max(320)
+    width.clamp(320.0, 4096.0) as u32
 }
 
 /// The theme as the CSS variables a page gets (`media::theme_css` adds the rest), from colors as
@@ -208,14 +204,11 @@ mod tests {
     }
 
     #[test]
-    fn pages_render_in_width_steps() {
+    fn pages_render_at_the_column_width() {
         assert_eq!(render_width(100.0), 320);
-        assert_eq!(render_width(700.0), 640);
-        assert_eq!(render_width(703.0), render_width(760.0 - 57.0));
-        assert_eq!(render_width(2000.0), 704);
-        let key = snapshot_key("abc", ":root{--bg:#000}", 640);
-        assert!(key.starts_with("abc-") && key.ends_with("-640-v2"));
-        assert_ne!(key, snapshot_key("abc", ":root{--bg:#fff}", 640));
+        assert_eq!(render_width(748.5), 748);
+        assert_eq!(render_width(960.0), 960);
+        assert_eq!(render_width(10_000.0), 4096);
     }
 
     #[test]

@@ -32,6 +32,8 @@ thread_local! {
     static SNAPS: RefCell<HashMap<String, Snap>> = RefCell::default();
     /// Each page's (html id) last ready snapshot, shown scaled while one for a new width or theme renders.
     static LAST: RefCell<HashMap<String, String>> = RefCell::default();
+    /// The snapshot each view (by entity) last asked for per page: an older one still waiting is dropped.
+    static WANTED: RefCell<HashMap<(EntityId, String), String>> = RefCell::default();
     /// Each page's id by item key (hashing the page every frame would be wasted work).
     static IDS: RefCell<HashMap<String, (usize, String)>> = RefCell::default();
     /// The theme's CSS for pages, and whether it's dark (set by `CodeView::render`).
@@ -261,7 +263,7 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
     let c = env.c;
     let id = page_id(key, spec);
     let snap = if done { current(&id, &want_key(&id, env.width)) } else { Snap::Loading };
-    let max_w = if env.open.is_some() { env.width } else { env.width.min(calc::MAX_WIDTH) };
+    let max_w = env.width;
     let group = SharedString::from(format!("cw-html-g-{key}"));
     // Without a snapshot the live page gets the asked height, else a default for content with none.
     let placeholder_h = spec.height.unwrap_or(360) as f32;
@@ -395,6 +397,8 @@ pub(super) fn request_snapshot<T: 'static>(key: &str, spec: &HtmlSpec, width: f3
     let id = page_id(key, spec);
     let render_w = calc::render_width(width);
     let want = calc::snapshot_key(&id, &css, render_w);
+    let view = (cx.entity_id(), id.clone());
+    WANTED.with(|w| w.borrow_mut().insert(view.clone(), want.clone()));
     let retry = |s: &Snap| matches!(s, Snap::Failed(_, at) if at.elapsed() > std::time::Duration::from_secs(15));
     if SNAPS.with(|s| s.borrow().get(&want).is_some_and(|snap| !retry(snap))) {
         return;
@@ -407,7 +411,16 @@ pub(super) fn request_snapshot<T: 'static>(key: &str, spec: &HtmlSpec, width: f3
     SNAPS.with(|s| s.borrow_mut().insert(want.clone(), Snap::Loading));
     let page = media::page(&spec.html, &css, dark, media::Fit::Width);
     let height = spec.height;
+    // Shown already, so a resize or new theme: wait until it settles (the old one shows meanwhile).
+    let settle = LAST.with(|l| l.borrow().contains_key(&id));
     cx.spawn(async move |this, cx| {
+        if settle {
+            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            if WANTED.with(|w| w.borrow().get(&view) != Some(&want)) {
+                SNAPS.with(|s| s.borrow_mut().remove(&want));
+                return;
+            }
+        }
         let result = tauri::async_runtime::spawn(async move {
             use tauri::Manager as _;
             let app = crate::backend::app();
