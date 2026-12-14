@@ -524,6 +524,8 @@ impl Root {
                     })
                     .with_url(host_url("index.html"))
                     .with_visible(false)
+                    // Else it takes the keyboard as it's built (Windows).
+                    .with_focused(false)
                     .with_devtools(cfg!(debug_assertions))
                     .with_bounds(Rect { position: dpi::LogicalPosition::new(0.0, 0.0).into(), size: dpi::LogicalSize::new(1.0, 1.0).into() })
                     .build_as_child(&parent)
@@ -565,6 +567,13 @@ impl Root {
                 self.plugins.sent_theme.clear();
                 self.plugins.mounted = None;
                 self.load_into_host();
+            }
+            // The page took the keyboard (a click, which GPUI doesn't see): whatever had GPUI's
+            // focus, the browser panel say, gives it up, or shortcuts would still go there.
+            "focus" => {
+                if self.plugins.shown == Some(true) && !self.modal_layer_open(cx) {
+                    self.focus.focus(window, cx);
+                }
             }
             "capture" => {
                 let Some(source) = crate::ui::capture::Source::parse(msg["source"].as_str().unwrap_or_default()) else { return };

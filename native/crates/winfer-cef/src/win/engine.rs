@@ -22,7 +22,7 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsChild, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    GA_PARENT, GetAncestor, GetClassNameW, IsChild, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{BOOL, HSTRING, Interface as _, PCWSTR, PWSTR};
 
@@ -1486,6 +1486,27 @@ pub fn page_has_focus(host: *mut c_void) -> bool {
         !focus.is_invalid() && focus != layer.hwnd && IsChild(layer.hwnd, focus).as_bool()
     };
     inside && STATE.with_borrow(|s| s.shown_in(host as usize).is_some_and(|(_, t)| t.focused))
+}
+
+/// Whether another web view in the window has the keyboard: a plugin's page or an HTML file's,
+/// which wry puts in child windows of their own.
+pub fn other_has_focus(host: *mut c_void) -> bool {
+    let Some(layer) = layer::find(host) else {
+        return false;
+    };
+    // SAFETY: plain Win32 queries; a window that is gone has no parent, which ends the walk.
+    unsafe {
+        let mut at = GetFocus();
+        while !at.is_invalid() && at != layer.hwnd {
+            let mut name = [0u16; 32];
+            let len = GetClassNameW(at, &mut name).max(0) as usize;
+            if String::from_utf16_lossy(&name[..len]) == "WRY_WEBVIEW" {
+                return IsChild(layer.hwnd, at).as_bool();
+            }
+            at = GetAncestor(at, GA_PARENT);
+        }
+    }
+    false
 }
 
 /// Whether the app wants the keyboard in the page shown in layer `host`: if not, the page
