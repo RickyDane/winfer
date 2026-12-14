@@ -592,32 +592,38 @@ impl Root {
                     .child(Icon::new(if show_other_harnesses { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.0))),
             );
         }
-        if has_git_target {
-            primary_row = primary_row.child(div().flex_1()).child(
-                div()
-                    .id("nt-worktree-btn")
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .h(px(26.0))
-                    .px_2()
-                    .rounded_md()
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .when(effective_worktree, |d| d.border_color(Hsla { a: 0.35, ..c.accent }).bg(Hsla { a: 0.1, ..c.accent }).text_color(c.accent))
-                    .when(!effective_worktree, |d| d.border_color(c.edge).text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                    .tooltip(tip(if effective_worktree { "Isolated git worktree (click to run in shared checkout)" } else { "Shared checkout (click to isolate in a git worktree)" }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(nt) = this.sidebar.new_thread.as_mut() {
-                            nt.use_worktree = Some(!effective_worktree);
-                        }
-                        cx.notify();
-                    }))
-                    .child(Icon::new(IconName::GitBranch).size(px(11.5)))
-                    .child(if effective_worktree { "Worktree" } else { "Shared" }),
-            );
-        }
+        let worktree_toggle = has_git_target.then(|| {
+            div()
+                .id("nt-worktree-btn")
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(26.0))
+                .px_2()
+                .rounded_md()
+                .border_1()
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .when(effective_worktree, |d| d.border_color(Hsla { a: 0.35, ..c.accent }).bg(Hsla { a: 0.1, ..c.accent }).text_color(c.accent))
+                .when(!effective_worktree, |d| d.border_color(c.edge).text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                .tooltip(tip(if effective_worktree { "Isolated git worktree (click to run in shared checkout)" } else { "Shared checkout (click to isolate in a git worktree)" }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(nt) = this.sidebar.new_thread.as_mut() {
+                        nt.use_worktree = Some(!effective_worktree);
+                    }
+                    cx.notify();
+                }))
+                .child(Icon::new(IconName::GitBranch).size(px(11.5)))
+                .child(if effective_worktree { "Worktree" } else { "Shared" })
+        });
+        // Next to the harnesses for a local project; on a row of its own for one on another machine,
+        // whose harnesses aren't offered here.
+        let remote_toggle = if show_local_options {
+            primary_row = primary_row.child(div().flex_1()).children(worktree_toggle);
+            None
+        } else {
+            worktree_toggle
+        };
 
         // ---- Branch: the worktree's branch name (only when the thread gets a worktree) ----
         let branch_row = (has_git_target && effective_worktree).then(|| {
@@ -755,8 +761,19 @@ impl Root {
                                     .child(primary_row)
                                     .children(other_row),
                             )
-                            .children(branch_row)
                         })
+                        .when_some(remote_toggle, |d, toggle| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap_1()
+                                    .child(div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Checkout"))
+                                    .child(toggle),
+                            )
+                        })
+                        .children(branch_row)
                         .when_some(error, |d, err| {
                             d.child(div().text_size(px(11.5)).text_color(c.danger).child(err))
                         })
