@@ -288,7 +288,7 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
     // The page itself takes no clicks from us: only the header's button opens it in the side panel.
     // The live page (see `live_html`) lays itself over the snapshot while the row is fully on screen.
     let live = env.viewport.clone().filter(|_| done && env.remote.is_none()).map(|list| {
-        let (pane, key, html) = (env.view.entity_id(), key.to_string(), THEME.with(|t| { let t = t.borrow(); media::page(&spec.html, &t.0, t.1) }));
+        let (pane, key, html) = (env.view.entity_id(), key.to_string(), THEME.with(|t| { let t = t.borrow(); media::page(&spec.html, &t.0, t.1, media::Fit::Width) }));
         canvas(move |bounds, window, cx| super::live_html::place(pane, &key, &html, bounds, &list, window, cx), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
     });
     let card = div().id(SharedString::from(format!("cw-html-{key}"))).relative().flex_shrink_0().rounded_lg().overflow_hidden().border_1().border_color(c.edge).bg(c.panel).child(body).children(live);
@@ -308,7 +308,7 @@ fn write_page(spec: &HtmlSpec) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join("index.html");
     let (css, dark) = THEME.with(|t| t.borrow().clone());
-    let page = media::page(&spec.html, &css, dark);
+    let page = media::page(&spec.html, &css, dark, media::Fit::Width);
     if std::fs::read_to_string(&file).ok().as_deref() != Some(page.as_str()) {
         std::fs::write(&file, page).map_err(|e| e.to_string())?;
     }
@@ -405,7 +405,7 @@ pub(super) fn request_snapshot<T: 'static>(key: &str, spec: &HtmlSpec, width: f3
         return;
     }
     SNAPS.with(|s| s.borrow_mut().insert(want.clone(), Snap::Loading));
-    let page = media::page(&spec.html, &css, dark);
+    let page = media::page(&spec.html, &css, dark, media::Fit::Width);
     let height = spec.height;
     cx.spawn(async move |this, cx| {
         let result = tauri::async_runtime::spawn(async move {

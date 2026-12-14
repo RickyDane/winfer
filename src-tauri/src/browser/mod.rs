@@ -2005,8 +2005,9 @@ async fn render_in(cdp: &Cdp, context: &str, url: &str, width: u32, height: Opti
     let settle = "document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))";
     let _ = cdp.call("Runtime.evaluate", json!({ "expression": settle, "awaitPromise": true }), session).await;
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // The body's own height isn't it: the page's auto-fit scales the body (see `media::Fit`).
     // Content wider than the column renders whole (the chat scales it down) rather than cut off.
-    let measure = "[document.documentElement.scrollWidth, Math.ceil(Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0))]";
+    let measure = "(d => [d.scrollWidth, d.scrollHeight])(document.scrollingElement || document.documentElement)";
     let v = cdp.call("Runtime.evaluate", json!({ "expression": measure, "returnByValue": true }), session).await?;
     let size = |v: &Value, i: usize| v["result"]["value"][i].as_f64().map(|n| n.ceil() as u32);
     let w = size(&v, 0).unwrap_or(width).clamp(width, width * 2);

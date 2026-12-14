@@ -168,7 +168,7 @@ impl Root {
         self.update_state(cx, |s| s.log_activity(&pane.workspace_id, format!("Discarded {branch}"), None));
         self.toast_progress(key.clone(), format!("Discarding `{branch}`…"), cx);
         cx.spawn(async move |this, cx| {
-            let result = tauri::async_runtime::spawn(async move { worktree::worktree_remove(worktree_info(&info)?, true).await.map_err(|e| e.to_string()) })
+            let result = tauri::async_runtime::spawn_blocking(move || winfer_core::worktree_cleanup::discard(&[info]))
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r);

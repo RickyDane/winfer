@@ -100,6 +100,17 @@ fn now_ms() -> f64 {
 }
 
 /// To one phone or paired machine (`connect:<peer>`), or to all of them.
+/// Answers a close once the worktrees that go with it are removed.
+fn reply_when_done(done: Task<Result<(), String>>, reply: impl FnOnce(Value) + 'static, cx: &mut Context<Root>) {
+    cx.spawn(async move |_, _| {
+        reply(match done.await {
+            Ok(()) => json!({ "t": "ack", "ok": true }),
+            Err(e) => json!({ "t": "ack", "ok": false, "error": e }),
+        });
+    })
+    .detach();
+}
+
 fn send(device: Option<String>, msg: Value) {
     if let Some(peer) = device.as_deref().and_then(crate::connect::peer_of) {
         return crate::connect::send(peer, msg);
@@ -474,6 +485,7 @@ impl Root {
             "background": background,
             // Its worktree's branch, else the one checked out in the folder it works in.
             "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
+            "worktreePath": pane.worktree.as_ref().map(|w| w.path.clone()),
             "head": pane.worktree.is_none().then(|| self.sidebar.heads.get(&pane.cwd).cloned().flatten()).flatten(),
             "pr": pr, "plan": plan, "stats": stats,
             "settled": settled,
@@ -503,7 +515,7 @@ impl Root {
         let providers: Vec<Value> = s.providers.iter().filter(|p| p.installed && p.id != "shell").map(|p| json!({ "id": p.id, "name": p.name })).collect();
         let compact_tools = s.rest.get("codeWeb").and_then(|v| v["compactTools"].as_bool()).unwrap_or(true);
         let show_bg_notes = s.rest.get("codeWeb").and_then(|v| v["showBgNotes"].as_bool()).unwrap_or(true);
-        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "theme": theme_json(&s.theme), "compactTools": compact_tools, "showBgNotes": show_bg_notes, "threads": self.shared_threads_json(cx) })
+        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "theme": theme_json(&s.theme), "compactTools": compact_tools, "showBgNotes": show_bg_notes, "closesWorktrees": true, "threads": self.shared_threads_json(cx) })
     }
 
     /// Live snapshot of a forked task's orchestrator, embedded on its `HomeTask` entry so phones
@@ -815,10 +827,11 @@ impl Root {
             return;
         }
         if matches!(kind.as_str(), "thread.settle" | "thread.archive" | "thread.close") {
-            return reply(match self.on_thread_action(&kind, &req, cx) {
-                Ok(()) => json!({ "t": "ack", "ok": true }),
-                Err(e) => json!({ "t": "ack", "ok": false, "error": e }),
-            });
+            match self.on_thread_action(&kind, &req, cx) {
+                Ok(done) => reply_when_done(done, reply, cx),
+                Err(e) => reply(json!({ "t": "ack", "ok": false, "error": e })),
+            }
+            return;
         }
         if kind == "panes.get" {
             let mut all = self.mobile_mirror(cx);
@@ -1132,6 +1145,11 @@ impl Root {
                     log(self, if kind == "decline" { "Declined from your phone".into() } else { "Interrupted from your phone".into() }, cx);
                 }
                 reply(ok);
+            }
+            "pane.close" if req["removeWorktree"] == true && pane.worktree.is_some() => {
+                log(self, format!("Closed from {}", crate::connect::peer_of(&device).and_then(crate::connect::peer_name).unwrap_or_else(|| "your phone".into())), cx);
+                let removed = self.run_discard(pane, cx);
+                reply_when_done(cx.spawn(async move |_, _| removed.await.map(|_| ())), reply, cx);
             }
             "pane.close" => {
                 self.execute(Command::Close(target), window, cx);

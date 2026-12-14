@@ -111,8 +111,12 @@ Every machine shows the same threads: the machine a thread belongs to says what 
   archived, stage?, status, provider, model?, workspace, workspaceId, updated}`. `key` is `task:<id>` or `pane:<id>`,
   `panes` its sub-agents there, `away` its agents on other machines (listed in this thread everywhere, also on the
   machine they run on).
-- `thread.settle {key, settled}`, `thread.archive {key, restore}`, `thread.close {key, keepAgents}` → `ack`, then the
+- `thread.settle {key, settled}`, `thread.archive {key, restore}`, `thread.close {key, keepAgents, removeWorktree?}` → `ack`, then the
   host pushes its list even if nothing changed. A working thread, or one that asks something, stays live.
+- `removeWorktree: true` on `thread.close` and `pane.close` also deletes the closed agents' worktrees and branches there
+  (ignored with `keepAgents`); the `ack` comes once they're gone, `ok: false` when one couldn't be removed. Only a host
+  whose `panes` has `closesWorktrees: true` does this; an older one ignores the field and keeps them, so clients offer it
+  for panes with a `worktreePath` on such a host only.
 - Only the owner settles idle threads, after its own hours.
 
 ### Terminals and chats

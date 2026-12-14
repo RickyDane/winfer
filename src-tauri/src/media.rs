@@ -309,17 +309,66 @@ pub fn theme_css(vars: &[(&str, String)], dark: bool) -> String {
     format!(":root{{{vars}color-scheme:{scheme}}}html,body{{margin:0;background:var(--bg);color:var(--fg);font-family:var(--font);font-size:13px;line-height:1.5}}body{{padding:14px}}a{{color:var(--accent)}}*{{box-sizing:border-box}}")
 }
 
-/// The CSS the auto-fit (`FIT_JS`) builds on: `#winfer-fit` (which `page` wraps the page's markup
-/// in) is what the script shrinks, pinned top-left, out of the way until it has something to do.
-pub const FIT_CSS: &str = "#winfer-fit{position:relative;transform-origin:0 0}#winfer-fit.shrunk{position:absolute;top:0;left:0}";
+/// How a page that overflows the webview holding it is fitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// Only a page too wide is scaled down (to half at most, so it stays readable); a tall one
+    /// keeps its size and scrolls. The chat and the side panel.
+    Width,
+    /// Scaled down whole, centered: desktop cards, which don't scroll.
+    Whole,
+}
 
-/// The auto-fit's script (the page's sandbox allows inline scripts only), which `page` puts right
-/// before `</body>`: after load (and on `resize`) it measures the page's natural size and, only
-/// when that overflows the viewport, shrinks `#winfer-fit` whole to `scale = min(1, vw/cw, vh/ch)`
-/// (top-left kept, so nothing is cut off and pointer events land on the right pixels). A page
-/// whose content fits keeps scale 1 and is untouched, and a page that scrolls inside one of its
-/// own elements does not overflow the document either, so its internal scrolling is left alone.
-pub const FIT_JS: &str = "(function(){var el=document.getElementById('winfer-fit');if(!el)return;var root=document.documentElement;function fit(){var vw=root.clientWidth||innerWidth,vh=root.clientHeight||innerHeight;if(!vw||!vh)return;el.style.transform='none';el.classList.remove('shrunk');var cw=Math.max(root.scrollWidth,el.scrollWidth,1),ch=Math.max(root.scrollHeight,el.scrollHeight,1);var s=Math.min(1,vw/cw,vh/ch);if(s>=0.999){el.style.transform='';el.classList.remove('shrunk');}else{s=Math.max(0.02,s);el.style.transform='scale('+s+')';el.classList.add('shrunk');}}function run(){requestAnimationFrame(function(){requestAnimationFrame(fit);});}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',run);}else{run();}if(document.fonts&&document.fonts.ready){document.fonts.ready.then(run).catch(function(){});}window.addEventListener('resize',run);})();";
+/// Chat pages scroll: a slim scrollbar in the theme's colors, where those take up room.
+const SCROLL_CSS: &str = "html{scrollbar-width:thin;scrollbar-color:var(--border) transparent}";
+
+/// The auto-fit (the page's sandbox allows inline scripts only), a function called with whether to
+/// fit the page whole. After load, on resize and when the content's height changes it measures the
+/// page at its natural size and, only when that overflows (see `Fit`), scales `<body>` through a
+/// style of its own. The body is also laid out as wide as the content, so the page's fluid parts
+/// fill the width next to its fixed ones. A page that fits is left untouched: nothing is wrapped
+/// around its markup, which would break a flex or grid body, `height:100%` and `inset:0`.
+const FIT_JS: &str = r#"(function (whole) {
+  var body = document.body, root = document.documentElement;
+  if (!body) return;
+  var css = document.head.appendChild(document.createElement('style')), height = 0, runs = 0;
+  function fit() {
+    css.textContent = '';
+    var doc = document.scrollingElement || root;
+    var vw = doc.clientWidth || innerWidth, vh = doc.clientHeight || innerHeight;
+    if (vw < 40 || vh < 40) return;
+    var w = doc.scrollWidth, h = doc.scrollHeight, s = 1;
+    if (w > vw + 1) {
+      // Centered content overflows on the left too, which scrollWidth leaves out.
+      var left = 0;
+      for (var i = 0; i < body.children.length; i++) left = Math.min(left, body.children[i].getBoundingClientRect().left + scrollX);
+      w = Math.ceil(w - left + (parseFloat(getComputedStyle(body).paddingRight) || 0));
+      s = vw / w;
+    } else {
+      w = vw;
+    }
+    s = whole ? Math.max(0.02, Math.min(s, vh / h)) : Math.max(0.5, s);
+    if (s < 0.999) {
+      s = Math.floor(s * 1e4) / 1e4;
+      var x = whole ? Math.max(0, (vw - w * s) / 2) : 0;
+      var rule = function (gap) {
+        css.textContent = 'body{box-sizing:border-box!important;width:' + w + 'px!important;min-width:0!important;max-width:none!important;min-height:' + (whole ? h : Math.floor(vh / s)) + 'px!important;margin:0 0 ' + -gap + 'px!important;transform-origin:0 0!important;transform:translateX(' + x + 'px) scale(' + s + ')!important}';
+      };
+      rule(0);
+      // A transform keeps the layout's height: take back what the scaled page no longer covers.
+      rule(Math.ceil(body.offsetHeight * (1 - s)));
+    }
+    height = body.offsetHeight;
+  }
+  function run() { requestAnimationFrame(function () { requestAnimationFrame(fit); }); }
+  run();
+  addEventListener('load', run);
+  addEventListener('resize', run);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(run);
+  if (window.ResizeObserver) new ResizeObserver(function () {
+    if (Math.abs(body.offsetHeight - height) > 1 && runs++ < 200) run();
+  }).observe(body);
+})"#;
 
 /// Returns the byte offset immediately after the closing `>` of the first `<tag ...>` in `lower`
 /// (ensuring `tag` is a complete tag name, so `<head` does not match `<header>`).
@@ -337,33 +386,24 @@ fn tag_end(lower: &str, tag: &str) -> Option<usize> {
 }
 
 /// The page as winfer shows it: `html` with the sandbox's policy and the theme put first in its
-/// head, its body markup wrapped in `#winfer-fit`, and the auto-fit's script right before `</body>`
-/// — so a page wider or taller than the webview that holds it (a desktop card, a chat's live row)
-/// is scaled down whole instead of clipped on the bottom and right. Works for fragments and full
-/// documents alike (a document without `</body>` still gets its wrapper and script after the body).
-pub fn page(html: &str, theme_css: &str, dark: bool) -> String {
+/// head, and the auto-fit's script (see `FIT_JS`) at the end of its body. Works for fragments and
+/// full documents alike (one without `</body>` gets the script at its end).
+pub fn page(html: &str, theme_css: &str, dark: bool, fit: Fit) -> String {
     let scheme = if dark { "dark" } else { "light" };
-    let head = format!("<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\"><meta name=\"color-scheme\" content=\"{scheme}\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>{theme_css}{FIT_CSS}</style>");
+    let scroll = if fit == Fit::Width { SCROLL_CSS } else { "" };
+    let head = format!("<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\"><meta name=\"color-scheme\" content=\"{scheme}\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>{theme_css}{scroll}</style>");
+    let script = format!("<script>{FIT_JS}({});</script>", fit == Fit::Whole);
     let lower = html.to_ascii_lowercase();
-    let with_head = if let Some(at) = tag_end(&lower, "<head") {
+    let page = if let Some(at) = tag_end(&lower, "<head") {
         format!("{}{head}{}", &html[..at], &html[at..])
     } else if let Some(at) = tag_end(&lower, "<html") {
         format!("{}<head>{head}</head>{}", &html[..at], &html[at..])
     } else {
-        return format!("<!doctype html><html><head>{head}</head><body><div id=\"winfer-fit\">{html}</div><script>{FIT_JS}</script></body></html>");
+        return format!("<!doctype html><html><head>{head}</head><body>{html}{script}</body></html>");
     };
-    let lower = with_head.to_ascii_lowercase();
-    let Some(body_start) = tag_end(&lower, "<body").or_else(|| lower.find("</head>").map(|at| at + 7)) else {
-        return format!("{with_head}<script>{FIT_JS}</script>");
-    };
-    let tail = &lower[body_start..];
-    let body_end = tail.rfind("</body>").or_else(|| tail.rfind("</html>")).map_or(with_head.len(), |rel| body_start + rel);
-    format!(
-        "{}<div id=\"winfer-fit\">{}</div><script>{FIT_JS}</script>{}",
-        &with_head[..body_start],
-        &with_head[body_start..body_end],
-        &with_head[body_end..],
-    )
+    let lower = page.to_ascii_lowercase();
+    let end = lower.rfind("</body>").or_else(|| lower.rfind("</html>")).unwrap_or(page.len());
+    format!("{}{script}{}", &page[..end], &page[end..])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -508,54 +548,41 @@ mod tests {
     fn pages_get_the_policy_and_theme_first() {
         let css = theme_css(&[("bg", "#111".into()), ("fg", "#eee".into())], true);
         assert!(css.starts_with(":root{--bg:#111;--fg:#eee;color-scheme:dark}"));
-        let frag = page("<p>hi</p>", &css, true);
+        let frag = page("<p>hi</p>", &css, true, Fit::Width);
         assert!(frag.starts_with("<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\""));
-        assert!(frag.contains("<div id=\"winfer-fit\"><p>hi</p></div>"), "{frag}");
-        assert!(frag.ends_with("</body></html>"), "{frag}");
-        let full = page("<!DOCTYPE html><HTML lang=en><Head><script>x()</script></head><BODY><main>hi</main></BODY></html>", &css, false);
+        // The markup stays the body's own child: a wrapper would break flex and full-height bodies.
+        assert!(frag.contains("<body><p>hi</p><script>"), "{frag}");
+        assert!(frag.ends_with("(false);</script></body></html>"), "{frag}");
+        let full = page("<!DOCTYPE html><HTML lang=en><Head><script>x()</script></head><BODY><main>hi</main></BODY></html>", &css, false, Fit::Width);
         let (policy, script) = (full.find("Content-Security-Policy").unwrap(), full.find("<script>").unwrap());
         assert!(policy < script, "{full}");
         assert!(full.contains("content=\"light\""));
-        assert!(full.contains("<BODY><div id=\"winfer-fit\"><main>hi</main></div>"), "{full}");
-        // The auto-fit's script runs after the page's own markup (it measures it).
-        let (user, fit) = (full.find("<main>hi</main>").unwrap(), full.find(FIT_JS).unwrap());
-        assert!(user < fit, "{full}");
-        let no_head = page("<html><body>b</body></html>", &css, true);
+        assert!(full.contains("<BODY><main>hi</main><script>") && full.ends_with("</script></BODY></html>"), "{full}");
+        let no_head = page("<html><body>b</body></html>", &css, true, Fit::Width);
         assert!(no_head.starts_with("<html><head><meta charset"), "{no_head}");
-        assert!(no_head.contains("<div id=\"winfer-fit\">b</div>"), "{no_head}");
         assert!(CSP.contains("connect-src 'none'") && CSP.contains("default-src 'none'"));
     }
 
     #[test]
-    fn the_auto_fit_stays_inline_and_csp_safe() {
-        // The injected style and script must not reference anything external: no `src=`, no
-        // `http`, no `url(`, and they must run under the sandbox's policy (inline only).
-        for code in [FIT_JS, FIT_CSS] {
-            assert!(!code.contains("http"), "{code}");
-            assert!(!code.contains("src="), "{code}");
-            assert!(!code.contains("url("), "{code}");
-        }
+    fn only_desktop_cards_fit_whole() {
+        let css = theme_css(&[], true);
+        let (chat, card) = (page("<p>x</p>", &css, true, Fit::Width), page("<p>x</p>", &css, true, Fit::Whole));
+        assert!(chat.contains("})(false);") && chat.contains(SCROLL_CSS));
+        assert!(card.contains("})(true);") && !card.contains(SCROLL_CSS));
+        // Runs under the sandbox's policy: inline, nothing external.
         assert!(CSP.contains("script-src 'unsafe-inline'") && CSP.contains("style-src 'unsafe-inline'"));
-        // It only scales down, never up, and it never moves anything when the page fits.
-        assert!(FIT_JS.contains("Math.min(1"));
-        let frag = page("<p>fits</p>", &theme_css(&[], true), true);
-        assert!(frag.contains("<style>") && frag.contains(FIT_CSS) && frag.contains(FIT_JS), "{frag}");
+        assert!(["http", "src=", "url(", "</"].iter().all(|s| !FIT_JS.contains(s)));
     }
 
     #[test]
-    fn page_wrapper_handles_edge_case_document_shapes() {
+    fn the_fit_script_lands_after_the_markup_in_any_document_shape() {
         let css = theme_css(&[], false);
-        // Document without </body>: wrapper and script still land after the user's markup.
-        let no_close = page("<!DOCTYPE html><html><head></head><body><div id=\"x\">t</div>", &css, false);
-        assert!(no_close.contains("<div id=\"winfer-fit\"><div id=\"x\">t</div></div>"), "{no_close}");
-        assert!(no_close.find("<div id=\"x\">").unwrap() < no_close.find(FIT_JS).unwrap(), "{no_close}");
-        // Document with existing viewport meta: still wraps body and places FIT_JS after markup.
-        let vp = page("<html><head><meta name=\"viewport\" content=\"width=1200\"></head><body><svg width=\"1200\" height=\"800\"></svg></body></html>", &css, true);
-        assert!(vp.contains("<div id=\"winfer-fit\"><svg width=\"1200\" height=\"800\"></svg></div>"), "{vp}");
-        assert!(vp.find("</svg>").unwrap() < vp.find(FIT_JS).unwrap(), "{vp}");
+        let no_close = page("<!DOCTYPE html><html><head></head><body><div id=\"x\">t</div>", &css, false, Fit::Width);
+        assert!(no_close.contains("<body><div id=\"x\">t</div><script>") && no_close.ends_with("</script>"), "{no_close}");
+        let only_head = page("<head><title>t</title></head><p>b</p></html>", &css, false, Fit::Width);
+        assert!(only_head.contains("<p>b</p><script>") && only_head.ends_with("</script></html>"), "{only_head}");
         // Fragment starting with <header> is not mistaken for <head>.
-        let header_frag = page("<header>title</header><p>body</p>", &css, true);
-        assert!(header_frag.contains("<div id=\"winfer-fit\"><header>title</header><p>body</p></div>"), "{header_frag}");
-        assert!(header_frag.find("</p>").unwrap() < header_frag.find(FIT_JS).unwrap(), "{header_frag}");
+        let header = page("<header>title</header><p>body</p>", &css, true, Fit::Width);
+        assert!(header.contains("<body><header>title</header><p>body</p><script>"), "{header}");
     }
 }

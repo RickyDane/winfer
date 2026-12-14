@@ -63,7 +63,7 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 | `pane.new` | `workspaceId`, `provider?` (an id from `providers`; default: the desktop's default agent), `text?` (first message), `model?`, `effort?`, `mode?` (WinferCode chats: a `Mode` id), `worktree?` (feature `start.worktree`: `true` new worktree, `false` current branch; absent: the project's setting) | `ack` + `paneId` |
 | `usage.get` | `range?` (`24h`/`7d`/`30d`/`90d`) | `usage` (`providers`, `tokens?`, `now`; feature `usage.accounts` adds `autoSwitch` and `accounts[].active`; `accounts[].machine` names the paired machines an account is on when the desktop isn't signed in to it) |
 | `pane.archive` | `paneId`, `restore?` (default `false`: archive; `true`: restore from archive) | `ack` |
-| `pane.close` | `paneId` | `ack` |
+| `pane.close` | `paneId`, `removeWorktree?` (`true`: also delete the pane's worktree and branch; only where `panes` has `closesWorktrees`) | `ack` (with `removeWorktree`: once it's gone) |
 | `push.subscribe` | `subscription` (PushSubscription JSON) | `ack` |
 | `push.unsubscribe` | | `ack` |
 
