@@ -66,6 +66,18 @@ impl Step {
         }
     }
 
+    /// For where the label has no room.
+    fn short(self) -> &'static str {
+        match self {
+            Self::Click => "Clicking",
+            Self::Type => "Typing",
+            Self::Scroll => "Scrolling",
+            Self::Navigate => "Opening",
+            Self::Screenshot => "Screenshot",
+            Self::Read => "Reading",
+        }
+    }
+
     fn icon(self) -> IconName {
         match self {
             Self::Click => IconName::MousePointerClick,
@@ -74,6 +86,43 @@ impl Step {
             Self::Navigate => IconName::Globe,
             Self::Screenshot => IconName::Camera,
             Self::Read => IconName::Eye,
+        }
+    }
+}
+
+/// Where the address field has an agent's chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spot {
+    /// Beside the address: the step shows over the page.
+    Beside,
+    /// Beside the address, which alone names the step: the page covers what is painted over it.
+    Naming,
+    /// In the address's place, as a narrow panel has no room for both.
+    Instead,
+}
+
+impl Spot {
+    /// In a panel `room` wide. `covers`: its page covers what is painted over it; `editing`: its
+    /// address is being typed in.
+    pub fn of(room: Pixels, covers: bool, editing: bool) -> Self {
+        match covers {
+            false => Self::Beside,
+            true if room < px(560.0) && !editing => Self::Instead,
+            true => Self::Naming,
+        }
+    }
+
+    /// The chip's text for `step` in a panel `room` wide: "" is just its icon. `None` where a
+    /// narrow panel keeps the room for the address, as the tab has its badge.
+    fn text(self, step: Option<Step>, room: Pixels) -> Option<&'static str> {
+        match self {
+            Self::Beside if room < px(560.0) => None,
+            Self::Beside if room < px(640.0) => Some(""),
+            Self::Beside => Some("Agent"),
+            Self::Naming if room < px(560.0) => None,
+            Self::Naming if room >= px(720.0) => Some(step.map_or("Agent", Step::label)),
+            Self::Instead if room < px(400.0) => Some(""),
+            Self::Naming | Self::Instead => Some(step.map_or("Agent", Step::short)),
         }
     }
 }
@@ -330,12 +379,11 @@ impl Agents {
         changed
     }
 
-    /// For the address field of a panel `room` wide: an agent uses the tab. Where the page covers
-    /// what is painted over it (`alone`), it names the step, and narrow panels have it too: else
-    /// they keep the room for the address, as the tab has its badge.
-    pub fn chip(&self, tab: &str, room: Pixels, alone: bool, c: Colors) -> Option<AnyElement> {
-        let p = self.tabs.get(tab).filter(|p| p.phase != Phase::Leaving && (alone || room >= px(480.0)))?;
-        let step = p.step.filter(|_| alone);
+    /// For the address field of a panel `room` wide: an agent uses the tab.
+    pub fn chip(&self, tab: &str, room: Pixels, spot: Spot, c: Colors) -> Option<AnyElement> {
+        let p = self.tabs.get(tab).filter(|p| p.phase != Phase::Leaving)?;
+        let step = p.step.filter(|_| spot != Spot::Beside);
+        let text = spot.text(step, room)?;
         let chip = div()
             .id("agent-chip")
             .flex_shrink_0()
@@ -345,13 +393,13 @@ impl Agents {
             .h(px(20.0))
             .px(SP_3)
             .rounded_full()
-            .bg(alpha(c.accent, 0.16))
+            .when(spot != Spot::Instead, |d| d.bg(alpha(c.accent, 0.16)))
             .text_size(T_XS)
             .text_color(c.accent)
             .whitespace_nowrap()
             .tooltip(|window, cx| component::tooltip::Tooltip::new("An agent is using this tab").build(window, cx))
             .child(Icon::new(step.map_or(IconName::Bot, Step::icon)).size(ICON_XS))
-            .when(room >= px(560.0), |d| d.child(step.map_or("Agent", Step::label)));
+            .when(!text.is_empty(), |d| d.child(text));
         Some(chip.into_any_element())
     }
 
@@ -598,7 +646,7 @@ fn chevrons(wheel: Wheel, c: Colors) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's `test` attribute would stand in for the plain one.
-    use super::{AgentTarget, Agents, FADE, GLIDE, LINGER, MIN_STEP, Mouse, OUTLINE, Phase, QUIET, Step, Way};
+    use super::{AgentTarget, Agents, FADE, GLIDE, LINGER, MIN_STEP, Mouse, OUTLINE, Phase, QUIET, Spot, Step, Way};
     use std::time::{Duration, Instant};
 
     const MS: Duration = Duration::from_millis(1);
@@ -628,6 +676,20 @@ mod tests {
         let end = end + FADE / 2 + LINGER;
         assert!(a.tick(end) && a.tick(end + FADE));
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn the_address_field_has_the_chip_where_there_is_room() {
+        let text = |room: f32, covers, editing| {
+            let room = gpui_kit::px(room);
+            Spot::of(room, covers, editing).text(Some(Step::Read), room)
+        };
+        assert_eq!([500.0, 600.0, 700.0].map(|w| text(w, false, false)), [None, Some(""), Some("Agent")]);
+        // Nothing else names the step there: in words from the default width up, but while the
+        // address is typed in.
+        assert_eq!([280.0, 420.0, 600.0, 800.0].map(|w| text(w, true, false)), [Some(""), Some("Reading"), Some("Reading"), Some("Reading the page")]);
+        assert_eq!(Spot::of(gpui_kit::px(420.0), true, false), Spot::Instead);
+        assert_eq!((Spot::of(gpui_kit::px(420.0), true, true), text(420.0, true, true)), (Spot::Naming, None));
     }
 
     #[test]

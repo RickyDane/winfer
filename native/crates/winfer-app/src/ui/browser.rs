@@ -3525,7 +3525,8 @@ impl BrowserPanel {
 
     /// Back, forward, reload; one rounded address field (connection, URL, certificates); the
     /// picker, the console with its error count, and the device toggle.
-    fn render_toolbar(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// `editing`: the address is being typed in.
+    fn render_toolbar(&self, editing: bool, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = move |id: &'static str, icon: IconName, on: bool| {
             div().id(id).relative().size(H_BTN).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
                 .text_color(if on { c.accent } else { c.muted }).when(on, |d| d.bg(Hsla { a: 0.14, ..c.accent }))
@@ -3552,34 +3553,45 @@ impl BrowserPanel {
         } else {
             (IconName::Search, c.subtle, "Search or enter an address")
         };
-        let omni = div().flex_1().min_w_0().h(px(30.0)).flex().items_center().gap_1p5().pl_2().pr_1().rounded_full().bg(c.app)
-            .hover(move |d| d)
-            .child(div().id("connection").size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().text_color(sec_color)
-                .tooltip(tip(sec_tip)).child(Icon::new(sec_icon).size(px(12.0))))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                        if e.keystroke.key == "escape" && !e.keystroke.modifiers.platform && !e.keystroke.modifiers.control && !e.keystroke.modifiers.alt {
-                            this.restore_address(window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .child(Input::new(&self.address).appearance(false).small()),
-            )
-            .children(active_tab.and_then(|t| self.agents.chip(&t.id, self.panel_bounds.size.width, self.page_on_top(), c)))
-            .child(
-                div().id("tls").flex_shrink_0().rounded_full().px_1p5().py_0p5().text_size(px(10.0)).cursor_pointer()
-                    .text_color(if certs_off { c.danger } else { c.subtle }).when(certs_off, |d| d.bg(Hsla { a: 0.14, ..c.danger }))
-                    .hover(move |d| d.bg(c.active))
-                    .tooltip(tip("Allow invalid HTTPS certificates…"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cert_prompt = !this.cert_prompt;
-                        cx.notify();
-                    }))
-                    .child("TLS"),
-            );
+        let room = self.panel_bounds.size.width;
+        let spot = agent::Spot::of(room, self.page_on_top(), editing);
+        let chip = active_tab.and_then(|t| self.agents.chip(&t.id, room, spot, c));
+        // What shows over the page elsewhere: a glow at its top edge and around the address.
+        let glow = spot != agent::Spot::Beside && active_tab.is_some_and(|t| self.agents.using(&t.id));
+        let omni = div().id("address").relative().flex_1().min_w_0().h(px(30.0)).flex().items_center().gap_1p5().pl_2().pr_1().rounded_full().bg(c.app)
+            .when(glow, |d| d.child(div().absolute().inset_0().rounded_full().border_1().border_color(Hsla { a: 0.5, ..c.accent })));
+        let omni = match chip {
+            Some(chip) if spot == agent::Spot::Instead => {
+                omni.pl_1().overflow_hidden().cursor_text().on_click(cx.listener(|this, _, window, cx| this.focus_address(window, cx))).child(chip)
+            }
+            chip => omni
+                .child(div().id("connection").size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().text_color(sec_color)
+                    .tooltip(tip(sec_tip)).child(Icon::new(sec_icon).size(px(12.0))))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                            if e.keystroke.key == "escape" && !e.keystroke.modifiers.platform && !e.keystroke.modifiers.control && !e.keystroke.modifiers.alt {
+                                this.restore_address(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(Input::new(&self.address).appearance(false).small()),
+                )
+                .children(chip)
+                .child(
+                    div().id("tls").flex_shrink_0().rounded_full().px_1p5().py_0p5().text_size(px(10.0)).cursor_pointer()
+                        .text_color(if certs_off { c.danger } else { c.subtle }).when(certs_off, |d| d.bg(Hsla { a: 0.14, ..c.danger }))
+                        .hover(move |d| d.bg(c.active))
+                        .tooltip(tip("Allow invalid HTTPS certificates…"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cert_prompt = !this.cert_prompt;
+                            cx.notify();
+                        }))
+                        .child("TLS"),
+                ),
+        };
         div()
             .flex()
             .items_center()
@@ -3589,7 +3601,7 @@ impl BrowserPanel {
             .flex_shrink_0()
             .bg(c.raised)
             .border_b_1()
-            .border_color(c.edge)
+            .border_color(if glow { Hsla { a: 0.7, ..c.accent } } else { c.edge })
             .child(
                 button("back", IconName::ArrowLeft, false)
                     .when(!can_back, |d| d.opacity(0.35))
@@ -4260,6 +4272,7 @@ impl Render for BrowserPanel {
                 .into_any_element()
         };
         let loading = self.active().is_some_and(|(_, t)| t.loading);
+        let editing = self.address.read(cx).focus_handle(cx).is_focused(window);
         div()
             .size_full()
             .flex()
@@ -4277,7 +4290,7 @@ impl Render for BrowserPanel {
                 }
             }))
             .child(self.render_tabs(show_all, active_workspace.as_deref(), &workspaces, c, dark, cx))
-            .child(self.render_toolbar(c, cx))
+            .child(self.render_toolbar(editing, c, cx))
             .children(find_bar)
             .when(certs_off || self.cert_prompt, |d| d.child(
                 div().flex_shrink_0().px_3().py_2().flex().flex_wrap().items_center().gap_2().text_size(T_XS).text_color(c.danger).bg(Hsla { a: 0.1, ..c.danger })
