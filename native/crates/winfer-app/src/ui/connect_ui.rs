@@ -4,7 +4,7 @@
 
 use crate::theme::{R_MD, T_SM};
 use super::commands::{Command, PaneRef};
-use super::menu::MenuItem;
+use super::menu::{MenuChoice, MenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use super::*;
 use serde_json::{Value, json};
@@ -38,6 +38,8 @@ pub struct RemotePane {
     pub reply: Option<String>,
     /// The branch of its worktree there; None in the project folder (or from an older server).
     pub branch: Option<String>,
+    /// Its worktree's folder there; None in the project folder (or from an older winfer).
+    pub worktree_path: Option<String>,
     /// Local-only there: its content stays from cloud agents here too.
     pub local_only: bool,
     /// The branch checked out in its folder there, when it works without a worktree.
@@ -56,6 +58,12 @@ pub struct RemotePane {
 }
 
 impl Mirror {
+    /// The worktree (folder, branch) of a pane there, when that machine can remove it.
+    pub fn removable_worktree(&self, pane: &str) -> Option<(String, String)> {
+        let p = self.panes.iter().find(|p| p.id == pane).filter(|_| self.closes_worktrees)?;
+        Some((p.worktree_path.clone()?, p.branch.clone()?))
+    }
+
     /// Its panes in the order list_remote_panes numbers them.
     pub fn ordered(&self) -> Vec<&RemotePane> {
         self.workspaces.iter().flat_map(|(ws, _)| self.panes.iter().filter(move |p| &p.workspace_id == ws && !p.archived && !p.orchestrator)).collect()
@@ -78,6 +86,7 @@ impl RemotePane {
             request_text: v["request"]["text"].as_str().map(str::to_string),
             reply: v["reply"].as_str().map(str::to_string),
             branch: v["branch"].as_str().map(str::to_string),
+            worktree_path: v["worktreePath"].as_str().map(str::to_string),
             local_only: v["localOnly"] == true,
             head: v["head"].as_str().map(str::to_string),
             parent: v["parent"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
@@ -151,6 +160,9 @@ pub struct Mirror {
     pub threads: Option<Vec<winfer_core::thread_share::SharedThread>>,
     /// It shares its threads but is still reading them.
     pub waits_for_threads: bool,
+    /// It can remove the worktrees of what it closes (`removeWorktree`); an older winfer ignores
+    /// that and keeps them.
+    pub closes_worktrees: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -315,7 +327,8 @@ pub(super) fn agent_tools() -> Vec<Value> {
             "workspace": {"type": "string", "description": "Workspace name on that machine (default: its first)"}
         }, "required": ["machine", "provider"]}}),
         json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, archive or restore it, or close the pane.", "inputSchema": {"type": "object", "properties": {
-            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "archive", "restore", "close"]}
+            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "archive", "restore", "close"]},
+            "remove_worktree": {"type": "boolean", "description": "With close: also delete its worktree and branch there (unmerged work is lost). Default: they stay"}
         }, "required": ["pane", "action"]}}),
         json!({"name": "new_remote_workspace", "description": "Open a workspace on a paired machine (server or desktop): an existing folder there (path), or a git repository it clones first (git_url; private ones on a server need its deploy key). Only for project work in a folder that isn't open there yet (or a machine with no workspace); running commands needs no new one. Returns the workspace's name for spawn_remote_agent.", "inputSchema": {"type": "object", "properties": workspace_props(Some(&machine)), "required": ["machine"]}}),
         json!({"name": "remove_remote_workspace", "description": "Remove a workspace from a paired machine: its sessions there close; the folder and worktrees stay.", "inputSchema": {"type": "object", "properties": {"machine": machine, "workspace": {"type": "string", "description": "Workspace name there (list_remote_panes)"}}, "required": ["machine", "workspace"]}}),
@@ -789,6 +802,7 @@ impl Root {
                     server: ServerInfo::parse(&msg["server"]),
                     threads: winfer_core::thread_share::SharedThread::parse_all(&msg["threads"]),
                     waits_for_threads: msg.get("threads").is_some_and(Value::is_null),
+                    closes_worktrees: msg["closesWorktrees"] == true,
                 };
                 super::thread_sync::add_orchestrators(&mut mirror);
                 let panes_snapshot = mirror.panes.clone();
@@ -1099,6 +1113,20 @@ impl Root {
         let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
         self.connect_request(peer, msg, Some(format!("Couldn't reach {name}")));
         cx.notify();
+    }
+
+    /// Closes a pane on its machine, with its worktree and branch there when `remove_worktree`.
+    pub(super) fn remote_close(&mut self, peer: &str, pane: &str, remove_worktree: bool, cx: &mut Context<Self>) {
+        let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+        self.connect_request(peer, pane_close_payload(pane, remove_worktree), Some(format!("Couldn't close it on {name}")));
+        cx.notify();
+    }
+
+    /// The worktree (folder, branch) of a pane on a paired machine that can be removed from here:
+    /// None when it has none, or its machine is offline or too old to remove it.
+    pub(super) fn remote_worktree(&self, peer: &str, pane: &str) -> Option<(String, String)> {
+        let mirror = self.connect.mirrors.get(peer).filter(|_| crate::connect::get().is_some_and(|c| c.is_up(peer)))?;
+        mirror.removable_worktree(pane)
     }
 
     /// Archives or restores a remote pane (`pane.archive`), updating the local mirror optimistically
@@ -1621,7 +1649,12 @@ impl Root {
                 if !matches!(a["action"].as_str(), Some("approve" | "decline" | "interrupt" | "archive" | "restore" | "close")) {
                     return Some(ToolOutcome::Done(Err("action is approve, decline, interrupt, archive, restore or close.".into())));
                 }
-                Some(self.remote_tool(call, &peer, &name, "pane_action", json!({"pane": pane, "action": a["action"]}), &caller, cx))
+                let remove = a["action"] == "close" && a["remove_worktree"] == true;
+                // Checked here: an older winfer would close it and keep the worktree without a word.
+                if remove && self.remote_worktree(&peer, &pane).is_none() {
+                    return Some(ToolOutcome::Done(Err(format!("Not closed: it has no worktree of its own that {name} can remove from here (or {name} is offline or needs a winfer update). Close it without remove_worktree."))));
+                }
+                Some(self.remote_tool(call, &peer, &name, "pane_action", json!({"pane": pane, "action": a["action"], "remove_worktree": remove}), &caller, cx))
             }
             "add_workspace" => {
                 let call = call.to_string();
@@ -2005,6 +2038,21 @@ impl Root {
                 Ok(t) => answer(true, t),
                 Err(t) => answer(false, t),
             };
+        }
+        if tool == "pane_action" && a["action"] == "close" && a["remove_worktree"] == true {
+            let Some(pane) = self.state.read(cx).pane(a["pane"].as_str().unwrap_or_default()).filter(|p| p.worktree.is_some()).cloned() else {
+                return answer(false, "Not closed: that pane has no worktree of its own. Close it without remove_worktree.".into());
+            };
+            let (peer, id, removed) = (peer.to_string(), id.clone(), self.run_discard(pane, cx));
+            cx.spawn(async move |_, _| {
+                let (ok, text) = match removed.await {
+                    Ok(t) => (true, t),
+                    Err(t) => (false, t),
+                };
+                crate::connect::send(&peer, json!({"t": "tool.result", "id": id, "ok": ok, "text": text}));
+            })
+            .detach();
+            return;
         }
         if tool == "pane_action" {
             let (kind, restore) = match a["action"].as_str().unwrap_or_default() {
@@ -2669,7 +2717,8 @@ fn reads_chats(mirror: Option<&Mirror>, pane: &RemotePane) -> bool {
     pane.provider != "winfer" || mirror.and_then(|m| m.server.as_ref()).is_none_or(|sv| sv.caps.iter().any(|c| c == "transcript"))
 }
 
-pub(super) fn remote_pane_menu(peer: &str, pane: &str, status: AgentStatus, archived: bool) -> Vec<MenuItem> {
+/// `worktree`: the branch of its worktree there, when closing it can remove that too.
+pub(super) fn remote_pane_menu(peer: &str, pane: &str, status: AgentStatus, archived: bool, worktree: Option<&str>) -> Vec<MenuItem> {
     let mut items = Vec::new();
     let action = |label: &str, kind: &'static str| {
         let (peer, pane) = (peer.to_string(), pane.to_string());
@@ -2686,8 +2735,24 @@ pub(super) fn remote_pane_menu(peer: &str, pane: &str, status: AgentStatus, arch
         items.push(action("Decline", "decline"));
     }
     items.push(action("Interrupt", "interrupt"));
-    items.push(action("Close on that machine", "pane.close"));
+    items.push(match worktree {
+        Some(branch) => {
+            let close = |label: &str, remove: bool| {
+                let (peer, pane) = (peer.to_string(), pane.to_string());
+                MenuChoice::new(label, move |this: &mut Root, _: &mut Window, cx: &mut Context<Root>| this.remote_close(&peer, &pane, remove, cx))
+            };
+            MenuItem::choice("Close on that machine", vec![
+                close("Remove worktree", true).danger().tip(format!("Close it and delete its worktree and the branch {branch} there (unmerged work is lost)")),
+                close("Keep worktree", false).tip("Close it; the worktree stays on that machine"),
+            ]).danger()
+        }
+        None => action("Close on that machine", "pane.close"),
+    });
     items
+}
+
+fn pane_close_payload(pane: &str, remove_worktree: bool) -> Value {
+    json!({"t": "pane.close", "paneId": pane, "removeWorktree": remove_worktree})
 }
 
 fn pane_archive_payload(pane: &str, restore: bool) -> Value {
@@ -2854,6 +2919,27 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_is_removable_only_where_its_machine_can() {
+        let pane = |v: serde_json::Value| RemotePane::parse(&v).unwrap();
+        let mut mirror = super::Mirror {
+            panes: vec![
+                pane(serde_json::json!({"id": "tree", "branch": "agent/x", "worktreePath": "/srv/trees/x"})),
+                pane(serde_json::json!({"id": "folder", "head": "main", "worktreePath": null})),
+                // An older winfer says the branch alone.
+                pane(serde_json::json!({"id": "old", "branch": "agent/y"})),
+            ],
+            closes_worktrees: true,
+            ..Default::default()
+        };
+        assert_eq!(mirror.removable_worktree("tree"), Some(("/srv/trees/x".into(), "agent/x".into())));
+        assert_eq!(mirror.removable_worktree("folder"), None);
+        assert_eq!(mirror.removable_worktree("old"), None);
+        assert_eq!(mirror.removable_worktree("gone"), None);
+        mirror.closes_worktrees = false;
+        assert_eq!(mirror.removable_worktree("tree"), None);
+    }
+
+    #[test]
     fn remote_archive_menu_payload_and_mirror_update() {
         use super::{MenuItem, Mirror, REQUESTS, pane_archive_payload, remote_pane_menu, set_mirror_archived};
 
@@ -2869,13 +2955,20 @@ mod tests {
             }).collect()
         };
         assert_eq!(
-            labels(remote_pane_menu("peer-1", "p1", AgentStatus::Idle, false)),
+            labels(remote_pane_menu("peer-1", "p1", AgentStatus::Idle, false, None)),
             vec!["Archive", "---", "Interrupt", "Close on that machine"]
         );
         assert_eq!(
-            labels(remote_pane_menu("peer-1", "p1", AgentStatus::NeedsInput, true)),
+            labels(remote_pane_menu("peer-1", "p1", AgentStatus::NeedsInput, true, None)),
             vec!["Restore from archive", "---", "Approve", "Decline", "Interrupt", "Close on that machine"]
         );
+
+        // In a worktree its machine can remove: closing asks what to do with it.
+        let items = remote_pane_menu("peer-1", "p1", AgentStatus::Idle, false, Some("agent/x"));
+        let Some(MenuItem::Choice { label, choices, .. }) = items.last() else { panic!("no choice") };
+        assert_eq!(label, "Close on that machine");
+        assert_eq!(choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Remove worktree", "Keep worktree"]);
+        assert_eq!(super::pane_close_payload("p1", true), serde_json::json!({"t": "pane.close", "paneId": "p1", "removeWorktree": true}));
 
         let pane = RemotePane::parse(&serde_json::json!({
             "id": "p1", "title": "chat", "workspace": "web", "workspaceId": "w1",

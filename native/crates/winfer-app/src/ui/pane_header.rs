@@ -475,7 +475,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let tid = task_id.to_string();
-        let worktrees = self.thread_worktree_panes(task_id, cx);
+        let worktrees = self.thread_worktrees(task_id, cx);
         if worktrees.is_empty() && sub_count == 0 {
             let detail = close_thread_confirm_detail(title, sub_count);
             self.confirm("Close thread", detail, "Close thread", window, cx, move |this, cx| {
@@ -490,8 +490,8 @@ impl Root {
         }
         if !worktrees.is_empty() {
             let what = match worktrees.as_slice() {
-                [p] => p.worktree.as_ref().map_or_else(String::new, |w| format!("its worktree {} and the branch {}", w.path, w.branch)),
-                many => format!("its {} worktrees and their branches", many.len()),
+                [w] => format!("its worktree {} and the branch {}{}", w.path, w.branch, w.machine.as_ref().map_or_else(String::new, |m| format!(" on {m}"))),
+                many => format!("its {} worktrees and their branches{}", many.len(), super::home::worktree_machines(many)),
             };
             detail.push_str(&format!(" Remove {what} too? Unmerged work in a removed worktree is lost."));
         }
@@ -521,7 +521,7 @@ impl Root {
         let answer = window.prompt(PromptLevel::Warning, "Close thread", Some(&detail), &buttons, cx);
         cx.spawn(async move |this, cx| {
             if let Some(&(_, keep_agents, remove)) = answer.await.ok().and_then(|i| options.get(i)) {
-                let _ = this.update(cx, |this, cx| this.close_thread_with(&tid, keep_agents, remove, cx));
+                let _ = this.update(cx, |this, cx| this.close_thread_with(&tid, keep_agents, remove, cx).detach());
             }
         })
         .detach();

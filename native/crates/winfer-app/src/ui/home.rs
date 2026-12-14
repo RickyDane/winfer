@@ -202,6 +202,29 @@ impl HomeTask {
 /// Change cards kept (with their patch files).
 const MAX_CHANGE_CARDS: usize = 40;
 
+/// A worktree that closing a thread can remove. `machine`: the paired machine it's on.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ThreadWorktree {
+    pub path: String,
+    pub branch: String,
+    pub machine: Option<String>,
+}
+
+/// Each worktree once: agents can share one, and a thread lists some panes twice.
+fn unique_worktrees(mut all: Vec<ThreadWorktree>) -> Vec<ThreadWorktree> {
+    let mut seen = HashSet::new();
+    all.retain(|w| seen.insert((w.machine.clone(), w.path.clone())));
+    all
+}
+
+/// Where a thread's worktrees are, for the close dialog: " on a, b", or nothing when all are here.
+pub(super) fn worktree_machines(all: &[ThreadWorktree]) -> String {
+    let mut names: Vec<&str> = all.iter().map(|w| w.machine.as_deref().unwrap_or("this machine")).collect();
+    names.sort_unstable();
+    names.dedup();
+    if names == ["this machine"] { String::new() } else { format!(" on {}", names.join(" and ")) }
+}
+
 pub(super) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -2582,23 +2605,68 @@ impl Root {
             .unwrap_or_default()
     }
 
-    /// Closes a thread: its agents close with it unless `keep_agents` (they stay, with their
-    /// worktrees); `remove_worktrees` also deletes the agents' worktrees and branches.
-    pub(super) fn close_thread_with(&mut self, id: &str, keep_agents: bool, remove_worktrees: bool, cx: &mut Context<Self>) {
-        let worktrees = if remove_worktrees && !keep_agents { self.thread_worktree_panes(id, cx) } else { Vec::new() };
-        self.close_task_with(id, keep_agents, cx);
-        for pane in worktrees {
-            self.run_discard(pane, cx).detach();
+    /// The worktrees that closing the thread can remove: its local agents' and those of its agents
+    /// on paired machines, where they can be removed from here.
+    pub(super) fn thread_worktrees(&self, id: &str, cx: &App) -> Vec<ThreadWorktree> {
+        let Some(task) = self.task(id) else { return Vec::new() };
+        // A copied thread closes on its machine, which takes care of all its agents: not if that's too old.
+        let owner = task.machine.as_deref().and_then(|p| self.connect.mirrors.get(p));
+        if task.is_copy() && !owner.is_some_and(|m| m.closes_worktrees) {
+            return Vec::new();
         }
+        let mut found: Vec<ThreadWorktree> = self
+            .thread_worktree_panes(id, cx)
+            .into_iter()
+            .filter_map(|p| p.worktree)
+            .map(|w| ThreadWorktree { path: w.path, branch: w.branch, machine: None })
+            .collect();
+        let s = self.state.read(cx);
+        let mut there: Vec<(String, String)> = task.panes.iter().filter_map(|p| s.pane(p)?.remote.as_ref()).map(|r| (r.peer.clone(), r.pane.clone())).collect();
+        if task.mode == TaskMode::Remote && let Some(peer) = &task.machine {
+            there.extend(task.remote_pane.iter().map(|p| (peer.clone(), p.clone())));
+            // Its sub-threads there too, those closed here by hand included.
+            if let Some(c) = task.copied.as_ref().filter(|_| task.is_copy()) {
+                let shared = owner.and_then(|m| m.threads.as_ref()?.iter().find(|t| t.key == c.key));
+                there.extend(shared.into_iter().flat_map(|t| &t.panes).map(|p| (peer.clone(), p.clone())));
+            }
+        }
+        for (peer, pane) in there {
+            if let Some((path, branch)) = self.remote_worktree(&peer, &pane) {
+                found.push(ThreadWorktree { path, branch, machine: Some(crate::connect::peer_name(&peer).unwrap_or_else(|| "the other machine".into())) });
+            }
+        }
+        unique_worktrees(found)
     }
 
-    /// Closes a task from its menu (cancelled). `keep_agents`: its agents stay as agents of no
-    /// task (the sidebar lists them under "Other agents", and closing it doesn't tidy them away);
-    /// else their panes close too. Their worktrees stay either way, uncommitted work included.
+    /// Removes the worktrees of closed panes; done once all are gone, with what went wrong.
+    pub(super) fn discard_all(&mut self, panes: Vec<Pane>, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let mut seen = HashSet::new();
+        let panes = panes.into_iter().filter(|p| p.worktree.as_ref().is_some_and(|w| seen.insert(w.path.clone()))).collect::<Vec<_>>();
+        let removals: Vec<_> = panes.into_iter().map(|p| self.run_discard(p, cx)).collect();
+        cx.spawn(async move |_, _| {
+            let mut failed = Vec::new();
+            for removal in removals {
+                failed.extend(removal.await.err());
+            }
+            if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
+        })
+    }
+
+    /// Closes a task from its menu (cancelled), keeping its agents' worktrees, uncommitted work included.
     pub(super) fn close_task_with(&mut self, id: &str, keep_agents: bool, cx: &mut Context<Self>) {
-        if self.close_copy(id, keep_agents, cx) {
-            return;
+        self.close_thread_with(id, keep_agents, false, cx).detach();
+    }
+
+    /// Closes a thread (cancelled). `keep_agents`: its agents stay as agents of no task, with their
+    /// worktrees (the sidebar lists them under "Other agents", and closing it doesn't tidy them
+    /// away); else their panes close too, here and on paired machines. `remove_worktrees` then also
+    /// deletes their worktrees and branches; the task is done once those on this machine are gone.
+    pub(super) fn close_thread_with(&mut self, id: &str, keep_agents: bool, remove_worktrees: bool, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let remove = remove_worktrees && !keep_agents;
+        if self.close_copy(id, keep_agents, remove, cx) {
+            return Task::ready(Ok(()));
         }
+        let worktrees = if remove { self.thread_worktree_panes(id, cx) } else { Vec::new() };
         let task_snapshot = self.task(id).cloned();
         let panes = task_snapshot.as_ref().map(|t| t.panes.clone()).unwrap_or_default();
         if keep_agents {
@@ -2650,7 +2718,7 @@ impl Root {
             for (stub_id, peer, rpane) in remote_stubs {
                 self.connect.dismissed.insert((peer.clone(), rpane.clone()), Instant::now());
                 if crate::connect::get().is_some_and(|c| c.is_up(&peer)) {
-                    self.remote_action(&peer, &rpane, "pane.close", None, cx);
+                    self.remote_close(&peer, &rpane, remove, cx);
                 }
                 if !stub_id.is_empty() {
                     self.close_pane(&stub_id, cx);
@@ -2658,6 +2726,7 @@ impl Root {
             }
         }
         cx.notify();
+        self.discard_all(worktrees, cx)
     }
 
     pub(super) fn tasks_text(&self, all: bool, cx: &App) -> String {
@@ -3818,7 +3887,7 @@ mod tests {
         assert!(remote_pane_open(&t, None, false), "offline: unknown");
         let mut mirror = Mirror { loaded: true, ..Default::default() };
         assert!(!remote_pane_open(&t, Some(&mirror), false));
-        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None, model: None, background: Vec::new(), orchestrator: false };
+        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, worktree_path: None, local_only: false, head: None, parent: None, setup: None, model: None, background: Vec::new(), orchestrator: false };
         mirror.panes.push(pane);
         assert!(remote_pane_open(&t, Some(&mirror), false));
         // Not seen yet: found by its title, or still starting.
@@ -3959,6 +4028,7 @@ mod tests {
             request_text: None,
             reply: None,
             branch: None,
+            worktree_path: None,
             local_only: false,
             head: None,
             parent: None,
