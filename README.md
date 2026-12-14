@@ -1,163 +1,216 @@
 <p align="center">
-  <img src="design/logo.svg" width="88" alt="winfer logo">
+  <img src="design/logo.svg" width="96" alt="winfer logo">
 </p>
 
 <h1 align="center">winfer</h1>
 
 <p align="center">
-  Run a team of coding agents side by side — Claude Code, Codex, OpenCode and more —<br>
-  each in its own git worktree, with a browser, review inbox and voice control built in.
+  <b>Your command center for coding agents.</b><br>
+  Run Claude Code, Codex, OpenCode and winfer's own agent side by side — each in its own worktree,<br>
+  with a browser, review inbox, usage limits and voice control built in.
 </p>
 
 <p align="center">
-  <a href="https://github.com/RickyDane/winfer/releases/latest">Download for macOS, Windows and Linux</a>
+  <a href="https://github.com/RickyDane/winfer/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/RickyDane/winfer?style=flat-square&label=release&color=7c5cff"></a>
+  <a href="https://github.com/RickyDane/winfer/releases"><img alt="Nebula build" src="https://img.shields.io/github/v/release/RickyDane/winfer?include_prereleases&style=flat-square&label=nebula&color=ff6a3d"></a>
+  <img alt="macOS, Windows, Linux" src="https://img.shields.io/badge/macOS%20·%20Windows%20·%20Linux-1f1f28?style=flat-square">
+  <img alt="Native, built with Rust and GPUI" src="https://img.shields.io/badge/native-Rust%20%2B%20GPUI-1f1f28?style=flat-square&logo=rust">
 </p>
 
-![winfer: four agents working on one project, with the app they're building in the browser panel](docs/screenshots/hero.png)
+<p align="center">
+  <a href="https://github.com/RickyDane/winfer/releases/latest"><b>Download</b></a> ·
+  <a href="#-features">Features</a> ·
+  <a href="#-install">Install</a> ·
+  <a href="#-build-from-source">Build from source</a> ·
+  <a href="docs/plugins/README.md">Plugins</a>
+</p>
+
+<br>
+
+<p align="center">
+  <img src="docs/screenshots/hero.png" alt="winfer: an agent building a web app in a chat pane, with the running app in the browser panel">
+</p>
 
 ## Why winfer
 
-Coding agents are fast, but one at a time they leave you waiting. winfer lets you run several at
-once without the chaos: every agent gets its own worktree and branch, you see at a glance which
-ones are working, which need you and how far along they are, and finished work lands in a review
-inbox where you merge it with one click.
+Coding agents are fast, but one at a time they leave you waiting. winfer runs many at once
+without the chaos: every agent gets its own worktree and branch, you see at a glance which ones
+are working, which need you and how far along they are, and finished work lands in a review inbox
+where you merge it with one click.
 
-## Every session, every workspace, one screen
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>🧵 Threads, not tabs</h3>
+      Every agent is a thread with its own worktree. Tile them, group them, or see all of them at once in the Overview.
+    </td>
+    <td width="33%" valign="top">
+      <h3>✅ Review, then merge</h3>
+      Finished work shows up with a summary, diff, tests and a screenshot. Merge, send back or discard.
+    </td>
+    <td width="33%" valign="top">
+      <h3>⚡ Native and fast</h3>
+      Written in Rust on GPUI: GPU-rendered terminals and chats, a real Chromium in the side panel, no Electron.
+    </td>
+  </tr>
+</table>
 
-The **Overview** tab tiles the sessions of all your workspaces together. Message, approve or
-interrupt any of them — or all of them at once.
+## ✨ Features
 
-![The overview: nine agents across three workspaces](docs/screenshots/overview.png)
+### 🏠 Home: one place for everything that's going on
 
-## Review finished work, then merge
+Tell **Home** what you want in plain words — *"add CSV export in web, fix the flaky login test in api,
+and bump tokio on mac-studio"* — and it splits the work into tasks, starts the right agents (one
+for a small fix, an orchestrator with sub-agents for a bigger one, or on another machine) and keeps
+you posted. Tasks that need you jump to the top of the sidebar.
 
-When an agent is done, a card shows up with a summary of what changed, the files, a test run and
-a screenshot of the running app. Merge it, send it back with a comment, or discard it. Every merge
-is kept in a searchable **History**.
+<p align="center">
+  <img src="docs/screenshots/home.png" alt="Home: three tasks started from one message, one needs a decision, one ready to merge">
+</p>
 
-Cards warn before anything breaks: which branches conflict with the base or touch the same files as
-another agent. **Merge all** puts them in a queue that merges one at a time, bringing in what landed
-before and running the tests first; a branch that conflicts goes back to its agent to resolve. Each
-card and merge also shows what the agents spent on it, and the Usage page breaks spend down by task.
+### 💬 winfer code, and every agent CLI you already use
 
-![The review inbox with two finished tasks](docs/screenshots/review.png)
+winfer's own chat pane runs Claude, Codex, local and other models with markdown, tool rows and
+diffs, plans, approvals and questions you answer inline, a live sub-agent tree, `@` files,
+attachments and dictation. Prefer a terminal? Claude Code, Codex, OpenCode, Antigravity, Grok,
+Cursor and pi run in GPU-rendered terminal panes right next to it.
 
-## Know how far along everything is
+<p align="center">
+  <img src="docs/screenshots/light.png" alt="A chat pane asking to run a command, next to the browser panel, in the light theme">
+</p>
 
-winfer estimates each agent's progress from its task and what it's doing, and shows it in the
-sidebar, the pane headers and the **Sessions** view. Agents that wait for you are marked, and a
-native notification can approve or decline right from the banner.
+### 🌐 A browser your agents can drive
 
-![Sessions: progress of every agent, grouped by workspace](docs/screenshots/sessions.png)
+The side panel has a real Chromium. Agents open your app, click through it and take screenshots
+through Playwright MCP; pick an element with the crosshair to hand it to an agent, or send console
+errors with one click. Next to it: an **Android mirror** (phone or emulator over adb), a **terminal**
+and a **file viewer** for markdown, code, images and PDFs.
 
-## Stay within your plan
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/devices.png" alt="The Devices panel mirroring an Android phone"></td>
+    <td width="50%"><img src="docs/screenshots/history.png" alt="History of merged work with lines added and removed"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Mirror and control Android devices</sub></td>
+    <td align="center"><sub>Every merge, searchable in History</sub></td>
+  </tr>
+</table>
 
-Rings in the title bar show how much of each agent's usage limit is left (5-hour and weekly
-windows), with reset times and a projection at your current pace. Each pane shows how full its
-context window is. When one agent hits its limit, **Continue in Codex** hands the task over to
-an agent that still has room — same worktree, with the task and its progress.
+### ✅ Review and merge without the bookkeeping
 
-![Usage limits for Claude Code, Codex and OpenCode](docs/screenshots/usage.png)
+When an agent is done, a card shows what changed, the files, a test run and a screenshot of the
+running app. Cards warn when branches conflict with the base or touch the same files as another
+agent. **Merge all** puts them in a queue that merges one at a time, brings in what landed before
+and runs the tests first; a branch that conflicts goes back to its agent to resolve.
 
-## See your codebase the way the agents do
+### 📊 Stay within your plan
 
-The **Knowledge** plugin turns each project into a knowledge graph you explore as a live
-3D galaxy, a flat galaxy or a plain 2D map. Pick the engine per project:
-[graphify](https://pypi.org/project/graphifyy/) (code, docs and concepts) or
-[codegraph](https://github.com/colbymchenry/codegraph) (code only, exact calls and imports, fast to keep fresh). Ask it questions, trace paths and impact, replay call
-flows step by step — and watch which parts of the code each agent is looking at right now. Agents
-query the same graph with tools.
+Rings in the title bar show how much of each account's limit is left — 5-hour and weekly windows,
+with reset times and a projection at your current pace. Add several accounts per provider and
+winfer switches to one with room when an agent hits its limit, or hands the task to another agent
+with **Continue in …** (same worktree, with the task and its progress).
 
-![The Knowledge page: a project's knowledge graph with the agents' positions on it](docs/screenshots/knowledge.png)
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/usage.png" alt="The usage popover with limits of three Claude accounts and Codex"></td>
+    <td width="50%"><img src="docs/screenshots/limits.png" alt="Settings → Usage & limits with history charts per account"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Limits at a glance from the title bar</sub></td>
+    <td align="center"><sub>History, spend and projections per account</sub></td>
+  </tr>
+</table>
 
-## Pick the best harness for the job
+### 🧰 Also in the box
 
-**winfer bench** runs winfer code, Codex, Claude Code, pi and OpenCode on the same tasks with the
-models you pick, and compares pass rate, time, tokens and tool calls — with an overall winner, a
-timeline of every run and charts per task. Tasks come in four suites: coding, understanding,
-research and discipline (staying in scope, exact formats, ignoring planted instructions).
+- 🎙️ **Live voice.** Press <kbd>⌘</kbd> <kbd>⌥</kbd> <kbd>V</kbd> and talk: *"open two Claude panes and ask them
+  to fix the login bug"*, *"what is Codex doing?"*, *"open the dev server and click Settings"*.
+- 🔗 **Winfer Connect.** Pair your machines and servers (end-to-end encrypted, direct on the LAN):
+  see their sessions in your sidebar, start agents there and get their notifications.
+- 📱 **Mobile.** Follow your threads, answer questions and approve from your phone.
+- 🏁 **Orchestration.** Race agents on the same task, A/B test models, broadcast a prompt to many panes, save recipes.
+- 🌳 **Worktrees and branches** in the sidebar with their age and merge state; start an agent on any branch.
+- 🧩 **Plugins** from the store in Settings → Plugins: Knowledge graph, Harness Bench, Databases, Task Board,
+  Prompt Library, Secrets, Telegram, Screen Recorder and more — or [write your own](docs/plugins/README.md).
+- ⌨️ **Every shortcut can be changed**; command palette, themes, resizable everything.
 
-![winfer bench: winfer code and Codex compared on the same tasks](docs/screenshots/bench.png)
+## 📦 Install
 
-## Also in the box
+| Platform | Download |
+| --- | --- |
+| 🍎 **macOS** 11+ (Apple Silicon, Intel) | `winfer-native_<version>_macos-<arch>.dmg` |
+| 🪟 **Windows** 10+ | `winfer-native_<version>_windows-x86_64-setup.exe`, or the portable `.exe` |
+| 🐧 **Linux** x86_64 | `winfer-native_<version>_linux-x86_64.tar.gz` (needs WebKitGTK 4.1, GTK 3, ALSA) |
 
-- **Agents can use the browser.** The built-in Chromium is shared with Claude Code, Codex and
-  OpenCode through Playwright MCP: they can open your app, click through it and take screenshots.
-  Pick an element with the crosshair to hand it to an agent; send console errors with one click.
-- **Android mirroring.** See and control a phone or emulator over adb, next to the browser.
-- **Live voice.** Press <kbd>⌘ ⌥ V</kbd> and talk with winfer: "open two Claude panes and ask
-  them to fix the login bug", "what is Codex doing?", "open the dev server and click Settings".
-  An OpenAI voice model answers aloud and drives panes, agents, the browser, files and plugins —
-  on an OpenAI API key, or on your ChatGPT plan through the Codex CLI's login.
-- **Worktrees without the bookkeeping.** Existing worktrees and branches show up in the sidebar
-  with their age and whether they're merged; start an agent on any branch.
-- **A terminal tab** next to the browser for quick commands, and plain shell panes anywhere.
-- **A plugin store** in Settings → Plugins: Databases, Task Board, Prompt Library, Secrets,
-  Telegram, Screen Recorder, Cross-Project Knowledge and more — or [write your own](docs/plugins/README.md).
-- **Every shortcut can be changed**, light and dark mode, resizable everything.
+Get them from [**Releases**](https://github.com/RickyDane/winfer/releases/latest). winfer starts the
+agent CLIs you already have (`claude`, `codex`, `opencode`, …) — install and log in to them first.
 
-![winfer in light mode](docs/screenshots/light.png)
+**On a server**, `winferd` runs agents headless and pairs with your desktop. Make a pair link in
+Settings → Connect, then:
 
-## Install
+```sh
+curl -fsSL https://winfer.danehub.com/install.sh | sh -s -- --pair '<pair link>'
+```
 
-Download the latest `.dmg` (macOS 11+, Apple Silicon and Intel), the `.exe` / `.msi` installer (Windows 10+)
-or the `.AppImage` / `.deb` / `.rpm` (Linux x86_64) from [Releases](https://github.com/RickyDane/winfer/releases/latest). winfer starts the agent CLIs
-you already have installed (`claude`, `codex`, `opencode`, …) — install and log in to them first.
+> [!TIP]
+> **Nebula channel** — every change on `main` ships right away as a pre-release (`vX.Y.Z-N`). Pick your
+> channel under Settings → Updates: **Stable** only offers stable releases, **Nebula** every build.
+> Updates install in place. Maintainers promote a Nebula build with the **stable** workflow in Actions.
 
-**Nebula channel** — every change on `main` is built right away as a pre-release (`vX.Y.Z-N`) on
-[Releases](https://github.com/RickyDane/winfer/releases). Pick which updates you get under Settings (bottom
-left): **Stable** only offers stable releases, **Nebula** every build, stable ones included. Installs start on
-the channel of the build you downloaded.
-Maintainers promote a Nebula build to stable with the **stable** workflow in Actions.
+<details>
+<summary><b>Internal sites: self-signed certificates and SSO</b></summary>
+<br>
 
-## Internal sites in the browser
+Plain `http://` URLs work. For an HTTPS site with an untrusted, expired or self-signed certificate,
+click **TLS** in the browser toolbar, confirm **Allow invalid certificates**, then reload. This turns
+certificate checks off for **all tabs in that workspace's browser session**, not for winfer's own
+requests. The warning stays visible; **Enable certificate checks** restores verification. Checks are
+on by default and the opt-in is not saved across browser restarts.
 
-Plain `http://` URLs are supported. For an HTTPS site with an untrusted, expired or self-signed
-certificate, click **TLS** in the browser toolbar, confirm **Allow invalid certificates**, then
-reload. This turns certificate checks off for **all tabs in that workspace's browser session**,
-not for winfer's own requests. The warning stays visible; use **Enable certificate checks** to
-restore verification. Checks are on by default and the opt-in is not saved across browser restarts.
-
-Windows/domain SSO (Negotiate/NTLM) is separate from certificate verification. To let the browser
-use your OS login for trusted internal servers, fully quit winfer and launch it with
-`WINFER_BROWSER_SSO_HOSTS` set to comma-separated **exact hostnames**, for example in PowerShell:
+Windows/domain SSO (Negotiate/NTLM) is separate. To let the browser use your OS login for trusted
+internal servers, quit winfer and launch it with `WINFER_BROWSER_SSO_HOSTS` set to comma-separated
+**exact hostnames**, e.g. in PowerShell:
 
 ```powershell
 $env:WINFER_BROWSER_SSO_HOSTS = 'local.myhome.example'
-# Launch winfer from this shell, or use `pnpm tauri dev` when building from source.
+# then launch winfer from this shell
 ```
 
 Only add hosts you trust with your domain identity. URLs and wildcards are rejected; credential
-delegation is not enabled. SSO requires usable OS/domain credentials and server support; it does
-not sign in with a different Microsoft account or display a username/password dialog.
+delegation is not enabled. SSO needs usable OS/domain credentials and server support; it does not
+sign in with a different account or show a username/password dialog.
+</details>
 
-## Build from source
+## 🛠️ Build from source
 
-Requirements: Node 20+, pnpm, Rust (stable) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/).
+winfer is the native app in [`native/`](native/README.md) (Rust, GPUI). You need Rust (stable).
 
 ```sh
-pnpm install
-pnpm tauri dev      # run the app
-pnpm tauri build    # build an installer
-pnpm test           # frontend tests
-cd src-tauri && cargo test
+cd native
+cargo run -p winfer-app --bin winfer-native   # run the app
+cargo test -p winfer-app                      # tests
 ```
 
-`pnpm dev` alone runs the UI in a browser against a mock backend. The screenshots above come from
-its showcase mode (`?showcase=hero`, `overview`, `review`, `usage`, `sessions`, `light`, `knowledge`
-or `bench`): start `pnpm dev`, then run `scripts/screenshots.sh` (or `scripts/screenshots.sh bench`
-for one scene).
-
-The GPUI app is in `native/`. On macOS its browser panel shows pages as native views of a Chromium
-(CEF) inside the app, which only an app bundle can have:
+On macOS the browser panel shows pages as native views of an embedded Chromium (CEF), which only an
+app bundle can have:
 
 ```sh
 brew install cmake ninja                # CEF's wrapper needs them
 cd native && scripts/dev-app-macos.sh   # a debug bundle; downloads CEF once, checked by hash
-cargo run -p winfer-app                 # without it: pages come as a picture of a headless Chromium
 ```
 
-The picture is also what Windows, Linux and other machines' workspaces show. To get it in a
-macOS bundle, start that with `WINFER_BROWSER_ENGINE=stream`.
+Without it (and on Windows, Linux and other machines' workspaces) pages come as a picture of a
+headless Chromium. Packaging, the update feed and all development aids are described in
+[native/README.md](native/README.md); the manual test checklist is in [TESTING.md](TESTING.md).
 
-See [TESTING.md](TESTING.md) for the manual test checklist.
+The screenshots above come from the debug build's demo modes, with throwaway data and scripted
+chats: build it, then run `native/scripts/readme-screenshots.sh` (or name scenes, e.g.
+`native/scripts/readme-screenshots.sh hero home`).
+
+<br>
+
+<p align="center">
+  <img src="design/logo.svg" width="28" alt=""><br>
+  <sub>Made for people who'd rather review than wait.</sub>
+</p>
