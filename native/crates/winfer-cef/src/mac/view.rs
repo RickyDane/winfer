@@ -207,6 +207,15 @@ pub fn page_has_focus(host: *mut c_void) -> bool {
     hole.is_some_and(|(host, container)| host.window().and_then(|w| focused_view(&w)).is_some_and(|f| f.isDescendantOf(&container)))
 }
 
+/// Whether another native view in the window of GPUI view `host` has the keyboard: a plugin's page
+/// or an HTML file's, which are web views of their own.
+pub fn other_has_focus(host: *mut c_void) -> bool {
+    // SAFETY: the caller's live GPUI view.
+    let view: &NSView = unsafe { &*(host as *const NSView) };
+    let focused = view.window().and_then(|w| focused_view(&w));
+    focused.is_some_and(|f| !std::ptr::eq(&*f, view) && f.isDescendantOf(view)) && !page_has_focus(host)
+}
+
 /// Takes the keyboard from the page back to GPUI.
 pub fn focus_host(host: *mut c_void) {
     if page_has_focus(host) {

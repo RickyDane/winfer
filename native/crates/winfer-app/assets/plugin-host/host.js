@@ -466,5 +466,7 @@
       }
     },
   };
+  // A click in here doesn't reach the app: it would go on giving shortcuts to what had focus before.
+  window.addEventListener("focus", () => post({ kind: "focus" }));
   post({ kind: "ready" });
 })();

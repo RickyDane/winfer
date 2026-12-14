@@ -1105,4 +1105,4 @@ pub fn stop() {
     shutdown();
 }
 
-pub use view::{Frame as ViewFrame, focus_host, page_has_focus, prepare, set_backdrop, set_covered};
+pub use view::{Frame as ViewFrame, focus_host, other_has_focus, page_has_focus, prepare, set_backdrop, set_covered};

@@ -302,6 +302,7 @@ pub fn mouse(window: &mut Window, hitbox: Hitbox, keep: bool) {
                 if WANTS_KEYS.get()
                     && let Some(target) = shown_in(host)
                     && !winfer_cef::page_has_focus(host as *mut c_void)
+                    && !winfer_cef::other_has_focus(host as *mut c_void)
                 {
                     winfer_cef::focus(&target, true);
                 }
@@ -338,6 +339,10 @@ fn shown_in(host: HostView) -> Option<String> {
 /// the page the keyboard there (WebView2's `MoveFocus`, say) would activate that window, taking
 /// it from the one the user is typing in (the undocked browser stole the composer's clicks so).
 /// The window repaints as it's activated again, and the page gets the keyboard back then.
+///
+/// Nor from another page in the window (a plugin's, an HTML file's): a click into one doesn't
+/// reach GPUI, so the panel still has GPUI's focus, and any repaint would take the keyboard back.
+/// A click on something of GPUI's takes it from that page first (`Root::reclaim_keyboard`).
 pub fn keyboard(window: &Window, target: &str, wanted: bool) {
     let Some(host) = host_view(window) else { return };
     let active = window.is_window_active();
@@ -351,7 +356,7 @@ pub fn keyboard(window: &Window, target: &str, wanted: bool) {
             return;
         }
         match (wanted, winfer_cef::page_has_focus(host as *mut c_void)) {
-            (true, false) if active => winfer_cef::focus(&target, true),
+            (true, false) if active && !winfer_cef::other_has_focus(host as *mut c_void) => winfer_cef::focus(&target, true),
             (false, true) => winfer_cef::focus_host(host as *mut c_void),
             _ => {}
         }
