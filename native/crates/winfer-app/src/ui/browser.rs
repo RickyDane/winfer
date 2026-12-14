@@ -1724,6 +1724,11 @@ impl BrowserPanel {
                 self.active_tab.remove(&workspace);
             }
         }
+        for old in self.tabs.get(&workspace).into_iter().flatten() {
+            if tabs.iter().any(|t| t.id == old.id && t.url != old.url) {
+                self.agents.left_page(&old.id, Instant::now());
+            }
+        }
         let had_tabs = self.tabs.get(&workspace).is_some_and(|t| !t.is_empty());
         self.tabs.insert(workspace.clone(), tabs);
         self.show_coming_tab();
@@ -1796,18 +1801,29 @@ impl BrowserPanel {
     }
 
     /// Looks for the element an agent is at in the shown tab, at `point` or with the keyboard, to
-    /// outline it.
+    /// outline it for as long as it's there.
     fn find_agent_target(&self, tab: &str, point: Option<(f64, f64)>, cx: &mut Context<Self>) {
         let Some(workspace) = self.active().filter(|(_, t)| t.id == tab && self.visible).map(|(w, _)| w.clone()) else { return };
-        let (tab, asked) = (tab.to_string(), Instant::now());
+        let tab = tab.to_string();
         cx.spawn(async move |this, cx| {
-            let target = tab.clone();
-            // Only a hint: a page that's loading, or an older winfer there, has no answer.
-            let Ok(Ok(found)) = tauri::async_runtime::spawn(ops::agent_target(workspace, target, point)).await else { return };
-            let _ = this.update(cx, |this, cx| {
-                this.agents.found(&tab, found, asked, Instant::now());
-                cx.notify();
-            });
+            let mut outlined = None;
+            loop {
+                let asked = Instant::now();
+                // Only a hint: a page that's loading, or an older winfer there, has no answer.
+                let Ok(Ok(found)) = tauri::async_runtime::spawn(ops::agent_target(workspace.clone(), tab.clone(), point)).await else { return };
+                let again = this.update(cx, |this, cx| {
+                    cx.notify();
+                    match outlined {
+                        None => this.agents.found(&tab, found, asked, Instant::now()),
+                        Some(was) => this.agents.still(&tab, was, found, Instant::now()),
+                    }
+                });
+                if !again.unwrap_or(false) {
+                    return;
+                }
+                outlined = outlined.or(found);
+                cx.background_executor().timer(agent::TICK).await;
+            }
         })
         .detach();
     }

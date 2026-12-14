@@ -333,15 +333,40 @@ impl Agents {
         looks
     }
 
-    /// What was looked for at `asked`: the element the agent is at.
-    pub fn found(&mut self, tab: &str, rect: Option<AgentTarget>, asked: Instant, now: Instant) {
+    /// What was looked for at `asked`: the element the agent is at. Whether that got an outline just
+    /// now: it is to be looked for every [`TICK`] then, for [`Self::still`].
+    pub fn found(&mut self, tab: &str, rect: Option<AgentTarget>, asked: Instant, now: Instant) -> bool {
         let id = self.id();
-        let Some(p) = self.tabs.get_mut(tab).filter(|p| p.phase != Phase::Leaving && p.moved.is_none_or(|m| m < asked)) else { return };
+        let Some(p) = self.tabs.get_mut(tab).filter(|p| p.phase != Phase::Leaving && p.moved.is_none_or(|m| m < asked)) else { return false };
         match (rect, p.outline.as_mut()) {
             (Some(rect), Some(o)) if o.rect == rect && !o.leaving => o.until = now + OUTLINE,
-            (Some(rect), _) => p.outline = Some(Outline { id, rect, until: now + OUTLINE, leaving: false }),
+            (Some(rect), _) => {
+                p.outline = Some(Outline { id, rect, until: now + OUTLINE, leaving: false });
+                return true;
+            }
             (None, Some(o)) => o.until = now,
             (None, None) => {}
+        }
+        false
+    }
+
+    /// Where the outlined element was, at `was`, there is `rect` now: its outline goes with it.
+    /// Whether to look again.
+    pub fn still(&mut self, tab: &str, was: AgentTarget, rect: Option<AgentTarget>, now: Instant) -> bool {
+        let id = self.id();
+        // Another one may have the outline by now, or none.
+        let Some(o) = self.tabs.get_mut(tab).and_then(|p| p.outline.as_mut()).filter(|o| o.rect == was && !o.leaving) else { return false };
+        let there = rect.is_some_and(|r| near(&r, &was));
+        if !there {
+            (o.leaving, o.until, o.id) = (true, now, id);
+        }
+        there
+    }
+
+    /// The tab shows another page.
+    pub fn left_page(&mut self, tab: &str, now: Instant) {
+        if let Some(p) = self.tabs.get_mut(tab) {
+            p.page_moved(now);
         }
     }
 
@@ -566,6 +591,11 @@ fn inside(r: &AgentTarget, (x, y): (f32, f32)) -> bool {
     (r.x..=r.x + r.width).contains(&x) && (r.y..=r.y + r.height).contains(&y)
 }
 
+/// The same element, if it maybe gave way a little as it was pressed.
+fn near(a: &AgentTarget, b: &AgentTarget) -> bool {
+    [a.x - b.x, a.y - b.y, a.x + a.width - b.x - b.width, a.y + a.height - b.y - b.height].iter().all(|d| d.abs() <= 4.0)
+}
+
 /// Closes in on its element, and fades once it's over.
 fn outline(o: Outline, view: &View, c: Colors) -> AnyElement {
     let (x, y) = (o.rect.x as f32 * view.sx, o.rect.y as f32 * view.sy);
@@ -734,7 +764,7 @@ mod tests {
         let (mut a, start) = (Agents::default(), Instant::now());
         let rect = AgentTarget { x: 1.0, y: 2.0, width: 30.0, height: 10.0, radius: 4.0 };
         a.mouse("t", mouse("mouseMoved", 5.0, 5.0), start);
-        a.found("t", Some(rect), start, start + MS * 10);
+        assert!(a.found("t", Some(rect), start, start + MS * 10));
         assert!(a.tabs["t"].outline.is_some_and(|o| !o.leaving));
         let over = start + MS * 10 + OUTLINE;
         a.tick(over);
@@ -745,10 +775,35 @@ mod tests {
         let wheel = Mouse { delta: (0.0, -120.0), ..mouse("mouseWheel", 5.0, 5.0) };
         assert!(!a.mouse("t", wheel, over + MS * 300));
         assert_eq!(a.tabs["t"].wheel.unwrap().way, Way::Up);
-        a.found("t", Some(rect), over + MS * 290, over + MS * 310);
+        assert!(!a.found("t", Some(rect), over + MS * 290, over + MS * 310));
         assert!(a.tabs["t"].outline.is_none());
         // And the same point is worth another look.
         assert!(a.mouse("t", mouse("mouseMoved", 5.0, 5.0), over + MS * 400));
         assert_eq!(a.tabs["t"].phase, Phase::Working);
+    }
+
+    #[test]
+    fn an_outline_goes_with_its_element() {
+        let (mut a, start) = (Agents::default(), Instant::now());
+        let button = AgentTarget { x: 10.0, y: 10.0, width: 80.0, height: 30.0, radius: 4.0 };
+        let shown = |a: &Agents| a.tabs["t"].outline.is_some_and(|o| !o.leaving);
+        a.mouse("t", mouse("mousePressed", 20.0, 20.0), start);
+        assert!(a.found("t", Some(button), start, start + MS));
+        // Found again, by the press after the move there: the first look goes on alone.
+        assert!(!a.found("t", Some(button), start + MS, start + MS * 2));
+        // It gives way as it's pressed.
+        let pressed = AgentTarget { x: 11.0, y: 11.0, width: 78.0, height: 28.0, radius: 4.0 };
+        assert!(a.still("t", button, Some(pressed), start + MS * 250) && shown(&a));
+        // Something else is there now, or nothing.
+        let link = AgentTarget { x: 10.0, y: 12.0, width: 120.0, height: 18.0, radius: 0.0 };
+        assert!(!a.still("t", button, Some(link), start + MS * 500) && !shown(&a));
+        assert!(a.found("t", Some(link), start + MS * 600, start + MS * 610));
+        assert!(!a.still("t", button, None, start + MS * 700) && shown(&a));
+        assert!(!a.still("t", link, None, start + MS * 800) && !shown(&a));
+        // Another page: at once, whatever was found on the one before.
+        assert!(a.found("t", Some(link), start + MS * 900, start + MS * 910));
+        a.left_page("t", start + MS * 950);
+        assert!(a.tabs["t"].outline.is_none());
+        assert!(!a.found("t", Some(link), start + MS * 940, start + MS * 960));
     }
 }
