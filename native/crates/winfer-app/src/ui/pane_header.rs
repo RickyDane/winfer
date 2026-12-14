@@ -1832,8 +1832,12 @@ impl Root {
     }
 
     /// The winfer code chat behind a pane: an agent pane's, or a Home orchestrator's (hidden, no pane of its own).
-    fn chat_model(&self, pane_id: &str) -> Option<Entity<crate::code::session::CodeModel>> {
+    pub(super) fn chat_model(&self, pane_id: &str) -> Option<Entity<crate::code::session::CodeModel>> {
         self.code_models.get(pane_id).cloned().or_else(|| self.home_model(pane_id))
+    }
+
+    pub(super) fn has_bg_items(&self, pane_id: &str, cx: &App) -> bool {
+        !self.running_bg_items(pane_id, cx).is_empty()
     }
 
     /// Running subagents and background shells for a pane (from both `winfer code` and winfer's MCP `bg` tool).

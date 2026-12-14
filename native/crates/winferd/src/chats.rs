@@ -92,6 +92,11 @@ pub fn note_user(pane: &str, text: &str) {
     push_soon(pane);
 }
 
+/// Whether the chat has something going on that its process must be there for.
+pub fn busy(pane: &str) -> bool {
+    CHATS.lock().get(pane).is_some_and(|c| winfer_core::standby::chat_busy(&c.state))
+}
+
 pub fn forget(pane: &str) {
     CHATS.lock().remove(pane);
     WATCHING.lock().remove(pane);

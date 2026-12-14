@@ -12,6 +12,7 @@ use winfer_backend::{mcp, providers, pty, store};
 use winfer_core::code::protocol::{Cmd, Mode};
 use winfer_core::code::state::{Attachment, attachments_from_json, pack_attachments};
 use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Workspace, WorktreeInfo, clean_agent_title, is_task_title};
+use winfer_core::standby::{self, Action, PaneFacts};
 use winfer_core::terminal::{self, CodeHooks, Event, SESSIONS, SpawnSettings};
 use winfer_core::thread_share::{self, SharedThread};
 use winfer_core::{backend, connect, connect_term, settle, status};
@@ -39,6 +40,8 @@ pub struct Host {
     ticks: std::sync::atomic::AtomicU64,
     /// When quiet threads were last looked for (ms since the epoch).
     settle_checked: Mutex<Option<u64>>,
+    /// Settled threads whose agents can't stand by for now, and since when.
+    kept_up: Mutex<HashMap<String, std::time::Instant>>,
     /// The threads as last pushed.
     threads: Mutex<Option<Vec<SharedThread>>>,
 }
@@ -103,7 +106,7 @@ impl Host {
         // First of all: paired machines ask as soon as their link is up (handled once loaded).
         let forward = tx.clone();
         backend::app().listen_any(move |event, payload| {
-            if matches!(event, "pty://exit" | "agent://status" | "connect://message" | "connect://peer" | "mcp://call" | "usage://report" | "mobile://request") {
+            if matches!(event, "pty://exit" | "agent://status" | "connect://message" | "connect://peer" | "mcp://call" | "usage://report" | "mobile://request" | "bg://task") {
                 let _ = forward.try_send(Event::Backend(event.to_string(), payload.clone()));
             }
         });
@@ -119,6 +122,7 @@ impl Host {
             first_messages: Mutex::default(),
             ticks: Default::default(),
             settle_checked: Default::default(),
+            kept_up: Default::default(),
             threads: Default::default(),
         });
         let _ = HOST.set(host.clone());
@@ -222,6 +226,10 @@ impl Host {
                 s.starting.remove(&id);
                 s.set_pane_status(&id, AgentStatus::Error, false);
             }
+            Event::Standby(id) => {
+                self.state.lock().starting.remove(&id);
+            }
+            Event::Wake(id) => self.on_standby_input(&id),
             Event::Backend(name, payload) => self.on_backend(&name, &payload),
             _ => {}
         }
@@ -238,6 +246,10 @@ impl Host {
                 let id = payload["paneId"].as_str().unwrap_or_default().to_string();
                 let code = payload["code"].as_u64().unwrap_or(0) as u32;
                 let pid = payload["pid"].as_u64().map(|p| p as u32);
+                // Put on standby: not over, and the machines showing it keep following it.
+                if terminal::stood_down(&id, pid) {
+                    return;
+                }
                 connect_term::exited(&id, code);
                 if terminal::on_exit(&id, code, pid) {
                     let next = if code == 0 { AgentStatus::Done } else { AgentStatus::Error };
@@ -257,6 +269,7 @@ impl Host {
                 self.on_message(&format!("phone:{device}"), &payload["msg"]);
             }
             "usage://report" => crate::limits::report(self, payload),
+            "bg://task" => standby::note_background(payload),
             _ => {}
         }
     }
@@ -279,6 +292,7 @@ impl Host {
             crate::review::finished(id);
         }
         self.settle_threads(n);
+        self.standby_threads();
         self.push_changes();
         if let Some(host) = HOST.get() {
             crate::review::tick(host);
@@ -298,6 +312,98 @@ impl Host {
         let ago = self.settle_checked.lock().replace(now).map(|at| now.saturating_sub(at));
         let (enabled, hours) = (s.auto_settle, s.auto_settle_hours);
         s.thread_marks.sweep(&thread_share::candidates(&threads), now, hours, enabled, ago);
+    }
+
+    // ---- standing by (see `winfer_core::standby`) ----
+
+    /// Ends the agents of settled threads and starts those of threads moved back.
+    fn standby_threads(&self) {
+        let threads = {
+            let s = self.state.lock();
+            standby_facts(&s, |pane| self.standby_fact(&s, pane))
+        };
+        let mut kept = self.kept_up.lock();
+        kept.retain(|key, at| at.elapsed() < std::time::Duration::from_secs(60) && threads.iter().any(|t| t.1 && t.0 == *key));
+        for (key, settled, facts) in threads {
+            match standby::decide(settled, &facts) {
+                Action::Wake(panes) => panes.iter().for_each(|p| self.wake_pane(p)),
+                // Whether the conversations are on disk is only looked up now: it reads files.
+                Action::StandBy(panes) if !kept.contains_key(&key) => {
+                    let (all, providers) = {
+                        let s = self.state.lock();
+                        (panes.iter().filter_map(|p| s.pane(p).cloned()).collect::<Vec<_>>(), s.providers.clone())
+                    };
+                    let lost: Vec<&str> = all.iter().filter(|p| !standby::resumable(p, &providers)).map(|p| p.id.as_str()).collect();
+                    // As things are by now.
+                    let s = self.state.lock();
+                    let Some((_, true, mut facts)) = standby_facts(&s, |pane| self.standby_fact(&s, pane)).into_iter().find(|t| t.0 == key) else { continue };
+                    drop(s);
+                    facts.iter_mut().for_each(|f| f.resumable = !lost.contains(&f.id.as_str()));
+                    match standby::decide(true, &facts) {
+                        Action::StandBy(panes) => panes.iter().for_each(|p| {
+                            terminal::stand_by(p);
+                        }),
+                        _ => {
+                            kept.insert(key, std::time::Instant::now());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn standby_fact(&self, s: &AppState, pane: &Pane) -> PaneFacts {
+        let session = SESSIONS.get(&pane.id);
+        let has = |f: &dyn Fn(&terminal::Session) -> bool| session.as_ref().is_some_and(|s| f(s));
+        PaneFacts {
+            id: pane.id.clone(),
+            running: has(&|s| s.running()),
+            standby: has(&|s| s.is_standby()),
+            busy: matches!(pane.status, AgentStatus::Working | AgentStatus::NeedsInput)
+                || has(&|s| s.is_waking() || s.has_unsent())
+                || s.starting.contains_key(&pane.id)
+                || self.first_messages.lock().contains_key(&pane.id)
+                || standby::has_background(&pane.id)
+                || crate::chats::busy(&pane.id),
+            resumable: true,
+        }
+    }
+
+    /// Marks the pane's thread as used now; it is no longer settled.
+    fn touch_thread_of(&self, pane: &str) {
+        let now = winfer_core::usage::now_ms() as u64;
+        let mut s = self.state.lock();
+        let key = thread_key_of(&s, pane);
+        if let Some(key) = key {
+            s.thread_marks.touch(&key, now);
+        }
+    }
+
+    /// Someone wrote to a pane that stands by: its thread is in use again.
+    fn on_standby_input(&self, id: &str) {
+        self.touch_thread_of(id);
+        self.standby_threads();
+        // Archived: this one alone.
+        self.wake_pane(id);
+        self.push_changes();
+    }
+
+    fn is_settled(&self, pane: &str) -> bool {
+        let s = self.state.lock();
+        thread_key_of(&s, pane).is_some_and(|key| s.thread_marks.settled(&key).is_some())
+    }
+
+    fn wake_pane(&self, id: &str) {
+        if !terminal::is_standby(id) {
+            return;
+        }
+        let Some((mut pane, settings)) = self.pane_to_start(id) else { return };
+        // The account it ran on has its conversation.
+        pane.account_id = pane.account_id.or_else(|| SESSIONS.get(id).and_then(|s| s.launched()).and_then(|(p, _)| p.account_id));
+        if terminal::wake(id, pane, settings, self.events.clone()) {
+            self.state.lock().starting.insert(id.to_string(), "process");
+        }
     }
 
     /// Settles, archives or closes one of this server's threads for a paired machine. Returns the
@@ -338,6 +444,9 @@ impl Host {
             closed.iter().for_each(|p| crate::review::drop_for_pane(p));
         }
         eprintln!("{kind} {key} from {via}");
+        if kind == "thread.settle" {
+            self.standby_threads();
+        }
         self.save();
         // Told even if nothing changed: the one who asked already shows it done.
         *self.threads.lock() = None;
@@ -994,6 +1103,7 @@ impl Host {
         if !running {
             // Not started since the daemon started (or ended): start it, and the text goes in once
             // it's up (a chat takes it as its first message; a terminal agent once it has drawn).
+            self.touch_thread_of(&pane.id);
             if pane.provider == "winfer" {
                 self.first_messages.lock().insert(pane.id.clone(), FirstChatMessage { text: text.to_string(), attachments: Vec::new() });
                 self.start_pane(&pane.id);
@@ -1035,6 +1145,7 @@ impl Host {
     fn type_into_chat(&self, pane: &Pane, text: &str, attachments: Vec<Attachment>) {
         let running = SESSIONS.get(&pane.id).is_some_and(|s| s.spawned.load(Ordering::Relaxed) && !s.exited.load(Ordering::Relaxed));
         if !running {
+            self.touch_thread_of(&pane.id);
             self.first_messages.lock().insert(pane.id.clone(), FirstChatMessage { text: text.to_string(), attachments });
             self.start_pane(&pane.id);
         } else if SESSIONS.get(&pane.id).is_some_and(|s| s.is_code()) {
@@ -1077,22 +1188,26 @@ impl Host {
         self.state.lock().pane(pane).is_some_and(|p| p.provider == "winfer" && p.custom_title.as_deref().is_some_and(is_task_title))
     }
 
-    /// Starts a pane's process (no window here: panes start when asked for).
+    /// The pane and what its process starts with; None while its setup waits for an answer.
+    fn pane_to_start(&self, id: &str) -> Option<(Pane, SpawnSettings)> {
+        let s = self.state.lock();
+        if s.pane_setups.get(id).is_some_and(|st| st.blocks_auto_spawn()) {
+            return None;
+        }
+        let pane = s.pane(id)?.clone();
+        let mut settings = SpawnSettings::of(&s, &pane);
+        // A task orchestrator for a desktop's Home: autonomous, with its role.
+        if pane.provider == "winfer" && pane.custom_title.as_deref().is_some_and(is_task_title) {
+            settings.auto_approve = true;
+            settings.system_prompt = [TASK_ROLE.trim(), ROUTING.trim(), settings.system_prompt.trim()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+        }
+        Some((pane, settings))
+    }
+
+    /// Starts a pane's process (no window here: panes start when asked for). One of a settled
+    /// thread only shows its history, until the thread is used again.
     fn start_pane(&self, id: &str) {
-        let (pane, settings) = {
-            let s = self.state.lock();
-            if s.pane_setups.get(id).is_some_and(|st| st.blocks_auto_spawn()) {
-                return;
-            }
-            let Some(pane) = s.pane(id).cloned() else { return };
-            let mut settings = SpawnSettings::of(&s, &pane);
-            // A task orchestrator for a desktop's Home: autonomous, with its role.
-            if pane.provider == "winfer" && pane.custom_title.as_deref().is_some_and(is_task_title) {
-                settings.auto_approve = true;
-                settings.system_prompt = [TASK_ROLE.trim(), ROUTING.trim(), settings.system_prompt.trim()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
-            }
-            (pane, settings)
-        };
+        let Some((pane, settings)) = self.pane_to_start(id) else { return };
         let session = SESSIONS.get_or_create(id, &self.events);
         if session.spawned.load(Ordering::Relaxed) {
             return;
@@ -1114,6 +1229,9 @@ impl Host {
             });
         }
         session.resize(120, 32);
+        if pane.provider != "shell" && pane.resume && self.is_settled(id) {
+            session.keep_down();
+        }
         terminal::spawn(session, pane, settings, self.events.clone());
     }
 
@@ -1624,11 +1742,33 @@ fn send_chat_text(pane_id: &str, text: &str) {
         write_chat(pane_id, &Cmd::Send { text: text.to_string(), images: vec![], files: vec![], skill: None, steer: false });
     } else {
         let line = format!("{text}\n");
+        // Standing by: it goes in once the agent is up again.
+        if SESSIONS.get(pane_id).is_some_and(|s| s.hold(&line)) {
+            return;
+        }
         let id = pane_id.to_string();
         backend::background(move || {
             let _ = pty::pty_write(backend::app().state(), id, line);
         });
     }
+}
+
+/// The thread a pane belongs to, by its key.
+fn thread_key_of(s: &AppState, pane: &str) -> Option<String> {
+    thread_share::pane_threads(s).into_iter().find(|t| t.main.as_deref() == Some(pane) || t.panes.iter().any(|p| p == pane)).map(|t| t.key)
+}
+
+/// Threads with something to decide (settled, or with agents standing by): their key, whether
+/// they're settled, and their agents. An archived agent that stands by stays down.
+fn standby_facts(s: &AppState, fact: impl Fn(&Pane) -> PaneFacts) -> Vec<(String, bool, Vec<PaneFacts>)> {
+    thread_share::pane_threads(s)
+        .into_iter()
+        .filter_map(|t| {
+            let settled = s.thread_marks.settled(&t.key).is_some();
+            let facts: Vec<PaneFacts> = t.main.iter().chain(&t.panes).filter_map(|p| s.pane(p)).map(|p| (p.archived, fact(p))).filter(|(archived, f)| !(*archived && f.standby)).map(|(_, f)| f).collect();
+            (settled || facts.iter().any(|f| f.standby)).then_some((t.key, settled, facts))
+        })
+        .collect()
 }
 
 /// A thread of what the agent's terminal shows (no transcript to read).
@@ -1649,6 +1789,10 @@ fn upload_answer(msg: &Value) -> Value {
 
 pub(crate) fn write_chat(pane_id: &str, cmd: &Cmd) {
     let line = format!("{}\n", cmd.json());
+    // Standing by: taken (and shown on the machines following it) to go in once it's up again.
+    if SESSIONS.get(pane_id).is_some_and(|s| s.hold(&line)) {
+        return;
+    }
     let echo = connect_term::chat_echo(&line);
     if !echo.is_empty() {
         connect_term::tap(pane_id, echo.as_bytes(), true);
@@ -1752,7 +1896,7 @@ fn server_tools() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AddPane, AppState, FirstChatMessage, chat_send_cmd, is_task_title, parse_new_pane_add, spawn_workspace};
+    use super::{Action, AddPane, AppState, FirstChatMessage, PaneFacts, chat_send_cmd, is_task_title, parse_new_pane_add, spawn_workspace, standby, standby_facts, thread_key_of};
     use serde_json::json;
     use winfer_core::code::protocol::Cmd;
     use winfer_core::code::state::Attachment;
@@ -1769,6 +1913,33 @@ mod tests {
         let pane = s.add_pane("claude", AddPane { workspace_id: Some(web), worktree: Some(false), ..Default::default() });
         assert!(!s.pane(&pane).unwrap().wants_worktree);
         assert_eq!(s.workspaces.len(), 2);
+    }
+
+    #[test]
+    fn an_agent_and_those_it_started_stand_by_and_wake_together() {
+        let mut s = AppState::default();
+        let ws = s.workspace_for_folder("/srv/api", "api");
+        let add = |parent: Option<String>| AddPane { workspace_id: Some(ws.clone()), worktree: Some(false), parent_pane: parent, ..Default::default() };
+        let main = s.add_pane("winfer", add(None));
+        let sub = s.add_pane("claude", add(Some(main.clone())));
+        let shell = s.add_pane("shell", add(None));
+        let other = s.add_pane("claude", add(None));
+        let key = thread_key_of(&s, &sub).unwrap();
+        assert_eq!(Some(&key), thread_key_of(&s, &main).as_ref());
+        assert_eq!(thread_key_of(&s, &shell), None);
+        let up = |id: &str| PaneFacts { id: id.into(), running: true, resumable: true, ..Default::default() };
+        assert!(standby_facts(&s, |p| up(&p.id)).is_empty(), "nothing is settled: {other}");
+        s.thread_marks.settle(&key, 1, false);
+        let threads = standby_facts(&s, |p| up(&p.id));
+        assert_eq!(threads.len(), 1);
+        assert_eq!(standby::decide(threads[0].1, &threads[0].2), Action::StandBy(vec![main.clone(), sub.clone()]));
+        s.thread_marks.touch(&key, 2);
+        let down = |id: &str| PaneFacts { running: false, standby: true, ..up(id) };
+        let threads = standby_facts(&s, |p| if p.id == other { up(&p.id) } else { down(&p.id) });
+        assert_eq!(standby::decide(threads[0].1, &threads[0].2), Action::Wake(vec![main.clone(), sub.clone()]));
+        s.pane_mut(&main).unwrap().archived = true;
+        s.pane_mut(&sub).unwrap().archived = true;
+        assert!(standby_facts(&s, |p| if p.id == other { up(&p.id) } else { down(&p.id) }).is_empty(), "archived: stays down");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use crate::backend;
 use crate::model::{AgentStatus, AppState};
-use crate::terminal::SESSIONS;
+use crate::terminal::{SESSIONS, is_standby};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -106,7 +106,7 @@ fn notify_user(state: &mut impl Cell, id: &str, status: AgentStatus, message: Op
 /// A terminal notification (OSC 9/777, bell): only new questions count for hook agents.
 pub fn notice(state: &mut impl Cell, id: &str, message: Option<String>) {
     let s = state.get();
-    let Some(pane) = s.pane(id) else { return };
+    let Some(pane) = s.pane(id).filter(|_| !is_standby(id)) else { return };
     if pane.provider == "shell" || (pane.status == AgentStatus::Done && s.has_hooks(pane)) {
         return;
     }
@@ -140,7 +140,7 @@ pub fn set_task(state: &mut impl Cell, id: &str, line: &str) {
 /// Output arrived from an agent without hooks.
 pub fn output(state: &mut impl Cell, id: &str) {
     let s = state.get();
-    if s.pane(id).is_some_and(|p| p.provider != "shell" && !s.has_hooks(p) && p.status != AgentStatus::Working) {
+    if !is_standby(id) && s.pane(id).is_some_and(|p| p.provider != "shell" && !s.has_hooks(p) && p.status != AgentStatus::Working) {
         let focused = window_focused();
         let id = id.to_string();
         state.set(&mut |s| {
@@ -151,7 +151,8 @@ pub fn output(state: &mut impl Cell, id: &str) {
 
 /// An `agent://status` event from an agent's hooks.
 pub fn hook(state: &mut impl Cell, payload: &Value) -> bool {
-    let Some(id) = payload["paneId"].as_str() else { return false };
+    // Parting words of an agent that was put on standby: it didn't just finish or fail.
+    let Some(id) = payload["paneId"].as_str().filter(|id| !is_standby(id)) else { return false };
     GUESSED.lock().unwrap().remove(id);
     if let Some(session) = payload["session"].as_str() {
         let (id, session) = (id.to_string(), session.to_string());

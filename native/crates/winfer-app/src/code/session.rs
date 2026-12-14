@@ -263,6 +263,11 @@ impl CodeModel {
         }
     }
 
+    /// Something the user sent hasn't reached the process yet.
+    pub fn unsent(&self) -> bool {
+        self.uploading.is_some() || !self.pending.is_empty() || !self.state.outbox.is_empty()
+    }
+
     /// Writes the commands the state queued, holding them until the process is up.
     pub fn flush(&mut self, cx: &mut Context<Self>) {
         self.drain(cx);

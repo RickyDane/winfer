@@ -1045,7 +1045,7 @@ impl CodeState {
                 (self.speed, self.speed_armed) = (None, false);
                 self.turn_errored = false;
             }
-            Ev::Restore { transcript, subagents } => {
+            Ev::Restore { transcript, subagents, quiet } => {
                 let mut turns = Vec::new();
                 for e in transcript {
                     let ms = e.ms.filter(|ms| *ms >= 1000);
@@ -1065,7 +1065,9 @@ impl CodeState {
                     let ev = TaskEv { id: r.id, parent: r.parent, tool_id: r.tool_id, description: Some(r.title.clone()), title: Some(r.title), agent: Some(r.agent), model: r.model, status: Some(r.status), tools: Some(r.tools), ..Default::default() };
                     self.tasks.push(CodeTask { ev, started_at: r.started * 1000, ended_at: Some(r.ended.unwrap_or(r.started) * 1000), recent_lines: Vec::new() });
                 }
-                self.notice("Resumed session");
+                if !quiet {
+                    self.notice("Resumed session");
+                }
             }
             Ev::Handoff { from_model, from_actual, to_model, replace } => {
                 if self.busy {
