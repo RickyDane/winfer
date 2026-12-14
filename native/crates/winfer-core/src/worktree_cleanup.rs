@@ -46,6 +46,24 @@ pub struct Report {
     pub skipped: Vec<Skipped>,
 }
 
+/// Deletes worktrees and their branches, unmerged work included: the user asked to close their
+/// agents without keeping them. One at a time (git locks its admin files) and each folder once, as
+/// agents can share one; one failing doesn't stop the rest.
+pub fn discard(trees: &[crate::model::WorktreeInfo]) -> Result<(), String> {
+    static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock();
+    let mut seen = BTreeSet::new();
+    let failed: Vec<String> = trees
+        .iter()
+        .filter(|t| seen.insert(t.path.as_str()))
+        .filter_map(|t| {
+            let info = serde_json::to_value(t).and_then(serde_json::from_value).map_err(|e| e.to_string());
+            info.and_then(|info| worktree::remove(&info, true)).err().map(|e| format!("{}: {e}", t.branch))
+        })
+        .collect();
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) }
+}
+
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| {
         // A folder that's gone: resolve what's left of its path, so it still compares equal.
@@ -576,5 +594,24 @@ mod tests {
         assert!(agent_safe_to_close(Idle, false).is_ok() && agent_safe_to_close(Done, false).is_ok());
         assert!(agent_safe_to_close(Working, false).is_err() && agent_safe_to_close(NeedsInput, false).is_err());
         assert!(agent_safe_to_close(Error, false).is_err() && agent_safe_to_close(Idle, true).is_err());
+    }
+
+    #[test]
+    fn discard_removes_each_worktree_once_and_carries_on_after_a_failure() {
+        let f = Fixture::new();
+        let tree = |name: &str| {
+            let path = f.trees.join(name).to_string_lossy().to_string();
+            sh(&f.repo, &format!("git worktree add -q -b agent/{name} '{path}'"));
+            crate::model::WorktreeInfo { repo: f.repo.to_string_lossy().to_string(), path, branch: format!("agent/{name}"), base: "main".into() }
+        };
+        let (a, b) = (tree("a"), tree("b"));
+        // Unsaved work goes too.
+        std::fs::write(Path::new(&a.path).join("new.txt"), "x").unwrap();
+        let gone = crate::model::WorktreeInfo { path: f.trees.join("gone").to_string_lossy().to_string(), branch: "agent/gone".into(), ..a.clone() };
+        let failed = discard(&[a.clone(), gone, a.clone(), b.clone()]).unwrap_err();
+        assert!(failed.starts_with("agent/gone: "), "{failed}");
+        assert!(!failed.contains("agent/a"), "{failed}");
+        assert!(!Path::new(&a.path).exists() && !Path::new(&b.path).exists());
+        assert_eq!(git(&f.repo, &["branch", "--format=%(refname:short)"]).unwrap().trim(), "main");
     }
 }

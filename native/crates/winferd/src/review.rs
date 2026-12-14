@@ -429,6 +429,14 @@ pub fn on_request(host: &'static Host, msg: &Value) -> Value {
     }
 }
 
+/// The reviews of a pane whose worktree goes: there's nothing left to look at or merge.
+pub fn drop_for_pane(pane_id: &str) {
+    let ids: Vec<String> = REVIEWS.items.lock().iter().filter(|r| r.pane_id == pane_id).map(|r| r.id.clone()).collect();
+    for id in ids {
+        drop_review(&id);
+    }
+}
+
 fn drop_review(id: &str) {
     REVIEWS.items.lock().retain(|r| r.id != id);
     REVIEWS.queue.lock().retain(|i| i.review_id != id || !i.pending());

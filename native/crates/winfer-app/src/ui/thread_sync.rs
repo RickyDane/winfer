@@ -514,13 +514,14 @@ impl Root {
         true
     }
 
-    /// Closes a copied thread where it runs; false when `id` is no copy.
-    pub(super) fn close_copy(&mut self, id: &str, keep_agents: bool, cx: &mut Context<Self>) -> bool {
+    /// Closes a copied thread where it runs, with its agents' worktrees when `remove_worktrees`;
+    /// false when `id` is no copy.
+    pub(super) fn close_copy(&mut self, id: &str, keep_agents: bool, remove_worktrees: bool, cx: &mut Context<Self>) -> bool {
         if !self.task(id).is_some_and(HomeTask::is_copy) {
             return false;
         }
         let Some((peer, key)) = self.copied_key(id) else { return false };
-        if !self.ask_owner(&peer, json!({"t": "thread.close", "key": key, "keepAgents": keep_agents}), "close", cx) {
+        if !self.ask_owner(&peer, json!({"t": "thread.close", "key": key, "keepAgents": keep_agents, "removeWorktree": remove_worktrees}), "close", cx) {
             return true;
         }
         if !keep_agents && let Some(main) = self.task(id).and_then(|t| t.remote_pane.clone()) {
@@ -544,7 +545,7 @@ impl Root {
 
     /// Takes a finished thread off the list, on the machine it belongs to.
     pub(super) fn forget_thread(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.close_copy(id, true, cx) {
+        if self.close_copy(id, true, false, cx) {
             return;
         }
         if self.home.thread.as_deref() == Some(id) {
@@ -556,8 +557,9 @@ impl Root {
         cx.notify();
     }
 
-    /// `thread.settle`, `thread.archive` and `thread.close` from a paired machine.
-    pub(super) fn on_thread_action(&mut self, kind: &str, msg: &Value, cx: &mut Context<Self>) -> Result<(), String> {
+    /// `thread.settle`, `thread.archive` and `thread.close` from a paired machine. The task is done
+    /// once the worktrees it closes with (`removeWorktree`) are removed.
+    pub(super) fn on_thread_action(&mut self, kind: &str, msg: &Value, cx: &mut Context<Self>) -> Result<Task<Result<(), String>>, String> {
         self.load_home(cx);
         let key = msg["key"].as_str().unwrap_or_default().to_string();
         let gone = || "That thread is gone.".to_string();
@@ -573,6 +575,9 @@ impl Root {
         if task.is_none() && panes.is_empty() {
             return Err(gone());
         }
+        let mut done = Task::ready(Ok(()));
+        let keep_agents = msg["keepAgents"] == true;
+        let remove = !keep_agents && msg["removeWorktree"] == true;
         match kind {
             "thread.settle" => self.settle_thread(&key, msg["settled"] != false, cx),
             "thread.archive" => {
@@ -587,15 +592,22 @@ impl Root {
                 });
             }
             _ => match &task {
-                Some(t) if t.stage.open() => self.close_task_with(&t.id, msg["keepAgents"] == true, cx),
-                Some(t) => self.forget_thread(&t.id, cx),
-                None => panes.iter().for_each(|p| self.close_pane(p, cx)),
+                Some(t) if t.stage.open() => done = self.close_thread_with(&t.id, keep_agents, remove, cx),
+                finished => {
+                    let s = self.state.read(cx);
+                    let trees: Vec<Pane> = panes.iter().filter(|_| remove).filter_map(|p| s.pane(p)).filter(|p| p.worktree.is_some()).cloned().collect();
+                    match finished {
+                        Some(t) => self.forget_thread(&t.id, cx),
+                        None => panes.iter().for_each(|p| self.close_pane(p, cx)),
+                    }
+                    done = self.discard_all(trees, cx);
+                }
             },
         }
         // Told even if nothing changed: the one who asked already shows it done.
         self.connect.shared = None;
         self.share_now(cx);
-        Ok(())
+        Ok(done)
     }
 
     /// A task Home ran on another machine is done: that machine's thread settles too.
