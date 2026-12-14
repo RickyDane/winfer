@@ -273,13 +273,17 @@ struct PointerEvent {
 /// Agent activity is reported at most this often per tab.
 const AGENT_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// What was last told of an agent in a tab: when, and the step it was at.
-type Told = (std::time::Instant, Option<proxy::Step>);
+/// When something was last told of an agent in a tab, and the last step told of, with when that was.
+type Told = (std::time::Instant, Option<(proxy::Step, std::time::Instant)>);
 
 /// Whether an agent's next action in a tab is worth telling: every so often, and each time it
-/// starts something else.
+/// starts something else. Commands that aren't a step don't put off the next one that is.
 fn tells(last: Option<Told>, step: Option<proxy::Step>, now: std::time::Instant) -> bool {
-    last.is_none_or(|(at, was)| now - at >= AGENT_EVERY || (step.is_some() && step != was))
+    let Some((at, told)) = last else { return true };
+    match step {
+        Some(step) => told.is_none_or(|(was, at)| was != step || now - at >= AGENT_EVERY),
+        None => now - at >= AGENT_EVERY,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1045,7 +1049,7 @@ impl Instance {
             if !tells(last, step, now) {
                 return;
             }
-            seen.insert(target.to_string(), (now, step.or(last.and_then(|(_, was)| was))));
+            seen.insert(target.to_string(), (now, step.map(|s| (s, now)).or(last.and_then(|(_, told)| told))));
         }
         let _ = crate::diagnostics::emit_logged(
             &self.app,
@@ -3061,13 +3065,16 @@ mod tests {
         use proxy::Step::{Click, Type};
         let start = std::time::Instant::now();
         let soon = start + Duration::from_millis(100);
+        let clicked = Some((start, Some((Click, start))));
         assert!(tells(None, None, start));
         assert!(!tells(Some((start, None)), None, soon));
         assert!(tells(Some((start, None)), Some(Click), soon));
-        assert!(!tells(Some((start, Some(Click))), Some(Click), soon));
-        assert!(!tells(Some((start, Some(Click))), None, soon));
-        assert!(tells(Some((start, Some(Click))), Some(Type), soon));
-        assert!(tells(Some((start, Some(Click))), Some(Click), start + AGENT_EVERY));
+        assert!(!tells(clicked, Some(Click), soon));
+        assert!(!tells(clicked, None, soon));
+        assert!(tells(clicked, Some(Type), soon));
+        assert!(tells(clicked, Some(Click), start + AGENT_EVERY));
+        // Clicking again, right after a look at the page that was told of.
+        assert!(tells(Some((start + AGENT_EVERY, Some((Click, start)))), Some(Click), start + AGENT_EVERY + Duration::from_millis(100)));
     }
 
     /// The policy is per tab (a page session, so other workspaces' tabs keep it off),
