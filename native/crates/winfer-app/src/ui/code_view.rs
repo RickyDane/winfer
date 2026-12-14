@@ -256,8 +256,9 @@ pub(super) enum DisplayRow {
     Setup { sig: u64 },
     Working,
     /// Everything between a user message and the final answer of a finished turn, folded into one
-    /// header row; its rows follow it when expanded.
-    Turn { key: String, ms: Option<u64>, steps: usize },
+    /// header row; `body` holds the folded rows while it is expanded (drawn inside it, capped like a
+    /// work group), and is empty while it is folded.
+    Turn { key: String, ms: Option<u64>, steps: usize, body: Vec<DisplayRow> },
 }
 
 impl DisplayRow {
@@ -415,8 +416,8 @@ pub(super) fn build_display_rows(items: &[Item], busy: bool, compact_tools: bool
 }
 
 /// Folds each finished turn: of the rows after a user message, only the final assistant text,
-/// errors and any notices after that text stay; the rest goes under one `Turn` row, which is
-/// followed by all of them again when its key is in `expanded`. `times` holds the finished turns; a
+/// errors and any notices after that text stay; the rest goes under one `Turn` row, which holds
+/// them in its `body` when its key is in `expanded`. `times` holds the finished turns; a
 /// running turn (including what was steered into it) is left as it is.
 pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, times: &HashMap<String, Option<u64>>, expanded: &HashSet<String>) -> Vec<DisplayRow> {
     // A turn starts at a user message, or at Home's `Events` row standing in for app messages.
@@ -486,8 +487,10 @@ pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, 
         let turn = format!("turn-{key}");
         let open = expanded.contains(&turn) || (cfg!(debug_assertions) && rows_demo());
         let ms = settled.copied().flatten();
-        out.push(DisplayRow::Turn { key: turn, ms, steps: if steps > 0 { steps } else { folded } });
-        out.extend(body.into_iter().zip(stays).filter(|(_, stays)| open || *stays).map(|(r, _)| r));
+        let (kept, inner): (Vec<_>, Vec<_>) = body.into_iter().zip(stays).partition(|(_, stays)| *stays);
+        let inner = if open { inner.into_iter().map(|(r, _)| r).collect() } else { Vec::new() };
+        out.push(DisplayRow::Turn { key: turn, ms, steps: if steps > 0 { steps } else { folded }, body: inner });
+        out.extend(kept.into_iter().map(|(r, _)| r));
     }
     out
 }
@@ -570,7 +573,7 @@ fn turn_label(ms: Option<u64>, steps: usize) -> String {
     }
 }
 
-fn turn_row(env: &Env, key: &str, ms: Option<u64>, steps: usize) -> AnyElement {
+fn turn_row(env: &Env, items: &[Item], key: &str, ms: Option<u64>, steps: usize, rows: &[DisplayRow]) -> AnyElement {
     let c = env.c;
     let open = env.open(key, false);
     let toggled = env.toggled.get(key).copied();
@@ -599,7 +602,46 @@ fn turn_row(env: &Env, key: &str, ms: Option<u64>, steps: usize) -> AnyElement {
             Some((head, meta)) => d.child(head.to_string()).child(div().ml(SP_2).text_size(px(11.0 * env.scale)).text_color(c.subtle).child(meta.to_string())),
             None => d.child(turn_label(ms, steps)),
         });
-    enter(env, key, div().w_full().flex().py(px(pad)).child(head))
+    let mut wrap = div().w_full().flex().flex_col().py(px(pad)).child(div().w_full().flex().child(head));
+    if !rows.is_empty() {
+        // Capped at 40% of the pane like an expanded work group; the groups inside open to their
+        // full height, so there is one scroll, not one in another.
+        let inner_env = Env { height: 1.0e7, ..env.clone() };
+        let children: Vec<AnyElement> = rows.iter().map(|r| render_row(&inner_env, items, r, false)).collect();
+        let list = WorkGroupScroll {
+            id: ElementId::Name(SharedString::from(format!("turn-scroll-{key}"))),
+            max_h: px(work_group_max_h(env.height)),
+            fade_color: if env.refs.is_some() { c.panel } else { c.app },
+            handle: env.wg_scrolls.borrow_mut().entry(key.to_string()).or_default().clone(),
+            view: env.view.clone(),
+            children,
+        };
+        let dbg = key.to_string();
+        let body = div().flex().flex_col().pt_1().debug_selector(move || format!("turn-body-{dbg}")).child(list);
+        wrap = wrap.child(toggle_body(key, toggled, body));
+    }
+    enter(env, key, wrap)
+}
+
+/// One transcript row (all but the setup row, which needs the app); `first` is the list's first row.
+fn render_row(env: &Env, items: &[Item], row: &DisplayRow, first: bool) -> AnyElement {
+    match row {
+        DisplayRow::Setup { .. } => div().into_any_element(),
+        DisplayRow::Working => working_row(env),
+        DisplayRow::Turn { key, ms, steps, body } => turn_row(env, items, key, *ms, *steps, body),
+        DisplayRow::Events { key, events } => super::home_events::events_row(env, items, key, events),
+        DisplayRow::Changes { key, card } => super::home_events::changes_card(env, key, card),
+        DisplayRow::SubThreads { key, card } => super::root::thread_view::render_inline_sub_threads_card(env, key, card),
+        DisplayRow::Report { key, items: charts } => report_row(env, key, charts.iter().filter_map(|ix| items.get(*ix))),
+        DisplayRow::WorkGroup { key, start, end, active } => work_group_row(env, items, key, *start, *end, *active),
+        DisplayRow::Item(item_ix) => {
+            let (prev, next) = (item_ix.checked_sub(1).and_then(|i| items.get(i)), items.get(item_ix + 1));
+            match items.get(*item_ix) {
+                Some(item) => render_item(env, item, first, prev, next),
+                None => div().into_any_element(),
+            }
+        }
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -800,9 +842,15 @@ fn row_signature(row: &DisplayRow, items: &[Item], env_flipped: &HashSet<String>
         DisplayRow::Item(ix) => items.get(*ix).map_or(0, |i| signature(i, env_flipped, env_toggled, now)),
         DisplayRow::Setup { sig } => *sig,
         DisplayRow::Working => u64::MAX,
-        DisplayRow::Turn { key, ms, steps } => {
+        DisplayRow::Turn { key, ms, steps, body } => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (key, ms, steps, env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
+            if !body.is_empty() {
+                wg_max_h.hash(&mut h);
+                for r in body {
+                    row_signature(r, items, env_flipped, env_toggled, now, wg_max_h).hash(&mut h);
+                }
+            }
             h.finish()
         }
         DisplayRow::Changes { key, card } => {
@@ -4421,22 +4469,7 @@ impl Render for CodeView {
                         .and_then(|s| list_env.view.update(cx, |_, cx| super::setup_view::setup_content(&setup_pane, s, list_env.c, list_env.mono.clone(), compact_setup, px(0.0), cx)).ok().flatten())
                         .map(|el| div().w_full().pb_1().child(el).into_any_element())
                         .unwrap_or_else(|| div().into_any_element()),
-                    DisplayRow::Working => working_row(&list_env),
-                    DisplayRow::Turn { key, ms, steps } => turn_row(&list_env, key, *ms, *steps),
-                    DisplayRow::Events { key, events } => super::home_events::events_row(&list_env, items, key, events),
-                    DisplayRow::Changes { key, card } => super::home_events::changes_card(&list_env, key, card),
-                    DisplayRow::SubThreads { key, card } => super::root::thread_view::render_inline_sub_threads_card(&list_env, key, card),
-                    DisplayRow::Report { key, items: charts } => report_row(&list_env, key, charts.iter().filter_map(|ix| items.get(*ix))),
-                    DisplayRow::WorkGroup { key, start, end, active } => {
-                        work_group_row(&list_env, items, key, *start, *end, *active)
-                    }
-                    DisplayRow::Item(item_ix) => {
-                        let (prev, next) = (item_ix.checked_sub(1).and_then(|i| items.get(i)), items.get(item_ix + 1));
-                        match items.get(*item_ix) {
-                            Some(item) => render_item(&list_env, item, ix == 0 && lm == 0, prev, next),
-                            None => div().into_any_element(),
-                        }
-                    }
+                    row => render_row(&list_env, items, row, ix == 0 && lm == 0),
                 };
                 div().w_full().flex().justify_center().px_4().debug_selector(move || format!("cw-row-{ix}")).child(div().w_full().when_some(max_w, |d, m| d.max_w(px(m))).pt(px(if ix == 0 && lm == 0 { 16.0 } else { 0.0 })).pb(px(if ix + lm + 1 == count { 12.0 } else { 0.0 })).child(inner)).into_any_element()
             }).size_full().into_any_element()
@@ -4533,7 +4566,7 @@ impl Render for CodeView {
                     let prev_wg_h = work_group_max_h(this.pane_size.height / px(1.0));
                     let next_wg_h = work_group_max_h(bounds.size.height / px(1.0));
                     let has_open_wg = this.rows.iter().any(|r| {
-                        matches!(r, DisplayRow::WorkGroup { key, .. } if this.flipped.contains(key) || this.toggled.contains_key(key))
+                        matches!(r, DisplayRow::WorkGroup { key, .. } | DisplayRow::Turn { key, .. } if this.flipped.contains(key) || this.toggled.contains_key(key))
                     });
                     let task_log_open = this.model.read(cx).state.sheet == Some(Sheet::TaskLog);
                     let size_changed = (this.pane_size.width - bounds.size.width).abs() > px(0.5)
@@ -4901,16 +4934,18 @@ mod tests {
             let open: HashSet<String> = open.iter().map(|k| k.to_string()).collect();
             collapse_turns(items, build_display_rows(items, busy, true), busy, &ends, &open)
         };
-        let turn = |k: &str, ms: Option<u64>, steps: usize| DisplayRow::Turn { key: format!("turn-{k}"), ms, steps };
+        let turn = |k: &str, ms: Option<u64>, steps: usize| DisplayRow::Turn { key: format!("turn-{k}"), ms, steps, body: vec![] };
         use DisplayRow::Item as Row;
 
         let done = [user("u1"), tool("t1"), tool("t2"), text("a1"), tool("t3"), text("a2")];
         assert_eq!(rows(&done, false, &[]), vec![Row(0), turn("u1", Some(134_000), 3), Row(5)]);
         assert_eq!(turn_label(Some(134_000), 3), "Worked for 2m 14s · 3 steps");
-        // Expanded: the whole middle follows, groups still groups.
+        // Expanded: the whole middle goes inside the row, groups still groups; the answer follows.
         let open = rows(&done, false, &["turn-u1"]);
-        assert_eq!(open[2], DisplayRow::WorkGroup { key: "wg-t1".into(), start: 1, end: 2, active: false });
-        assert_eq!(open[3..], [Row(3), Row(4), Row(5)]);
+        let DisplayRow::Turn { body, .. } = &open[1] else { panic!("expected a turn row, got {:?}", open[1]) };
+        assert_eq!(body[0], DisplayRow::WorkGroup { key: "wg-t1".into(), start: 1, end: 2, active: false });
+        assert_eq!(body[1..], [Row(3), Row(4)]);
+        assert_eq!(open[2..], [Row(5)]);
 
         // Running: unchanged.
         assert_eq!(rows(&done, true, &[]), build_display_rows(&done, true, true));
@@ -5232,7 +5267,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn expanded_work_group_caps_at_40_percent_height_and_scrolls_inside(cx: &mut gpui_kit::TestAppContext) {
+    fn expanded_turn_caps_at_40_percent_height_and_scrolls_inside(cx: &mut gpui_kit::TestAppContext) {
         use super::{CodeView, scroll_edge_fade_strengths, wheel_passes_work_group, work_group_max_h};
         use crate::code::session::CodeModel;
         use crate::code::state::Item;
@@ -5317,7 +5352,7 @@ mod tests {
         let expected_cap = work_group_max_h(pane_h);
         assert!(pane_h > 100.0, "pane should be measured, got {pane_h}");
 
-        // Open both the 22-tool group ("wg-t0") and the 2-tool group ("wg-s0").
+        // Open both the 22-tool group ("turn-u1") and the 2-tool group ("turn-u2").
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.flipped.extend(["turn-u0", "turn-u1", "turn-u2"].map(String::from));
@@ -5330,7 +5365,7 @@ mod tests {
         draw(vcx);
 
         // 1. The 2-tool group stays at its natural content height (< 40% cap) and shows neither edge fade.
-        let short_bounds = vcx.debug_bounds("wg-body-wg-s0").expect("short work group body rendered");
+        let short_bounds = vcx.debug_bounds("turn-body-turn-u2").expect("short work group body rendered");
         assert!(
             short_bounds.size.height < px(expected_cap),
             "short 2-tool group should stay shorter than 40% cap ({expected_cap}), got {:?}",
@@ -5342,17 +5377,17 @@ mod tests {
                 scroll_edge_fade_strengths(h.offset().y / px(1.0), h.max_offset().y / px(1.0))
             })
         };
-        assert_eq!(fade_for(vcx, "wg-s0"), (0.0, 0.0), "non-overflowing group must show no fades");
+        assert_eq!(fade_for(vcx, "turn-u2"), (0.0, 0.0), "non-overflowing group must show no fades");
 
-        // 2. The 22-tool group is capped at ~40% of the pane height (+4px pt_1), NOT ~880px.
+        // 2. The finished turn holding the 22-tool group is capped at ~40% of the pane height (+4px pt_1), NOT ~880px.
         // Initially at the top, only the bottom edge fades.
-        let long_bounds = vcx.debug_bounds("wg-body-wg-t0").expect("22-tool work group body rendered");
+        let long_bounds = vcx.debug_bounds("turn-body-turn-u1").expect("22-tool work group body rendered");
         assert!(
             (long_bounds.size.height - px(expected_cap + 4.0)).abs() <= px(2.0),
             "22-tool group body should cap at 40% pane height ({expected_cap} + 4px pt_1), got {:?}",
             long_bounds.size.height
         );
-        assert_eq!(fade_for(vcx, "wg-t0"), (0.0, 1.0), "initially at top: only bottom edge should fade");
+        assert_eq!(fade_for(vcx, "turn-u1"), (0.0, 1.0), "initially at top: only bottom edge should fade");
 
         // 3. Scrolling inside the 22-tool group moves its tool rows without scrolling the outer transcript list,
         // and brings in the top edge fade while keeping the bottom fade.
@@ -5376,7 +5411,7 @@ mod tests {
             list_offset_after, list_offset_before,
             "outer transcript list must not scroll while scrolling inside the work group"
         );
-        assert_eq!(fade_for(vcx, "wg-t0"), (1.0, 1.0), "mid-scroll: both top and bottom edges should fade");
+        assert_eq!(fade_for(vcx, "turn-u1"), (1.0, 1.0), "mid-scroll: both top and bottom edges should fade");
 
         // 4. Scrolling all the way to the bottom clears the bottom edge fade while keeping the top fade.
         vcx.simulate_event(ScrollEvent {
@@ -5385,16 +5420,16 @@ mod tests {
             ..Default::default()
         });
         draw(vcx);
-        assert_eq!(fade_for(vcx, "wg-t0"), (1.0, 0.0), "at bottom: only top edge should fade");
+        assert_eq!(fade_for(vcx, "turn-u1"), (1.0, 0.0), "at bottom: only top edge should fade");
 
         // 5. At the group's ends the wheel scrolls the transcript instead of staying with the group.
         assert!(wheel_passes_work_group(0.0, 300.0, 10.0) && wheel_passes_work_group(-300.0, 300.0, -10.0));
         assert!(!wheel_passes_work_group(0.0, 300.0, -10.0) && !wheel_passes_work_group(-300.0, 300.0, 10.0));
         assert!(!wheel_passes_work_group(-150.0, 300.0, 10.0) && !wheel_passes_work_group(0.0, 0.0, 10.0));
         let list_y = |vcx: &mut gpui_kit::VisualTestContext| vcx.read(|cx| view.read(cx).list.scroll_px_offset_for_scrollbar().y);
-        let group_y = |vcx: &mut gpui_kit::VisualTestContext| vcx.read(|cx| view.read(cx).wg_scrolls.borrow()["wg-t0"].offset().y);
+        let group_y = |vcx: &mut gpui_kit::VisualTestContext| vcx.read(|cx| view.read(cx).wg_scrolls.borrow()["turn-u1"].offset().y);
         // Move the transcript up from its end, then push past the group's bottom.
-        let at = |vcx: &mut gpui_kit::VisualTestContext| vcx.debug_bounds("wg-body-wg-t0").expect("group body").center();
+        let at = |vcx: &mut gpui_kit::VisualTestContext| vcx.debug_bounds("turn-body-turn-u1").expect("group body").center();
         vcx.update(|_, cx| view.update(cx, |v, cx| {
             let y = v.list.scroll_px_offset_for_scrollbar().y + px(150.0);
             v.list.set_offset_from_scrollbar(point(px(0.0), y));
