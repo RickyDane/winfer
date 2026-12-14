@@ -4,6 +4,7 @@ pub mod viewer;
 pub mod browser;
 pub mod hole;
 mod menu_place;
+mod zoom_image;
 pub mod root;
 pub mod terminal_view;
 pub mod code_pickers;

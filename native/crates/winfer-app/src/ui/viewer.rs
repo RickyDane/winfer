@@ -8,6 +8,7 @@ use crate::ui::kit;
 use crate::model::{AppState, Workspace};
 use crate::terminal::SESSIONS;
 use crate::theme::{self, Colors};
+use super::zoom_image::{self, ZoomImage};
 use base64::Engine as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -514,11 +515,6 @@ pub(crate) fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-enum ViewerImage {
-    Local(PathBuf),
-    Loaded(Arc<Image>),
-}
-
 fn image_format_for(path: &str) -> ImageFormat {
     match extension(path).as_str() {
         "jpg" | "jpeg" => ImageFormat::Jpeg,
@@ -535,7 +531,7 @@ enum Content {
     Loading,
     Failed(String),
     Text { text: SharedString, modified: u64, line_count: usize, comments: Vec<DocComment> },
-    Image(ViewerImage),
+    Image(Entity<ZoomImage>),
     Video { modified: u64 },
     Pdf { bytes: Arc<Vec<u8>>, pages: usize },
 }
@@ -563,6 +559,8 @@ enum MermaidState {
 
 pub struct ViewerPanel {
     state: Entity<AppState>,
+    /// The file of the picture shown, so reloading it keeps its zoom.
+    image_path: Option<String>,
     shown: Option<String>,
     content: Content,
     source: bool,
@@ -633,7 +631,7 @@ impl ViewerPanel {
             diff.on = true;
             diff.split = mode == "split";
         }
-        Self { state, shown: None, content: Content::Loading, source: false, editor: None, editor_synced: None, editing: false, edit_base: 0, conflict: false, composing: None, comment_line: 0, jump: None, send_open: false, poll: None, pdf: PdfView::default(), mermaid_cache: HashMap::new(), mermaid_source: HashSet::new(), mermaid_zoom: HashMap::new(), html: Default::default(), diff, remote_browser: None, browser_opts: Default::default(), downloads: Vec::new(), download_seq: 0, tree: tree_view::TreeUi::new() }
+        Self { state, image_path: None, shown: None, content: Content::Loading, source: false, editor: None, editor_synced: None, editing: false, edit_base: 0, conflict: false, composing: None, comment_line: 0, jump: None, send_open: false, poll: None, pdf: PdfView::default(), mermaid_cache: HashMap::new(), mermaid_source: HashSet::new(), mermaid_zoom: HashMap::new(), html: Default::default(), diff, remote_browser: None, browser_opts: Default::default(), downloads: Vec::new(), download_seq: 0, tree: tree_view::TreeUi::new() }
     }
 
     /// Shows `path` (absolute local path or `remote:<peer>:<path>`), opening its tab;
@@ -748,6 +746,18 @@ impl ViewerPanel {
         }));
     }
 
+    fn show_image(&mut self, source: zoom_image::Source, cx: &mut Context<Self>) {
+        match &self.content {
+            Content::Image(image) if self.image_path == self.shown => image.update(cx, |image, cx| image.set_source(source, cx)),
+            _ => {
+                let app = self.state.clone();
+                self.content = Content::Image(cx.new(|_| ZoomImage::new(app, source, 8.0, true)));
+                self.image_path = self.shown.clone();
+            }
+        }
+        cx.notify();
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.shown.clone() else {
             self.content = Content::Loading;
@@ -757,7 +767,7 @@ impl ViewerPanel {
         if IMAGE.contains(&extension(&path).as_str()) {
             match remote {
                 None => {
-                    self.content = Content::Image(ViewerImage::Local(PathBuf::from(&path)));
+                    self.show_image(zoom_image::Source::File(PathBuf::from(&path)), cx);
                     return cx.notify();
                 }
                 Some((peer, rpath)) => {
@@ -777,10 +787,10 @@ impl ViewerPanel {
                             if this.shown.as_ref() != Some(&path) {
                                 return;
                             }
-                            this.content = match read {
-                                Ok(image) => Content::Image(ViewerImage::Loaded(image)),
-                                Err(err) => Content::Failed(err),
-                            };
+                            match read {
+                                Ok(image) => this.show_image(zoom_image::Source::Data(image), cx),
+                                Err(err) => this.content = Content::Failed(err),
+                            }
                             cx.notify();
                         });
                     })
@@ -1852,8 +1862,7 @@ impl ViewerPanel {
             Content::Failed(err) => div().p_4().text_xs().text_color(c.danger).child(err.clone()).into_any_element(),
             Content::Pdf { pages, .. } => self.render_pdf_view(*pages, c, window, cx),
             Content::Video { .. } => self.render_html(c, cx),
-            Content::Image(ViewerImage::Local(p)) => div().size_full().p_2().child(img(p.clone()).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
-            Content::Image(ViewerImage::Loaded(image)) => div().size_full().p_2().child(img(image.clone()).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
+            Content::Image(image) => image.clone().into_any_element(),
             Content::Text { .. } if self.diff_shown() => self.render_diff(font.clone(), c, cx),
             Content::Text { text, .. } if !self.editing && is_markdown && !self.source => {
                 let text = text.clone();
