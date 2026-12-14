@@ -13,6 +13,7 @@ use crate::code::toolbody::{self, Section};
 use crate::fonts;
 use crate::model::AppState;
 use crate::theme::{self, Colors};
+use super::zoom_image::{self, ZoomImage};
 use winfer_core::setup::ThreadSetup;
 use base64::Engine;
 use gpui_kit::assets::IconName;
@@ -146,7 +147,7 @@ pub struct CodeView {
     pub(super) usage_sheet: super::code_usage_sheet::UsageSheetState,
     pub(super) task_log_scroll: super::code_sheets::TaskLogScroll,
     /// An image open full size.
-    preview: Option<Arc<Image>>,
+    preview: Option<Entity<ZoomImage>>,
     /// Key of the newest user message; a new one snaps the transcript back to the bottom.
     last_user: Option<String>,
     /// Row cap the composer currently grows to (follows the pane height).
@@ -2237,7 +2238,14 @@ pub(super) fn enter(env: &Env, key: &str, el: Div) -> AnyElement {
 
 impl CodeView {
     pub(super) fn show_preview(&mut self, image: Arc<Image>, cx: &mut Context<Self>) {
-        self.preview = Some(image);
+        let app = self.app.clone();
+        let preview = cx.new(|_| ZoomImage::new(app, zoom_image::Source::Data(image), 24.0, false).closable());
+        cx.subscribe(&preview, |this, _, _: &zoom_image::Dismiss, cx| {
+            this.preview = None;
+            cx.notify();
+        })
+        .detach();
+        self.preview = Some(preview);
         cx.notify();
     }
 
@@ -2286,10 +2294,7 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
                 div().id(("user-img", i)).max_w(px(300.0)).max_h(px(220.0)).rounded_lg().overflow_hidden().cursor_pointer()
                     .on_click(move |_, _, cx| {
                         let full = full.clone();
-                        let _ = view.update(cx, |v, cx| {
-                            v.preview = Some(full);
-                            cx.notify();
-                        });
+                        let _ = view.update(cx, |v, cx| v.show_preview(full, cx));
                     })
                     .child(gpui_kit::img(image).max_h(px(220.0)))
             }))))
@@ -4178,10 +4183,7 @@ impl CodeView {
                         .border_color(c.border)
                         .tooltip(tip(tip_text))
                         .when_some(decoded, |d, full| {
-                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                this.preview = Some(full.clone());
-                                cx.notify();
-                            }))
+                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.show_preview(full.clone(), cx)))
                         })
                         .child(lead)
                         .child(div().min_w_0().flex_1().flex().flex_col()
@@ -4523,18 +4525,10 @@ impl Render for CodeView {
                 .size_full()
                 .rounded_b(px(15.0))
                 .flex()
-                .items_center()
-                .justify_center()
                 .bg(alpha(black(), 0.82))
-                .p_6()
                 .occlude()
-                .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.preview = None;
-                    cx.notify();
-                }))
-                .child(gpui_kit::img(image).max_w_full().max_h_full().object_fit(ObjectFit::Contain))
+                .child(image)
                 .with_animation("cw-lightbox-in", Animation::new(Duration::from_millis(180)), |d, t| d.opacity(ease_out(t)))
         });
         if sheet != Some(Sheet::TaskLog) {
@@ -4659,6 +4653,13 @@ impl Render for CodeView {
                     }
                 } else if k == "escape" && this.preview.take().is_some() {
                     cx.notify();
+                } else if let (Some(preview), "+" | "=" | "-" | "0") = (this.preview.clone(), k) {
+                    cx.stop_propagation();
+                    preview.update(cx, |p, cx| match k {
+                        "-" => p.zoom_by(1.0 / zoom_image::STEP, None, cx),
+                        "0" => p.reset(cx),
+                        _ => p.zoom_by(zoom_image::STEP, None, cx),
+                    });
                 } else if this.back_key(e, window, cx) {
                     cx.stop_propagation();
                 } else if k == "escape" {
@@ -6226,6 +6227,63 @@ mod tests {
             vcx.update(|window, cx| view.read(cx).input.read(cx).focus_handle(cx).is_focused(window)),
             "closing the modal should restore focus to the composer"
         );
+    }
+
+    #[gpui_kit::test]
+    fn image_preview_zooms_drags_and_closes(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::CodeModel;
+        use crate::model::AppState;
+        use gpui_kit::{AppContext, Image, ImageFormat, Modifiers, MouseButton, ScrollDelta, ScrollEvent, point, px};
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| CodeModel::for_test(app.clone()));
+            CodeView::new(model, app, window, cx)
+        });
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..3 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(2000, 1500).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        draw(vcx);
+        vcx.update(|window, cx| view.update(cx, |v, cx| v.focus_composer(window, cx)));
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.show_preview(std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, png.into_inner())), cx)));
+        draw(vcx);
+        let bounds = vcx.debug_bounds("zoom-image").expect("the preview is shown");
+        let center = bounds.center();
+        let shown = |vcx: &mut gpui_kit::VisualTestContext| vcx.read(|cx| view.read(cx).preview.as_ref().map(|p| p.read(cx).shown()));
+
+        vcx.simulate_event(ScrollEvent { position: center, delta: ScrollDelta::Lines(point(0.0, 3.0)), ..Default::default() });
+        draw(vcx);
+        let (zoom, pan) = shown(vcx).unwrap();
+        assert!(zoom > 1.9, "the wheel zooms in: {zoom}");
+        assert_eq!(pan, (0.0, 0.0));
+
+        vcx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
+        draw(vcx);
+        let to = point(center.x + px(40.0), center.y + px(30.0));
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        draw(vcx);
+        assert_eq!(shown(vcx).unwrap().1, (40.0, 30.0), "dragging moves the picture, and keeps it open");
+
+        vcx.simulate_event(ScrollEvent { position: center, delta: ScrollDelta::Pixels(point(px(-10.0), px(-10.0))), ..Default::default() });
+        assert_eq!(shown(vcx).unwrap().1, (30.0, 20.0), "a trackpad scrolls");
+
+        vcx.simulate_keystrokes("0");
+        draw(vcx);
+        assert_eq!(shown(vcx).unwrap(), (1.0, (0.0, 0.0)));
+
+        vcx.simulate_click(point(bounds.origin.x + px(4.0), bounds.origin.y + px(4.0)), Modifiers::default());
+        draw(vcx);
+        assert!(shown(vcx).is_none(), "a click beside the picture closes it");
     }
 
     #[gpui_kit::test]
