@@ -333,8 +333,14 @@ fn shown_in(host: HostView) -> Option<String> {
 }
 
 /// Gives the page the keyboard, or takes it. While the page's element paints.
+///
+/// Only while its window is the active one: GPUI keeps an inactive window's focus, and handing
+/// the page the keyboard there (WebView2's `MoveFocus`, say) would activate that window, taking
+/// it from the one the user is typing in (the undocked browser stole the composer's clicks so).
+/// The window repaints as it's activated again, and the page gets the keyboard back then.
 pub fn keyboard(window: &Window, target: &str, wanted: bool) {
     let Some(host) = host_view(window) else { return };
+    let active = window.is_window_active();
     WANTS_KEYS.set(wanted);
     let target = target.to_string();
     winfer_cef::on_main(move || {
@@ -345,7 +351,7 @@ pub fn keyboard(window: &Window, target: &str, wanted: bool) {
             return;
         }
         match (wanted, winfer_cef::page_has_focus(host as *mut c_void)) {
-            (true, false) => winfer_cef::focus(&target, true),
+            (true, false) if active => winfer_cef::focus(&target, true),
             (false, true) => winfer_cef::focus_host(host as *mut c_void),
             _ => {}
         }
