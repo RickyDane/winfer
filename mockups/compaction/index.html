@@ -121,13 +121,17 @@
   .dock pre { margin: 0; padding: 14px 16px; font: 11.5px/1.7 var(--mono); color: var(--muted); white-space: pre-wrap; } .dock pre b { font-weight: 400; color: var(--success); }
 
   /* The compaction element. `.stage` sets its own height; everything else is laid over it. */
-  .slot { position: relative; flex: none; margin: 6px 0; overflow-y: clip; }
-  .stage { position: relative; width: 100%; }
+  .slot { position: relative; flex: none; margin: 3px 0; overflow-y: clip; }
+  .stage { position: relative; width: 100%; height: 28px; }
   .stage canvas { position: absolute; left: 0; top: 0; pointer-events: none; }
-  .row { display: flex; align-items: center; gap: 8px; height: 28px; font-size: 12.5px; color: var(--muted); white-space: nowrap; min-width: 0; }
+  .row { display: flex; align-items: center; gap: 8px; height: 28px; font-size: 12px; color: var(--muted); white-space: nowrap; min-width: 0; }
+  .row .txt, .row.txt { display: flex; align-items: center; gap: 8px; flex: none; }
+  .row .viz { position: relative; flex: none; height: 28px; } .row .viz canvas { left: -8px; } .row .viz .end { position: absolute; left: 0; top: 8px; }
+  .ticker { flex: 0 1 380px; min-width: 0; overflow: hidden; color: var(--faint); margin-left: 4px; } .ticker span { display: inline-block; } .ticker.cut { -webkit-mask: linear-gradient(90deg, transparent, #000 48px); mask: linear-gradient(90deg, transparent, #000 48px); }
+  .sum { position: absolute; top: 28px; left: 20px; right: 0; max-width: 72ch; padding-bottom: 4px; font-size: 12.5px; line-height: 1.55; color: var(--muted); }
   .row .ic { width: 12px; height: 12px; flex: none; display: grid; place-items: center; position: relative; }
   .num { color: var(--subtle); font-variant-numeric: tabular-nums; }
-  .row b { font-weight: 500; color: var(--fg); }
+  .row b { font-weight: 400; color: var(--muted); }
   .abs { position: absolute; left: 0; right: 0; }
   .link { color: var(--muted); font-size: 12px; margin-left: 4px; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 3px; } .link:hover { color: var(--fg); }
 
@@ -309,70 +313,68 @@ function sheets(g, cx, cy, t, color, press = null) {
   }
 }
 
+// Every design is one row, as tall as a tool call's, from start to finish: nothing around it moves.
+const ROW = 28, MID = 14;
+/** What the row says: the running text fades into the result while the drawing closes. */
+function words(el, s, cross = "") {
+  const [a, b] = doing(s), late = s.k >= .36;
+  setHTML(el, !late ? `<b>${a}</b><span class="num">${b}</span>` : s.fail ? cross + failText(s) : doneText(s));
+  el.style.opacity = late ? seg(s.k, .4, .7) : 1 - seg(s.k, .12, .34);
+}
+/** A row led by a small drawing that ends up as the row's icon. `W` is its width while it runs. */
+function led(stage, after = "") {
+  stage.innerHTML = `<div class="row"><span class="viz"><canvas></canvas><span class="end"></span></span><span class="txt"></span>${after}</div>`;
+  const viz = $(".viz", stage), cv = $("canvas", viz), mark = $(".end", viz), txt = $(".txt", stage);
+  return (s, W, dot) => {
+    viz.style.width = lerp(W, 12, inout(seg(s.k, .12, .66))) + "px";
+    const own = dot && !s.fail;
+    setHTML(mark, s.k > .4 && !own ? (s.fail ? CROSS : CHECK) : ""); mark.style.opacity = seg(s.k, .55, .8);
+    cv.style.opacity = own ? 1 : 1 - seg(s.k, .42, .62);
+    words(txt, s);
+    const g = fit(cv, W + 16, ROW); g.translate(8, 0); return g; // Room for a glow either side.
+  };
+}
+
 // ── A · Seam ────────────────────────────────────────────────────────────────────────────────────
 function seam(stage) {
-  stage.innerHTML = `<canvas></canvas><div class="abs" style="display:flex;justify-content:center"><div class="row" style="gap:10px"></div></div>`;
-  const cv = $("canvas", stage), wrap = $(".abs", stage), row = $(".row", stage);
-  const pulses = Array.from({ length: 16 }, (_, i) => ({ j: (i * 5) % 7, up: i % 2 ? 1 : -1, left: i % 4 < 2, at: i / 16, v: .2 + (i % 5) * .022 }));
-  return { dur: 1500, draw(s, w) {
-    const H = lerp(92, 28, inout(seg(s.k, .3, .85)));
-    stage.style.height = H + "px";
-    wrap.style.top = H / 2 - 14 + "px";
-    const [a, b] = doing(s);
-    setHTML(row, s.k < .3 ? `<b>${a}</b><span class="num">${b}</span>` : s.fail ? `${CROSS}${failText(s)}` : doneText(s));
-    row.style.opacity = s.k < .3 ? 1 - seg(s.k, .16, .3) : seg(s.k, .34, .55);
-    const g = fit(cv, w, H), cy = H / 2, t = s.vt, half = row.offsetWidth / 2 + 16, tint = s.fail ? mix(C.accent, C.danger, seg(s.k, 0, .2)) : C.accent;
-    const wide = clamp((1 - 2 * half / w) * 1.3, .2, .74), breath = .94 + .06 * Math.sin(t * 1.1);
-    const off = (x, j, up) => {
-      const d = Math.min(x, w - x) / (w / 2), e = smooth(d, .04, wide);
-      const c = inout(seg(s.k, d * .22, .34 + d * .22));
-      const wave = Math.sin(x * .0125 + j * .6 - t * 1.5) * 3 + Math.sin(x * .023 + t * 1.15 + j * .9) * 1.7;
-      return cy + up * e * (12.5 + j * 3 + wave * (.35 + j * .13)) * breath * (1 - c);
+  stage.innerHTML = `<canvas></canvas><div class="abs" style="top:0;display:flex;justify-content:center"><div class="row txt"></div></div>`;
+  const cv = $("canvas", stage), txt = $(".txt", stage);
+  const pulses = Array.from({ length: 8 }, (_, i) => ({ j: [-2, 1, 3, -1, 2, -3, 0, 1][i], side: i % 2, at: i / 8, v: .34 + (i % 3) * .05 }));
+  let hold = 0;
+  return { dur: 1300, draw(s, w) {
+    words(txt, s, CROSS);
+    const want = txt.offsetWidth / 2 + 12; hold = !hold || s.k >= 1 ? want : hold + (want - hold) * .16;
+    const g = fit(cv, w, ROW), t = s.vt, full = Math.max(0, w / 2 - hold), reach = Math.min(150, full), tint = s.fail ? mix(C.accent, C.danger, seg(s.k, 0, .2)) : C.accent;
+    const shut = inout(seg(s.k, 0, .42)), X = (d, side) => side ? w / 2 + hold + d : w / 2 - hold - d;
+    // `d` px out from the label: the strands part, then meet again where they fade out.
+    const off = (d, j, side) => {
+      const u = d / reach, e = Math.pow(Math.sin(Math.PI * clamp(u)), .85);
+      return MID + e * (1 - shut) * (j * 2.7 + Math.sin(d * .05 + j * .8 + t * 2.1 + side * 2) * 1.5);
     };
-    // Strands fade out at both ends and, while they close, around the label they'd otherwise cross.
-    const clear = 1 - seg(s.k, 0, .16), hole = clamp((half + 4) / w, .02, .46), soft = Math.min(.12, (.5 - hole) * .7);
-    const fade = (col, al) => {
-      const f = g.createLinearGradient(0, 0, w, 0), side = [[0, 0], [Math.min(.14, .5 - hole - soft), .75], [.5 - hole - soft + .001, .85], [.5 - hole, .95 * clear], [.5, clear]];
-      for (const [x, v] of side) { f.addColorStop(x, rgba(col, al * v)); f.addColorStop(1 - x, rgba(col, al * v)); }
-      return f;
-    };
-    const gone = 1 - seg(s.k, .42, .62);
-    if (gone > 0) {
-      g.lineWidth = 1; g.lineJoin = "round";
-      for (const up of [-1, 1]) for (let j = 0; j < 7; j++) {
-        g.strokeStyle = fade(tint, (C.light ? .62 : .58) * (1 - j * .1) * gone);
-        g.beginPath();
-        for (let x = 0; x <= w; x += 6) {
-          const y = off(x, j, up);
-          x ? g.lineTo(x, y) : g.moveTo(x, y);
-        }
-        g.stroke();
+    const gone = 1 - seg(s.k, .36, .52);
+    if (gone > 0 && reach > 20) for (const side of [0, 1]) {
+      g.lineWidth = 1;
+      for (let j = -3; j <= 3; j++) {
+        const f = g.createLinearGradient(X(0, side), 0, X(reach, side), 0), al = (C.light ? .7 : .72) * (1 - Math.abs(j) * .14) * gone;
+        f.addColorStop(0, rgba(tint, al)); f.addColorStop(.55, rgba(tint, al * .75)); f.addColorStop(1, rgba(tint, 0));
+        g.strokeStyle = f; g.beginPath(); for (let d = 0; d <= reach; d += 4) g.lineTo(X(d, side), off(d, j, side)); g.stroke();
       }
-      // Tokens running in along the strands, from both ends to the middle.
-      g.lineCap = "round"; g.lineWidth = 1.6;
-      if (s.k < .25) for (const p of pulses) {
-        const q = (p.at + t * p.v) % 1, pos = q * q * .5 + q * .5, reach = w / 2 - 10, al = Math.sin(q * Math.PI) * (1 - seg(s.k, 0, .25));
-        for (let n = 0; n < 5; n++) {
-          const x0 = clamp(pos * reach - n * 6, 0, reach), x1 = clamp(x0 - 6, 0, reach);
-          const X0 = p.left ? x0 : w - x0, X1 = p.left ? x1 : w - x1;
-          g.strokeStyle = rgba(mix(tint, C.light ? tint : [255, 255, 255], .6), al * (1 - n / 5));
-          g.beginPath(); g.moveTo(X0, off(X0, p.j, p.up)); g.lineTo(X1, off(X1, p.j, p.up)); g.stroke();
-        }
+      g.lineCap = "round"; g.lineWidth = 1.4;
+      if (s.k < .25) for (const p of pulses) { // Tokens running in, towards the label.
+        if (p.side !== side) continue;
+        const q = (p.at + t * p.v) % 1, d = (1 - q) * reach, al = Math.sin(q * Math.PI) * (1 - seg(s.k, 0, .25));
+        for (let n = 0; n < 4; n++) { const a = d + n * 4, b = a + 4; if (b > reach) break; g.strokeStyle = rgba(mix(tint, C.light ? tint : [255, 255, 255], .65), al * (1 - n / 4)); g.beginPath(); g.moveTo(X(a, side), off(a, p.j, side)); g.lineTo(X(b, side), off(b, p.j, side)); g.stroke(); }
       }
     }
-    // What stays: a hairline either side of the label, marking where the context was cut.
-    const stay = seg(s.k, .45, .7);
-    if (stay > 0) {
-      const L = Math.max(0, w / 2 - half), y = Math.round(cy) + .5;
-      g.lineWidth = 1; g.strokeStyle = rgba(C.edge, stay);
-      g.beginPath(); g.moveTo(0, y); g.lineTo(L, y); g.moveTo(w - L, y); g.lineTo(w, y); g.stroke();
-      const f = out(seg(s.k, .48, 1));
-      if (f > 0 && f < 1 && !s.fail) for (const side of [0, 1]) {
-        const head = L - f * (L + 140), x0 = Math.max(0, head), x1 = Math.min(L, head + 140);
-        if (x1 <= x0) continue;
-        const X = v => side ? w - v : v, gr = g.createLinearGradient(X(head), 0, X(head + 140), 0);
-        gr.addColorStop(0, rgba(mix(tint, [255, 255, 255], C.light ? 0 : .5), 1)); gr.addColorStop(1, rgba(tint, 0));
-        g.strokeStyle = gr; g.lineWidth = 1.5; g.beginPath(); g.moveTo(X(x0), y); g.lineTo(X(x1), y); g.stroke();
+    // Closed, the line runs out to both edges and stays: the context was cut here.
+    const run = out(seg(s.k, .34, 1)), y = MID + .5;
+    if (run > 0) for (const side of [0, 1]) {
+      const head = run * full; g.lineWidth = 1; g.strokeStyle = rgba(C.edge, seg(s.k, .34, .5));
+      g.beginPath(); g.moveTo(X(0, side), y); g.lineTo(X(head, side), y); g.stroke();
+      if (run < 1 && !s.fail) {
+        const from = Math.max(0, head - 90), f = g.createLinearGradient(X(from, side), 0, X(head, side), 0), al = 1 - seg(run, .75, 1);
+        f.addColorStop(0, rgba(tint, 0)); f.addColorStop(1, rgba(mix(tint, [255, 255, 255], C.light ? 0 : .5), al));
+        g.strokeStyle = f; g.lineWidth = 1.4; g.beginPath(); g.moveTo(X(from, side), y); g.lineTo(X(head, side), y); g.stroke();
       }
     }
   } };
@@ -380,200 +382,112 @@ function seam(stage) {
 
 // ── B · Squeeze ─────────────────────────────────────────────────────────────────────────────────
 function squeeze(stage) {
-  stage.innerHTML = `<div class="row"><span class="ic"></span><span class="txt" style="display:flex;gap:8px;min-width:0"></span></div><canvas style="top:32px"></canvas><div class="abs row key" style="top:66px;gap:16px;font-size:12px"></div>`;
-  const cv = $("canvas", stage), ic = $(".ic", stage), txt = $(".txt", stage), key = $(".key", stage);
-  let n = 0, T = [];
-  const build = w => {
-    const m = Math.floor((w + 2) / 5); if (m === n) return; n = m; T = [];
-    const r = rng(77), used = Math.round(n * BEFORE / WINDOW), setup = Math.max(2, Math.round(n * 9000 / WINDOW));
-    let kind = 1, left = 3;
+  const lead = led(stage), N = 40, used = Math.round(N * BEFORE / WINDOW), keep = Math.max(3, Math.round(N * AFTER / WINDOW)), r = rng(77), T = [];
+  for (let i = 0, kind = 1, left = 1; i < used; i++) {
+    if (i < 2) { T.push({ kind: 0, h: 6 }); continue; }
+    if (--left < 0) { kind = 3 - kind; left = kind === 2 ? 2 + r() * 4 : 1 + r() * 2; }
+    T.push({ kind, h: kind === 2 ? 8 + r() * 6 : 4 + r() * 4 });
+  }
+  return { dur: 1500, draw(s) {
+    const g = lead(s, N * 3), sweep = (s.vt * 15) % (used + 8) - 4, sq = s.fail ? 0 : s.k, kinds = [C.faint, C.accent, mix(C.panel, C.accent, .55)];
+    for (let i = used; i < N; i++) { g.fillStyle = rgba(C.edge, 1 - seg(s.k, 0, .2)); g.fillRect(i * 3, MID - .5, 2, 1); }
+    const written = state.feed === "stream" ? s.tokens / 5000 * used : 0;
     for (let i = 0; i < used; i++) {
-      if (i < setup) { T.push({ kind: 0, h: 12 }); continue; }
-      if (--left < 0) { kind = kind === 1 ? 2 : 1; left = kind === 2 ? 3 + r() * 7 : 1 + r() * 3; }
-      T.push({ kind, h: kind === 2 ? 13 + r() * 13 : 7 + r() * 7 });
-    }
-  };
-  const sw = (c, l, v) => `<span style="display:flex;align-items:center;gap:6px"><i style="width:3px;height:10px;border-radius:1px;background:${c}"></i>${l} <span class="num">${v}</span></span>`;
-  return { dur: 2600, draw(s, w) {
-    build(w);
-    const used = T.length, keep = Math.max(3, Math.round(n * AFTER / WINDOW)), H = lerp(94, 28, inout(seg(s.k, .78, 1)));
-    stage.style.height = H + "px";
-    const [a, b] = doing(s), over = s.k > 0;
-    setHTML(ic, over ? (s.fail ? CROSS : CHECK) : `<canvas></canvas>`);
-    if (!over) sheets(fit($("canvas", ic), 12, 12), 6, 6, s.vt, C.accent);
-    setHTML(txt, over ? (s.fail ? failText(s) : doneText(s)) : `<b>${a}</b><span class="num">${b}</span>`);
-    const setup = s.tight ? "Setup" : "System prompt and tools", kinds = [C.faint, C.accent, mix(C.panel, C.accent, .52)], css = c => rgba(c, 1);
-    setHTML(key, s.k > .4 && !s.fail ? sw(css(kinds[0]), setup, "9k") + sw(css(kinds[1]), "Summary", "5k") + `<span class="num">${k(BEFORE - AFTER)} freed</span>`
-      : sw(css(kinds[0]), setup, "9k") + sw(css(kinds[1]), "Conversation", "31k") + sw(css(kinds[2]), "Tool output", "76k"));
-    const under = 1 - seg(s.k, .74, .88);
-    cv.style.opacity = under;
-    key.style.opacity = s.fail ? under : under * (s.k > .4 ? seg(s.k, .4, .52) : 1 - seg(s.k, .28, .4));
-    const g = fit(cv, w, 30), span = used + 16, sweep = (s.vt * 34) % span - 8, sq = s.fail ? 0 : s.k;
-    g.beginPath();
-    for (let i = 0; i < n; i++) {
-      // Free space: dots, appearing where the squeezed ticks leave.
-      const al = i >= used ? 1 : i < keep ? 0 : seg(sq, .2 + .3 * (1 - i / used), .34 + .3 * (1 - i / used));
-      if (al > 0) { g.fillStyle = rgba(C.edge, al); g.fillRect(i * 5, 14, 3, 2); }
-    }
-    const written = s.tokens / 5000 * (keep - 2);
-    for (let i = 0; i < used; i++) {
-      const o = T[i], near = over ? 0 : Math.exp(-Math.pow((i - sweep) / 4.5, 2));
-      const go = inout(seg(sq, .04 + .22 * (i / used), .42 + .18 * (i / used)));
-      const to = i * keep / used, stays = Math.floor(to) !== Math.floor((i - 1) * keep / used) || i === 0;
-      const x = lerp(i, stays ? Math.floor(to) : to, go) * 5;
-      const al = stays ? 1 : 1 - seg(go, .72, 1);
-      if (al <= 0) continue;
-      let h = lerp(o.h + near * 7, 14, stays ? go : 0), col = mix(kinds[o.kind], C.light ? C.accent : C.fg, near * .75);
-      if (stays && go > 0) col = mix(col, Math.floor(to) < 2 ? kinds[0] : kinds[1], go);
-      if (state.feed === "stream" && i >= 2 && i < 2 + written && !over) { col = mix(C.accent, C.fg, .35); h = 22; }
-      if (s.fail) col = mix(col, C.faint, seg(s.k, 0, .3) * .6);
-      g.fillStyle = rgba(col, al * (over ? 1 : .72 + .28 * near));
-      g.beginPath(); g.roundRect(x, 15 - Math.min(h, 30) / 2, 3, Math.min(h, 30), 1); g.fill();
+      const o = T[i], near = s.k > 0 ? 0 : Math.exp(-Math.pow((i - sweep) / 2.2, 2)), go = inout(seg(sq, .02 + .14 * i / used, .34 + .16 * i / used)), to = i * keep / used;
+      const x = lerp(i, to, go) * 3, h = lerp(o.h + near * 5, 10, go);
+      let col = mix(mix(kinds[o.kind], C.light ? C.accent : C.fg, near * .85), C.accent, go);
+      if (i < written && s.k <= 0) col = mix(C.accent, C.fg, C.light ? 0 : .4);
+      if (s.fail) col = mix(col, C.faint, seg(s.k, 0, .3));
+      g.fillStyle = rgba(col, .8 + .2 * near); g.beginPath(); g.roundRect(x, MID - h / 2, 2, h, 1); g.fill();
     }
   } };
 }
 
 // ── C · Collapse ────────────────────────────────────────────────────────────────────────────────
 function collapse(stage) {
-  stage.innerHTML = `<canvas></canvas><div class="abs run" style="top:150px;display:flex;justify-content:center"><div class="row"></div></div><div class="abs end row" style="top:0"><span class="ic"></span><span class="txt" style="display:flex;gap:8px;min-width:0"></span></div>`;
-  const cv = $("canvas", stage), run = $(".run", stage), row = $(".run .row", stage), end = $(".end", stage), ic = $(".end .ic", stage), txt = $(".end .txt", stage);
-  const r = rng(4242), P = Array.from({ length: 560 }, () => ({ r: Math.pow(r(), .7) * .95 + .06, a: r() * 6.283, b: r(), age: 1 }));
-  let beat = 0, last = 0, gen = -1;
-  return { dur: 1700, draw(s, w) {
-    const fold = inout(seg(s.k, .52, .94)), H = lerp(182, 28, fold);
-    stage.style.height = H + "px";
-    const [a, b] = doing(s);
-    setHTML(row, `<b>${a}</b><span class="num">${b}</span>`);
-    run.style.opacity = 1 - seg(s.k, .1, .35); run.style.visibility = s.k > .35 ? "hidden" : "visible";
-    end.style.opacity = seg(s.k, .74, .96);
-    setHTML(txt, s.fail ? failText(s) : doneText(s));
-    setHTML(ic, s.fail ? CROSS : "");
-    if (gen !== s.gen) { gen = s.gen; for (const p of P) { p.r = Math.pow(r(), .7) * .95 + .06; p.age = r(); } beat = 0; last = s.vt; }
-    const dt = clamp(s.vt - last, 0, .05); last = s.vt;
-    const g = fit(cv, w, Math.max(H, 28)), cx = w / 2, cy = 74, R = Math.min(w * .47, 290), tilt = .25, ca = Math.cos(-.09), sa = Math.sin(-.09);
+  const lead = led(stage), r = rng(4242), P = Array.from({ length: 110 }, () => ({ r: .15 + r() * .85, a: r() * 6.283, b: r(), age: 1 }));
+  let beat = 0, last = null;
+  return { dur: 1300, draw(s) {
+    const W = 54, g = lead(s, W, true), dt = last === null ? 0 : clamp(s.vt - last, 0, .05); last = s.vt;
+    const cx = lerp(W / 2, 6, inout(seg(s.k, .12, .66))), R = 26, tilt = .36, ca = Math.cos(-.2), sa = Math.sin(-.2);
     const tint = s.fail ? mix(C.accent, C.danger, seg(s.k, 0, .25)) : C.accent, hot = C.light ? mix(tint, [0, 0, 0], .15) : mix(tint, [255, 255, 255], .78);
-    const pos = (rr, an) => { const x = Math.cos(an) * rr * R, y = Math.sin(an) * rr * R * tilt; return [cx + x * ca - y * sa, cy + x * sa + y * ca]; };
-    const pull = 1 + Math.pow(seg(s.k, 0, .4), 2) * 90;
-    const layer = front => {
-      g.lineCap = "round";
-      for (const p of P) {
-        if (p.r <= .035 || (Math.sin(p.a) > 0) !== front) continue;
-        const om = Math.min(7, .34 / (Math.pow(p.r, 1.35) + .03)), tail = Math.min(.5, om * .075 + .012);
-        const al = clamp(p.age * 1.6) * (1 - smooth(p.r, .72, 1.05)) * (.3 + .7 * p.b) * (front ? 1 : .55);
-        const [x0, y0] = pos(p.r, p.a), [x1, y1] = pos(p.r * 1.006, p.a - tail);
-        g.strokeStyle = rgba(mix(tint, hot, 1 - smooth(p.r, .05, .5)), al);
-        g.lineWidth = .8 + p.b * .9; g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke();
-      }
-    };
+    const pos = (q, an) => { const x = Math.cos(an) * q * R, y = Math.sin(an) * q * R * tilt; return [cx + x * ca - y * sa, MID + x * sa + y * ca]; };
+    const spin = q => Math.min(7, .95 / (Math.pow(q, 1.2) + .08)), pull = 1 + Math.pow(seg(s.k, 0, .35), 2) * 60;
+    const layer = front => { for (const p of P) {
+      if (p.r <= .1 || (Math.sin(p.a) > 0) !== front) continue;
+      const [x0, y0] = pos(p.r, p.a), [x1, y1] = pos(p.r, p.a - Math.min(.5, spin(p.r) * .07 + .05)), al = clamp(p.age * 2) * (1 - smooth(p.r, .7, 1.05)) * (.35 + .65 * p.b) * (front ? 1 : .55);
+      g.strokeStyle = rgba(mix(tint, hot, 1 - smooth(p.r, .1, .65)), al); g.lineWidth = .7 + p.b * .5; g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke();
+    } };
     for (const p of P) {
-      const om = Math.min(7, .34 / (Math.pow(p.r, 1.35) + .03));
-      p.a += om * dt; p.age += dt; p.r -= (.026 + .013 / (p.r + .12)) * dt * pull;
-      if (p.r < .035) { if (s.k <= 0) { p.r = .8 + r() * .25; p.a = r() * 6.283; p.age = 0; beat = Math.min(1, beat + .16); } else p.r = 0; }
+      p.a += spin(p.r) * dt; p.age += dt; p.r -= (.05 + .03 / (p.r + .15)) * dt * pull;
+      if (p.r < .1) { if (s.k <= 0) { p.r = .8 + r() * .25; p.a = r() * 6.283; p.age = 0; beat = Math.min(1, beat + .2); } else p.r = 0; }
     }
-    beat *= Math.pow(.02, dt);
-    const move = inout(seg(s.k, .52, .94)), x = lerp(cx, 6, move), y = lerp(cy, 14, move);
-    const size = lerp(6 + 3 * (1 - Math.exp(-s.e / 12)) + beat * 1.4 + Math.sin(Math.PI * seg(s.k, .22, .5)) * 7, 3, move);
-    const ring = seg(s.k, .3, .62);
-    layer(false);
-    if (ring > 0 && ring < 1 && !s.fail) {
-      g.save(); g.translate(cx, cy); g.rotate(-.09); g.strokeStyle = rgba(tint, (1 - ring) * .8); g.lineWidth = 1.5 * (1 - ring) + .4;
-      g.beginPath(); g.ellipse(0, 0, out(ring) * R * 1.05, out(ring) * R * tilt * 1.05, 0, 0, 6.283); g.stroke(); g.restore();
-    }
-    const vis = s.fail ? 1 - seg(s.k, .6, .85) : 1, gr = size * lerp(6, 3.2, move), glow = g.createRadialGradient(x, y, 0, x, y, gr);
-    glow.addColorStop(0, rgba(tint, (C.light ? .34 : .5) * vis)); glow.addColorStop(.45, rgba(tint, .14 * vis)); glow.addColorStop(1, rgba(tint, 0));
-    g.fillStyle = glow; g.fillRect(x - gr, y - gr, gr * 2, gr * 2);
-    g.fillStyle = rgba(mix(hot, tint, move * .7), vis); g.beginPath(); g.arc(x, y, size, 0, 6.283); g.fill();
-    layer(true);
+    beat *= Math.pow(.02, dt); g.lineCap = "round"; layer(false);
+    const size = 2.5 + beat * .6 + Math.sin(Math.PI * seg(s.k, .15, .5)) * 2, vis = s.fail ? 1 - seg(s.k, .4, .6) : 1, ring = seg(s.k, .24, .6), gr = size * 3.6;
+    if (ring > 0 && ring < 1 && !s.fail) { g.strokeStyle = rgba(tint, (1 - ring) * .8); g.lineWidth = 1; g.beginPath(); g.ellipse(cx, MID, 3 + out(ring) * 20, (3 + out(ring) * 20) * .5, -.2, 0, 6.283); g.stroke(); }
+    const glow = g.createRadialGradient(cx, MID, 0, cx, MID, gr); glow.addColorStop(0, rgba(tint, (C.light ? .34 : .55) * vis)); glow.addColorStop(1, rgba(tint, 0));
+    g.fillStyle = glow; g.fillRect(cx - gr, MID - gr, gr * 2, gr * 2);
+    g.fillStyle = rgba(mix(hot, tint, seg(s.k, .6, 1) * .7), vis); g.beginPath(); g.arc(cx, MID, size, 0, 6.283); g.fill(); layer(true);
   } };
 }
 
 // ── D · Distill ─────────────────────────────────────────────────────────────────────────────────
 function distill(stage) {
-  stage.innerHTML = `<div class="row"><span class="ic"></span><span class="txt" style="display:flex;gap:8px;min-width:0"></span><button class="more link"></button></div><canvas style="top:32px"></canvas>
-    <div class="live" style="position:absolute;top:36px;left:56%;right:0;height:88px;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end;font-size:12px;line-height:17px;color:var(--muted);-webkit-mask:linear-gradient(transparent,#000 45%);mask:linear-gradient(transparent,#000 45%)"><div></div></div>
-    <div class="sum" style="position:absolute;top:30px;left:20px;right:0;max-width:64ch;font-size:12.5px;line-height:1.55;color:var(--muted)">${SUMMARY}</div>`;
-  const cv = $("canvas", stage), ic = $(".ic", stage), txt = $(".txt", stage), more = $(".more", stage), live = $(".live", stage), liveText = $(".live div", stage), sum = $(".sum", stage);
-  const r = rng(99), LH = 13, HH = 96;
-  let lines = [], kept = [], fly = [], scroll = 0, up = 0, upTo = 0, curX = 0, last = 0, nextAt = 0, gen = -1, W = 0, open = false, openAt = 0;
+  const lead = led(stage, `<span class="ticker"><span></span></span><button class="more link"></button>`);
+  stage.insertAdjacentHTML("beforeend", `<div class="sum">${SUMMARY}</div>`);
+  const more = $(".more", stage), tick = $(".ticker", stage), said = $(".ticker span", stage), sum = $(".sum", stage);
+  const r = rng(99), LH = 4.5, LW = 38, RX = 52, RW = 30;
+  let lines = [], kept = [[]], fly = [], scroll = 0, up = 0, curX = 0, last = null, nextAt = 0, open = false, openAt = 0;
   more.onclick = () => { open = !open; };
-  const line = (w, y) => { const ws = []; let x = 0; const stop = w * (.55 + r() * .45), me = r() < .2; while (x < stop) { const ww = 8 + r() * 30; if (x + ww > w) break; ws.push({ x, w: ww, a: 1 }); x += ww + 5; } return { y, ws, me }; };
-  const reset = lw => { lines = []; kept = [[]]; fly = []; scroll = 0; up = upTo = 0; curX = 0; nextAt = 0; for (let i = 0; i < 10; i++) lines.push(line(lw, i * LH)); };
-  return { dur: 1300, draw(s, w) {
-    const lw = w * .4 - 20, rx = w * .56, rw = w - rx;
-    if (gen !== s.gen || W !== w) { if (gen !== s.gen) open = false; gen = s.gen; W = w; last = s.vt; reset(lw); }
-    const dt = clamp(s.vt - last, 0, .05); last = s.vt;
-    const settled = s.k >= 1 && !s.fail;
+  const line = y => { const ws = []; let x = 0; while (x < LW * .7) { const ww = 3 + r() * 9; if (x + ww > LW) break; ws.push({ x, w: ww, a: 1 }); x += ww + 2; } return { y, ws }; };
+  for (let i = 0; i < 8; i++) lines.push(line(i * LH));
+  return { dur: 1300, draw(s) {
+    const g = lead(s, RX + RW), dt = last === null ? 0 : clamp(s.vt - last, 0, .05), settled = s.k >= 1 && !s.fail; last = s.vt;
     openAt = clamp(openAt + (open && settled ? 1 : -1) * .09);
-    const H = lerp(132, 28, inout(seg(s.k, .3, .95))) + out(openAt) * (sum.offsetHeight + 12);
-    stage.style.height = H + "px";
-    const [a, b] = doing(s), over = s.k > .3;
-    setHTML(ic, over ? (s.fail ? CROSS : CHECK) : `<canvas></canvas>`);
-    if (!over) sheets(fit($("canvas", ic), 12, 12), 6, 6, s.vt, C.accent);
-    setHTML(txt, over ? (s.fail ? failText(s) : doneText(s)) : `<b>${a}</b><span class="num">${b}</span>`);
-    more.style.visibility = settled ? "visible" : "hidden"; setHTML(more, open ? "Hide summary" : "Show summary");
-    sum.style.opacity = out(openAt); sum.style.visibility = openAt > 0 ? "visible" : "hidden";
-    const words = state.feed === "stream", dim = 1 - seg(s.k, .05, .5);
-    live.style.display = words ? "flex" : "none"; live.style.opacity = dim;
-    if (words) liveText.textContent = SUMMARY.slice(0, Math.floor(SUMMARY.length * clamp(s.tokens / 5000)));
-    cv.style.opacity = dim;
-    const g = fit(cv, w, HH), x0 = 20, edge = y => smooth(y, -4, 26) * (1 - smooth(y, HH - 24, HH - 2));
-    if (s.k <= 0) scroll += dt * 17;
-    while (lines.length && lines[0].y - scroll < -LH) { lines.shift(); lines.push(line(lw, lines[lines.length - 1].y + LH)); }
-    up += (upTo - up) * (1 - Math.pow(.001, dt));
-    // Every moment one word is worth keeping: it leaves its line for the summary.
-    if (s.k <= 0 && s.vt > nextAt && (!words || s.tokens)) {
-      nextAt = s.vt + .13;
-      const ok = lines.filter(l => { const y = l.y - scroll; return y > 24 && y < HH - 30; }), l = ok[Math.floor(r() * ok.length)], c = l && l.ws.filter(q => q.a === 1), q = c && c[Math.floor(r() * c.length)];
-      if (q) {
-        const ww = Math.max(7, q.w * .8);
-        if (curX + ww > rw * .94) { curX = 0; kept.push([]); if (kept.length > 5) upTo += LH; }
-        const slot = { x: curX, w: ww, li: kept.length - 1, on: 0 }; kept[kept.length - 1].push(slot); curX += ww + 5; q.a = .999;
-        fly.push({ q, l, slot, t: 0, bow: -14 - r() * 18 });
-      }
+    stage.style.height = ROW + out(openAt) * (sum.offsetHeight + 6) + "px"; sum.style.opacity = out(openAt); sum.style.visibility = openAt > 0 ? "visible" : "hidden";
+    more.style.display = settled ? "" : "none"; setHTML(more, open ? "Hide summary" : "Show summary");
+    // The summary itself, as it's being written, where the agent streams it.
+    const text = s.tokens && s.k < .3 ? SUMMARY.slice(0, Math.floor(SUMMARY.length * clamp(s.tokens / 5000))) : "";
+    tick.style.display = text && !s.tight ? "" : "none"; tick.style.opacity = 1 - seg(s.k, 0, .25);
+    if (text) { said.textContent = text; const over = Math.max(0, said.offsetWidth - tick.clientWidth); said.style.transform = `translateX(${-over}px)`; tick.classList.toggle("cut", over > 0); }
+    const top = 5, edge = y => smooth(y, 1, 7) * (1 - smooth(y, 21, 27)), squash = 1 - inout(seg(s.k, .08, .5));
+    if (s.k <= 0) scroll += dt * 6;
+    while (lines[0].y - scroll < -LH * 2) { lines.shift(); lines.push(line(lines[lines.length - 1].y + LH)); }
+    const upTo = Math.max(0, kept.length - 3) * LH; up += (upTo - up) * (1 - Math.pow(.002, dt));
+    if (s.k <= 0 && s.vt > nextAt) {
+      nextAt = s.vt + .2;
+      const ok = lines.filter(l => { const y = top + l.y - scroll; return y > 7 && y < 21; }), l = ok[Math.floor(r() * ok.length)], c = l ? l.ws.filter(q => q.a === 1) : [], q = c[Math.floor(r() * c.length)];
+      if (q) { const ww = Math.max(3, q.w * .75); if (curX + ww > RW) { curX = 0; kept.push([]); } const slot = { x: curX, w: ww, li: kept.length - 1, on: false }; kept[slot.li].push(slot); curX += ww + 2; q.a = .999; fly.push({ q, l, slot, t: 0, bow: -3 - r() * 5 }); }
     }
-    const bar = (x, y, ww, col, al) => { if (al <= .01) return; g.fillStyle = rgba(col, al); g.beginPath(); g.roundRect(x, y - 2.5, ww, 5, 2.5); g.fill(); };
-    for (const l of lines) { const y = l.y - scroll, e = edge(y); for (const q of l.ws) { if (q.a < 1) q.a = Math.max(.25, q.a - dt * 2.4); bar(x0 + q.x, y, q.w, l.me ? C.muted : C.faint, e * (l.me ? .62 : .42) * q.a); } }
-    const ky = li => 16 + li * LH - up;
-    if (!words) for (const ks of kept) for (const q of ks) if (q.on) { q.on = Math.max(0, q.on); bar(rx + q.x, ky(q.li), q.w, C.accent, smooth(ky(q.li), -6, 20) * .85); }
-    for (const f of fly) {
-      f.t += dt / .85; const t = inout(clamp(f.t)), ty = words ? HH - 16 : ky(f.slot.li), tx = words ? rx : rx + f.slot.x;
-      const x = lerp(x0 + f.q.x, tx, t), y = lerp(f.l.y - scroll, ty, t) + Math.sin(t * Math.PI) * f.bow;
-      bar(x, y, lerp(f.q.w, words ? 8 : f.slot.w, t), mix(C.fg, C.accent, t), words ? 1 - seg(t, .82, 1) : .95);
-      if (f.t >= 1) f.slot.on = 1;
-    }
+    const bar = (x, y, ww, col, al) => { if (al <= .01) return; g.fillStyle = rgba(col, al); g.beginPath(); g.roundRect(x * squash, lerp(MID, y, squash) - 1, Math.max(1, ww * (.3 + .7 * squash)), 2, 1); g.fill(); };
+    for (const l of lines) { const y = top + l.y - scroll; for (const q of l.ws) { if (q.a < 1) q.a = Math.max(.2, q.a - dt * 2.4); bar(q.x, y, q.w, C.faint, edge(y) * q.a * .9); } }
+    const ky = li => 9.5 + li * LH - up;
+    for (const ks of kept) for (const q of ks) if (q.on) bar(RX + q.x, ky(q.li), q.w, C.accent, smooth(ky(q.li), 2, 8));
+    for (const f of fly) { f.t += dt / .7; const t = inout(clamp(f.t)); bar(lerp(f.q.x, RX + f.slot.x, t), lerp(top + f.l.y - scroll, ky(f.slot.li), t) + Math.sin(t * Math.PI) * f.bow, lerp(f.q.w, f.slot.w, t), mix(C.fg, C.accent, t), 1); if (f.t >= 1) f.slot.on = true; }
     fly = fly.filter(f => f.t < 1);
   } };
 }
 
 // ── E · Line ────────────────────────────────────────────────────────────────────────────────────
 function inline(stage) {
-  stage.innerHTML = `<div class="row"><span class="ic"><canvas style="left:-2px;top:-2px"></canvas><span class="mark" style="position:absolute"></span></span><span class="txt" style="display:flex;gap:8px;min-width:0"></span><canvas class="m" style="position:relative;flex:none"></canvas><span class="num tail"></span></div>`;
+  stage.innerHTML = `<div class="row"><span class="ic"><canvas style="left:-2px;top:-2px"></canvas><span class="mark" style="position:absolute"></span></span><span class="txt"></span><canvas class="m" style="position:relative;flex:none"></canvas><span class="num tail"></span></div>`;
   const gl = $(".ic canvas", stage), mark = $(".mark", stage), txt = $(".txt", stage), m = $(".m", stage), tail = $(".tail", stage);
-  return { dur: 1700, draw(s) {
-    stage.style.height = "28px";
+  return { dur: 1500, draw(s) {
     const [a, b] = doing(s), end = s.k > .72, fin = seg(s.k, .72, 1);
     setHTML(mark, end ? (s.fail ? CROSS : CHECK) : ""); mark.style.opacity = fin;
     sheets(fit(gl, 16, 16), 8, 8, s.vt, C.accent, s.k > 0 ? 1 : null); gl.style.opacity = 1 - seg(s.k, .6, .74);
     if (end) { setHTML(txt, s.fail ? failText(s) : doneText(s)); txt.style.opacity = fin; }
-    else {
-      // A soft light passes over the label, letter by letter.
+    else { // A soft light passes over the label, letter by letter.
       const c = (s.vt * 15) % (a.length + 14) - 7;
-      setHTML(txt, "<b>" + [...a].map((ch, i) => `<span style="color:${rgba(mix(C.faint, C.fg, .35 + .65 * Math.exp(-Math.pow((i - c) / 4, 2))), 1)}">${ch}</span>`).join("") + "</b>");
-      txt.style.opacity = 1;
+      setHTML(txt, "<b>" + [...a].map((ch, i) => `<span style="color:${rgba(mix(C.faint, C.fg, .35 + .65 * Math.exp(-Math.pow((i - c) / 4, 2))), 1)}">${ch}</span>`).join("") + "</b>"); txt.style.opacity = 1;
     }
-    m.style.display = tail.style.display = end ? "none" : "";
-    if (end) return;
-    const frac = s.now / WINDOW, W = s.tight ? 64 : 112, g = fit(m, W, 12), fade = 1 - seg(s.k, .58, .7), tint = s.fail ? mix(C.accent, C.danger, seg(s.k, 0, .3)) : C.accent;
-    m.style.opacity = tail.style.opacity = fade;
-    g.fillStyle = rgba(C.edge, 1); g.beginPath(); g.roundRect(0, 4, W, 4, 2); g.fill();
-    g.save(); g.beginPath(); g.roundRect(0, 4, Math.max(4, W * frac), 4, 2); g.clip();
-    g.fillStyle = rgba(tint, .75); g.fillRect(0, 0, W, 12);
-    if (s.k <= 0) { // The fill's light runs back towards the start: it's being squeezed.
-      const x = lerp(W * frac + 30, -30, (s.vt * .75) % 1), sh = g.createLinearGradient(x - 26, 0, x + 26, 0), hi = C.light ? [255, 255, 255] : mix(tint, [255, 255, 255], .75);
-      sh.addColorStop(0, rgba(hi, 0)); sh.addColorStop(.5, rgba(hi, .9)); sh.addColorStop(1, rgba(hi, 0)); g.fillStyle = sh; g.fillRect(0, 0, W, 12);
-    }
-    g.restore();
-    setHTML(tail, s.k > 0 && !s.fail ? `${k(s.now)} tokens` : b);
+    m.style.display = tail.style.display = end ? "none" : ""; if (end) return;
+    const W = 64, fill = Math.max(3, W * s.now / WINDOW), g = fit(m, W, 12), tint = s.fail ? mix(C.accent, C.danger, seg(s.k, 0, .3)) : C.accent;
+    m.style.opacity = tail.style.opacity = 1 - seg(s.k, .58, .7);
+    g.fillStyle = rgba(C.edge, 1); g.beginPath(); g.roundRect(0, 4.5, W, 3, 1.5); g.fill();
+    g.save(); g.beginPath(); g.roundRect(0, 4.5, fill, 3, 1.5); g.clip(); g.fillStyle = rgba(tint, .8); g.fillRect(0, 0, W, 12);
+    if (s.k <= 0) { const x = lerp(fill + 20, -20, (s.vt * .8) % 1), sh = g.createLinearGradient(x - 16, 0, x + 16, 0), hi = C.light ? [255, 255, 255] : mix(tint, [255, 255, 255], .75); sh.addColorStop(0, rgba(hi, 0)); sh.addColorStop(.5, rgba(hi, .9)); sh.addColorStop(1, rgba(hi, 0)); g.fillStyle = sh; g.fillRect(0, 0, W, 12); }
+    g.restore(); setHTML(tail, s.k > 0 && !s.fail ? `${k(s.now)} tokens` : b);
   } };
 }
 
@@ -602,7 +516,7 @@ const PRE1 = "Edit factories.py · Edit conftest.py · Bash pytest -q", PRE2 = "
 function compact(opts = {}) {
   const slot = document.createElement("div"); slot.className = "slot"; slot.innerHTML = `<div class="stage"></div>`;
   if (comp && opts.inPlace) comp.slot.replaceWith(slot); else tail.append(slot);
-  const stage = slot.firstChild; if (state.opt === "D") stage.style.maxWidth = "780px";
+  const stage = slot.firstChild;
   comp = { slot, stage, view: MAKE[state.opt](stage), start: now, endAt: null, fail: false, gen: ++gen, took: null, ...opts };
   turn = null;
 }
