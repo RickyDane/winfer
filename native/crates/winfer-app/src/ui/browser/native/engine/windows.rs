@@ -3,9 +3,12 @@
 //! visuals), a GPUI surface everything of the window paints on, and GPUI's overlay surface
 //! (deferred elements). GPUI hands the page the mouse where nothing of its own is over it.
 //!
-//! WebView2 shows the page above all of GPUI's surfaces whatever their order, so menus, dialogs
-//! and the palette over the page are drawn over a still of it, the page hidden meanwhile
-//! ([`paint_still`]).
+//! WebView2 shows the page above all of GPUI's surfaces whatever their order, but for some seconds
+//! after one of them comes or goes: then it's in its place, and what is over it shows until the page
+//! jumps ahead again. (The page placed on top keeps it there, but tooltips need those seconds.) So
+//! menus, dialogs and the palette over the page are drawn over a still of it, the page hidden
+//! meanwhile ([`paint_still`]). Toasts, which come and go by themselves and may stay, and what
+//! agents do are drawn in a window of their own over the live page ([`cover`]).
 
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::*;
@@ -26,6 +29,8 @@ struct Composed {
     /// Below the page: what shows where the window paints nothing.
     base: CompositionSurfaceId,
     still: Still,
+    /// Where the window's toasts are: what is over the page shows them, the page stays live.
+    toasts: Option<Bounds<Pixels>>,
 }
 
 /// The page is above everything GPUI paints. While something of the window's is over it (a menu,
@@ -129,6 +134,17 @@ pub fn cover(window: WindowId, over: Option<&Window>) {
     winfer_cef::cover(host, over.and_then(|w| hwnd(w).ok()));
 }
 
+/// Where `window` has its toasts: what [`cover`]s its page shows them, so they don't count as over
+/// the page.
+pub fn toasts_at(window: WindowId, bounds: Option<Bounds<Pixels>>) {
+    WINDOWS.with_borrow_mut(|w| _ = w.get_mut(&window).map(|c| c.toasts = bounds));
+}
+
+/// The frame `window` draws has the still of its page, which then makes way.
+pub fn paints_still(window: &Window) -> bool {
+    WINDOWS.with_borrow(|w| w.get(&window.window_handle().window_id()).is_some_and(|c| c.still.covered && c.still.image.is_some()))
+}
+
 /// The window paints a still for the page, as something of its own is over it.
 pub fn stilled(window: &Window) -> bool {
     WINDOWS.with_borrow(|w| w.get(&window.window_handle().window_id()).is_some_and(|c| c.still.covered))
@@ -155,6 +171,7 @@ fn compose(window: &mut Window) -> anyhow::Result<Composed> {
         content: content.id(),
         base: composition.base_surface(),
         still: Still { covered: false, image: None, painted: false, live: true, asked: 0, checking: false, polling: false, page: None },
+        toasts: None,
     })
 }
 
@@ -219,8 +236,8 @@ pub fn watch(window: &mut Window) {
 }
 
 fn check(id: WindowId, window: &mut Window, cx: &mut App) {
-    let page = WINDOWS.with_borrow(|w| w.get(&id).and_then(|c| c.still.page.clone()));
-    let covered = page.as_ref().is_some_and(|(hitbox, rect)| covered(window, hitbox, *rect));
+    let page = WINDOWS.with_borrow(|w| w.get(&id).and_then(|c| Some((c.still.page.clone()?, c.toasts))));
+    let covered = page.as_ref().is_some_and(|((hitbox, rect), toasts)| covered(window, hitbox, *rect, *toasts));
     let mut capture = None;
     let changed = WINDOWS.with_borrow_mut(|w| {
         let Some(c) = w.get_mut(&id) else { return false };
@@ -234,6 +251,15 @@ fn check(id: WindowId, window: &mut Window, cx: &mut App) {
             }
             return false;
         }
+        if !covered {
+            // The page shows before its still goes, which is painted until then.
+            if !std::mem::replace(&mut s.live, true) {
+                c.layer.set_live(true);
+            }
+            if !c.layer.is_shown() {
+                return true;
+            }
+        }
         s.covered = covered;
         if covered {
             if !std::mem::replace(&mut s.polling, true) {
@@ -244,10 +270,6 @@ fn check(id: WindowId, window: &mut Window, cx: &mut App) {
         } else {
             s.image = None;
             s.painted = false;
-            if !s.live {
-                s.live = true;
-                c.layer.set_live(true);
-            }
         }
         true
     });
@@ -305,8 +327,9 @@ fn poll(id: WindowId, window: &mut Window, cx: &mut App) {
 
 /// Whether something of the window's that takes the mouse (a menu, a dialog, the palette) is over
 /// the page in the frame it shows: somewhere on a grid over it, the page's hitbox isn't the one
-/// hovered. Not its edges, which the panel's resize handle reaches over.
-fn covered(window: &Window, hitbox: &Hitbox, rect: Bounds<Pixels>) -> bool {
+/// hovered. Not its edges, which the panel's resize handle reaches over, nor where the `toasts` are
+/// ([`toasts_at`]).
+fn covered(window: &Window, hitbox: &Hitbox, rect: Bounds<Pixels>, toasts: Option<Bounds<Pixels>>) -> bool {
     const STEP: f32 = 32.0;
     const EDGE: f32 = 6.0;
     let (w, h) = (rect.size.width.as_f32() - EDGE * 2.0, rect.size.height.as_f32() - EDGE * 2.0);
@@ -320,7 +343,7 @@ fn covered(window: &Window, hitbox: &Hitbox, rect: Bounds<Pixels>) -> bool {
                 rect.origin.x + px(EDGE + w * c as f32 / cols as f32),
                 rect.origin.y + px(EDGE + h * r as f32 / rows as f32),
             );
-            !hitbox.is_hovered_at(at, window)
+            !toasts.is_some_and(|t| t.contains(&at)) && !hitbox.is_hovered_at(at, window)
         })
     })
 }

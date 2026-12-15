@@ -781,6 +781,11 @@ impl Root {
         });
         let panel_state = state.clone();
         let browser = cx.new(|cx| BrowserPanel::new(panel_state, window, cx));
+        #[cfg(windows)]
+        {
+            let app = cx.weak_entity();
+            browser.update(cx, |b, _| b.app = Some(app));
+        }
         cx.subscribe_in(&browser, window, |this, _, _: &ToggleWindow, window, cx| this.toggle_browser_window(window, cx)).detach();
         let viewer_state = state.clone();
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
@@ -2721,7 +2726,13 @@ impl Render for Root {
         self.sync_voice_strip(cx);
         #[cfg(debug_assertions)]
         self.voice_demo_menu(window, cx);
-        let toasts = self.render_toasts(&c, cx);
+        #[cfg(windows)]
+        let shadow = !self.browser.read(cx).shows_toasts(window);
+        #[cfg(not(windows))]
+        let shadow = true;
+        let toasts = self.render_toasts(&c, shadow, cx);
+        #[cfg(windows)]
+        self.browser.update(cx, |b, cx| b.show_toasts(toasts.is_some().then(|| window.viewport_size()), window, cx));
         let drag_shield = match &self.drag {
             Some(Drag::Pane { active: true, .. }) => Some(CursorStyle::ClosedHand),
             Some(Drag::Sidebar | Drag::SidePanel) => Some(CursorStyle::ResizeLeftRight),

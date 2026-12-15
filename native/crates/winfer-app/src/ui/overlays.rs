@@ -519,7 +519,9 @@ impl Root {
         )
     }
 
-    pub(super) fn render_toasts(&self, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// On Windows the browser panel draws them once more, over its page (`browser::overlay`). Windows
+    /// shows these under it at times, at times not: without their `shadow` then, it doesn't change.
+    pub(in crate::ui) fn render_toasts(&self, c: &Colors, shadow: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let items = &self.toasts.items;
         if items.is_empty() {
             return None;
@@ -529,7 +531,7 @@ impl Root {
         let mono = crate::fonts::mono(cx);
         let n = items.len();
         let shown = if spread { n.min(TOAST_SPREAD_MAX) } else { n.min(3) };
-        let cards: Vec<AnyElement> = items[n - shown..].iter().map(|t| self.render_toast(t, spread, &mono, c, cx).into_any_element()).collect();
+        let cards: Vec<AnyElement> = items[n - shown..].iter().map(|t| self.render_toast(t, spread, shadow, &mono, c, cx).into_any_element()).collect();
         let deck = toast_deck(cards, spread, c.app)
             .id("toast-deck")
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -553,6 +555,7 @@ impl Root {
                 .text_size(px(11.5))
                 .text_color(c.muted)
                 .cursor_pointer()
+                .occlude()
                 .hover(|d| d.text_color(c.fg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -562,10 +565,14 @@ impl Root {
                 .child(label)
                 .into_any_element()
         });
-        Some(toast_stack([deck.into_any_element()], pill).into_any_element())
+        #[cfg(windows)]
+        let place = Some(super::super::browser::overlay::toasts_place(self.browser.clone()).into_any_element());
+        #[cfg(not(windows))]
+        let place = None;
+        Some(toast_stack([deck.into_any_element()].into_iter().chain(place), pill).into_any_element())
     }
 
-    fn render_toast(&self, t: &commands::Toast, spread: bool, mono: &SharedString, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn render_toast(&self, t: &commands::Toast, spread: bool, shadow: bool, mono: &SharedString, c: Colors, cx: &mut Context<Self>) -> Div {
         use commands::{ToastChip, ToastKind};
         let color = toast_color(t.kind, c);
         let id = t.id;
@@ -676,7 +683,8 @@ impl Root {
             (Some(left), Some(life)) if !life.is_zero() => Some(left.as_secs_f32() / life.as_secs_f32()),
             _ => None,
         };
-        toast_card(icon, body, close, left.map(|f| (f, color)), &c)
+        let card = toast_card(icon, body, close, left.map(|f| (f, color)), &c);
+        if shadow { card } else { card.shadow(Vec::new()) }
     }
 }
 
@@ -709,13 +717,14 @@ fn toast_stack(deck: impl IntoIterator<Item = AnyElement>, pill: Option<AnyEleme
 }
 
 /// Newest card last. Collapsed: the newest on top and the next two peeking out above it,
-/// narrower and fainter; spread: all of them in a column.
+/// narrower and fainter; spread: all of them in a column. What is behind doesn't get the mouse: the
+/// browser's page would take it from the buttons.
 fn toast_deck(cards: Vec<AnyElement>, spread: bool, dim: Hsla) -> Div {
     if spread {
-        return div().w_full().flex().flex_col().gap_1p5().children(cards);
+        return div().w_full().flex().flex_col().gap_1p5().occlude().children(cards);
     }
     let n = cards.len();
-    let mut deck = div().relative().w_full();
+    let mut deck = div().relative().w_full().occlude();
     for (i, card) in cards.into_iter().enumerate() {
         let depth = n - 1 - i;
         deck = if depth == 0 {
@@ -801,7 +810,7 @@ fn toast_card(icon: AnyElement, body: Div, close: Option<AnyElement>, left: Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{TOAST_MAX_W, score, toast_button, toast_card, toast_stack};
+    use super::{TOAST_MAX_W, score, toast_button, toast_card, toast_deck, toast_stack};
 
     #[test]
     fn scoring_prefers_word_starts() {
@@ -810,6 +819,56 @@ mod tests {
         let start = score("sr", "Split right").unwrap();
         let middle = score("pi", "Split right").unwrap();
         assert!(start < middle);
+    }
+
+    #[gpui_kit::test]
+    fn what_is_behind_a_toast_does_not_get_its_clicks(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Context, InteractiveElement, IntoElement, Modifiers, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, point, px};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Deck {
+            spread: bool,
+            clicked: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for Deck {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let c = crate::theme::colors("dark");
+                let (page, action) = (self.clicked.clone(), self.clicked.clone());
+                // The button fills its card's width, so the clicks below needn't know where it is.
+                let button = toast_button("action".into(), "Undo".into(), true, &c).w_full().h(px(100.0)).on_click(move |_, _, _| action.borrow_mut().push("action"));
+                let older = toast_card(div().size(px(15.0)).into_any_element(), div().flex_1().h(px(100.0)), None, None, &c).into_any_element();
+                let last = toast_card(div().size(px(15.0)).into_any_element(), div().flex_1().child(div().h(px(60.0))).child(button), None, None, &c).into_any_element();
+                div()
+                    .relative()
+                    .size_full()
+                    .child(div().id("page").absolute().inset_0().on_click(move |_, _, _| page.borrow_mut().push("page")))
+                    .child(toast_stack([toast_deck(vec![older, last], self.spread, c.app).into_any_element()], None))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        for spread in [false, true] {
+            let clicked = Rc::new(RefCell::new(Vec::new()));
+            let (_, vcx) = cx.add_window_view({
+                let clicked = clicked.clone();
+                move |_, _| Deck { spread, clicked }
+            });
+            vcx.run_until_parked();
+            let size = vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+                window.viewport_size()
+            });
+            let x = size.width - px(16.0 + TOAST_MAX_W / 2.0);
+            // Up from the bottom: the button, the card's empty space, and well above the deck.
+            for (up, what) in [(60.0, Some("action")), (150.0, None), (size.height.as_f32() - 10.0, Some("page"))] {
+                clicked.borrow_mut().clear();
+                vcx.simulate_click(point(x, size.height - px(up)), Modifiers::default());
+                vcx.run_until_parked();
+                assert_eq!(*clicked.borrow(), Vec::from_iter(what), "spread {spread}, {up} px from the bottom");
+            }
+        }
     }
 
     #[gpui_kit::test]

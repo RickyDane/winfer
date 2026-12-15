@@ -9,7 +9,7 @@ pub mod find;
 mod ime;
 pub mod native;
 #[cfg(windows)]
-mod overlay;
+pub mod overlay;
 mod selection;
 pub mod shortcuts;
 pub mod zoom;
@@ -1325,6 +1325,12 @@ pub struct BrowserPanel {
     agents: agent::Agents,
     #[cfg(windows)]
     overlay: Option<overlay::Overlay>,
+    /// The app's root view, whose toasts the overlay shows over the page (set by the app shell).
+    #[cfg(windows)]
+    pub app: Option<WeakEntity<super::root::Root>>,
+    /// The size of the app's window while it shows toasts.
+    #[cfg(windows)]
+    toasts: Option<Size<Pixels>>,
     /// The tab an agent last acted on, per workspace (Jarvis checks the page it acts on).
     agent_tab: HashMap<String, String>,
     favicons: HashMap<(String, usize, bool), Option<Arc<Image>>>,
@@ -1471,6 +1477,10 @@ impl BrowserPanel {
             agents: Default::default(),
             #[cfg(windows)]
             overlay: None,
+            #[cfg(windows)]
+            app: None,
+            #[cfg(windows)]
+            toasts: None,
             agent_tab: HashMap::new(),
             favicons: HashMap::new(),
             panel_bounds: Bounds::default(),
@@ -1806,7 +1816,7 @@ impl BrowserPanel {
                     this.agents.ticking = !this.agents.is_empty();
                     #[cfg(windows)]
                     if !this.agents.ticking {
-                        this.close_overlay(cx);
+                        this.drop_overlay(cx);
                     }
                     this.agents.ticking
                 });
@@ -2437,7 +2447,12 @@ impl BrowserPanel {
         }
         let own = self.own_size();
         self.panel_bounds = bounds;
-        self.bounds = hole::snap(page_rect(bounds, own), scale);
+        let page = hole::snap(page_rect(bounds, own), scale);
+        #[cfg(windows)]
+        if self.bounds != page {
+            self.redraw_overlay(cx);
+        }
+        self.bounds = page;
         let (w, h) = (self.bounds.size.width.as_f32(), self.bounds.size.height.as_f32());
         let Some((ws, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
         if w < 2.0 || h < 2.0 {

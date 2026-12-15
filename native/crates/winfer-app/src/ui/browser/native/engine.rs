@@ -20,7 +20,7 @@ mod guard;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::cover;
+pub use windows::{cover, paints_still, toasts_at};
 
 #[cfg(target_os = "macos")]
 const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
@@ -329,6 +329,12 @@ pub fn watch(window: &mut Window) {
     windows::watch(window);
     #[cfg(not(windows))]
     let _ = window;
+}
+
+/// Whether the window is composed for a page, so one can show in it.
+#[cfg(windows)]
+pub fn shows_pages(window: &Window) -> bool {
+    host_view(window).is_some()
 }
 
 /// Whether the window's page shows above all the window paints, as it does on Windows but for while

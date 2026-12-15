@@ -37,6 +37,8 @@ pub struct Layer {
     parent: Cell<(i32, i32)>,
     /// Not while a still stands in for the page ([`Layer::set_live`]).
     live: Cell<bool>,
+    /// The page shows ([`Layer::set_live`] may have yet to see to it).
+    shown: Cell<bool>,
     /// The app's window over the page ([`super::cover`]).
     pub(crate) cover: Cell<Option<HWND>>,
     pub(crate) state: RefCell<Shown>,
@@ -103,6 +105,7 @@ impl Layer {
             bounds: Cell::default(),
             parent: Cell::default(),
             live: Cell::new(true),
+            shown: Cell::new(true),
             cover: Cell::default(),
             state: RefCell::new(Shown {
                 scale: 1.0,
@@ -172,15 +175,38 @@ impl Layer {
     /// Shows the page, or hides it while the window paints a still of it in its place: anything
     /// of GPUI's is under the page, so a still is how something of the app's draws over it.
     pub fn set_live(&self, live: bool) {
+        self.live.set(live);
+        if live && self.cover.get().is_some() {
+            // What the window over the page shows, the still's window did too: it doesn't blink
+            // when that window is there before the page hides them.
+            let host = self.host() as usize;
+            super::pump::on_main(move || {
+                if let Some(layer) = find(host as *mut c_void) {
+                    super::cover::arrange(&layer);
+                    layer.show_live();
+                }
+            });
+        } else {
+            self.show_live();
+            self.arrange_cover();
+        }
+    }
+
+    /// Has the page show as [`Layer::set_live`] last said.
+    fn show_live(&self) {
         // SAFETY: plain DirectComposition calls.
         unsafe {
             if let Ok(v) = self.page.cast::<IDCompositionVisual3>() {
-                let _ = v.SetOpacity2(if live { 1.0 } else { 0.0 });
+                let _ = v.SetOpacity2(if self.live.get() { 1.0 } else { 0.0 });
             }
             let _ = self.device.Commit();
         }
-        self.live.set(live);
-        self.arrange_cover();
+        self.shown.set(self.live.get());
+    }
+
+    /// The page shows, as [`Layer::set_live`] asked for: its still may go.
+    pub fn is_shown(&self) -> bool {
+        self.shown.get()
     }
 
     /// The page is there to see.
