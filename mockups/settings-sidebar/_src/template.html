@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Settings sidebar: three directions</title>
+<style>
+/* Winfer Dark / Winfer Light, from winfer-core/assets/themes.json; sizes from theme.rs. */
+:root{--app:#0f0f11;--panel:#161618;--raised:#1e1e21;--hov:#1f1f21;--act:#262628;--line:#242426;--line2:#2d2d2f;--tx:#ececee;--mut:#9d9da6;--sub:#7b7b84;--acc:#8b7cff;--accsoft:#8b7cff24;--ok:#5fd38d;--wrn:#f2b84b;--desk:#08080a;--sel:var(--act);color-scheme:dark}
+:root.light{--app:#ececf0;--panel:#f8f8fa;--raised:#fff;--hov:#e4e4ea;--act:#dcdce4;--line:#e2e2e7;--line2:#d0d0d8;--tx:#18181b;--mut:#52525b;--sub:#75757f;--acc:#4f5ff0;--accsoft:#4f5ff01f;--ok:#16a34a;--wrn:#c27c0e;--desk:#c9c9d1;--sel:#fff;color-scheme:light}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{font:13px/1.45 Inter,-apple-system,"Helvetica Neue",Helvetica,Arial,sans-serif;background:var(--desk);color:var(--tx);-webkit-font-smoothing:antialiased;padding:0 16px 24px}
+button,input{font:inherit;color:inherit}button{background:none;border:0;padding:0;cursor:pointer;text-align:left}
+button:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
+svg.i{width:14px;height:14px;flex-shrink:0;display:block}
+.trunc{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* review bar, not part of the design */
+.bar{max-width:1120px;margin:0 auto;padding:14px 0 10px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px}
+.seg{display:flex;gap:2px;padding:3px;border-radius:9px;background:var(--panel);border:1px solid var(--line2)}
+.seg button{padding:5px 12px;border-radius:6px;color:var(--mut);white-space:nowrap}
+.seg button.on{background:var(--act);color:var(--tx);font-weight:500}
+.pitch{max-width:1120px;margin:0 auto 12px;color:var(--mut);min-height:38px}
+.pitch b{color:var(--tx);font-weight:600}
+
+/* modal */
+.modal{position:relative;margin:0 auto;width:1120px;max-width:100%;height:760px;display:flex;background:var(--panel);border:1px solid var(--line2);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px #0008}
+.small .modal{width:760px;height:540px}
+.side{width:232px;flex-shrink:0;display:flex;flex-direction:column;background:var(--app);border-right:1px solid var(--line);min-height:0}
+.small .side{width:196px}
+.side .top{padding:14px 10px 8px;display:flex;flex-direction:column;gap:12px}
+.side h1{margin:0;padding:0 2px 0 8px;display:flex;align-items:center;justify-content:space-between;height:22px;font-size:15px;font-weight:600}
+.search{height:32px;display:flex;align-items:center;gap:8px;padding:0 8px;border-radius:8px;background:var(--panel);border:1px solid var(--line2);color:var(--sub)}
+.search:focus-within{border-color:var(--sub)}
+.search input{flex:1;min-width:0;background:none;border:0;outline:0;color:var(--tx)}
+.search input::placeholder{color:var(--sub)}
+kbd{font:11px/1 inherit;font-family:inherit;color:var(--sub);border:1px solid var(--line2);border-radius:4px;padding:3px 5px;white-space:nowrap}
+.nav{flex:1;min-height:0;overflow-y:auto;padding:0 10px 10px;scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+.upd{height:20px;display:inline-flex;align-items:center;gap:4px;padding:0 8px;border-radius:10px;background:var(--accsoft);color:var(--acc);font-size:11px;font-weight:500}.upd svg{width:11px;height:11px}
+.item{width:100%;height:27px;display:flex;align-items:center;gap:9px;padding:0 8px;border-radius:6px;color:var(--mut);margin-bottom:1px}
+.item svg{color:var(--sub)}
+.item:hover{background:var(--hov);color:var(--tx)}
+.item.on{background:var(--sel);color:var(--tx);font-weight:500}
+.light .item.on,.light .card2.on{box-shadow:0 0 0 1px var(--line2)}
+.item.on svg{color:var(--tx)}
+.item .lb{flex:1}
+.chg{width:5px;height:5px;border-radius:50%;background:var(--sub);flex-shrink:0;margin-right:5px}
+.cnt{min-width:17px;height:16px;padding:0 5px;border-radius:8px;display:grid;place-items:center;background:var(--accsoft);color:var(--acc);font-size:10.5px;font-weight:600;font-variant-numeric:tabular-nums;flex-shrink:0}
+.gh{padding:10px 8px 3px;line-height:15px;font-size:11px;font-weight:500;color:var(--sub)}
+
+mark{background:none;color:var(--tx);font-weight:600}
+.res{width:100%;padding:5px 8px;border-radius:6px;display:block;color:var(--mut)}
+.res:hover,.res.on{background:var(--hov);color:var(--tx)}
+.none{padding:14px 8px;color:var(--sub)}
+
+/* B */
+.b .side{width:244px}.small .b .side{width:208px}
+.b .item{height:32px}
+.b .chev{width:12px;height:12px;transition:transform .15s}
+.b .item.open .chev{transform:rotate(90deg)}
+.b .item.open{color:var(--tx);font-weight:500}.b .item.open svg{color:var(--tx)}
+.b .item.open .chev{color:var(--sub)}
+.kids{margin:1px 0 8px 14px;padding-left:8px;border-left:1px solid var(--line2)}
+.kids .item{height:27px;padding:0 8px;font-size:12.5px}
+.rule{height:1px;background:var(--line);margin:8px 8px}
+@media (prefers-reduced-motion:reduce){.b .chev{transition:none}}
+
+/* C */
+.c .modal{flex-direction:column}
+.c .head{height:58px;flex-shrink:0;display:flex;align-items:center;gap:16px;padding:0 14px 0 22px;border-bottom:1px solid var(--line)}
+.c .head h1{margin:0;flex:1;font-size:15px;font-weight:600;white-space:nowrap}
+.c .head h1 span{font-size:11px;font-weight:400;color:var(--sub);margin:0 8px 0 9px}
+.c .head .search{flex:1 1 400px;max-width:440px;position:relative}
+.c .head .end{flex:1;display:flex;justify-content:flex-end;align-items:center;gap:8px}
+.small .c .head h1 span{display:none}.small .c .head h1,.small .c .head .end{flex:0 0 auto}
+.c .cols{flex:1;display:flex;min-height:0}
+.rail{width:80px;flex-shrink:0;background:var(--app);border-right:1px solid var(--line);padding:10px 8px;display:flex;flex-direction:column;gap:4px;overflow-y:auto}
+.rail button{position:relative;height:54px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;border-radius:8px;color:var(--mut);font-size:11px}
+.rail button svg{width:17px;height:17px;color:var(--sub)}
+.rail button:hover{background:var(--hov);color:var(--tx)}
+.rail button.on{background:var(--sel);color:var(--tx);font-weight:500}.rail button.on svg{color:var(--tx)}
+.rail .att{position:absolute;top:8px;right:18px;width:7px;height:7px;border-radius:50%;background:var(--acc);box-shadow:0 0 0 2px var(--app)}
+.list{width:220px;flex-shrink:0;border-right:1px solid var(--line);padding:14px 10px;overflow-y:auto}
+.small .list{width:176px}
+.list h2{margin:0 0 8px;padding:0 10px;font-size:13px;font-weight:600}
+.card2{width:100%;display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;margin-bottom:2px;color:var(--tx)}
+.card2:hover{background:var(--hov)}.card2.on{background:var(--act)}
+.light .card2.on{background:var(--raised)}
+.card2 .t{flex:1;min-width:0}.card2 .t>div{font-weight:500}.card2 small{display:block;font-size:11.5px;color:var(--sub)}
+.card2.on small{color:var(--mut)}
+.pop{position:absolute;z-index:5;left:0;right:0;top:38px;max-height:400px;overflow:auto;background:var(--raised);border:1px solid var(--line2);border-radius:10px;padding:6px;box-shadow:0 16px 40px #0007}
+
+/* page */
+.main{flex:1;min-width:0;position:relative;display:flex;flex-direction:column;min-height:0}
+.x{display:flex;align-items:center;gap:8px}.x button{width:26px;height:26px;display:grid;place-items:center;border-radius:6px;color:var(--mut)}.x button:hover{background:var(--hov);color:var(--tx)}
+.main>.x{position:absolute;right:14px;top:14px;z-index:2}
+.scroll{flex:1;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+.col{max-width:880px;margin:0 auto;padding:26px 40px 56px}
+.small .col{padding:20px 20px 40px}
+.ph{display:flex;align-items:flex-end;gap:16px;margin-bottom:8px}
+.small .ph{padding-right:68px}.small .c .ph{padding-right:0}
+.ph h2{margin:0;font-size:20px;font-weight:600;line-height:1.3}.ph p{margin:3px 0 0;color:var(--mut)}
+.ph .crumb{font-size:12px;color:var(--sub);margin-bottom:2px}
+.btn{height:28px;display:inline-flex;align-items:center;gap:6px;padding:0 10px;border-radius:7px;border:1px solid var(--line2);font-size:12px;white-space:nowrap}.btn:hover{background:var(--hov)}
+.tabs{display:flex;gap:20px;border-bottom:1px solid var(--line);margin:4px 0 6px;overflow-x:auto;scrollbar-width:none}
+.tabs button{height:34px;color:var(--mut);white-space:nowrap;border-bottom:2px solid transparent;flex-shrink:0}.tabs button.on{color:var(--tx);font-weight:500;border-color:var(--tx)}
+.sect{padding-top:22px}.sect h3{margin:0 0 6px;font-size:13px;font-weight:600}
+.row{display:flex;align-items:center;gap:20px;min-height:46px;padding:9px 0;border-top:1px solid var(--line)}
+.row .l{flex:1;min-width:0}.row .l small{display:block;font-size:12px;color:var(--sub);margin-top:1px}
+.sel{height:28px;display:flex;align-items:center;gap:10px;padding:0 9px;border-radius:7px;background:var(--raised);border:1px solid var(--line2);font-size:12px;white-space:nowrap}.sel svg{width:12px;height:12px;color:var(--sub)}
+.sw{width:30px;height:18px;border-radius:9px;background:var(--line2);position:relative;flex-shrink:0}.sw:after{content:"";position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:#fff}.sw.on{background:var(--acc)}.sw.on:after{left:14px}
+.sg{display:flex;padding:2px;border-radius:8px;background:var(--app);border:1px solid var(--line);font-size:12px}.sg span{padding:3px 10px;border-radius:6px;color:var(--mut);white-space:nowrap}.sg .on{background:var(--act);color:var(--tx)}
+.ths{display:grid;grid-template-columns:repeat(auto-fill,minmax(138px,1fr));gap:10px;padding-top:4px}
+.th{border:1px solid var(--line2);border-radius:9px;overflow:hidden;font-size:12px}.th.on{box-shadow:0 0 0 1.5px var(--acc);border-color:transparent}.th i{display:block;height:44px;position:relative}.th i:after{content:"";position:absolute;left:10px;bottom:10px;width:34px;height:4px;border-radius:2px;background:var(--a)}.th span{display:block;padding:6px 10px}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">__ICONS__</svg>
+<div class="bar">
+  <div class="seg" id="v"><button data-v="a">A · Grouped list</button><button data-v="b">B · Outline</button><button data-v="c">C · Rail and list</button></div>
+  <div class="seg" id="s"><button data-s="">1120 × 760</button><button data-s="small">760 × 540</button></div>
+  <div class="seg" id="t"><button data-t="">Dark</button><button data-t="light">Light</button></div>
+</div>
+<div class="pitch" id="pitch"></div>
+<div id="root"></div>
+<script>
+const I=n=>`<svg class="i" aria-hidden="true"><use href="#i-${n}"/></svg>`;
+const sel=v=>`<span class="sel">${v}${I('chevron-down')}</span>`, on='<span class="sw on"></span>', off='<span class="sw"></span>', b=v=>`<span class="btn">${v}</span>`, sg=(...o)=>`<span class="sg">${o.map((x,i)=>`<span class="${i?'':'on'}">${x}</span>`).join('')}</span>`;
+const themes=(l)=>`<div class="ths">${l.map((t,i)=>`<div class="th ${i?'':'on'}"><i style="background:${t[1]};--a:${t[2]}"></i><span>${t[0]}</span></div>`).join('')}</div>`;
+const DK=__DARK__, LT=__LIGHT__;
+/* id: label, icon, description, live summary (C), sections [[title,[[label,desc,control]]]] or tabs {label:sections} */
+const P={
+general:['General','sliders-horizontal','Terminals, your code editor and keyboard shortcuts.','13 px · VS Code',[['Terminals',[['Text size','Also ⌘= / ⌘- / ⌘0, or ⌘ + scroll over a terminal.',sel('13.0 px')]]],['Code editor',[['Open projects and worktrees in','Picked from the editors installed on this Mac.',sel('VS Code')]]],['Keyboard',[['Keyboard shortcuts','See every shortcut and change any of them.',b('Edit shortcuts')]]]]],
+theme:['Appearance','palette','Light or dark, and the theme for each.','System · Winfer Dark',[['Mode',[['Light or dark','',sg('System','Light','Dark')]]],['Dark theme',themes(DK)],['Light theme',themes(LT)],['Sidebar',[['Group threads by','Lifecycle or workspace.',sg('Lifecycle','Workspace')],['Thread rows','',sg('Comfortable','Compact')],['Open sub-agents as panes','',off],['Settle idle threads','',on],['Settle after','',sel('24 hours')]]]]],
+browser:['Browser','globe','Stream quality, frame rate, resolution and GPU acceleration.','Auto quality',[['Streaming',[['Frame rate','Auto follows the page’s paint rate.',sel('Auto')],['Image quality','JPEG quality for local browser frames.',sel('80%')],['Resolution','Auto matches your display.',sg('Auto','1×','2×')]]],['Paired machines',[['Remote quality','Auto adapts to LAN and relay speed.',sel('Auto')]]],['Engine',[['Hardware acceleration','Applies after a restart.',on]]]]],
+agents:['Agents','bot','Your agents, new panes, the system prompt, tools and review.','2 updates waiting',{'Your agents':[['Installed',[['Claude Code','Update available',b('Update')],['Codex','Update available',b('Update')],['WinferCode','Built in',on],['OpenCode','Up to date',on]]]],'New panes':[['Default agent',[['Default agent','What a new pane opens with.',sel('WinferCode')],['Open new agents in their own worktree','',on]]]],'System prompt':[['System prompt',[['Instructions for every agent','Added to each agent’s own prompt.',b('Edit')]]]],'Tools':[['Agent tools',[['Browser','',on],['Databases','',on],['Knowledge graph','',off]]]],'Review & progress':[['When an agent finishes',[['Run tests','',on],['Screenshot the dev server','',off]]],['Progress',[['Estimate how far working agents are','',on],['Check every','',sel('2 minutes')]]]]}],
+'winfer-code':['WinferCode','square-terminal','winfer’s own agent: interface, model and context.','Opus · High effort',{'Interface':[['Style',[['Use TUI style','New WinferCode panes show the terminal UI.',off]]],['Layout',[['View width','',sg('Centered','Full')],['Text size','',sel('13 px')],['Plan sidebar','',on]]]],'Models':[['Main model',[['Model','',sel('Opus')],['Reasoning effort','',sel('High')]]],['Sub-agents',[['Sub-agent model','',sel('Haiku')]]]],'Permissions':[['Default mode',[['Permission mode','',sel('Ask')],['Auto-approve in panes','',off],['Always-allowed commands','',b('Edit')]]]],'Efficiency':[['Context compaction',[['Micro-compact at','',sel('60%')],['Full compact at','',sel('85%')]]]],'Custom APIs':[['Servers',[['Use custom / local API','',off],['Endpoint URL','',b('Add server')]]]],'MCP servers':[['Servers',[['context7','Connected',on],['aws-mcp','Connected',on]]]]}],
+accounts:['Accounts','users','Sign-ins and the accounts winfer switches between.','3 signed in',[['Claude',[['Personal','Signed in',sel('Default')],['Work','Signed in',b('Use')]]],['ChatGPT',[['Personal','Signed in',sel('Default')]]],['Multiple accounts',[['Switch when a limit is reached','',on]]]]],
+usage:['Usage & limits','chart-column','Plan limits, spend and warnings.','62% of weekly left',{'Limits':[['Claude',[['5-hour session','Resets in 2 h',sel('41% used')],['Weekly','Resets on Friday',sel('38% used')]]]],'Spend':[['Spend',[['Show task cost on panes','',on]]]],'Tools':[['Tools',[['Tool calls this week','',b('Open')]]]]}],
+home:['Home','house','The orchestrator above every workspace: models, task agent, launch and brief.','Opus',[['Orchestrators',[['Home’s model','',sel('Opus')],['Task orchestrators’ model','',sel('Opus')]]],['Task agent',[['Agent for new tasks','',sel('WinferCode')]]],['Memory',[['What Home remembers','',b('Open')]]],['Launch',[['Brief when I’m back','',on]]]]],
+ai:['Smart features','sparkles','The model winfer uses for summaries, titles and progress.','Haiku',[['What it writes',[['Summaries and titles','',on],['Progress','',on]]],['Runs on',[['Provider','',sel('Claude account')],['Model','',sel('Haiku')]]]]],
+voice:['Voice','mic','Talk to your agents, and have them talk back.','On · wake phrase off',[['Listen',[['Microphone','',sel('System default')],['Wake phrase','',off]]],['Speech to text',[['OpenAI transcription','',on]]],['Think',[['Brain','',sel('Home’s orchestrator')]]],['Speak',[['Speak agent updates aloud','',on],['Voice','',sel('Default')]]]]],
+jarvis:['Jarvis','shield-check','What Jarvis observes and never touches, its permissions and what it did.','Asks first',[['Acting',[['Let Jarvis act','',on]]],['Never touch',[['Apps and folders','',b('Edit')]]],['Permissions',[['Accessibility','Granted',on]]],['Limits',[['Actions per task','',sel('50')]]],['Action log',[['What Jarvis did','',b('Open')]]]]],
+plugins:['Plugins','puzzle','Panels, tools and agents others built for winfer.','7 installed',{'Installed':[['Installed',[['Git graph','Update available',b('Update')],['Android mirror','',on],['Databases','',on]]]],'Discover':[['Discover',[['Browse the store','',b('Open')]]]],'Options':[['Title bar',[['Hide names on plugin tabs','',off]]],['Your own plugins',[['Create a plugin','',b('New')]]]]}],
+skills:['Skills','wand-sparkles','Reusable instructions every agent can load.','12 installed',{'Installed':[['Installed',[['caveman-explore','All agents',on],['graphify','Claude Code',on]]]],'Discover':[['Install for',[['Agents','',sel('All agents')]]]]}],
+mobile:['Mobile','smartphone','Watch and steer agents from your phone.','1 phone paired',[['Pair a phone',[['Pairing code','Scan it with your phone.',b('Show code')]]],['Paired phones',[['iPhone','Seen today',b('Remove')]]],['Relay',[['Relay URL','',b('Change')]]]]],
+connect:['Connect','network','Pair your other machines and servers.','2 machines online',[['This machine',[['Name','',b('MacBook')],['Discoverable on this network','',on]]],['Pair a machine',[['Pair link','Valid for 10 minutes.',b('Create link')]]],['Paired machines',[['build-server','Online',b('Open')],['Studio','Online',b('Open')]]]]],
+updates:['Updates','download','winfer’s release channel and updates.','Update ready',[['Update',[['A new version is ready','Installs on the next restart.',b('Restart and install')]]],['Release channel',[['Channel','',sg('Nebula','Stable')]]]]],
+data:['Backup & transfer','archive-restore','Move your setup to another machine.','Export or import',{'Export':[['In the file',[['Include secrets','',off],['Export file','',b('Export…')]]]],'Import':[['Replace this machine’s data',[['Import and restart','',b('Choose file…')]]]]}],
+diagnostics:['Diagnostics','activity','Memory, logs and crash reports.','No recent crashes',{'Overview':[['Report a problem',[['Export report…','',b('Export')],['Copy summary','',b('Copy')]]],['Usage data',[['Share anonymous usage data','',on]]]],'Logs':[['Logging',[['Verbose logging','',off],['Log folder','',b('Open')],['Clear logs','',b('Clear')]]]],'Crashes':[['Latest crash',[['No crashes','',b('Open folder')]]]]}],
+};
+const CHG=new Set(['general','theme','voice','usage','winfer-code']), ATT={agents:2,plugins:1,updates:1};
+const G=[['App','app-window',['general','theme','browser']],['Agents','bot',['agents','winfer-code','accounts','usage'],'Coding agents'],['Assistant','sparkles',['home','ai','voice','jarvis']],['Add-ons','puzzle',['plugins','skills']],['Devices','smartphone',['mobile','connect']],['System','settings',['updates','data','diagnostics']]];
+/* B: top-level destination -> children. kind s: section anchor on the one page, t: the page's tab, p: a page */
+const sec=p=>P[p][4].map(s=>['s',p,s[0]]), tab=p=>Object.keys(P[p][4]).map(t=>['t',p,t]);
+const O=[['General','sliders-horizontal',sec('general')],['Appearance','palette',sec('theme')],['Browser','globe',sec('browser')],0,
+ ['Agents','bot',tab('agents')],['WinferCode','square-terminal',tab('winfer-code')],['Accounts & usage','users',[['p','accounts'],...tab('usage').slice(0,2),['t','usage','Tools']]],['Assistant','sparkles',['home','ai','voice','jarvis'].map(p=>['p',p])],0,
+ ['Plugins','puzzle',tab('plugins')],['Skills','wand-sparkles',tab('skills')],0,
+ ['Devices','smartphone',['mobile','connect'].map(p=>['p',p])],['Updates & data','settings',['updates','data','diagnostics'].map(p=>['p',p])]];
+const PITCH={
+a:'<b>A · Grouped list.</b> Every page is one click away and all 18 fit without scrolling at the default size. The search moves to the top of the list and filters it in place. Pages keep their own tabs.',
+b:'<b>B · Outline.</b> Related pages merge into eleven entries. The open one unfolds to show its tabs or sections, so the horizontal tabs inside most pages go too.',
+c:'<b>C · Rail and list.</b> A category rail, then that category’s pages with their current state under each name. Closest to today’s two levels, turned on their side.'};
+const st={v:'a',p:'general',tab:{},open:0,sec:null,q:'',size:'',light:false};
+const h=location.hash.slice(1).split('/');if(PITCH[h[0]])st.v=h[0];if(P[h[1]])st.p=h[1];if(h[2]==='light'||h[3]==='light')st.light=true;if(h[2]==='small')st.size='small';
+const $=s=>document.querySelector(s), esc=s=>s.replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+const marks=p=>ATT[p]?`<span class="cnt" title="${ATT[p]} waiting">${ATT[p]}</span>`:CHG.has(p)?'<span class="chg" title="Has changed settings"></span>':'';
+const tabOf=p=>st.tab[p]||Object.keys(P[p][4])[0], tabbed=p=>!Array.isArray(P[p][4]);
+const kidOn=k=>k[1]===st.p&&(k[0]==='p'||(k[0]==='t'?tabOf(k[1])===k[2]:(st.sec||P[k[1]][4][0][0])===k[2]));
+const groupOf=p=>G.findIndex(g=>g[2].includes(p)), openOf=p=>O.findIndex(o=>o&&o[2].some(k=>k[1]===p));
+const bname=p=>st.v==='b'?O[openOf(p)][0]:(G[groupOf(p)][3]||G[groupOf(p)][0]);
+function hits(q){q=q.toLowerCase();const r=[];for(const p in P){const x=P[p],m=s=>s.toLowerCase().includes(q);if(m(x[0])||m(x[2]))r.push([p,x[0],null,null]);const add=(ss,t)=>ss.forEach(s=>Array.isArray(s[1])&&s[1].forEach(w=>{if(m(w[0])||m(s[0]))r.push([p,w[0],t,s[0]])}));tabbed(p)?Object.entries(x[4]).forEach(([t,ss])=>add(ss,t)):add(x[4],null)}return r}
+function results(){const r=hits(st.q);if(!r.length)return'<div class="none">No settings match.</div>';let l='',o='';const hl=s=>{const i=s.toLowerCase().indexOf(st.q.toLowerCase());return i<0?esc(s):esc(s.slice(0,i))+'<mark>'+esc(s.slice(i,i+st.q.length))+'</mark>'+esc(s.slice(i+st.q.length))};
+ for(const x of r){if(x[0]!==l){o+=`<div class="gh">${esc(bname(x[0])===P[x[0]][0]?P[x[0]][0]:bname(x[0])+' › '+P[x[0]][0])}</div>`;l=x[0]}o+=`<button class="res trunc" data-p="${x[0]}" data-tab="${esc(x[2]||'')}" data-clear="1">${hl(x[1])}</button>`}return o}
+const search=`<label class="search">${I('search')}<input id="q" placeholder="Search settings" aria-label="Search settings" autocomplete="off"><kbd>⌘F</kbd></label>`;
+const close=`<div class="x"><kbd>esc</kbd><button aria-label="Close" data-p="">${I('x')}</button></div>`;
+const item=(p,x='')=>`<button class="item ${p===st.p?'on':''}" data-p="${p}" ${p===st.p?'aria-current="page"':''}>${I(P[p][1])}<span class="lb trunc">${P[p][0]}</span>${marks(p)}</button>`;
+const upd=`<button class="upd" data-p="updates">${I('download')}Update</button>`;
+const navA=()=>G.map((g,i)=>(i?`<div class="gh">${g[3]||g[0]}</div>`:'')+g[2].map(p=>item(p)).join('')).join('');
+const navB=()=>O.map((o,i)=>{if(!o)return'<div class="rule"></div>';const open=i===st.open,ps=[...new Set(o[2].map(k=>k[1]))],a=ps.reduce((n,p)=>n+(ATT[p]||0),0);
+ return `<button class="item ${open?'open':''}" data-o="${i}" aria-expanded="${open}">${I(o[1])}<span class="lb trunc">${o[0]}</span>${open?'':a?`<span class="cnt">${a}</span>`:ps.some(p=>CHG.has(p))?'<span class="chg"></span>':''}${I('chevron-right').replace('"i"','"i chev"')}</button>`+(open?`<div class="kids">${o[2].map(k=>{const first=o[2].find(z=>z[1]===k[1])===k;return`<button class="item ${kidOn(k)?'on':''}" data-p="${k[1]}" data-tab="${k[0]==='t'?esc(k[2]):''}" data-sec="${k[0]==='s'?esc(k[2]):''}"><span class="lb trunc">${k[0]==='p'?P[k[1]][0]:k[2]}</span>${first&&ATT[k[1]]?marks(k[1]):''}</button>`}).join('')}</div>`:'')}).join('');
+function page(){const x=P[st.p],ch=CHG.has(st.p);let ss=x[4],tabs='',title=x[0],crumb='',desc=x[2];
+ if(tabbed(st.p)){const t=tabOf(st.p);ss=x[4][t];const inNav=st.v==='b'&&O[st.open]&&O[openOf(st.p)][2].some(k=>k[0]==='t'&&k[1]===st.p);
+  if(inNav){crumb=`<div class="crumb">${O[openOf(st.p)][0]}</div>`;title=t;desc=''}
+  else tabs=`<div class="tabs">${Object.keys(x[4]).map(k=>`<button class="${k===t?'on':''}" data-p="${st.p}" data-tab="${esc(k)}">${k}</button>`).join('')}</div>`}
+ else if(st.v==='b'&&O[openOf(st.p)][0]!==x[0])crumb=`<div class="crumb">${O[openOf(st.p)][0]}</div>`;
+ return `<div class="scroll" id="sc"><div class="col"><div class="ph"><div style="flex:1;min-width:0">${crumb}<h2>${title}</h2>${desc?`<p>${desc}</p>`:''}</div>${ch?`<span class="btn">${I('undo-2')}Reset page</span>`:''}</div>${tabs}${ss.map(s=>`<section class="sect" data-s="${esc(s[0])}"><h3>${s[0]}</h3>${Array.isArray(s[1])?s[1].map(r=>`<div class="row"><div class="l">${r[0]}${r[1]?`<small>${r[1]}</small>`:''}</div>${r[2]}</div>`).join(''):s[1]}</section>`).join('')}</div></div>`}
+function shell(){const v=st.v;document.documentElement.classList.toggle('light',st.light);document.documentElement.classList.toggle('small',!!st.size);
+ $('#pitch').innerHTML=PITCH[v];
+ document.querySelectorAll('#v button').forEach(e=>e.classList.toggle('on',e.dataset.v===v));document.querySelectorAll('#s button').forEach(e=>e.classList.toggle('on',e.dataset.s===st.size));document.querySelectorAll('#t button').forEach(e=>e.classList.toggle('on',(e.dataset.t==='light')===st.light));
+ $('#root').className=v;
+ $('#root').innerHTML=v==='c'?`<div class="modal"><div class="head"><h1>Settings<span>winfer · Nebula</span> ${upd}</h1>${search.replace('</label>','<div id="pop"></div></label>').replace('<label','<div').replace('</label>','</div>')}<div class="end">${close}</div></div><div class="cols"><nav class="rail" id="rail" aria-label="Categories"></nav><nav class="list" id="nav" aria-label="Pages"></nav><main class="main" id="main"></main></div></div>`
+ :`<div class="modal"><aside class="side"><div class="top"><h1>Settings${upd}</h1>${search}</div><nav class="nav" id="nav" aria-label="Settings pages"></nav></aside><main class="main">${close}<div id="main" style="display:contents"></div></main></div>`;
+ $('#q').value=st.q;$('#q').oninput=e=>{st.q=e.target.value.trim();nav()};nav();main()}
+function nav(){const n=$('#nav');if(st.v==='c'){const g=groupOf(st.p);
+  $('#rail').innerHTML=G.map((x,i)=>`<button class="${i===g?'on':''}" data-p="${x[2].includes(st.p)?st.p:x[2][0]}">${I(x[1])}<span>${x[0]}</span>${x[2].some(p=>ATT[p])?'<i class="att"></i>':''}</button>`).join('');
+  n.innerHTML=`<h2>${G[g][3]||G[g][0]}</h2>`+G[g][2].map(p=>`<button class="card2 ${p===st.p?'on':''}" data-p="${p}"><span class="t"><div class="trunc">${P[p][0]}</div><small class="trunc">${P[p][3]}</small></span>${marks(p)}</button>`).join('');
+  $('#pop').innerHTML=st.q?`<div class="pop">${results()}</div>`:''}
+ else n.innerHTML=st.q?results():st.v==='a'?navA():navB()}
+function main(){$('#main').innerHTML=page();const sc=$('#sc');if(st.v==='b'&&!tabbed(st.p))sc.onscroll=()=>{if(sc._hold>Date.now())return;const top=sc.getBoundingClientRect().top+60;let cur=null;sc.querySelectorAll('.sect').forEach(s=>{if(s.getBoundingClientRect().top<=top)cur=s.dataset.s});cur=cur||P[st.p][4][0][0];if(cur!==st.sec&&!st.q){st.sec=cur;nav()}}}
+function go(p,t,s){const same=p===st.p&&!t;st.p=p;if(t)st.tab[p]=t;st.sec=s||null;st.open=openOf(p);nav();if(!(same&&s))main();if(s){const sc=$('#sc'),e=[...sc.querySelectorAll('.sect')].find(x=>x.dataset.s===s);sc._hold=Date.now()+400;sc.scrollTop=e===sc.querySelector('.sect')?0:e.offsetTop-8}}
+st.open=openOf(st.p);shell();
+document.addEventListener('click',e=>{const t=e.target.closest('button');if(!t)return;const d=t.dataset;
+ if('v'in d){st.v=d.v;st.q='';st.sec=null;shell()}else if('s'in d){st.size=d.s;shell()}else if('t'in d){st.light=d.t==='light';shell()}
+ else if('o'in d){const o=O[+d.o];if(+d.o===st.open){st.open=-1;nav()}else{const k=o[2][0];go(k[1],k[0]==='t'?k[2]:'',k[0]==='s'?k[2]:'')}}
+ else if(d.p){if(d.clear){st.q='';$('#q').value=''}go(d.p,d.tab,d.sec)}});
+document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key==='f'){e.preventDefault();$('#q').focus()}if(e.key==='Escape'&&st.q){st.q='';$('#q').value='';nav()}});
+</script>
+</body>
+</html>
