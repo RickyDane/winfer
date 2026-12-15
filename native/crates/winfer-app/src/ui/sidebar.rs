@@ -24,7 +24,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-static LOGO: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Svg, include_bytes!("../../assets/logo.svg").to_vec())));
+pub(super) static LOGO: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Svg, include_bytes!("../../assets/logo.svg").to_vec())));
 
 /// A sidebar row being dragged to a new place.
 #[derive(Clone)]

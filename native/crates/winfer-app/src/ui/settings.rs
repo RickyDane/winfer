@@ -1,6 +1,6 @@
 //! The settings window (port of `src/features/settings/SettingsModal.tsx`).
 
-use crate::theme::{H_BTN, ICON, ICON_SM, ICON_XS, R_LG, R_SM, SP_1, SP_7, alpha, SP_2, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XL, T_XS};
+use crate::theme::{H_BTN, H_NAV, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, alpha, SP_2, SP_3, SP_4, SP_5, T_MD, T_SM, T_XL, T_XS};
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
 use super::settings_kit::{CONTENT_MAX_W, anchor_key, begin_frame, card_grid, flash_level, frame_count, take_anchor, grid_cols, kbd_key, page_col, rows, sect, seg_item, seg_track, srow, switch};
 use super::*;
@@ -15,37 +15,46 @@ use winfer_backend::{editors, provider_updates, providers};
 /// A settings page: id, label, icon and a one-line description for its header.
 type Page = (&'static str, &'static str, IconName, &'static str);
 
-/// The pages in five groups (the Graphite settings).
-const GROUPS: [(&str, &[Page]); 5] = [
-    ("Workspace", &[
+/// The pages in the groups of the settings sidebar, in order. The first group shows no heading.
+const GROUPS: [(&str, &[Page]); 6] = [
+    ("App", &[
         ("general", "General", IconName::SlidersHorizontal, "Terminals, your code editor and keyboard shortcuts."),
         ("theme", "Appearance", IconName::Palette, "Light or dark, and the theme for each."),
         ("browser", "Browser", IconName::Globe, "Stream quality, frame rate, resolution and GPU acceleration."),
     ]),
-    ("Agents", &[
+    ("Coding agents", &[
         ("agents", "Agents", IconName::Bot, "Your agents, new panes, the system prompt, tools and review."),
         ("winfer-code", "WinferCode", IconName::SquareTerminal, "winfer's own agent: interface, model and context."),
-        ("home", "Home", IconName::LayoutDashboard, "The orchestrator above every workspace: models, task agent, launch and brief."),
-    ]),
-    ("AI & voice", &[
         ("accounts", "Accounts", IconName::Users, "Sign-ins and the accounts winfer switches between."),
+        ("usage", "Usage & limits", IconName::ChartColumn, "Plan limits, spend and warnings."),
+    ]),
+    ("Assistant", &[
+        ("home", "Home", IconName::House, "The orchestrator above every workspace: models, task agent, launch and brief."),
         ("ai", "Smart features", IconName::Sparkles, "The model winfer uses for summaries, titles and progress."),
         ("voice", "Voice", IconName::Mic, "Talk to your agents, and have them talk back."),
         ("jarvis", "Jarvis", IconName::ShieldCheck, "What Jarvis observes and never touches, its permissions and what it did."),
     ]),
-    ("Extensions", &[
+    ("Add-ons", &[
         ("plugins", "Plugins", IconName::Puzzle, "Panels, tools and agents others built for winfer."),
         ("skills", "Skills", IconName::WandSparkles, "Reusable instructions every agent can load."),
     ]),
-    ("System", &[
-        ("usage", "Usage & limits", IconName::ChartColumn, "Plan limits, spend and warnings."),
+    ("Devices", &[
         ("mobile", "Mobile", IconName::Smartphone, "Watch and steer agents from your phone."),
         ("connect", "Connect", IconName::Network, "Pair your other machines and servers."),
-        ("data", "Backup & transfer", IconName::ArchiveRestore, "Move your setup to another machine."),
+    ]),
+    ("System", &[
         ("updates", "Updates", IconName::Download, "winfer's release channel and updates."),
+        ("data", "Backup & transfer", IconName::ArchiveRestore, "Move your setup to another machine."),
         ("diagnostics", "Diagnostics", IconName::Activity, "Memory, logs and crash reports."),
     ]),
 ];
+
+/// The settings sidebar's width; narrower in a small window, and only icons in a very small one.
+const SIDE_W: f32 = 236.0;
+const SIDE_W_SMALL: f32 = 204.0;
+const SIDE_W_ICONS: f32 = 48.0;
+/// The space around the page's panel.
+const FRAME: f32 = 8.0;
 
 /// Every settings page: (id, label).
 pub(super) fn settings_pages() -> Vec<(&'static str, &'static str)> {
@@ -172,36 +181,59 @@ fn words_of_first(text: &str) -> Option<String> {
     words_of(text).into_iter().next()
 }
 
-/// The icon of each category tab.
-const GROUP_ICONS: [IconName; 5] = [IconName::LayoutGrid, IconName::Bot, IconName::Sparkles, IconName::Puzzle, IconName::Monitor];
-
-/// The category a page is in.
-fn group_of(page: &str) -> &'static str {
-    page_info(page).0
+/// A page's icon in the sidebar: WinferCode has its own mark.
+fn page_icon(c: Colors, page: &str, icon: IconName, on: bool) -> AnyElement {
+    if page == "winfer-code" {
+        return div().size(ICON_SM).flex_shrink_0().flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, "winfer", 13.0, if on { 1.0 } else { 0.8 })).into_any_element();
+    }
+    Icon::new(icon).size(ICON_SM).flex_shrink_0().text_color(if on { c.fg } else { c.subtle }).into_any_element()
 }
 
-/// The index of a category (0–4).
-fn group_index(group: &str) -> usize {
-    GROUPS.iter().position(|(g, _)| *g == group).unwrap_or(0)
-}
-
-/// The pages of a category, in order.
-fn pages_of(group: &str) -> &'static [Page] {
-    GROUPS.iter().find(|(g, _)| *g == group).map_or(GROUPS[0].1, |(_, p)| p)
-}
-
-/// The page `step` places after `page` in its category, wrapping around (⌘[ and ⌘]).
+/// The page `step` places after `page` in the sidebar, wrapping around (⌘[ and ⌘]).
 fn sibling_page(page: &str, step: i32) -> &'static str {
-    let pages = pages_of(group_of(page));
+    let pages = settings_pages();
     let i = pages.iter().position(|p| p.0 == page).unwrap_or(0) as i32;
-    let n = pages.len() as i32;
-    pages[(i + step).rem_euclid(n) as usize].0
+    pages[(i + step).rem_euclid(pages.len() as i32) as usize].0
 }
 
-/// The page ⌘1–⌘5 opens: the one last open in that category, else its first.
+/// The page ⌘1–⌘6 opens: the one last open in that group, else its first.
 fn page_for_group(n: usize, last: &HashMap<&'static str, &'static str>) -> Option<&'static str> {
     let (g, pages) = GROUPS.get(n)?;
     Some(last.get(g).copied().unwrap_or(pages[0].0))
+}
+
+/// Where a page's row is among the sidebar's rows and headings (to scroll it into view).
+fn nav_index(page: &str) -> usize {
+    let mut at = 0;
+    for (i, (_, pages)) in GROUPS.iter().enumerate() {
+        at += usize::from(i > 0);
+        if let Some(n) = pages.iter().position(|p| p.0 == page) {
+            return at + n;
+        }
+        at += pages.len();
+    }
+    0
+}
+
+/// Where search result `n` is among the results and their page headings.
+fn hit_index(groups: &[(&'static str, Vec<Hit>)], n: usize) -> usize {
+    let mut seen = 0;
+    for (i, (_, hits)) in groups.iter().enumerate() {
+        seen += hits.len();
+        if n < seen {
+            return n + i + 1;
+        }
+    }
+    0
+}
+
+/// The sidebar's width in a window `w` wide. Very small windows show only icons, until searching.
+fn side_width(w: f32, searching: bool) -> f32 {
+    match w {
+        w if w >= 960.0 => SIDE_W,
+        w if w >= 760.0 || searching => SIDE_W_SMALL,
+        _ => SIDE_W_ICONS,
+    }
 }
 
 /// Byte ranges of `text` to highlight for the query: the start of each word of the text that a
@@ -280,7 +312,7 @@ fn centred_offset(view: Bounds<Pixels>, row: Bounds<Pixels>, offset: Pixels, max
     (offset - shift).clamp(-max, px(0.0))
 }
 
-/// The search results grouped by page (the popover's "Category › Page" headings): pages in the order
+/// The search results grouped by page (the sidebar's "Group › Page" headings): pages in the order
 /// of their best hit, each page's own hit first.
 fn search_groups(query: &str) -> Vec<(&'static str, Vec<Hit>)> {
     let mut groups: Vec<(&'static str, Vec<Hit>)> = Vec::new();
@@ -342,18 +374,22 @@ pub struct SettingsUi {
     pub(super) page_tabs: HashMap<&'static str, &'static str>,
     /// The highlighted search result (↑↓ move it, ↵ opens it).
     search_sel: usize,
-    /// The search results show under the box (closed by a click elsewhere, opened by typing).
+    /// The search results show in place of the pages (closed by a click elsewhere, opened by typing).
     search_open: bool,
     /// The size the user dragged the window to (None: the default).
     size: Option<(f32, f32)>,
-    /// The page last open in each category, for ⌘1–⌘5.
+    /// The page last open in each group, for ⌘1–⌘6.
     last_page: HashMap<&'static str, &'static str>,
     /// The width of the page column (for card grids).
     pub(super) content_w: f32,
-    /// The page is scrolled (a line under the sub-navigation).
+    /// The page is scrolled (its name and a line show in the bar above it).
     scrolled: bool,
-    /// ⌘ is held: the category tabs show their shortcuts.
+    /// ⌘ is held: the pages ⌘1–⌘6 open show their shortcuts.
     cmd_held: bool,
+    /// The sidebar's scroll, and the page it was last scrolled to.
+    nav_scroll: ScrollHandle,
+    nav_page: &'static str,
+    hits_scroll: ScrollHandle,
     /// The row of the picked search result, flashing.
     flash: Option<Flash>,
 }
@@ -393,7 +429,7 @@ impl Root {
         let passphrase = password("Passphrase", window, cx);
         let confirm = password("Repeat", window, cx);
         let import_passphrase = password("Passphrase", window, cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all settings"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
         for input in [&passphrase, &confirm, &import_passphrase] {
             cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         }
@@ -404,6 +440,7 @@ impl Root {
                     InputEvent::Change => {
                         s.search_sel = 0;
                         s.search_open = true;
+                        s.hits_scroll.set_offset(point(px(0.0), px(0.0)));
                     }
                     InputEvent::Focus => s.search_open = true,
                     _ => {}
@@ -445,6 +482,9 @@ impl Root {
             content_w: CONTENT_MAX_W - 64.0,
             scrolled: false,
             cmd_held: false,
+            nav_scroll: ScrollHandle::new(),
+            nav_page: "",
+            hits_scroll: ScrollHandle::new(),
             flash: None,
         });
         cx.spawn(async move |this, cx| {
@@ -931,42 +971,42 @@ impl Root {
             ui.last_page.insert(group, id);
             modal_size(ui.size, (f32::from(viewport.width), f32::from(viewport.height)))
         };
-        let narrow = w < 960.0;
-        let pad = if w.min(CONTENT_MAX_W) < 700.0 { 20.0 } else { 32.0 };
-        let (search, scroll, sel, open, scrolled, cmd_held) = {
+        let (search, scroll, sel, open, scrolled, cmd_held, side_w) = {
             let ui = self.settings.as_mut().expect("settings ui");
-            ui.content_w = w.min(CONTENT_MAX_W) - 2.0 * pad;
-            (ui.search.clone(), ui.page_scroll.clone(), ui.search_sel, ui.search_open, ui.scrolled, ui.cmd_held)
+            let side_w = side_width(w, ui.search_open);
+            // The panel's width: the window without its border, the sidebar, the frame and the panel's border.
+            let panel_w = w - side_w - FRAME - 4.0;
+            let pad = if panel_w < 700.0 { 20.0 } else { 32.0 };
+            ui.content_w = panel_w.min(CONTENT_MAX_W) - 2.0 * pad;
+            if ui.nav_page != id {
+                if ui.nav_scroll.bounds().size.height > px(0.0) {
+                    ui.nav_page = id;
+                    ui.nav_scroll.scroll_to_item(nav_index(id));
+                } else if !ui.search_open {
+                    // Not laid out yet: its rows have no place to scroll to before the next frame.
+                    window.request_animation_frame();
+                }
+            }
+            (ui.search.clone(), ui.page_scroll.clone(), ui.search_sel, ui.search_open, ui.scrolled, ui.cmd_held, side_w)
         };
+        let icons_only = side_w == SIDE_W_ICONS;
+        let pad = if w - side_w - FRAME - 4.0 < 700.0 { 20.0 } else { 32.0 };
         self.settings_flash_frame(c, &scroll, window);
         let query = search.read(cx).value().trim().to_string();
         let groups = if open { search_groups(&query) } else { Vec::new() };
-        let popover_open = open && !query.is_empty();
+        let searching = open && !query.is_empty();
 
-        // Pages with changed settings (a dot on their tab, their category and the Reset page button).
+        // Pages with changed settings (a quiet dot on their row, and the Reset page button).
         let changed: HashMap<&'static str, usize> = settings_pages().into_iter().map(|(p, _)| (p, super::settings_resets::changed_on(self.state.read(cx), p).len())).collect();
         let updating = self.updates.is_installing() || self.updates.is_checking();
-        let update_dot = self.updates.available.is_some() || updating;
-        let counts: HashMap<&'static str, usize> = [("agents", self.agents_to_update(cx).len()), ("plugins", self.plugin_updates().len()), ("skills", self.outdated_skills().len())].into_iter().collect();
-        let page_dot = |p: &str| changed.get(p).copied().unwrap_or(0) > 0 || (p == "updates" && update_dot);
-        let dot = |id: &'static str, pulse: bool| {
-            let d = div().size(px(5.0)).flex_shrink_0().rounded_full().bg(c.accent);
-            if pulse {
-                d.with_animation(id, Animation::new(Duration::from_millis(1200)).repeat().with_max_fps(30.0), |b, t| b.opacity(0.35 + 0.65 * (0.5 + 0.5 * (t * std::f32::consts::TAU).sin()))).into_any_element()
-            } else {
-                d.into_any_element()
-            }
-        };
+        let update_waits = self.updates.available.is_some();
+        let counts: HashMap<&'static str, usize> = [("agents", self.agents_to_update(cx).len()), ("plugins", self.plugin_updates().len()), ("skills", self.outdated_skills().len()), ("updates", usize::from(update_waits))].into_iter().collect();
 
-        // Header: title and version, the search, Esc and close.
-        let version = self.updates.version.clone();
-        let channel = self.updates.channel_label();
-        let update = self.updates.available.as_ref().map(|a| a.version.clone());
-        let installing = self.updates.is_installing();
-        let install_pct = self.updates.install_percent();
-        let update_pill = update.map(|v| {
+        // The sidebar: search, the pages (or the search's results), then winfer's version.
+        let update_pill = self.updates.available.as_ref().map(|a| a.version.clone()).map(|v| {
+            let installing = self.updates.is_installing();
             let tip = if installing { format!("Installing winfer {v}…") } else { format!("winfer {v} is available") };
-            let text = if installing { install_pct.map_or_else(|| "Updating…".to_string(), |pct| format!("Updating {pct}%")) } else { "Update".to_string() };
+            let text = if installing { self.updates.install_percent().map_or_else(|| "Updating…".to_string(), |pct| format!("{pct}%")) } else { "Update".to_string() };
             let icon: AnyElement = if installing {
                 super::updates_ui::spinning_icon(IconName::LoaderCircle, 11.0, None, "settings-update-pill-spin").into_any_element()
             } else {
@@ -978,97 +1018,106 @@ impl Root {
                 .child(icon)
                 .child(text)
         });
-        let title = div().flex().items_center().gap(px(9.0)).min_w_0()
-            .child(Icon::new(IconName::Settings).size(ICON).flex_shrink_0().text_color(c.muted))
-            .child(div().flex_shrink_0().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Settings"))
-            .when(!narrow, |d| d.child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(format!("winfer {version} · {channel}"))))
-            .children(update_pill);
         let focused = search.read(cx).focus_handle(cx).is_focused(window);
-        let search_box = div().id("settings-search").relative().h(px(34.0)).flex().items_center().gap(px(9.0)).pl(SP_6).pr(SP_4).rounded(px(10.0)).text_color(c.subtle)
-            .map(|d| match (focused, c.light) {
-                (true, _) => d.bg(c.panel).border_1().border_color(c.border_strong),
-                (false, true) => d.bg(c.active).border_1().border_color(gpui_kit::transparent_black()),
-                (false, false) => d.bg(c.app).border_1().border_color(c.border),
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                if let Some(s) = this.settings.as_mut() {
-                    s.search_open = true;
-                    s.search.update(cx, |i, cx| i.focus(window, cx));
+        let start_search = cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
+            if let Some(s) = this.settings.as_mut() {
+                s.search_open = true;
+                s.search.update(cx, |i, cx| i.focus(window, cx));
+            }
+            cx.notify();
+        });
+        let search_box: AnyElement = if icons_only {
+            crate::ui::kit::icon_button(c, "settings-search", false).mx_auto().tooltip(crate::ui::kit::tip("Search settings (⌘F)")).on_click(start_search)
+                .child(Icon::new(IconName::Search).size(ICON_SM)).into_any_element()
+        } else {
+            div().id("settings-search").h(H_NAV).flex().items_center().pl(SP_5).pr(SP_3).rounded(px(9.0)).border_1().text_color(c.subtle)
+                .map(|d| if focused { d.bg(c.panel).border_color(c.border_strong) } else { d.border_color(c.edge) })
+                .on_click(start_search)
+                .child(Icon::new(IconName::Search).size(ICON_SM).flex_shrink_0())
+                .child(div().flex_1().min_w_0().text_color(c.fg).child(Input::new(&search).appearance(false).text_size(T_MD)))
+                .when(!query.is_empty(), |d| d.child(crate::ui::kit::icon_button(c, "settings-search-clear", true).size(px(20.0))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(s) = this.settings.as_ref() {
+                            s.search.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        cx.notify();
+                    }))
+                    .child(Icon::new(IconName::X).size(ICON_XS))))
+                .when(query.is_empty(), |d| d.child(kbd_key(c, "⌘F")))
+                .into_any_element()
+        };
+        let nav: AnyElement = if searching {
+            self.settings_search_results(c, &query, &groups, sel, cx).into_any_element()
+        } else {
+            let ui = self.settings.as_ref().expect("settings ui");
+            let (nav_scroll, last_page) = (ui.nav_scroll.clone(), ui.last_page.clone());
+            let mut list = div().id("settings-nav").flex_1().min_h_0().flex().flex_col().px(if icons_only { SP_3 } else { SP_5 }).pb(SP_3).overflow_y_scroll().track_scroll(&nav_scroll);
+            for (gi, (g, pages)) in GROUPS.iter().enumerate() {
+                if gi > 0 {
+                    list = list.child(if icons_only {
+                        div().flex_shrink_0().h(px(9.0)).flex().items_center().child(div().w_full().h(px(1.0)).bg(c.border))
+                    } else {
+                        div().flex_shrink_0().h(px(27.0)).flex().items_end().px(SP_5).pb(px(4.0)).text_size(T_XS).text_color(c.subtle).child(*g)
+                    });
                 }
-                cx.notify();
-            }))
-            .child(Icon::new(IconName::Search).size(ICON_SM).flex_shrink_0())
-            .child(div().flex_1().min_w_0().text_color(c.fg).child(Input::new(&search).appearance(false).text_size(T_MD)))
-            .when(!query.is_empty(), |d| d.child(crate::ui::kit::icon_button(c, "settings-search-clear", true).size(px(20.0))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    cx.stop_propagation();
-                    if let Some(s) = this.settings.as_ref() {
-                        s.search.update(cx, |i, cx| i.set_value("", window, cx));
-                    }
-                    cx.notify();
-                }))
-                .child(Icon::new(IconName::X).size(ICON_XS))))
-            .when(query.is_empty(), |d| d.child(kbd_key(c, "⌘F")))
-            .when(popover_open, |d| d.child(deferred(self.settings_search_popover(c, &query, &groups, sel, cx)).with_priority(4)));
-        let close = div().flex().items_center().justify_end().gap(SP_4)
+                let digit_page = page_for_group(gi, &last_page);
+                for (pid, plabel, picon, _) in pages.iter().copied() {
+                    let on = pid == id;
+                    let count = counts.get(pid).copied().unwrap_or(0);
+                    // What waits for you is counted in the accent; changed settings get a quiet dot.
+                    let mark: Option<AnyElement> = if cmd_held && digit_page == Some(pid) && !icons_only {
+                        Some(kbd_key(c, &format!("⌘{}", gi + 1)).into_any_element())
+                    } else if pid == "updates" && updating {
+                        Some(div().size(px(6.0)).rounded_full().bg(c.accent).with_animation("settings-nav-updating", Animation::new(Duration::from_millis(1200)).repeat().with_max_fps(30.0), |b, t| b.opacity(0.35 + 0.65 * (0.5 + 0.5 * (t * std::f32::consts::TAU).sin()))).into_any_element())
+                    } else if count > 0 && icons_only {
+                        Some(div().size(px(6.0)).rounded_full().bg(c.accent).into_any_element())
+                    } else if count > 0 {
+                        Some(div().min_w(px(17.0)).h(px(16.0)).px(SP_2).flex().items_center().justify_center().rounded_full().bg(c.accent_soft).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.accent).child(count.to_string()).into_any_element())
+                    } else if changed.get(pid).copied().unwrap_or(0) > 0 && !icons_only {
+                        Some(div().size(px(5.0)).rounded_full().bg(c.subtle).into_any_element())
+                    } else {
+                        None
+                    };
+                    let icon = page_icon(c, pid, picon, on);
+                    // The thread sidebar's rows: the open one raised, with a thin border.
+                    let row = div().id(SharedString::from(format!("settings-nav-{pid}"))).relative().flex_shrink_0().h(H_BTN).flex().items_center().rounded(px(9.0)).border_1().text_size(T_MD).cursor_pointer()
+                        .map(|d| if on { d.bg(c.raised).border_color(c.edge).text_color(c.fg).font_weight(FontWeight::MEDIUM) } else { d.border_color(gpui_kit::transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)) })
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_settings_page(pid, window, cx)));
+                    list = list.child(if icons_only {
+                        row.justify_center().tooltip(crate::ui::kit::tip(plabel)).child(icon).children(mark.map(|m| div().absolute().top(px(4.0)).right(px(5.0)).child(m)))
+                    } else {
+                        row.gap(SP_5).pl(px(9.0)).pr(SP_2).child(icon).child(div().flex_1().min_w_0().truncate().child(plabel))
+                            .children(mark.map(|m| div().flex_shrink_0().min_w(px(20.0)).flex().items_center().justify_center().child(m)))
+                    });
+                }
+            }
+            list.into_any_element()
+        };
+        let logo = img(super::sidebar::LOGO.clone()).size(H_BTN).flex_shrink_0().rounded(R_MD).object_fit(ObjectFit::Cover);
+        let foot = if icons_only {
+            div().flex_shrink_0().flex().justify_center().pt(SP_4).pb(SP_1).child(logo)
+        } else {
+            div().flex_shrink_0().mx(SP_5).pt(SP_4).pb(SP_1).border_t_1().border_color(c.border).flex().items_center().gap(SP_5)
+                .child(logo)
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("winfer"))
+                    .child(div().truncate().text_size(T_XS).text_color(c.subtle).child(format!("{} · {}", self.updates.version, self.updates.channel_label()))))
+                .children(update_pill)
+        };
+        let side = div().w(px(side_w)).flex_shrink_0().min_h_0().flex().flex_col()
+            .child(div().flex_shrink_0().px(if icons_only { SP_3 } else { SP_5 }).pt(SP_1).pb(SP_4).child(search_box))
+            .child(nav)
+            .child(foot);
+
+        // Above the page: its name once the header has scrolled away, Esc and close.
+        let bar = div().flex_shrink_0().h(px(38.0)).flex().items_center().gap(SP_4).pl(px(pad)).pr(SP_4).border_b_1().border_color(if scrolled { c.border } else { gpui_kit::transparent_black() })
+            .child(div().flex_1().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).when(scrolled, |d| d.child(label)))
             .child(kbd_key(c, "esc"))
             .child(crate::ui::kit::icon_button(c, "settings-close", true)
                 .tooltip(crate::ui::kit::tip("Close"))
                 .on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.settings_open = false)))
                 .child(Icon::new(IconName::X).size(ICON_SM)));
-        let header = div().flex_shrink_0().h(px(58.0)).flex().items_center().gap(px(16.0)).pl(px(22.0)).pr(SP_7)
-            .child(if narrow { title.flex_shrink_0() } else { div().flex_1().min_w_0().child(title) })
-            .child(div().flex_1().min_w_0().when(!narrow, |d| d.max_w(px(460.0))).child(search_box))
-            .child(if narrow { close.flex_shrink_0() } else { div().flex_1().flex().justify_end().child(close) });
-
-        // Category tabs, then the pages of the open category.
-        let mut cats = div().flex_shrink_0().flex().items_end().gap(SP_2).px(px(22.0)).border_b_1().border_color(c.border);
-        for (i, ((g, pages), icon)) in GROUPS.iter().zip(GROUP_ICONS).enumerate() {
-            let on = *g == group;
-            let any = pages.iter().any(|p| page_dot(p.0));
-            let g = *g;
-            cats = cats.child(
-                div().id(SharedString::from(format!("settings-cat-{i}"))).relative().h(px(40.0)).flex().items_center().gap(SP_4).px(SP_6).text_size(T_MD).cursor_pointer().whitespace_nowrap()
-                    .text_color(if on { c.fg } else { c.muted })
-                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
-                    .hover(move |d| d.text_color(c.fg))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let target = this.settings.as_ref().and_then(|s| page_for_group(group_index(g), &s.last_page)).unwrap_or("general");
-                        this.open_settings_page(target, window, cx);
-                    }))
-                    .child(Icon::new(icon).size(px(15.0)).text_color(if on { c.fg } else { c.subtle }))
-                    .child(g)
-                    .when(any, |d| d.child(dot("settings-cat-dot", false)))
-                    .when(cmd_held, |d| d.child(kbd_key(c, &format!("⌘{}", i + 1))))
-                    .when(on, |d| d.child(div().absolute().left(SP_5).right(SP_5).bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.fg))),
-            );
-        }
-        let mut subs = div().flex_shrink_0().flex().items_center().gap(SP_2).px(px(22.0)).py(SP_4);
-        for (pid, plabel, picon, _) in pages_of(group).iter().copied() {
-            let on = pid == id;
-            let count = counts.get(pid).copied().unwrap_or(0);
-            subs = subs.child(
-                div().id(SharedString::from(format!("settings-sub-{pid}"))).h(H_BTN).flex().items_center().gap(px(7.0)).px(px(11.0)).rounded_full().text_size(T_SM).cursor_pointer().whitespace_nowrap()
-                    .map(|d| match (on, c.light) {
-                        (true, true) => d.bg(c.panel).border_1().border_color(c.border_strong).shadow_xs().text_color(c.fg),
-                        (true, false) => d.bg(c.active).border_1().border_color(c.border).text_color(c.fg),
-                        _ => d.border_1().border_color(gpui_kit::transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)),
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_settings_page(pid, window, cx)))
-                    .map(|d| if pid == "winfer-code" {
-                        d.child(div().size(ICON_SM).flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, "winfer", 13.0, if on { 1.0 } else { 0.8 })))
-                    } else {
-                        d.child(Icon::new(picon).size(ICON_SM).text_color(if on { c.fg } else { c.subtle }))
-                    })
-                    .child(plabel)
-                    .when(page_dot(pid), |d| d.child(dot("settings-sub-dot", pid == "updates" && updating)))
-                    .when(count > 0, |d| d.child(div().min_w(px(16.0)).h(px(15.0)).px(SP_2).flex().items_center().justify_center().rounded_full().bg(c.accent_soft).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.accent).child(count.to_string()))),
-            );
-        }
-        if !narrow {
-            subs = subs.child(div().flex_1()).child(div().flex_shrink_0().flex().items_center().gap(SP_3).pl(SP_6).text_size(T_XS).text_color(c.subtle).whitespace_nowrap()
-                .child(kbd_key(c, "⌘1–5")).child("categories").child(div().w(SP_2)).child(kbd_key(c, "⌘[")).child(kbd_key(c, "⌘]")).child("pages"));
-        }
 
         // The page: header (title, description, Reset page), its tabs, its content.
         let changed_here = changed.get(id).copied().unwrap_or(0);
@@ -1123,7 +1172,6 @@ impl Root {
             _ => div().text_size(T_SM).text_color(c.subtle).child(format!("The {label} page isn't in the native build yet.")).into_any_element(),
         };
         let body = div().id(SharedString::from(format!("settings-page-{id}"))).flex_1().min_h_0().overflow_y_scroll().track_scroll(&scroll)
-            .border_t_1().border_color(if scrolled { c.border } else { gpui_kit::transparent_black() })
             .on_scroll(cx.listener(|this, _, _, cx| {
                 if let Some(s) = this.settings.as_mut() {
                     let now = s.page_scroll.offset().y < px(-4.0);
@@ -1133,7 +1181,7 @@ impl Root {
                     }
                 }
             }))
-            .child(div().w_full().max_w(px(CONTENT_MAX_W)).mx_auto().px(px(pad)).pt(SP_2).pb(px(56.0)).flex().flex_col()
+            .child(div().w_full().max_w(px(CONTENT_MAX_W)).mx_auto().px(px(pad)).pb(px(56.0)).flex().flex_col()
                 .child(phead)
                 .children(tabs)
                 .child(div().pt(SP_3).child(content)));
@@ -1141,10 +1189,10 @@ impl Root {
         let grip = div().id("settings-grip").absolute().right(px(3.0)).bottom(px(3.0)).size(px(12.0)).cursor(CursorStyle::ResizeUpLeftDownRight)
             .on_drag(SettingsGrip, |g, _, _, cx| cx.new(|_| g.clone()))
             .child(div().absolute().right(px(2.0)).bottom(px(2.0)).w(px(8.0)).h(px(8.0)).border_r_1().border_b_1().border_color(c.subtle).rounded_br(px(3.0)).opacity(0.6));
-        let modal = div().id("settings").relative().w(px(w)).h(px(h)).flex().flex_col().rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.panel).shadow_2xl()
+        let modal = div().id("settings").relative().w(px(w)).h(px(h)).flex().py(px(FRAME)).pr(px(FRAME)).rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.app).shadow_2xl()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                // A click outside the search closes its results (the box itself reopens them).
+                // A click outside the search brings the pages back (the box itself reopens the results).
                 if let Some(s) = this.settings.as_mut().filter(|s| s.search_open) {
                     s.search_open = false;
                     cx.notify();
@@ -1158,9 +1206,8 @@ impl Root {
                     }
                 }
             }))
-            .child(header)
-            .child(cats)
-            .child(div().flex_1().min_h_0().flex().flex_col().child(subs).child(body))
+            .child(side)
+            .child(div().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(10.0)).border_1().border_color(c.edge).bg(c.panel).overflow_hidden().child(bar).child(body))
             .child(grip);
         Some(
             div().id("settings-backdrop").absolute().size_full().flex().items_center().justify_center().bg(c.scrim).occlude()
@@ -1179,26 +1226,28 @@ impl Root {
         )
     }
 
-    /// The search results under the box: grouped by page, the matched words highlighted, the
-    /// current one lit; a line of keys at the bottom. Empty: what to try instead.
-    fn settings_search_popover(&self, c: Colors, query: &str, groups: &[(&'static str, Vec<Hit>)], sel: usize, cx: &mut Context<Self>) -> Div {
+    /// The search results in place of the sidebar's pages: grouped by page, the matched words
+    /// highlighted, the current one lit. Empty: what to try instead.
+    fn settings_search_results(&self, c: Colors, query: &str, groups: &[(&'static str, Vec<Hit>)], sel: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let hits_scroll = self.settings.as_ref().expect("settings ui").hits_scroll.clone();
         let mark = HighlightStyle { background_color: Some(alpha(c.accent, 0.28)), ..Default::default() };
         let styled = |text: &str| StyledText::new(text.to_string()).with_highlights(highlight_ranges(text, query).into_iter().map(|r| (r, mark)));
         let total: usize = groups.iter().map(|g| g.1.len()).sum();
-        let mut list = div().id("settings-search-hits").flex().flex_col().p(SP_3).max_h(px(380.0)).overflow_y_scroll();
+        let mut list = div().id("settings-search-hits").flex_1().min_h_0().flex().flex_col().px(SP_5).pb(SP_3).overflow_y_scroll().track_scroll(&hits_scroll)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let mut n = 0;
         for (page, hits) in groups {
-            let (g, (_, page_label, page_icon, _)) = page_info(page);
-            list = list.child(div().px(SP_4).pt(SP_4).pb(SP_2).text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child(format!("{g} › {page_label}")));
+            let (g, (_, page_label, picon, _)) = page_info(page);
+            list = list.child(div().flex_shrink_0().px(SP_5).pt(SP_4).pb(SP_2).truncate().text_size(T_XS).text_color(c.subtle).child(format!("{g} › {page_label}")));
             for hit in hits {
                 let i = n;
                 n += 1;
                 let on = i == sel;
                 let (pid, plabel, is_page) = (hit.page, hit.label, hit.is_page);
-                let sub = hit.words;
+                let sub = hit.words.trim();
                 list = list.child(
-                    div().id(SharedString::from(format!("settings-hit-{i}"))).flex().items_center().gap(SP_5).px(SP_4).py(px(7.0)).rounded(px(7.0)).cursor_pointer().min_w_0()
-                        .when(on, |d| d.bg(c.active))
+                    div().id(SharedString::from(format!("settings-hit-{i}"))).flex_shrink_0().flex().items_center().gap(SP_4).px(px(9.0)).py(px(5.0)).rounded(px(9.0)).border_1().border_color(gpui_kit::transparent_black()).cursor_pointer().min_w_0()
+                        .when(on, |d| d.bg(c.raised).border_color(c.edge))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if let Some(s) = this.settings.as_mut().filter(|s| *hovered && s.search_sel != i) {
                                 s.search_sel = i;
@@ -1209,29 +1258,19 @@ impl Root {
                             cx.stop_propagation();
                             this.open_settings_hit(pid, plabel, is_page, window, cx);
                         }))
-                        .child(Icon::new(if hit.is_page { page_icon } else { IconName::ChevronRight }).size(if hit.is_page { ICON } else { ICON_SM }).flex_shrink_0().text_color(if on { c.fg } else { c.subtle }))
+                        .when(hit.is_page, |d| d.child(page_icon(c, pid, picon, on)))
                         .child(div().flex_1().min_w_0().flex().flex_col()
-                            .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(styled(hit.label)))
-                            .when(!sub.is_empty(), |d| d.child(div().truncate().text_size(T_XS).text_color(c.subtle).child(styled(sub)))))
-                        .when(hit.is_page, |d| d.child(div().flex_shrink_0().text_size(T_XS).text_color(c.muted).child("Page"))),
+                            .child(div().truncate().text_size(T_MD).text_color(c.fg).child(styled(hit.label)))
+                            .when(!sub.is_empty(), |d| d.child(div().truncate().text_size(T_XS).text_color(c.subtle).child(styled(sub))))),
                 );
             }
         }
         if total == 0 {
-            list = list.child(div().flex().flex_col().items_center().gap(SP_1).px(px(16.0)).py(px(26.0)).text_size(T_SM).text_color(c.muted)
+            list = list.child(div().flex().flex_col().items_center().gap(SP_1).px(SP_4).py(px(26.0)).text_size(T_SM).text_center().text_color(c.muted)
                 .child(div().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(format!("No settings match “{query}”")))
                 .child("Try “theme”, “model” or “approve”."));
         }
-        let keys = |k: &[&str], what: &'static str| div().flex().items_center().gap(SP_2).children(k.iter().map(|k| kbd_key(c, k))).child(what);
-        div().absolute().top(px(40.0)).left_0().right_0().flex().flex_col().rounded(R_LG).bg(c.float).border_1().border_color(c.border_strong).shadow_2xl().overflow_hidden().occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(list)
-            .child(div().flex_shrink_0().h(px(34.0)).flex().items_center().gap(SP_6).px(SP_6).border_t_1().border_color(c.border).text_size(T_XS).text_color(c.subtle)
-                .child(keys(&["↑", "↓"], "move"))
-                .child(keys(&["↵"], "open"))
-                .child(keys(&["esc"], "close"))
-                .child(div().flex_1())
-                .when(total > 0, |d| d.child(format!("{total} result{}", if total == 1 { "" } else { "s" }))))
+        list
     }
 
     /// Opens a search result: its page, the tab that holds it, and clears the search. Its row then
@@ -1247,8 +1286,8 @@ impl Root {
         cx.notify();
     }
 
-    /// The keys of the settings window, ahead of the app's shortcuts: ⌘F or / to search, ⌘1–5 for a
-    /// category, ⌘[ ⌘] for the page before or after, and ↑↓ ↵ esc in the search results.
+    /// The keys of the settings window, ahead of the app's shortcuts: ⌘F or / to search, ⌘1–6 for a
+    /// group, ⌘[ ⌘] for the page before or after, and ↑↓ ↵ esc in the search results.
     pub(super) fn settings_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.state.read(cx).settings_open || self.recording.is_some() {
             return false;
@@ -1289,12 +1328,14 @@ impl Root {
         if !open || m.modified() {
             return false;
         }
-        let hits: Vec<Hit> = search_groups(&query).into_iter().flat_map(|g| g.1).collect();
+        let groups = search_groups(&query);
+        let hits: Vec<&Hit> = groups.iter().flat_map(|g| &g.1).collect();
         match k.key.as_str() {
             "down" | "up" => {
                 if let Some(s) = self.settings.as_mut() {
                     let last = hits.len().saturating_sub(1);
                     s.search_sel = if k.key == "down" { (s.search_sel + 1).min(last) } else { s.search_sel.saturating_sub(1) };
+                    s.hits_scroll.scroll_to_item(hit_index(&groups, s.search_sel));
                 }
                 cx.notify();
                 true
@@ -1420,6 +1461,7 @@ impl Root {
     pub(super) fn scroll_settings_by(&mut self, dy: f32) {
         if let Some(s) = self.settings.as_mut() {
             s.page_scroll.set_offset(point(px(0.0), px(-dy)));
+            s.scrolled = dy > 4.0;
         }
     }
 
@@ -1481,7 +1523,7 @@ impl Root {
 
 #[cfg(test)]
 mod settings_search_tests {
-    use super::{GROUPS, SEARCH_INDEX, group_of, highlight_ranges, matches_words, modal_size, page_for_group, pages_of, search_groups, search_settings, settings_pages, sibling_page};
+    use super::{GROUPS, SEARCH_INDEX, SIDE_W, SIDE_W_ICONS, SIDE_W_SMALL, highlight_ranges, hit_index, matches_words, modal_size, nav_index, page_for_group, page_info, search_groups, search_settings, settings_pages, sibling_page, side_width};
     use std::collections::HashMap;
 
     #[test]
@@ -1496,36 +1538,54 @@ mod settings_search_tests {
     }
 
     #[test]
-    fn pages_sit_in_five_categories_in_order() {
+    fn pages_sit_in_six_groups_in_order() {
         let groups: Vec<&str> = GROUPS.iter().map(|g| g.0).collect();
-        assert_eq!(groups, ["Workspace", "Agents", "AI & voice", "Extensions", "System"]);
+        assert_eq!(groups, ["App", "Coding agents", "Assistant", "Add-ons", "Devices", "System"]);
         assert_eq!(settings_pages().len(), 18);
-        assert_eq!(group_of("browser"), "Workspace");
-        assert_eq!(group_of("winfer-code"), "Agents");
-        assert_eq!(group_of("jarvis"), "AI & voice");
-        assert_eq!(group_of("skills"), "Extensions");
-        assert_eq!(group_of("diagnostics"), "System");
-        let ids: Vec<&str> = pages_of("Agents").iter().map(|p| p.0).collect();
-        assert_eq!(ids, ["agents", "winfer-code", "home"]);
+        for (page, group) in [("browser", "App"), ("accounts", "Coding agents"), ("usage", "Coding agents"), ("home", "Assistant"), ("skills", "Add-ons"), ("connect", "Devices"), ("updates", "System")] {
+            assert_eq!(page_info(page).0, group);
+        }
     }
 
     #[test]
-    fn brackets_step_through_a_category_and_wrap() {
+    fn brackets_step_through_the_whole_list_and_wrap() {
         assert_eq!(sibling_page("general", 1), "theme");
-        assert_eq!(sibling_page("browser", 1), "general");
-        assert_eq!(sibling_page("general", -1), "browser");
-        assert_eq!(sibling_page("plugins", 1), "skills");
-        assert_eq!(sibling_page("usage", -1), "diagnostics");
+        assert_eq!(sibling_page("browser", 1), "agents");
+        assert_eq!(sibling_page("agents", -1), "browser");
+        assert_eq!(sibling_page("general", -1), "diagnostics");
+        assert_eq!(sibling_page("diagnostics", 1), "general");
     }
 
     #[test]
-    fn digits_open_the_last_page_of_a_category() {
+    fn digits_open_the_last_page_of_a_group() {
         let mut last = HashMap::new();
         assert_eq!(page_for_group(0, &last), Some("general"));
-        assert_eq!(page_for_group(4, &last), Some("usage"));
-        assert_eq!(page_for_group(5, &last), None);
-        last.insert("System", "updates");
-        assert_eq!(page_for_group(4, &last), Some("updates"));
+        assert_eq!(page_for_group(5, &last), Some("updates"));
+        assert_eq!(page_for_group(6, &last), None);
+        last.insert("System", "diagnostics");
+        assert_eq!(page_for_group(5, &last), Some("diagnostics"));
+    }
+
+    #[test]
+    fn rows_are_counted_with_their_headings() {
+        // The first group has no heading, every other one does.
+        assert_eq!(nav_index("general"), 0);
+        assert_eq!(nav_index("browser"), 2);
+        assert_eq!(nav_index("agents"), 4);
+        assert_eq!(nav_index("diagnostics"), 18 + 5 - 1);
+        let groups = search_groups("browser");
+        assert!(groups.len() > 1);
+        assert_eq!(hit_index(&groups, 0), 1);
+        assert_eq!(hit_index(&groups, groups[0].1.len()), groups[0].1.len() + 2);
+    }
+
+    #[test]
+    fn the_sidebar_shrinks_with_the_window() {
+        assert_eq!(side_width(1120.0, false), SIDE_W);
+        assert_eq!(side_width(800.0, false), SIDE_W_SMALL);
+        assert_eq!(side_width(640.0, false), SIDE_W_ICONS);
+        // The search needs room for its results.
+        assert_eq!(side_width(640.0, true), SIDE_W_SMALL);
     }
 
     #[test]
