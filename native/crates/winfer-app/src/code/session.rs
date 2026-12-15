@@ -517,6 +517,7 @@ pub fn screen_text(state: &CodeState) -> String {
             Item::Reasoning { .. } => {}
             Item::Tool { name, title, input, ok, .. } => out.push_str(&format!("{} {name} {}\n", match ok { Some(true) => "✓", Some(false) => "✗", None => "…" }, super::tool_summary::display_title(name, input, title))),
             Item::Notice { text, .. } => out.push_str(&format!("· {text}\n")),
+            Item::Compaction { c, .. } => out.push_str(&format!("· {}\n", c.text())),
             Item::Handoff { from_model, from_actual, to_model, .. } => {
                 let from = super::names::model_name(from_model, from_actual.as_deref());
                 let to = super::names::model_name(to_model, None);

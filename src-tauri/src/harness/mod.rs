@@ -8,6 +8,7 @@ pub mod bg;
 mod bg_bench;
 pub mod checkpoint;
 pub mod claude_skills;
+pub mod compaction;
 pub mod subagents;
 pub mod config;
 pub mod diff;
@@ -391,6 +392,7 @@ fn headless(launch: tui::app::Launch, json: bool) -> i32 {
                 eprintln!("\x1b[31m{e}\x1b[0m");
                 code = 1;
             }
+            Ev::Compaction(event::Compaction::Failed(Some(e))) if !json => eprintln!("\x1b[31mCouldn't compact the context: {e}\x1b[0m"),
             Ev::Exited(e) => {
                 if !json {
                     eprintln!("\x1b[31m{e}\x1b[0m");
@@ -453,5 +455,6 @@ pub(crate) fn event_json(ev: &Ev) -> serde_json::Value {
         Ev::BgNote(n) => json!({ "type": "bg_note", "text": n }),
         Ev::Account { id, from } => json!({ "type": "account", "id": id, "label": crate::accounts::label(id), "from": from.as_deref().map(crate::accounts::label) }),
         Ev::LimitWait { until, queued } => json!({ "type": "limit_wait", "until": until, "queued": queued }),
+        Ev::Compaction(c) => compaction::line(c),
     }
 }

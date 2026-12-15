@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::microcompact::{self, Format};
 use super::{In, LineProcess, Opts};
-use crate::harness::event::{Approval, Cmd, Decision, Ev, Events, Mode, ModelInfo, Question, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
+use crate::harness::event::{Approval, Cmd, Compacted, Compaction, Decision, Ev, Events, Mode, ModelInfo, Question, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
 
 fn approval_policy(mode: Mode) -> &'static str {
     match mode {
@@ -164,6 +164,10 @@ struct Bridge {
     queued: Vec<UserMsg>,
     /// Deferred `/compact` waiting for `Pending::Thread` after waking from idle sleep.
     pending_compact: bool,
+    /// A `contextCompaction` item is open: an error now is why it failed.
+    compacting: bool,
+    /// The error a compaction failed with, which also ends its turn.
+    compact_error: Option<String>,
     /// Deferred `/undo` (`files`) waiting for `Pending::Thread` after waking from idle sleep.
     pending_undo: Option<bool>,
     mode: Mode,
@@ -440,6 +444,8 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         turn: None,
         queued: Vec::new(),
         pending_compact: false,
+        compacting: false,
+        compact_error: None,
         pending_undo: None,
         mode: opts.mode,
         turn_mode: None,
@@ -1293,14 +1299,18 @@ impl Bridge {
                 let turn = &p["turn"];
                 if turn["status"] == "failed" {
                     let message = turn["error"]["message"].as_str().unwrap_or("the turn failed");
+                    self.compact_failed(message);
                     match super::usage_limit(&turn["error"].to_string()) {
                         Some(reset) => self.limit = Some((format!("Codex: {message}"), reset.or(self.limit.as_ref().and_then(|l| l.1)))),
+                        None if self.compact_error.as_deref() == Some(message) => {}
                         None => self.emit(Ev::Error(format!("Codex: {message}"))),
                     }
                 }
                 self.turn = None;
                 self.turn_mode = None;
                 self.awaiting_ask_done = false;
+                self.compacting = false;
+                self.compact_error = None;
                 self.active_tools.clear();
                 self.tools_finished_at = None;
                 // Codex ends the turn without waiting for long commands (watchers, servers): they
@@ -1328,9 +1338,11 @@ impl Bridge {
             "error" => {
                 if p["willRetry"].as_bool() != Some(true) {
                     let message = p["error"]["message"].as_str().unwrap_or("error");
+                    self.compact_failed(message);
                     match super::usage_limit(&p["error"].to_string()) {
                         // turn/completed follows; the bridge moves accounts once the turn is over.
                         Some(reset) => self.limit = Some((format!("Codex: {message}"), reset.or(self.limit.as_ref().and_then(|l| l.1)))),
+                        None if self.compact_error.as_deref() == Some(message) => {}
                         None => self.emit(Ev::Error(format!("Codex: {message}"))),
                     }
                 }
@@ -1428,7 +1440,8 @@ impl Bridge {
                 };
                 self.counted();
             }
-            "thread/compacted" => self.emit(Ev::Notice("Context compacted.".into())),
+            // Older versions only say it's over, newer ones also as an item.
+            "thread/compacted" => self.compacted(),
             "model/rerouted" => {
                 if let Some(m) = p["toModel"].as_str().or_else(|| p["model"].as_str()) {
                     self.emit(Ev::Model(m.to_string()));
@@ -1632,7 +1645,26 @@ impl Bridge {
         })
     }
 
+    fn compacted(&mut self) {
+        self.compacting = false;
+        // The context after it is in the usage Codex reports with it.
+        self.emit(Ev::Compaction(Compaction::Done(Compacted::default())));
+    }
+
+    /// The open compaction, if any, failed with `message`: shown with it instead of on its own.
+    fn compact_failed(&mut self, message: &str) {
+        if std::mem::take(&mut self.compacting) {
+            let why = message.strip_prefix("Error running remote compact task: ").unwrap_or(message);
+            self.emit(Ev::Compaction(Compaction::Failed(Some(why.to_string()))));
+            self.compact_error = Some(message.to_string());
+        }
+    }
+
     fn item_started(&mut self, item: &Value) {
+        if item["type"] == "contextCompaction" {
+            self.compacting = true;
+            return self.emit(Ev::Compaction(Compaction::Started));
+        }
         if item["type"] == "subAgentActivity" {
             return self.sub_agent_activity(item, true);
         }
@@ -1761,7 +1793,7 @@ impl Bridge {
                 self.emit(Ev::ToolEnd { id, ok, output, diff: None });
             }
             "webSearch" | "imageView" => self.emit(Ev::ToolEnd { id, ok: true, output: String::new(), diff: None }),
-            "contextCompaction" => self.emit(Ev::Notice("Context compacted.".into())),
+            "contextCompaction" => self.compacted(),
             _ => {}
         }
     }
@@ -2284,6 +2316,8 @@ mod tests {
             turn: Some("t0".into()),
             queued: Vec::new(),
             pending_compact: false,
+            compacting: false,
+            compact_error: None,
             pending_undo: None,
             mode: Mode::Ask,
             turn_mode: None,
@@ -2581,6 +2615,8 @@ mod tests {
             turn: None,
             queued: Vec::new(),
             pending_compact: false,
+            compacting: false,
+            compact_error: None,
             pending_undo: None,
             mode: Mode::Ask,
             turn_mode: None,
@@ -2701,6 +2737,8 @@ mod tests {
             turn: None,
             queued: Vec::new(),
             pending_compact: false,
+            compacting: false,
+            compact_error: None,
             pending_undo: None,
             mode: Mode::Plan,
             turn_mode: None,
@@ -2805,6 +2843,8 @@ mod tests {
             turn: None,
             queued: Vec::new(),
             pending_compact: false,
+            compacting: false,
+            compact_error: None,
             pending_undo: None,
             mode: Mode::Plan,
             turn_mode: None,
@@ -2886,6 +2926,8 @@ mod tests {
             turn: Some("t1".into()),
             queued: Vec::new(),
             pending_compact: false,
+            compacting: false,
+            compact_error: None,
             pending_undo: None,
             mode: Mode::Ask,
             turn_mode: Some(Mode::Ask),
@@ -2974,6 +3016,23 @@ mod sleep_tests {
             sub_effort: None,
             account: None,
         }
+    }
+
+    #[test]
+    fn a_compaction_that_fails_says_why_once() {
+        let (mut b, rx) = bridge();
+        let item = json!({ "item": { "type": "contextCompaction", "id": "i1" } });
+        b.on_notification("item/started", &item);
+        b.on_notification("item/completed", &item);
+        b.on_notification("item/started", &item);
+        let error = json!({ "message": "Error running remote compact task: not supported" });
+        b.on_notification("error", &json!({ "error": error, "willRetry": false }));
+        b.on_notification("turn/completed", &json!({ "turn": { "id": "t1", "status": "failed", "error": error } }));
+        let evs: Vec<Ev> = rx.try_iter().collect();
+        let said: Vec<&Compaction> = evs.iter().filter_map(|e| if let Ev::Compaction(c) = e { Some(c) } else { None }).collect();
+        assert_eq!(said, [&Compaction::Started, &Compaction::Done(Compacted::default()), &Compaction::Started, &Compaction::Failed(Some("not supported".into()))]);
+        assert!(!evs.iter().any(|e| matches!(e, Ev::Error(_))), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, Ev::TurnDone)));
     }
 
     fn idle_bridge() -> (Bridge, Receiver<Ev>) {

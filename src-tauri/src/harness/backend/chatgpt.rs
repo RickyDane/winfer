@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::microcompact::over;
 use super::{In, Opts};
-use crate::harness::event::{Approval, Cmd, Decision, Ev, Events, Mode, ModelInfo, Question, TaskEv, TurnTokens, Usage, UserMsg};
+use crate::harness::event::{Approval, Cmd, Compacted, Compaction, Decision, Ev, Events, Mode, ModelInfo, Question, TaskEv, TurnTokens, Usage, UserMsg};
 use crate::harness::mcp_client;
 use crate::harness::bg;
 use crate::harness::tools::{self, Risk};
@@ -119,6 +119,8 @@ struct State {
     cache_misses: u8,
     /// The main agent's last answer hit the output limit (`max_output_tokens`).
     cut: bool,
+    /// The running request is the summary of a compaction: what it streams isn't an answer.
+    summarizing: bool,
     /// The user turns, newest last, for /undo.
     undo: Vec<UndoTurn>,
 }
@@ -300,6 +302,7 @@ pub(super) fn run_with(opts: Opts, rx: Receiver<In>, events: Events, local: Opti
             cache: None,
             cache_misses: 0,
             cut: false,
+            summarizing: false,
             turn: TurnTokens::default(),
             turn_base: 0,
             turn_input_base: 0,
@@ -662,6 +665,10 @@ fn request(shared: &Shared, tools_on: bool, sub: Option<&Sub>) -> Result<Option<
             Err(e) if retryable(&e) && tries < RETRY_WAITS.len() => e,
             done => return done,
         };
+        if sub.is_none() && shared.state.lock().unwrap().summarizing {
+            // The next try writes it from the start.
+            let _ = shared.events.send(Ev::Compaction(Compaction::Summary(String::new())));
+        }
         let wait = RETRY_WAITS[tries];
         tries += 1;
         if sub.is_none() {
@@ -1223,7 +1230,8 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
         // The agent tool and the server's own aren't in `tools::definitions`.
         tools.retain(|t| t["name"].as_str().is_some_and(tools::offered));
         let meta = if tools_on { mcp_client::meta_tool(&shared.mcp.lock().unwrap()) } else { None };
-        if sub.is_none() {
+        // (A summary is asked for without tools: the conversation still has them.)
+        if sub.is_none() && tools_on {
             save_setup(&shared.session, &shared.instructions, &tools, meta.as_ref());
         }
         tools.extend(meta);
@@ -1335,6 +1343,7 @@ fn consume_stream(
     // reasoning (`reasoning_summary_text.delta`, emitted after silent reasoning tokens).
     let mut reasoning_streamed = false;
     let mut reasoning_summary = false;
+    let summarizing = sub.is_none() && shared.state.lock().unwrap().summarizing;
     loop {
         if stopped(shared, sub) {
             if sub.is_none() {
@@ -1376,7 +1385,12 @@ fn consume_stream(
         };
         // A subagent's text and reasoning stay out of the transcript.
         // A subagent's text and thinking go to its own transcript.
-        let stream = |e: Ev| emit(of_agent(sub, e));
+        let stream = |e: Ev| match e {
+            Ev::TextDelta { text, .. } if summarizing => emit(Ev::Compaction(Compaction::Delta(text))),
+            Ev::Text { text, .. } if summarizing => emit(Ev::Compaction(Compaction::Summary(text))),
+            Ev::ReasoningDelta { .. } | Ev::ReasoningEnd { .. } if summarizing => {}
+            e => emit(of_agent(sub, e)),
+        };
         // The turn's output so far, estimated from the text until the response reports its count
         // (a subagent's counts too: its tokens add to the totals). `pace = false` updates the
         // displayed token count without advancing tok/s pacing (used for reasoning summaries,
@@ -1477,7 +1491,7 @@ fn consume_stream(
                 let usage = {
                     let mut st = shared.state.lock().unwrap();
                     // A subagent's tokens count toward the totals, not the main context.
-                    if sub.is_none() {
+                    if sub.is_none() && !summarizing {
                         st.usage.context = input + output;
                     }
                     st.usage.input += input;
@@ -1562,7 +1576,6 @@ fn turn(shared: &Arc<Shared>, msg: Option<UserMsg>) {
         over(&st.usage, st.compact_at)
     };
     if full {
-        emit(Ev::Notice("Context nearly full; compacting…".into()));
         summarize(shared);
     } else {
         let mut st = shared.state.lock().unwrap();
@@ -2205,27 +2218,36 @@ fn summarize(shared: &Shared) -> bool {
             return false;
         }
         let saved = st.items.clone();
+        st.summarizing = true;
         st.items.push(json!({ "role": "user", "content": [{ "type": "input_text", "text": "Summarize this conversation so far so that work can continue from the summary alone: the user's goals and requests, decisions made, files changed (with paths), commands that matter, current state, and what's left to do. Be thorough but compact. Reply with the summary only." }] }));
         saved
     };
+    let tell = |c: Compaction| {
+        let _ = shared.events.send(Ev::Compaction(c));
+    };
+    tell(Compaction::Started);
     let summary = match request(shared, false, None) {
-        Ok(Some(out)) => output_text(&out),
-        Ok(None) => String::new(),
-        Err(e) => {
-            let _ = shared.events.send(Ev::Error(format!("Couldn't compact: {e}")));
-            String::new()
-        }
+        Ok(Some(out)) => Some(output_text(&out)).filter(|s| !s.trim().is_empty()).ok_or_else(|| Some("The model wrote no summary.".to_string())),
+        // Stopped.
+        Ok(None) => Err(None),
+        Err(e) => Err(Some(e)),
     };
     let mut st = shared.state.lock().unwrap();
-    if summary.trim().is_empty() {
-        st.items = saved;
-        return false;
-    }
+    st.summarizing = false;
+    let summary = match summary {
+        Ok(summary) => summary,
+        Err(why) => {
+            st.items = saved;
+            tell(Compaction::Failed(why));
+            return false;
+        }
+    };
     st.items = vec![json!({ "role": "user", "content": [{ "type": "input_text", "text": format!("(Summary of the conversation so far, compacted to save context.)\n\n{summary}") }] })];
     // The turns before are only in the summary now.
     st.undo.clear();
     shared.reads.lock().unwrap().clear();
     st.usage.context = 0;
+    tell(Compaction::Done(Compacted { kept: Some(summary.len() as u64 / 4), ..Default::default() }));
     true
 }
 
@@ -2243,11 +2265,12 @@ fn compact(shared: &Shared) {
         st.usage.turn_streamed = 0;
         st.usage.turn_active_ms = 0;
     }
-    if summarize(shared) {
+    if shared.state.lock().unwrap().items.is_empty() {
+        let _ = shared.events.send(Ev::Notice("There's nothing to compact yet.".into()));
+    } else if summarize(shared) {
         let st = shared.state.lock().unwrap();
         save_items(&shared.session, &st.items);
         let _ = shared.events.send(Ev::Usage(st.usage.clone()));
-        let _ = shared.events.send(Ev::Notice("Context compacted.".into()));
     }
     let _ = shared.events.send(Ev::TurnDone);
 }
@@ -2478,6 +2501,7 @@ mod tests {
                 cache: None,
                 cache_misses: 0,
             cut: false,
+                summarizing: false,
                 turn: TurnTokens::default(),
                 turn_base: 0,
             turn_input_base: 0,
@@ -3133,6 +3157,34 @@ mod tests {
             "final turn_active_ms should exclude 220ms prefill, got {}ms",
             final_u.turn_active_ms
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_compaction_streams_its_summary_apart_from_the_chat() {
+        let (shared, rx_ev, dir) = shared(Mode::Yolo);
+        {
+            let mut st = shared.state.lock().unwrap();
+            st.summarizing = true;
+            st.usage.context = 50_000;
+        }
+        let (tx, rx) = channel::<Stream>();
+        for ev in [
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "r", "delta": "Hm" }),
+            json!({ "type": "response.output_text.delta", "item_id": "m", "delta": "The " }),
+            json!({ "type": "response.output_text.delta", "item_id": "m", "delta": "goal" }),
+            json!({ "type": "response.output_item.done", "item": { "type": "message", "id": "m", "content": [{ "type": "output_text", "text": "The goal" }] } }),
+            json!({ "type": "response.completed", "response": { "usage": { "input_tokens": 42_000, "output_tokens": 4 } } }),
+        ] {
+            tx.send(Stream::Event(ev)).unwrap();
+        }
+        consume_stream(&shared, None, "OpenAI", std::time::Instant::now(), false, rx).unwrap();
+        let evs: Vec<Ev> = rx_ev.try_iter().collect();
+        let told: Vec<Compaction> = evs.iter().filter_map(|e| if let Ev::Compaction(c) = e { Some(c.clone()) } else { None }).collect();
+        assert_eq!(told, vec![Compaction::Delta("The ".into()), Compaction::Delta("goal".into()), Compaction::Summary("The goal".into())]);
+        assert!(!evs.iter().any(|e| matches!(e, Ev::TextDelta { .. } | Ev::Text { .. } | Ev::ReasoningDelta { .. })), "{evs:?}");
+        // The request for it went without the tools: its size isn't the context's.
+        assert!(evs.iter().all(|e| !matches!(e, Ev::Usage(u) if u.context != 50_000)), "{evs:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

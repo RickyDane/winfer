@@ -14,7 +14,7 @@ use super::screenshots;
 use super::{In, LineProcess, Opts};
 use crate::harness::claude_skills;
 use crate::harness::diff;
-use crate::harness::event::{Approval, Cmd, Decision, Ev, Events, Mode, ModelInfo, Question, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
+use crate::harness::event::{Approval, Cmd, Compacted, Compaction, Decision, Ev, Events, Mode, ModelInfo, Question, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
 
 pub fn models() -> Vec<ModelInfo> {
     if crate::env::find_command("claude").is_none() {
@@ -1195,9 +1195,22 @@ impl Bridge {
                         self.emit(Ev::Skills(skills));
                     }
                 }
-                Some("compact_boundary") => self.emit(Ev::Notice("Context compacted.".into())),
+                // The summary follows as a user message.
+                Some("compact_boundary") => {
+                    let n = |k: &str| v["compact_metadata"][k].as_u64().filter(|n| *n > 0);
+                    self.emit(Ev::Compaction(Compaction::Done(Compacted { before: n("pre_tokens"), after: None, kept: n("post_tokens"), ms: n("duration_ms") })));
+                }
                 // Claude Code changed its permission mode itself (an approved plan leaves plan mode).
                 Some("status") => {
+                    if v["status"] == "compacting" {
+                        self.emit(Ev::Compaction(Compaction::Started));
+                    }
+                    if v["compact_result"] == "failed" {
+                        let error = v["compact_error"].as_str().unwrap_or("Claude Code didn't say why.");
+                        let error = error.strip_prefix("API Error: ").unwrap_or(error);
+                        let stopped = error.contains("aborted") || error.contains("canceled");
+                        self.emit(Ev::Compaction(Compaction::Failed((!stopped).then(|| error.to_string()))));
+                    }
                     if let Some(m) = v["permissionMode"].as_str().and_then(mode_of) {
                         if permission_mode(m) != permission_mode(self.mode) {
                             self.mode = m;
@@ -1220,6 +1233,10 @@ impl Bridge {
                     match block["type"].as_str() {
                         Some("text") => {
                             let text = block["text"].as_str().unwrap_or("").to_string();
+                            // The compaction says so itself.
+                            if v["message"]["model"] == "<synthetic>" && text == "Compaction canceled." {
+                                continue;
+                            }
                             // The whole text replaces the streamed deltas of the same block. Claude
                             // Code sends one block per assistant event, so match by order.
                             let mut streamed: Vec<(&u64, &(String, String))> =
@@ -1265,7 +1282,11 @@ impl Bridge {
                 if !self.live.turn.generating() {
                     self.live.turn.request_started(std::time::Instant::now());
                 }
-                if let Some(t) = shell_notification(&content_text(&v["message"]["content"])) {
+                let said = content_text(&v["message"]["content"]);
+                if let Some(summary) = compaction_summary(&said).filter(|_| v["isSynthetic"] == true) {
+                    self.emit(Ev::Compaction(Compaction::Summary(summary.into())));
+                }
+                if let Some(t) = shell_notification(&said) {
                     self.task(t);
                 }
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
@@ -1794,6 +1815,15 @@ fn new_uuid() -> String {
     let n = (rand::random::<u128>() & !(0xf << 76) & !(0x3 << 62)) | (0x4 << 76) | (0x2 << 62);
     let h = format!("{n:032x}");
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+/// The summary in the message Claude Code continues a compacted conversation with, without what
+/// it tells the model around it.
+fn compaction_summary(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("This session is being continued from a previous conversation")?;
+    let body = rest.split_once("\nSummary:\n").or_else(|| rest.split_once("\n\n"))?.1;
+    let end = body.find("\nIf you need specific details from before compaction").unwrap_or(body.len());
+    Some(body[..end].trim()).filter(|s| !s.is_empty())
 }
 
 fn content_text(content: &Value) -> String {
@@ -2474,6 +2504,32 @@ mod tests {
         b.on_line(&json!({ "type": "result", "total_cost_usd": 0.05, "usage": { "input_tokens": 200, "cache_read_input_tokens": 21_800, "output_tokens": 500 } }));
         let last = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
         assert_eq!(last.context, 12_300, "must keep last request's context, not overwrite with summed turn usage");
+    }
+
+    #[test]
+    fn a_compaction_is_followed_from_start_to_summary() {
+        let (mut b, rx) = bridge();
+        let compaction = |rx: &std::sync::mpsc::Receiver<Ev>| rx.try_iter().filter_map(|e| if let Ev::Compaction(c) = e { Some(c) } else { None }).collect::<Vec<_>>();
+        b.on_line(&json!({ "type": "system", "subtype": "status", "status": "compacting" }));
+        b.on_line(&json!({ "type": "system", "subtype": "status", "status": null, "compact_result": "success" }));
+        b.on_line(&json!({ "type": "system", "subtype": "compact_boundary", "compact_metadata": { "trigger": "manual", "pre_tokens": 59_460, "post_tokens": 4_684, "duration_ms": 4_859 } }));
+        let summary = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n<system-reminder>\nx\n</system-reminder>\nSummary:\n1. The goal:\n   Hash maps.\n\nIf you need specific details from before compaction (like exact code snippets), read the full transcript at: /x.jsonl\nContinue the conversation.";
+        b.on_line(&json!({ "type": "user", "isSynthetic": true, "message": { "role": "user", "content": summary } }));
+        b.on_line(&json!({ "type": "user", "isReplay": true, "message": { "role": "user", "content": "<local-command-stdout>Compacted </local-command-stdout>" } }));
+        assert_eq!(compaction(&rx), vec![
+            Compaction::Started,
+            Compaction::Done(Compacted { before: Some(59_460), after: None, kept: Some(4_684), ms: Some(4_859) }),
+            Compaction::Summary("1. The goal:\n   Hash maps.".into()),
+        ]);
+
+        // Stopped: Claude Code also says so as a reply, which would only repeat it.
+        b.on_line(&json!({ "type": "system", "subtype": "status", "status": "compacting" }));
+        b.on_line(&json!({ "type": "system", "subtype": "status", "status": null, "compact_result": "failed", "compact_error": "API Error: Request was aborted." }));
+        b.on_line(&json!({ "type": "assistant", "message": { "id": "s1", "model": "<synthetic>", "content": [{ "type": "text", "text": "Compaction canceled." }] } }));
+        let evs: Vec<Ev> = rx.try_iter().collect();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Compaction(Compaction::Failed(None)))) && !evs.iter().any(|e| matches!(e, Ev::Text { .. })), "{evs:?}");
+        b.on_line(&json!({ "type": "system", "subtype": "status", "status": null, "compact_result": "failed", "compact_error": "API Error: Overloaded" }));
+        assert_eq!(compaction(&rx), vec![Compaction::Failed(Some("Overloaded".into()))]);
     }
 
     #[test]

@@ -115,6 +115,49 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
         }
         "welcome" | "setup" | "setup-failed" => steps.truncate(2),
         // Out of usage, as the harness reports it: the reply, its notice, then the wait.
+        "compact" => {
+            // Three compactions: one whose summary is written in the open, one that only tells when
+            // it starts and ends, one that fails.
+            steps.truncate(2);
+            let usage = |context: u64| Ev(json!({ "type": "usage", "context": context, "window": 200_000, "input": 900_000, "cached": 800_000, "output": 21_000 }));
+            let start = |before: u64, streams: bool| Ev(json!({ "type": "notice", "text": "Compacting the conversation…", "compaction": { "state": "running", "before": before, "streams": streams } }));
+            let mut turn = |id: &str, ask: &'static str, answer: &str, context: u64| {
+                steps.push((600, Type(ask)));
+                steps.push((200, Ev(json!({ "type": "turn_start" }))));
+                steps.push((300, Ev(json!({ "type": "tool_start", "id": format!("{id}-t"), "name": "Read", "title": "src/sync.rs", "input": { "file_path": "src/sync.rs" } }))));
+                steps.push((300, Ev(json!({ "type": "tool_end", "id": format!("{id}-t"), "ok": true, "output": "fn sync() {}" }))));
+                steps.push((300, Ev(json!({ "type": "text", "id": format!("{id}-a"), "text": answer }))));
+                steps.push((100, usage(context)));
+                steps.push((100, Ev(json!({ "type": "turn_done", "ms": 64_000 }))));
+            };
+            turn("c1", "Why does the sync drop changes when two devices edit at once?\r", "Both devices write the whole record, so the later one wins. I'd merge field by field with a timestamp each, and keep the loser in the history.", 116_000);
+            steps.push((200, Ev(json!({ "type": "turn_start" }))));
+            steps.push((50, start(116_000, true)));
+            let summary = "## Goal\nStop the sync from dropping changes when two devices edit the same record at once.\n\n## What we know\n- `src/sync.rs` writes the **whole record**, so the later device wins.\n- The server keeps no history, so a lost change can't be brought back.\n\n## Decided\n1. Merge field by field, with a timestamp per field.\n2. Keep the losing value in the history.\n\n## Next\nWrite `merge_fields` and its tests, then migrate the stored records.";
+            let chars: Vec<char> = summary.chars().collect();
+            for (i, piece) in chars.chunks(14).enumerate() {
+                steps.push((if i == 0 { 3500 } else { 140 }, Ev(json!({ "type": "compaction_update", "text": piece.iter().collect::<String>() }))));
+            }
+            steps.push((300, Ev(json!({ "type": "notice", "text": "Context compacted.", "compaction": { "state": "done", "before": 116_000, "after": 14_200, "ms": 8_700, "summary": summary } }))));
+            steps.push((50, Ev(json!({ "type": "turn_done" }))));
+            let mut turn = |id: &str, ask: &'static str, answer: &str, context: u64| {
+                steps.push((4000, Type(ask)));
+                steps.push((200, Ev(json!({ "type": "turn_start" }))));
+                steps.push((900, Ev(json!({ "type": "text", "id": format!("{id}-a"), "text": answer }))));
+                steps.push((100, usage(context)));
+                steps.push((100, Ev(json!({ "type": "turn_done", "ms": 41_000 }))));
+            };
+            turn("c2", "Write merge_fields and its tests\r", "`merge_fields` is in `src/sync.rs`, with four tests for edits to the same field, to different fields, deletions and equal timestamps.", 121_400);
+            steps.push((200, Ev(json!({ "type": "turn_start" }))));
+            steps.push((50, start(121_400, false)));
+            steps.push((6000, Ev(json!({ "type": "notice", "text": "Context compacted.", "compaction": { "state": "done", "before": 121_400, "after": null, "ms": 6_000, "summary": null } }))));
+            steps.push((200, Ev(json!({ "type": "compaction_update", "after": 18_900 }))));
+            steps.push((50, Ev(json!({ "type": "turn_done" }))));
+            steps.push((4000, Ev(json!({ "type": "turn_start" }))));
+            steps.push((50, start(18_900, false)));
+            steps.push((3000, Ev(json!({ "type": "notice", "text": "Couldn't compact the context: Overloaded", "compaction": { "state": "failed", "error": "The service is overloaded, try again in a moment" } }))));
+            steps.push((50, Ev(json!({ "type": "turn_done" }))));
+        }
         "limit" => {
             steps.truncate(2);
             let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) + 100 * 60_000;

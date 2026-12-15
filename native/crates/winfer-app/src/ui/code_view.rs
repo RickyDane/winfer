@@ -372,13 +372,18 @@ fn push_row(rows: &mut Vec<DisplayRow>, items: &[Item], k: usize, open: &mut Opt
     rows.push(DisplayRow::Report { key: format!("rep-{}", items[k].key()), items: vec![k] });
 }
 
+/// The last thing in the transcript is a running compaction, whose row shows the work itself.
+fn compacting(items: &[Item]) -> bool {
+    matches!(items.last(), Some(Item::Compaction { c, .. }) if c.running())
+}
+
 pub(super) fn build_display_rows(items: &[Item], busy: bool, compact_tools: bool) -> Vec<DisplayRow> {
     if !compact_tools {
         let (mut out, mut open) = (Vec::new(), None);
         for k in 0..items.len() {
             push_row(&mut out, items, k, &mut open);
         }
-        if busy {
+        if busy && !compacting(items) {
             out.push(DisplayRow::Working);
         }
         return out;
@@ -429,7 +434,7 @@ pub(super) fn build_display_rows(items: &[Item], busy: bool, compact_tools: bool
         if is_last_turn && busy {
             let live_group = matches!(rows.last(), Some(DisplayRow::WorkGroup { active: true, .. }));
             let streaming_text = matches!(items.get(turn_end.wrapping_sub(1)), Some(Item::Text { streaming: true, .. }));
-            if !live_group && !streaming_text {
+            if !live_group && !streaming_text && !compacting(items) {
                 rows.push(DisplayRow::Working);
             }
         }
@@ -480,10 +485,13 @@ pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, 
             _ => None,
         };
         let answer = body.iter().rposition(|r| matches!(item(r), Some(Item::Text { text, .. }) if !text.trim().is_empty()));
+        // Where the turn's own work ends: a compaction after it isn't part of it.
+        let end = body.iter().rposition(|r| !matches!(item(r), Some(Item::Notice { .. } | Item::Compaction { .. } | Item::Handoff { .. }))).map_or(0, |j| j + 1);
         let stays: Vec<bool> = body.iter().enumerate().map(|(j, r)| {
             Some(j) == answer
+                || (j >= end && matches!(item(r), Some(Item::Compaction { .. })))
                 || matches!(item(r), Some(Item::Notice { error: true, .. }))
-                || (answer.is_some_and(|a| j > a) && matches!(item(r), Some(Item::Notice { .. } | Item::Handoff { .. })))
+                || (answer.is_some_and(|a| j > a) && matches!(item(r), Some(Item::Notice { .. } | Item::Compaction { .. } | Item::Handoff { .. })))
         }).collect();
         // Charts, pages and images the user asked for stay out of the fold, in place.
         let visual = |r: &DisplayRow| match r {
@@ -984,6 +992,8 @@ fn signature(item: &Item, env_flipped: &HashSet<String>, env_toggled: &HashMap<S
             }
         }
         Item::Notice { text, .. } => text.len().hash(&mut h),
+        // One line high whatever it says, until its summary is open under it.
+        Item::Compaction { c, .. } => (c.phase, c.ended.is_some(), if c.running() { 0 } else { c.summary.len() }).hash(&mut h),
         Item::Handoff { from_model, from_actual, to_model, .. } => {
             (from_model.as_str(), from_actual.as_deref(), to_model.as_str(), model_name(from_model, from_actual.as_deref()), model_name(to_model, None)).hash(&mut h);
         }
@@ -2263,7 +2273,7 @@ pub(super) const ROW_ICON: Pixels = px(12.0);
 pub(super) const ROW_GAP: Pixels = SP_4;
 pub(super) const ROW_INDENT: Pixels = px(20.0);
 /// Rows are this tall; the connector segments reach to 2px short of the icon centred in it.
-const ROW_H: f32 = 28.0;
+pub(super) const ROW_H: f32 = 28.0;
 
 /// The row's icon column: `el` centred in `ROW_ICON` width.
 pub(super) fn icon_col(el: impl IntoElement) -> Div {
@@ -2543,8 +2553,8 @@ fn markdown_ctx(env: &Env) -> u64 {
     h.finish()
 }
 
-fn text_row(env: &Env, key: &str, text: &str, _streaming: bool) -> AnyElement {
-    let c = env.c;
+/// A message's Markdown, with the chat's links and pictures.
+pub(super) fn markdown(env: &Env, key: &str, text: &str) -> TextView {
     let id = format!("cw-md-{key}");
     let md = match env.md.as_ref().and_then(|m| m.borrow().get(&id, text.len())) {
         Some(state) => TextView::new(&state),
@@ -2552,14 +2562,18 @@ fn text_row(env: &Env, key: &str, text: &str, _streaming: bool) -> AnyElement {
     };
     let cwd = env.cwd.clone();
     let md = link_chips(env, key, md).image_source(move |uri| super::media::markdown_image(uri, cwd.as_deref()));
-    enter(env, key, div().w_full().py(px(if env.compact { 4.0 } else { 8.0 })).px_0p5().text_size(px(13.5 * env.scale)).line_height(relative(1.62)).text_color(c.fg)
-        .child(md.style(md_style(c)).selectable(true).on_link_click({
-            let view = env.view.clone();
-            move |href, _, _, cx| {
-                let href = href.to_string();
-                let _ = view.update(cx, |_, cx| cx.emit(OpenLink(href)));
-            }
-        })))
+    md.style(md_style(env.c)).selectable(true).on_link_click({
+        let view = env.view.clone();
+        move |href, _, _, cx| {
+            let href = href.to_string();
+            let _ = view.update(cx, |_, cx| cx.emit(OpenLink(href)));
+        }
+    })
+}
+
+fn text_row(env: &Env, key: &str, text: &str, _streaming: bool) -> AnyElement {
+    enter(env, key, div().w_full().py(px(if env.compact { 4.0 } else { 8.0 })).px_0p5().text_size(px(13.5 * env.scale)).line_height(relative(1.62)).text_color(env.c.fg)
+        .child(markdown(env, key, text)))
 }
 
 /// Whether a thinking row shows its text (open, or still closing).
@@ -3438,6 +3452,7 @@ pub(super) fn render_item(env: &Env, item: &Item, first: bool, prev: Option<&Ite
         },
         Item::Tool { key, name, title, input, output, ok, diff, started, ended } => tool_row(env, key, name, title, input, output, *ok, diff.as_deref(), *started, *ended, link_up, link_down),
         Item::Notice { key, text, error, .. } => notice_row(env, key, text, *error),
+        Item::Compaction { key, c } => super::compaction::row(env, key, c, next.is_none()),
         Item::Handoff { key, from_model, from_actual, to_model } => handoff_row(env, key, from_model, from_actual.as_deref(), to_model),
     }
 }
@@ -4126,10 +4141,17 @@ impl CodeView {
         let (_, _, _, _, _, _, show_rate, ..) = self.prefs(cx);
         let st = &self.model.read(cx).state;
         // Voice mode has the strip, and Esc ends it rather than the turn.
-        if !st.busy || self.voice.is_some() {
+        // A compaction between turns has its own row, which this one coming and going would move.
+        if !st.busy || st.only_compacting() || self.voice.is_some() {
             return None;
         }
         let lay = composer_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
+        // Within a turn it has the time too, and nothing else counts up meanwhile.
+        if st.compacting() {
+            let row = div().h(px(24.0)).flex().items_center().justify_end().px(px(if lay.tight_x { 8.0 } else { 12.0 })).font_family(fonts::mono(cx)).text_size(T_XS).text_color(c.subtle)
+                .child(if lay.tight_x { "esc" } else { "esc to interrupt" });
+            return Some(dock_inset(rise(row, "cw-status", 0, 4.0), lay.compact_v || lay.tight_x).into_any_element());
+        }
         let mono = fonts::mono(cx);
         let secs = st.turn_started.map(|s| elapsed(now_ms().saturating_sub(s)));
         let turn_in = st.turn_input();
@@ -4181,13 +4203,15 @@ impl CodeView {
                 (on, listed, if on { crate::code::names::base_spec(&st.model) } else { twin })
             });
         let model_label = if st.model.is_empty() { "model".to_string() } else { model_name(&st.model, st.actual_model.as_deref()) };
+        // Right after a compaction the meter runs down with the count in its row.
+        let drained = super::compaction::draining(&st.items, now_ms());
         let (mode, branch, cost, pct, window_tokens, context, total_in, total_cached, total_out) = (
             st.mode,
             st.branch.clone(),
             st.usage.cost,
-            st.context_fraction(),
+            drained.map_or_else(|| st.context_fraction(), |n| (n as f32 / st.usage.window.max(1) as f32).clamp(0.0, 1.0)),
             st.usage.window,
-            st.usage.context,
+            drained.unwrap_or(st.usage.context),
             st.usage.input,
             st.usage.cached,
             st.usage.output,
@@ -4556,7 +4580,7 @@ impl Render for CodeView {
             let st = &self.model.read(cx).state;
             let (items, busy, cards) = match &shown_sub {
                 Some(id) => (st.sub_transcript(id), st.tasks.iter().any(|t| t.ev.id == *id && t.running()), super::root::thread_view::nested_cards(st, id, now)),
-                None => (st.items.clone(), st.busy, super::root::thread_view::turn_cards(st, self.sub_threads.as_deref(), now)),
+                None => (st.items.clone(), st.busy && !st.only_compacting(), super::root::thread_view::turn_cards(st, self.sub_threads.as_deref(), now)),
             };
             (items, st.approvals.clone(), busy, st.exited.clone(), st.sheet, cards)
         };
@@ -5176,6 +5200,13 @@ mod tests {
         let steered = [user("u8"), tool("t1"), text("a1"), user("u9"), tool("t2")];
         assert_eq!(rows(&steered, true, &[]), build_display_rows(&steered, true, true));
         assert_eq!(turn_label(None, 1), "Worked · 1 step");
+        use crate::code::compaction::{Compaction, Phase, Report};
+        // A compaction shows its own progress, and stays when it came after the turn's work.
+        let compaction = |k: &str, phase| Item::Compaction { key: k.into(), c: Compaction::new(Report { state: phase, ..Default::default() }) };
+        assert_eq!(build_display_rows(&[user("u1"), text("a1"), compaction("c1", Phase::Running)], true, true), vec![Row(0), Row(1), Row(2)]);
+        assert_eq!(build_display_rows(&[user("u1"), text("a1"), compaction("c1", Phase::Done)], true, true).last(), Some(&DisplayRow::Working));
+        assert_eq!(rows(&[user("u1"), tool("t1"), compaction("c1", Phase::Running)], false, &[]), vec![Row(0), turn("u1", Some(134_000), 1), Row(2)]);
+        assert_eq!(rows(&[user("u1"), tool("t1"), compaction("c1", Phase::Done), tool("t2"), text("a1"), compaction("c2", Phase::Done)], false, &[]), vec![Row(0), turn("u1", Some(134_000), 2), Row(4), Row(5)]);
         // Finished without a recorded time (or restored): folded, and no time is made up.
         for times in [HashMap::from([("u1".to_string(), None)]), HashMap::new()] {
             let out = collapse_turns(&done, build_display_rows(&done, false, true), false, &times, &HashSet::new());

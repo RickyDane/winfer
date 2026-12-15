@@ -74,6 +74,10 @@ impl Kind {
     pub fn native(self) -> bool {
         matches!(self, Kind::ChatGpt | Kind::Local)
     }
+    /// Can be told to compact its context (the others only do it on their own).
+    pub fn compacts(self) -> bool {
+        !matches!(self, Kind::Agy | Kind::Cursor | Kind::Muse)
+    }
     pub fn from_id(id: &str) -> Option<Kind> {
         match id {
             "chatgpt" | "openai" => Some(Kind::ChatGpt),

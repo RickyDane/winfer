@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{In, LineProcess, Opts};
 use crate::harness::diff;
-use crate::harness::event::{Approval, Cmd, Decision, Ev, Events, Mode, ModelInfo, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
+use crate::harness::event::{Approval, Cmd, Compacted, Compaction, Decision, Ev, Events, Mode, ModelInfo, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
 use crate::harness::tools::short_path;
 
 /// The models `opencode` offers, as `opencode/<provider>/<model>` specs; empty when it isn't installed.
@@ -200,7 +200,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     };
     let mut b = Bridge::new(&opts, events);
     crate::harness::bg::set_mode(&b.bg_owner, b.mode);
-    b.request("initialize", json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } }), Pending::Init);
+    b.request("initialize", json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false, "session": { "compaction": {} } } }), Pending::Init);
     loop {
         for out in std::mem::take(&mut b.outbox) {
             if let Err(e) = proc.write(&out) {
@@ -694,6 +694,16 @@ impl Bridge {
         }
     }
 
+    fn compaction(&self, status: Option<&str>, error: Option<&str>) {
+        self.emit(Ev::Compaction(match status {
+            Some("in_progress" | "started") => Compaction::Started,
+            Some("completed") => Compaction::Done(Compacted::default()),
+            Some("failed") => Compaction::Failed(error.map(String::from)),
+            Some("cancelled") => Compaction::Failed(None),
+            _ => return,
+        }));
+    }
+
     fn on_update(&mut self, p: &Value) {
         // Subagents' sessions (OpenCode's child-session updates) aren't shown.
         if p["sessionId"].as_str().is_some_and(|s| Some(s) != self.session.as_deref()) {
@@ -750,11 +760,19 @@ impl Bridge {
                     self.show_model();
                 }
             }
-            "session_info_update" => match u["_meta"]["opencode/compaction"]["status"].as_str() {
-                Some("started") => self.emit(Ev::Notice("Compacting the conversation…".into())),
-                Some("completed") => self.emit(Ev::Notice("Conversation compacted.".into())),
-                _ => {}
-            },
+            "compaction_update" => {
+                if let Some(parts) = u["summary"].as_array() {
+                    let summary: String = parts.iter().filter_map(|p| p["text"].as_str()).collect();
+                    self.emit(Ev::Compaction(Compaction::Summary(summary)));
+                }
+                self.compaction(u["status"].as_str(), u["error"].as_str());
+            }
+            "compaction_summary_chunk" => self.emit(Ev::Compaction(Compaction::Delta(text()))),
+            // Versions before those updates.
+            "session_info_update" => {
+                let c = &u["_meta"]["opencode/compaction"];
+                self.compaction(c["status"].as_str(), c["error"]["message"].as_str());
+            }
             _ => {}
         }
     }
@@ -951,6 +969,29 @@ mod tests {
         b.on_message(&req);
         assert_eq!(b.outbox.pop().unwrap()["result"]["outcome"]["optionId"], "once");
         assert!(!rx.try_iter().any(|e| matches!(e, Ev::Approval(_))));
+    }
+
+    #[test]
+    fn a_compaction_is_followed_in_both_shapes() {
+        let (mut b, rx) = bridge(Mode::Yolo);
+        let part = |text: &str| json!({ "type": "text", "text": text });
+        b.on_message(&update(json!({ "sessionUpdate": "compaction_update", "compactionId": "c1", "status": "in_progress" })));
+        b.on_message(&update(json!({ "sessionUpdate": "compaction_summary_chunk", "compactionId": "c1", "content": part("The go") })));
+        b.on_message(&update(json!({ "sessionUpdate": "compaction_update", "compactionId": "c1", "status": "completed", "summary": [part("The "), part("goal")] })));
+        b.on_message(&update(json!({ "sessionUpdate": "compaction_update", "compactionId": "c2", "status": "cancelled" })));
+        b.on_message(&update(json!({ "sessionUpdate": "session_info_update", "_meta": { "opencode/compaction": { "status": "started" } } })));
+        b.on_message(&update(json!({ "sessionUpdate": "session_info_update", "_meta": { "opencode/compaction": { "status": "failed", "error": { "message": "Overloaded" } } } })));
+        b.on_message(&update(json!({ "sessionUpdate": "session_info_update", "title": "Renamed" })));
+        let said: Vec<Compaction> = rx.try_iter().filter_map(|e| if let Ev::Compaction(c) = e { Some(c) } else { None }).collect();
+        assert_eq!(said, [
+            Compaction::Started,
+            Compaction::Delta("The go".into()),
+            Compaction::Summary("The goal".into()),
+            Compaction::Done(Compacted::default()),
+            Compaction::Failed(None),
+            Compaction::Started,
+            Compaction::Failed(Some("Overloaded".into())),
+        ]);
     }
 
     #[test]
