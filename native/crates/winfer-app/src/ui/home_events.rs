@@ -37,7 +37,7 @@ fn is_silent_row(row: &DisplayRow, items: &[Item]) -> bool {
 /// Whether a turn's rows still show something once its "[silent]" texts are gone.
 fn says_something(rows: &[DisplayRow], items: &[Item]) -> bool {
     rows.iter().any(|r| match r {
-        DisplayRow::Item(i) => matches!(items.get(*i), Some(Item::Text { .. } | Item::Notice { .. } | Item::Handoff { .. })) && !is_silent_row(r, items),
+        DisplayRow::Item(i) => matches!(items.get(*i), Some(Item::Text { .. } | Item::Notice { .. } | Item::Compaction { .. } | Item::Handoff { .. })) && !is_silent_row(r, items),
         DisplayRow::Report { .. } | DisplayRow::Changes { .. } | DisplayRow::SubThreads { .. } | DisplayRow::Setup { .. } | DisplayRow::Working => true,
         DisplayRow::WorkGroup { active, .. } => *active,
         DisplayRow::Events { .. } | DisplayRow::Turn { .. } => true,

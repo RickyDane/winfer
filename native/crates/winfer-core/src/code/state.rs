@@ -1,6 +1,7 @@
 //! One winfer code pane's transcript and session state (port of `features/code/store.ts`).
 //! `apply` is the reducer the events go through.
 
+use super::compaction::{Compaction, Phase, Report};
 use super::names::{is_spec, remember_resolved};
 use serde_json::Value;
 use super::protocol::*;
@@ -182,6 +183,7 @@ pub enum Item {
     Reasoning { key: String, text: String, streaming: bool, started: u64, ended: Option<u64> },
     Tool { key: String, name: String, title: String, input: Value, output: String, ok: Option<bool>, diff: Option<String>, started: u64, ended: Option<u64> },
     Notice { key: String, text: String, error: bool },
+    Compaction { key: String, c: Compaction },
     /// Context handed off from one model/backend to another within the same conversation.
     Handoff { key: String, from_model: String, from_actual: Option<String>, to_model: String },
 }
@@ -189,7 +191,7 @@ pub enum Item {
 impl Item {
     pub fn key(&self) -> &str {
         match self {
-            Item::User { key, .. } | Item::Text { key, .. } | Item::Reasoning { key, .. } | Item::Tool { key, .. } | Item::Notice { key, .. } | Item::Handoff { key, .. } => key,
+            Item::User { key, .. } | Item::Text { key, .. } | Item::Reasoning { key, .. } | Item::Tool { key, .. } | Item::Notice { key, .. } | Item::Compaction { key, .. } | Item::Handoff { key, .. } => key,
         }
     }
 }
@@ -440,6 +442,9 @@ fn apply_item(items: &mut Vec<Item>, ev: Ev) {
 
 /// A saved transcript entry as the item it was.
 fn restored_item(e: Restored) -> Item {
+    if let Some(report) = e.compaction {
+        return Item::Compaction { key: key(), c: Compaction::new(report) };
+    }
     match e.role.as_str() {
         "user" => Item::User { key: key(), text: without_note(e.text), at: 0, images: Vec::new() },
         "assistant" => Item::Text { key: key(), text: e.text, streaming: false },
@@ -832,7 +837,7 @@ impl CodeState {
                 let after = spot(&self.items, None);
                 let sub = self.subs.entry(task).or_insert_with(|| Sub { turn, after, ..Default::default() });
                 match *event {
-                    Ev::Notice { text } => sub.items.push(Item::Notice { key: key(), text, error: false }),
+                    Ev::Notice { text, .. } => sub.items.push(Item::Notice { key: key(), text, error: false }),
                     event => apply_item(&mut sub.items, event),
                 }
             }
@@ -921,7 +926,31 @@ impl CodeState {
                 };
                 self.last_rate = self.tokens_per_second();
             }
-            Ev::Notice { text } | Ev::BgNote { text } => self.items.push(Item::Notice { key: key(), text, error: false }),
+            Ev::Notice { compaction: Some(report), .. } => {
+                let running = report.state == Phase::Running;
+                let after = report.after.filter(|_| report.state == Phase::Done);
+                match self.compaction().filter(|c| c.running()) {
+                    Some(c) if !running => c.end(report),
+                    Some(_) => {}
+                    None => self.items.push(Item::Compaction { key: key(), c: Compaction::new(report) }),
+                }
+                if let Some(after) = after {
+                    self.usage.context = after;
+                }
+            }
+            Ev::CompactionUpdate { text, summary, after } => {
+                if let Some(c) = self.compaction() {
+                    if let Some(summary) = summary {
+                        c.summary = summary;
+                    }
+                    if let Some(text) = text {
+                        c.write(&text);
+                    }
+                    c.after = after.or(c.after);
+                }
+                self.usage.context = after.unwrap_or(self.usage.context);
+            }
+            Ev::Notice { text, .. } | Ev::BgNote { text } => self.items.push(Item::Notice { key: key(), text, error: false }),
             Ev::Error { text } => {
                 if self.busy {
                     self.turn_errored = true;
@@ -957,7 +986,12 @@ impl CodeState {
                         *streaming = false;
                     }
                 }
-                self.settle_turns();
+                self.stop_compaction();
+                if self.only_compacting() {
+                    self.turn_from = None;
+                } else {
+                    self.settle_turns();
+                }
                 if let Some(ms) = ms.filter(|ms| *ms >= 1000)
                     && let Some(key) = self.last_user_key()
                 {
@@ -967,7 +1001,8 @@ impl CodeState {
                 self.approvals.clear();
             }
             Ev::Exited { text } => {
-                if self.busy {
+                self.stop_compaction();
+                if self.busy && !self.only_compacting() {
                     self.settle_turns();
                 }
                 (self.speed, self.speed_armed) = (None, false);
@@ -1176,6 +1211,31 @@ impl CodeState {
         (rate.is_finite() && rate > 0.0 && rate <= MAX_RATE).then_some(rate)
     }
 
+    /// The running or latest compaction.
+    fn compaction(&mut self) -> Option<&mut Compaction> {
+        self.items.iter_mut().rev().find_map(|i| if let Item::Compaction { c, .. } = i { Some(c) } else { None })
+    }
+
+    /// Whether the agent is at a compaction: it does nothing else meanwhile.
+    pub fn compacting(&self) -> bool {
+        self.busy && self.items.iter().rev().find_map(|i| if let Item::Compaction { c, .. } = i { Some(c.running()) } else { None }).unwrap_or(false)
+    }
+
+    /// Busy with nothing but a compaction, the last turn being over: that's no more work on it, and
+    /// the compaction's row says it all.
+    pub fn only_compacting(&self) -> bool {
+        self.busy
+            && matches!(self.items.last(), Some(Item::Compaction { c, .. }) if self.turn_started.is_none_or(|at| c.started >= at))
+            && self.last_user_key().is_some_and(|k| self.turn_times.contains_key(&k))
+    }
+
+    /// The agent is gone or its turn over: a compaction still running ended with it.
+    fn stop_compaction(&mut self) {
+        if let Some(c) = self.compaction().filter(|c| c.running()) {
+            c.end(Report { state: Phase::Failed, ..Default::default() });
+        }
+    }
+
     pub fn export_markdown(&self) -> String {
         let mut md = format!("# {}\n\n", self.title.as_deref().filter(|t| !t.is_empty()).unwrap_or("WinferCode session"));
         for it in &self.items {
@@ -1195,6 +1255,7 @@ impl CodeState {
                     let to = super::names::model_name(to_model, None);
                     md.push_str(&format!("---\n\n_Context handoff: {from} → {to}_\n\n---\n\n"));
                 }
+                Item::Compaction { c, .. } if c.phase == Phase::Done => md.push_str(&format!("---\n\n_{}_\n\n---\n\n", c.text())),
                 _ => {}
             }
         }
@@ -1222,6 +1283,45 @@ pub fn plan_summary(todos: &[Todo]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_compaction_is_one_item_from_start_to_end() {
+        let mut s = CodeState::default();
+        let mut go = |v: serde_json::Value| {
+            s.apply(serde_json::from_value(v).unwrap());
+            let found: Vec<Compaction> = s.items.iter().filter_map(|i| if let Item::Compaction { c, .. } = i { Some(c.clone()) } else { None }).collect();
+            (found, s.usage.context, s.compacting())
+        };
+        go(json!({ "type": "turn_start" }));
+        go(json!({ "type": "usage", "context": 116_000, "window": 200_000, "input": 0, "cached": 0, "output": 0 }));
+        go(json!({ "type": "notice", "text": "Compacting the conversation…", "compaction": { "state": "running", "before": 116_000 } }));
+        go(json!({ "type": "compaction_update", "text": "Ha" }));
+        go(json!({ "type": "compaction_update", "summary": "" }));
+        go(json!({ "type": "compaction_update", "text": "The " }));
+        let (c, _, compacting) = go(json!({ "type": "compaction_update", "text": "goal" }));
+        assert_eq!((c.len(), c[0].summary.as_str(), c[0].running(), compacting), (1, "The goal", true, true));
+        let (c, context, compacting) = go(json!({ "type": "notice", "text": "Context compacted.", "compaction": { "state": "done", "before": 116_000, "after": null, "ms": 9_000, "summary": "The goal." } }));
+        assert_eq!((c.len(), c[0].phase, c[0].ms, c[0].summary.as_str(), context, compacting), (1, Phase::Done, Some(9_000), "The goal.", 116_000, false));
+        // Claude Code's summary and others' new size come after it.
+        go(json!({ "type": "compaction_update", "summary": "1. The goal" }));
+        let (c, ..) = go(json!({ "type": "compaction_update", "after": 14_000 }));
+        assert_eq!((c[0].summary.as_str(), c[0].after), ("1. The goal", Some(14_000)));
+        // The next one is its own; a size that's known at once is the context's.
+        go(json!({ "type": "notice", "text": "Compacting the conversation…", "compaction": { "state": "running", "before": 90_000 } }));
+        let (c, context, _) = go(json!({ "type": "notice", "text": "Context compacted.", "compaction": { "state": "done", "before": 90_000, "after": 12_000 } }));
+        assert_eq!((c.len(), c[1].after, context), (2, Some(12_000), 12_000));
+        // One that never says how it went ends with its turn.
+        go(json!({ "type": "notice", "text": "Compacting the conversation…", "compaction": { "state": "running" } }));
+        let (c, ..) = go(json!({ "type": "turn_done" }));
+        assert_eq!((c.len(), c[2].phase, &c[2].error), (3, Phase::Failed, &None));
+        // Saved with the chat, and a notice of an older version stays one.
+        let (c, ..) = go(json!({ "type": "restore", "transcript": [
+            { "role": "notice", "text": "Context compacted.", "compaction": { "before": 116_000, "after": 14_000, "ms": 9_000, "summary": "The goal" } },
+            { "role": "notice", "text": "Context compacted." },
+        ] }));
+        assert_eq!(c.len(), 4);
+        assert_eq!((c[3].phase, c[3].summary.as_str(), c[3].started, c[3].ended), (Phase::Done, "The goal", 0, None));
+    }
+
     #[test]
     fn attachments_round_trip_over_connect_and_split_into_images_and_files() {
         let atts = vec![
@@ -1490,6 +1590,25 @@ mod tests {
         assert_eq!(s.turn_times[&users(&s)[2]], None);
         s.apply(parse_line(r#"{"type":"turn_done","ms":252000}"#).expect("an event"));
         assert_eq!(s.turn_times[&users(&s)[2]], Some(252_000));
+    }
+
+    #[test]
+    fn a_compaction_after_the_turn_is_no_work_on_it() {
+        let mut s = CodeState::default();
+        let go = |s: &mut CodeState, lines: &[&str]| lines.iter().for_each(|l| s.apply(parse_line(l).expect("an event")));
+        let (start, done) = (r#"{"type":"notice","text":"","compaction":{"state":"running"}}"#, r#"{"type":"notice","text":"","compaction":{"state":"done"}}"#);
+        let ago = |s: &mut CodeState, ms: u64| s.turn_from = s.turn_from.map(|_| now_ms() - ms);
+        s.submit("one", &[], None);
+        go(&mut s, &[r#"{"type":"turn_start"}"#, start]);
+        assert!(s.compacting() && !s.only_compacting(), "in the middle of the turn");
+        ago(&mut s, 5_000);
+        go(&mut s, &[done, r#"{"type":"text","id":"a","text":"Done."}"#, r#"{"type":"turn_done"}"#, r#"{"type":"turn_start"}"#, start]);
+        assert!(s.only_compacting());
+        ago(&mut s, 9_000);
+        go(&mut s, &[done]);
+        assert!(s.only_compacting() && !s.compacting(), "until the agent says it's free");
+        go(&mut s, &[r#"{"type":"turn_done"}"#]);
+        assert!(!s.busy && s.turn_times.values().all(|ms| ms.is_some_and(|ms| (5_000..6_000).contains(&ms))), "{:?}", s.turn_times);
     }
 
     #[test]

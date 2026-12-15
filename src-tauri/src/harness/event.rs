@@ -55,6 +55,34 @@ pub enum Ev {
     /// `queued` messages to send after it (see `backend::LimitWait`). `until` is None once it
     /// resumed (or stopped waiting) while messages may still be queued.
     LimitWait { until: Option<i64>, queued: usize },
+    /// The conversation is being replaced with a summary of it, to free up context.
+    Compaction(Compaction),
+}
+
+/// What a backend reports of a compaction. Only what it knows: `compaction::Tracker` works out
+/// the rest (how long it took, what the context was before and is after).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Compaction {
+    Started,
+    /// More of the summary while the model writes it.
+    Delta(String),
+    /// The whole summary, replacing the deltas (empty: a retry starts it over). Claude Code's
+    /// comes after [`Compaction::Done`].
+    Summary(String),
+    Done(Compacted),
+    /// Why it failed, or None when it was stopped. The conversation is unchanged.
+    Failed(Option<String>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Compacted {
+    /// Context tokens before it.
+    pub before: Option<u64>,
+    /// Context tokens after it, everything the agent sends included.
+    pub after: Option<u64>,
+    /// Tokens of what's left of the conversation alone: the system prompt and tools come on top.
+    pub kept: Option<u64>,
+    pub ms: Option<u64>,
 }
 
 /// One update about a background task; unset fields are unchanged.

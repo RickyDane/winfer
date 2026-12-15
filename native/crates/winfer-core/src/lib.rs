@@ -51,4 +51,5 @@ pub mod code {
     pub mod protocol;
     pub mod state;
     pub mod tool_summary;
+    pub mod compaction;
 }

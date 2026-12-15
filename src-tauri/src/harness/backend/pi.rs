@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{In, LineProcess, Opts};
 use crate::harness::diff;
-use crate::harness::event::{Approval, Cmd, Decision, Ev, Events, Mode, ModelInfo, Question, Skill, Todo, TurnTokens, Usage, UserMsg};
+use crate::harness::event::{Approval, Cmd, Compacted, Compaction, Decision, Ev, Events, Mode, ModelInfo, Question, Skill, Todo, TurnTokens, Usage, UserMsg};
 use crate::harness::tools::{self, Risk};
 
 /// The models pi has logins for, as `pi/<provider>/<model>` specs; empty when it isn't installed.
@@ -452,11 +452,19 @@ impl Bridge {
             }
             "tool_execution_end" => self.on_tool_end(v),
             "extension_ui_request" => self.on_ui_request(v),
-            "compaction_end" => match (v["result"].is_object(), v["errorMessage"].as_str()) {
-                (true, _) => self.emit(Ev::Notice("Context compacted.".into())),
-                (false, Some(e)) => self.emit(Ev::Notice(format!("Couldn't compact the context: {e}"))),
-                _ => {}
-            },
+            "compaction_start" => self.emit(Ev::Compaction(Compaction::Started)),
+            "compaction_end" => {
+                let r = &v["result"];
+                if r.is_object() {
+                    if let Some(summary) = r["summary"].as_str().filter(|s| !s.trim().is_empty()) {
+                        self.emit(Ev::Compaction(Compaction::Summary(summary.trim().into())));
+                    }
+                    self.emit(Ev::Compaction(Compaction::Done(Compacted { before: r["tokensBefore"].as_u64(), after: r["estimatedTokensAfter"].as_u64(), ..Default::default() })));
+                } else {
+                    // Aborted, when it gives no reason.
+                    self.emit(Ev::Compaction(Compaction::Failed(v["errorMessage"].as_str().map(String::from))));
+                }
+            }
             "auto_retry_start" => {
                 let n = |k: &str| v[k].as_u64().unwrap_or(0);
                 let why = v["errorMessage"].as_str().unwrap_or("");

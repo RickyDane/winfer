@@ -15,8 +15,9 @@ use std::sync::mpsc::{channel, Sender};
 use serde_json::{json, Value};
 
 use super::backend::{self, Kind, Opts};
+use super::compaction;
 use super::config::{self, Config};
-use super::event::{Cmd, Decision, Ev, Events, Mode, Todo, UserMsg};
+use super::event::{Cmd, Compaction, Decision, Ev, Events, Mode, Todo, UserMsg};
 use super::handoff::{self, HandoffContext};
 use super::session::{self, Entry, PendingHandoff, Saved};
 use super::tui::app::{hook, mentions, project_files, Launch};
@@ -55,8 +56,10 @@ struct Serve {
     /// Tool calls by id: their entry in `saved.transcript` (upserted as streaming titles arrive).
     tools: HashMap<String, usize>,
     busy: bool,
-    /// A compaction is running: its turn's end mustn't start another one.
+    /// A compaction was asked for: its turn's end mustn't start another one.
     compacting: bool,
+    /// The running or latest compaction, as its backend tells of it.
+    compaction: compaction::Tracker,
     /// Approvals waiting for an answer, oldest first.
     pending: Vec<String>,
     /// Background tasks' output files, for `task_log`.
@@ -76,6 +79,23 @@ struct Serve {
     origin_session: Option<(Kind, String)>,
 }
 
+/// Tokens of the system prompt and tools in a `context` of that many, from the backend's session
+/// log. It's read off the main loop (logs can be large), while the compaction runs.
+fn measure_setup(kind: Kind, session: Option<String>, cwd: String, context: u64) -> compaction::Setup {
+    let setup = compaction::Setup::default();
+    if let Some(session) = session.filter(|_| context > 0) {
+        let setup = setup.clone();
+        std::thread::spawn(move || {
+            let parts = super::tui::app::session_log(kind, &session, &cwd).and_then(|src| crate::context_breakdown::breakdown(kind.id(), &src, context));
+            let fixed: u64 = parts.iter().flatten().filter(|p| matches!(p.kind, "system" | "tools" | "mcp")).map(|p| p.tokens).sum();
+            if fixed > 0 {
+                let _ = setup.set(fixed);
+            }
+        });
+    }
+    setup
+}
+
 fn out(v: &Value) {
     let mut o = std::io::stdout().lock();
     let _ = writeln!(o, "{v}");
@@ -89,6 +109,7 @@ impl Serve {
 
     fn start_backend(&mut self, resume: Option<String>) {
         self.actual_model.clear();
+        self.close_compaction();
         if let Some(h) = self.handle.take() {
             h.send(Cmd::Shutdown);
         }
@@ -154,9 +175,31 @@ impl Serve {
 
     fn compact(&mut self) {
         self.revive();
-        self.compacting = true;
-        self.busy = true;
+        // The others only say that they can't: no turn starts that would end.
+        if self.kind.compacts() {
+            self.compacting = true;
+            self.busy = true;
+        }
         self.send(Cmd::Compact);
+    }
+
+    fn on_compaction(&mut self, c: Compaction) {
+        let context = self.saved.usage.as_ref().map_or(0, |u| u.context);
+        let (kind, cwd, backend) = (self.kind, &self.saved.cwd, &self.saved.backend_session);
+        let line = self.compaction.on(c, context, &mut self.saved.transcript, || measure_setup(kind, backend.clone(), cwd.clone(), context));
+        if let Some(mut line) = line {
+            // Our own loop writes the summary in the open; the others hand it over, if at all.
+            if line["compaction"]["state"] == "running" {
+                line["compaction"]["streams"] = json!(kind.native());
+            }
+            out(&line);
+        }
+    }
+
+    fn close_compaction(&mut self) {
+        if let Some(line) = self.compaction.close() {
+            out(&line);
+        }
     }
 
     fn save(&mut self) {
@@ -258,6 +301,7 @@ impl Serve {
         self.pending.clear();
         self.todos.clear();
         self.tool_notes.clear();
+        self.compaction = Default::default();
         self.origin_session = None;
         self.sub_logs.clear();
         let mut subagents = saved.subagents.clone();
@@ -273,6 +317,7 @@ impl Serve {
                 "from_actual": e.from_actual,
                 "to_model": e.to_model,
                 "ms": e.ms,
+                "compaction": e.compaction,
             })).collect::<Vec<_>>()
         }));
         let mut resume = saved.backend_session.clone();
@@ -347,6 +392,7 @@ impl Serve {
         self.tools.clear();
         self.todos.clear();
         self.tool_notes.clear();
+        self.compaction = Default::default();
         self.origin_session = None;
     }
 
@@ -371,9 +417,25 @@ impl Serve {
     }
 
     fn on_event(&mut self, ev: Ev) {
+        let mut ev = match ev {
+            Ev::Compaction(c) => return self.on_compaction(c),
+            ev => ev,
+        };
+        match &mut ev {
+            Ev::Usage(u) => {
+                let (context, line) = self.compaction.usage(u.context, &mut self.saved.transcript);
+                u.context = context;
+                if let Some(line) = line {
+                    out(&line);
+                }
+            }
+            Ev::TurnDone | Ev::Exited(_) => self.close_compaction(),
+            _ => {}
+        }
         let mut line = super::event_json(&ev);
         match &ev {
-            Ev::TurnStart => {
+            // Compacting on its own isn't work on the last message.
+            Ev::TurnStart if !self.compacting => {
                 self.turn_from.get_or_insert_with(std::time::Instant::now);
             }
             Ev::TurnDone if self.turn_from.is_some() => {
@@ -485,10 +547,9 @@ impl Serve {
                 let reply = self.saved.transcript.iter().rev().find(|e| e.role == "assistant").map(|e| e.text.clone());
                 hook("turn_done", json!({ "session_id": self.saved.id, "last_assistant_message": reply.unwrap_or_default() }));
                 // The ChatGPT backend compacts itself; the bridges are told to at the threshold.
-                if !std::mem::take(&mut self.compacting) && !self.kind.native() {
+                if !std::mem::take(&mut self.compacting) && !self.kind.native() && self.kind.compacts() {
                     let at = Config::load().compact_at as u64;
-                    if let Some(u) = self.saved.usage.as_ref().filter(|u| at > 0 && u.window > 0 && u.context * 100 > u.window * at) {
-                        out(&json!({ "type": "notice", "text": format!("Context at {}%; compacting…", u.context * 100 / u.window) }));
+                    if self.saved.usage.as_ref().is_some_and(|u| at > 0 && u.window > 0 && u.context * 100 > u.window * at) {
                         self.compact();
                     }
                 }
@@ -976,6 +1037,7 @@ pub fn run(launch: Launch) -> i32 {
         turn_from: None,
         usage_sent: None,
         compacting: false,
+        compaction: Default::default(),
         todos: Vec::new(),
         tool_notes: HashMap::new(),
         origin_session: None,
@@ -1096,6 +1158,7 @@ mod tests {
             turn_from: None,
             usage_sent: None,
             compacting: false,
+            compaction: Default::default(),
             todos: Vec::new(),
             tool_notes: HashMap::new(),
             origin_session: None,
@@ -1335,6 +1398,15 @@ mod tests {
         s.on_event(Ev::TurnStart);
         ago(&mut s, 3);
         s.on_event(Ev::TurnDone);
+        // Neither does compacting once it's over, which is in the transcript with its size and time.
+        s.compact();
+        s.on_event(Ev::TurnStart);
+        ago(&mut s, 9);
+        s.on_event(Ev::Compaction(Compaction::Started));
+        s.on_event(Ev::Compaction(Compaction::Done(super::super::event::Compacted { before: Some(116_000), after: Some(14_000), ms: Some(9_000), ..Default::default() })));
+        s.on_event(Ev::TurnDone);
+        let e = s.saved.transcript.last().and_then(|e| e.compaction.as_ref()).expect("the compaction");
+        assert_eq!((e.before, e.after, e.ms), (Some(116_000), Some(14_000), Some(9_000)));
         // A turn that never started counts nothing.
         s.user_message("never started");
         s.on_event(Ev::TurnDone);

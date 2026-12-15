@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::compaction;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Mode {
     #[default]
@@ -264,6 +266,9 @@ pub struct Restored {
     /// A user message: how long its turn worked, if that was recorded.
     #[serde(default)]
     pub ms: Option<u64>,
+    /// A notice: the compaction it tells of.
+    #[serde(default)]
+    pub compaction: Option<compaction::Report>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -284,7 +289,10 @@ pub enum Ev {
     Todos { todos: Vec<Todo> },
     Skills { skills: Vec<String> },
     Usage(Usage),
-    Notice { text: String },
+    Notice { text: String, #[serde(default)] compaction: Option<compaction::Report> },
+    /// More about the running or latest compaction: what its summary goes on with, the whole
+    /// summary, or the context's size after it.
+    CompactionUpdate { #[serde(default)] text: Option<String>, #[serde(default)] summary: Option<String>, #[serde(default)] after: Option<u64> },
     Error { text: String },
     TurnStart,
     /// `ms`: how long winfer code counted the turn working, when it says.
@@ -514,7 +522,7 @@ pub fn parse_line(line: &str) -> Option<Ev> {
             return Some(ev);
         }
     }
-    Some(Ev::Notice { text: line.to_string() })
+    Some(Ev::Notice { text: line.to_string(), compaction: None })
 }
 
 /// Splits a byte stream into lines, keeping the partial tail for the next chunk.

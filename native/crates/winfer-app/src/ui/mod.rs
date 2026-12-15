@@ -19,4 +19,5 @@ pub mod viz;
 mod media;
 mod live_html;
 mod code_md;
+mod compaction;
 pub mod kit;

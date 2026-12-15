@@ -16,7 +16,7 @@ use super::transcript::{Block, Item, NoticeKind, Status};
 use crate::harness::backend::{self, Handle, Kind, Opts};
 use crate::harness::checkpoint::{self, Done, Job};
 use crate::harness::config::{self, Config};
-use crate::harness::event::{Approval, Cmd, Decision, Ev, Mode, ModelInfo, Skill, TaskEv, Todo, Tps, Usage, UserMsg};
+use crate::harness::event::{Approval, Cmd, Compaction, Decision, Ev, Mode, ModelInfo, Skill, TaskEv, Todo, Tps, Usage, UserMsg};
 use crate::harness::session::{self, Entry, Saved};
 use crate::harness::tools;
 
@@ -779,6 +779,13 @@ impl App {
                 self.flush_usage();
             }
             Ev::Notice(n) => self.notice(n, NoticeKind::Info),
+            Ev::Compaction(c) => match c {
+                Compaction::Started => self.notice("Compacting the conversation…", NoticeKind::Info),
+                Compaction::Done(_) => self.notice("Context compacted.", NoticeKind::Info),
+                Compaction::Failed(Some(e)) => self.notice(format!("Couldn't compact the context: {e}"), NoticeKind::Error),
+                Compaction::Failed(None) => self.notice("Compacting stopped. Nothing was removed.", NoticeKind::Info),
+                Compaction::Delta(_) | Compaction::Summary(_) => {}
+            },
             Ev::Error(e) => self.notice(e, NoticeKind::Error),
             Ev::TurnStart => {
                 if !self.busy {
@@ -855,9 +862,8 @@ impl App {
         if !self.queue.is_empty() {
             let msg = self.queue.remove(0);
             self.dispatch(msg);
-        } else if was_busy && !self.kind.native() && self.needs_compact() {
+        } else if was_busy && !self.kind.native() && self.kind.compacts() && self.needs_compact() {
             // The ChatGPT backend compacts itself; the bridges are told to at the threshold.
-            self.notice(format!("Context at {}%; compacting…", self.usage.context * 100 / self.usage.window.max(1)), NoticeKind::Info);
             self.busy = true;
             self.send(Cmd::Compact);
         }

@@ -84,6 +84,9 @@ pub fn live_thread(state: &CodeState, limit: usize) -> Vec<Value> {
                     out.push(json!({ "id": key, "role": "notice", "kind": kind, "text": text, "ts": null }));
                 }
             }
+            Item::Compaction { key, c } => {
+                out.push(json!({ "id": key, "role": "notice", "kind": "compact", "text": c.text(), "ts": null }));
+            }
             _ => {}
         }
     }
@@ -421,6 +424,14 @@ mod tests {
         assert!(t.iter().all(|m| m["role"] == "notice"));
         assert_eq!(t.iter().map(|m| m["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["compact", "microcompact", "compact", "account"]);
         assert_eq!(t[3]["text"], "Account \"Work\" is out of usage for 2h; continuing on \"Home\".");
+        // One whose agent tells more is one row that changes.
+        s.apply(ev(json!({ "type": "notice", "text": "Compacting the conversation…", "compaction": { "state": "running", "before": 116_000 } })));
+        let row = |s: &CodeState| live_thread(s, 10).pop().unwrap();
+        let running = row(&s);
+        assert_eq!((running["kind"].as_str(), running["text"].as_str()), (Some("compact"), Some("Compacting the conversation…")));
+        s.apply(ev(json!({ "type": "notice", "text": "Context compacted.", "compaction": { "state": "done", "before": 116_000, "after": 14_000, "ms": 9_000 } })));
+        let done = row(&s);
+        assert_eq!((&done["id"], done["text"].as_str()), (&running["id"], Some("Context compacted: 116k → 14k tokens.")));
     }
 
     #[test]
