@@ -1130,6 +1130,14 @@ fn queue_input(waiting: &mut VecDeque<((String, String, String), Value)>, (works
 /// a notch, which browsers there scroll by about 100 pixels.
 const WHEEL_LINE_PX: f32 = if cfg!(target_os = "macos") { 16.0 } else { 100.0 / 3.0 };
 
+/// The workspaces whose browsers the panel can show, with their names, and the one in front. The
+/// hidden No project one is among them, as its threads' agents have their tabs there, and in front
+/// while no project is open.
+fn browsers_of(s: &AppState) -> (Vec<(String, String)>, Option<String>) {
+    let front = s.active().or_else(|| s.workspaces.iter().find(|w| w.is_no_project())).map(|w| w.id.clone());
+    (s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect(), front)
+}
+
 /// Resolves which workspace's browser tab the panel displays:
 /// - In `View::Workspace` (`!show_all`), always limited to the active workspace.
 /// - In Overview and other views (`show_all`), keeps `current` while that workspace still exists
@@ -1856,7 +1864,9 @@ impl BrowserPanel {
     fn send_to_agent(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
         let target = {
             let s = self.state.read(cx);
-            let Some(ws) = s.active() else { return };
+            // A page of a No project agent's isn't for one of the active project's.
+            let own = s.workspaces.iter().find(|w| w.is_no_project() && Some(&w.id) == self.workspace.as_ref());
+            let Some(ws) = own.or_else(|| s.active()) else { return };
             let agents: Vec<&crate::model::Pane> = ws.panes.iter().filter(|p| p.provider != "shell" && !p.archived).collect();
             agents.iter().find(|p| s.focused_pane_id.as_deref() == Some(&p.id)).or(agents.first()).map(|p| ((*p).id.clone(), (*p).provider.clone(), s.provider_name(&p.provider)))
         };
@@ -3317,7 +3327,7 @@ impl BrowserPanel {
     /// overview of every browser. Starts none.
     pub fn phone_tabs(&self, except: Option<&str>, cx: &App) -> Vec<Value> {
         self.state.read(cx).workspaces.iter()
-            .filter(|w| w.is_user_workspace() && Some(w.id.as_str()) != except && self.tabs.get(&w.id).is_some_and(|t| !t.is_empty()))
+            .filter(|w| w.remote.is_none() && Some(w.id.as_str()) != except && self.tabs.get(&w.id).is_some_and(|t| !t.is_empty()))
             .map(|w| json!({ "workspaceId": w.id, "name": w.name, "tabs": self.phone_tab_list(&w.id), "active": self.active_tab.get(&w.id) }))
             .collect()
     }
@@ -3907,8 +3917,8 @@ impl Render for BrowserPanel {
         }
         let (theme_id, view, active_workspace, workspaces) = {
             let s = self.state.read(cx);
-            let ws_list: Vec<(String, String)> = s.workspaces.iter().filter(|w| !w.is_no_project()).map(|w| (w.id.clone(), w.name.clone())).collect();
-            (s.theme.clone(), s.view(), s.active().map(|w| w.id.clone()), ws_list)
+            let (workspaces, front) = browsers_of(s);
+            (s.theme.clone(), s.view(), front, workspaces)
         };
         let show_all = view != View::Workspace;
         // Paired machines' browsers: all in Overview; in a workspace, those of the machines it has
@@ -4396,7 +4406,7 @@ mod tests {
         assert_eq!(edit_shortcut("k", &ctrl, false), None);
     }
 
-    use super::{OpenMode, OpenPlan, Shortcut, Tab, edit_shortcut, exact_tab, favicon_image, normalize_url, page_rect, plan_open_tab, related_tab, resolve_shown_workspace, shortcuts::cdp_key, visible_tab_groups};
+    use super::{AppState, OpenMode, OpenPlan, Shortcut, Tab, browsers_of, edit_shortcut, exact_tab, favicon_image, normalize_url, page_rect, plan_open_tab, related_tab, resolve_shown_workspace, shortcuts::cdp_key, visible_tab_groups};
     use gpui_kit::{Bounds, Modifiers, point, px, size};
     use std::collections::HashMap;
 
@@ -4517,6 +4527,34 @@ mod tests {
         assert_eq!(resolve_shown_workspace(true, Some("ws-b"), Some("ws-a"), &ids, &tabs).as_deref(), Some("ws-b"));
         assert_eq!(resolve_shown_workspace(true, Some("ws-c"), Some("ws-a"), &ids, &tabs).as_deref(), Some("ws-a"));
         assert_eq!(resolve_shown_workspace(true, Some("ws-c"), Some("ws-c"), &ids, &tabs).as_deref(), Some("ws-a"));
+    }
+
+    #[test]
+    fn a_thread_without_a_project_has_its_browser_shown() {
+        let tab = |id: &str| Tab { id: id.into(), ..Default::default() };
+        let mut s = AppState::new();
+        let no_project = s.ensure_no_project_workspace();
+        let shown = |s: &AppState, show_all, current: Option<&str>, tabs: &HashMap<String, Vec<Tab>>| {
+            let (workspaces, front) = browsers_of(s);
+            let ids: Vec<String> = workspaces.iter().map(|(id, _)| id.clone()).collect();
+            let shown = resolve_shown_workspace(show_all, current, front.as_deref(), &ids, tabs);
+            let groups = visible_tab_groups(show_all, shown.as_deref(), &workspaces, tabs);
+            (shown, groups.into_iter().map(|(id, ..)| id).collect::<Vec<_>>())
+        };
+        // No project is open: its browser is the panel's, before an agent has a tab there too.
+        let mut tabs = HashMap::new();
+        assert_eq!(shown(&s, true, None, &tabs).0.as_ref(), Some(&no_project));
+        tabs.insert(no_project.clone(), vec![tab("agent")]);
+        assert_eq!(shown(&s, false, None, &tabs), (Some(no_project.clone()), vec![no_project.clone()]));
+
+        // Beside a project's: the agent went to a page, so its tab is in front, and stays.
+        let project = s.create_workspace("api", "/tmp/api");
+        tabs.insert(project.clone(), vec![tab("mine")]);
+        let (front, groups) = shown(&s, true, Some(&no_project), &tabs);
+        assert_eq!(front.as_ref(), Some(&no_project));
+        assert!(groups.len() == 2 && groups.contains(&no_project) && groups.contains(&project));
+        // The project's own view has only the project's.
+        assert_eq!(shown(&s, false, Some(&no_project), &tabs), (Some(project.clone()), vec![project]));
     }
 
     #[test]

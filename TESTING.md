@@ -86,6 +86,7 @@ Tick what works; note anything that doesn't (what you did, what you expected, wh
 - [ ] Console icon shows a red count when the page logs errors; "Send errors to agent" pastes them.
 - [ ] Ask Claude to open a page with its browser (Playwright MCP): the tab appears with an **agent** badge.
 - [ ] Native: while an agent uses the shown tab, the page's edge glows and a pill at its bottom names the step ("Clicking", "Typing", "Scrolling", "Taking a screenshot"…); its cursor glides to what it clicks, which gets an outline and a ripple. The page doesn't move or change size, clicks go through, and it all fades a few seconds after the last step. The outline goes with its element: when the page is left, or the click takes the element away.
+- [ ] Start a thread with "No project" whose agent opens a page: its tab comes to the front of the panel beside the project's tabs, also when no project is open at all.
 - [ ] macOS app bundle, pages as native views: scrolling has momentum, the cursor changes over links and text, right-click shows the page's menu, a `<select>` opens macOS's own list, and typing with an input method (Japanese, dead keys) works.
 - [ ] ⌘F, ⌘+, ⌘0, ⌘T, ⌘W and ⌘L work with the keyboard in the page; the command palette, menus and tooltips show over it.
 - [ ] A page's `confirm()` shows winfer's dialog; Enter and Escape answer it. "Choose File" opens macOS's picker.
