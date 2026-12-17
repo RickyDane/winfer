@@ -242,6 +242,17 @@ pub(super) fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut Ap
     move |window, cx| Tooltip::new(t.clone()).build(window, cx)
 }
 
+/// Gives a transcript at its bottom (which has no anchor) its current top as the anchor, so
+/// `scroll_by` moves from there.
+pub(super) fn pin_top(list: &ListState) {
+    if list.logical_scroll_top().item_ix >= list.item_count() {
+        let top = -list.scroll_px_offset_for_scrollbar().y;
+        list.scroll_to_end();
+        let end = -list.scroll_px_offset_for_scrollbar().y;
+        list.scroll_by(top - end);
+    }
+}
+
 pub(super) fn elapsed(ms: u64) -> String {
     let s = ms / 1000;
     if s < 60 {
@@ -1737,12 +1748,7 @@ impl CodeView {
         }
         // At the bottom the bottom-aligned list has no anchor and lays out from the end, so a growing
         // card would push everything above it up. Pin the current top so it pushes content below it down.
-        if self.list.logical_scroll_top().item_ix >= self.list.item_count() {
-            let top = -self.list.scroll_px_offset_for_scrollbar().y;
-            self.list.scroll_to_end();
-            let end = -self.list.scroll_px_offset_for_scrollbar().y;
-            self.list.scroll_by(top - end);
-        }
+        pin_top(&self.list);
         self.list.pause_following_tail();
         self.toggle_seq = self.toggle_seq.wrapping_add(1);
         let seq = self.toggle_seq;

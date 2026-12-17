@@ -4,7 +4,7 @@
 //! A wheel the page can't scroll any further is handed to the transcript.
 
 use gpui_kit::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,6 +85,8 @@ struct Pane {
 
 thread_local! {
     static PANES: RefCell<HashMap<EntityId, Pane>> = RefCell::default();
+    /// A page's webview is being built (one at a time; the next starts once it's there).
+    static BUILDING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether something drawn over the transcript (a sheet, a menu) would hide a page's webview.
@@ -121,15 +123,10 @@ pub(super) fn place(pane: EntityId, key: &str, page: &str, bounds: Bounds<Pixels
             if !want || p.failed {
                 return;
             }
-            match build(page, viewport.clone(), window, cx) {
-                Ok((webview, allow)) => {
-                    p.pages.insert(key.to_string(), Live { webview, page: page.to_string(), allow, placed: None, visible: false, seen: 0 });
-                }
-                Err(_) => {
-                    p.failed = true;
-                    return;
-                }
+            if !BUILDING.replace(true) {
+                start(pane, key.to_string(), page.to_string(), viewport.clone(), window, cx);
             }
+            return;
         }
         let frame = p.frame;
         let Some(live) = p.pages.get_mut(key) else { return };
@@ -212,9 +209,53 @@ fn apply(live: &mut Live, at: Option<(Bounds<Pixels>, f32)>) {
     }
 }
 
-fn build(page: &str, list: ListState, window: &mut Window, cx: &mut App) -> Result<(WebView, Arc<AtomicBool>), String> {
-    let parent = wry::raw_window_handle::HasWindowHandle::window_handle(window).map(|h| ParentWindow(h.as_raw())).map_err(|e| e.to_string())?;
-    let (tx, rx) = async_channel::unbounded::<String>();
+/// Builds a page's webview from a task, never while a frame is laid out: WebView2 pumps the window's
+/// messages while it's built, and a GPUI task run by that pump while the app is borrowed panics
+/// inside the window procedure, which ends the process. Nothing here may be borrowed meanwhile.
+fn start(pane: EntityId, key: String, page: String, list: ListState, window: &mut Window, cx: &mut App) {
+    window.spawn(cx, async move |cx| {
+        let (tx, rx) = async_channel::unbounded::<String>();
+        let parent = cx.update(|window, _| wry::raw_window_handle::HasWindowHandle::window_handle(window).map(|h| ParentWindow(h.as_raw())));
+        let built = match parent {
+            Ok(Ok(parent)) => build(&page, &parent, tx),
+            Ok(Err(e)) => Err(e.to_string()),
+            // The window is gone, and its panes with it.
+            Err(_) => {
+                BUILDING.set(false);
+                return;
+            }
+        };
+        BUILDING.set(false);
+        PANES.with(|p| {
+            let mut p = p.borrow_mut();
+            // The chat may have been closed meanwhile.
+            let Some(p) = p.get_mut(&pane) else { return };
+            match built {
+                Ok((webview, allow)) => {
+                    p.pages.insert(key, Live { webview, page, allow, placed: None, visible: false, seen: p.frame });
+                }
+                Err(_) => p.failed = true,
+            }
+        });
+        // The next frame places the page, and starts the next one.
+        let _ = cx.update(|_, cx| cx.refresh_windows());
+        // Ends when the webview is dropped.
+        while let Ok(msg) = rx.recv().await {
+            if let Some(dy) = msg.strip_prefix("wheel:").and_then(|d| d.parse::<f32>().ok()) {
+                // At the bottom `scroll_by` counts from the content's end, not the viewport's top:
+                // a step up would land within the last screenful and snap back.
+                if dy < 0.0 {
+                    super::code_view::pin_top(&list);
+                }
+                list.scroll_by(px(dy));
+                let _ = cx.update(|_, cx| cx.refresh_windows());
+            }
+        }
+    })
+    .detach();
+}
+
+fn build(page: &str, parent: &ParentWindow, tx: async_channel::Sender<String>) -> Result<(WebView, Arc<AtomicBool>), String> {
     let allow = Arc::new(AtomicBool::new(true));
     let nav = allow.clone();
     let webview = WebViewBuilder::new()
@@ -230,18 +271,8 @@ fn build(page: &str, list: ListState, window: &mut Window, cx: &mut App) -> Resu
         .with_focused(false)
         .with_devtools(cfg!(debug_assertions))
         .with_bounds(Rect { position: dpi::LogicalPosition::new(0.0, 0.0).into(), size: dpi::LogicalSize::new(1.0, 1.0).into() })
-        .build_as_child(&parent)
+        .build_as_child(parent)
         .map_err(|e| e.to_string())?;
-    cx.spawn(async move |cx| {
-        while let Ok(msg) = rx.recv().await {
-            if let Some(dy) = msg.strip_prefix("wheel:").and_then(|d| d.parse::<f32>().ok()) {
-                list.scroll_by(px(dy));
-                let _ = cx.update(|cx| cx.refresh_windows());
-            }
-        }
-    })
-    .detach();
-    let _ = window;
     Ok((webview, allow))
 }
 
