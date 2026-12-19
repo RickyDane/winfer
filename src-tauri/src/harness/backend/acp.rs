@@ -65,6 +65,10 @@ pub trait Agent {
     }
     /// A one-line summary of a tool call for its card (empty: the agent's own title).
     fn tool_title(&self, name: &str, input: &Value) -> String;
+    /// The agent's own title for a call says nothing the card doesn't already (it isn't shown).
+    fn hides_title(&self, _title: &str) -> bool {
+        false
+    }
     /// A tool call that is the agent's plan, as winfer's todos.
     fn todos(&self, _name: &str, _input: &Value) -> Option<Vec<Todo>> {
         None
@@ -790,7 +794,10 @@ impl<A: Agent> Client<A> {
                 if kind == Pending::Model && self.effort.is_some() {
                     self.set_effort();
                 }
-                self.show_model();
+                // Another option's answer can still carry the model we're switching away from.
+                if !self.pending.values().any(|p| *p == Pending::Model) {
+                    self.show_model();
+                }
             }
             Pending::Prompt => self.prompt_done(id, error, result),
         }
@@ -922,7 +929,7 @@ impl<A: Agent> Client<A> {
             c.diff = diff.clone();
         }
         let title = self.agent.tool_title(&name, &input);
-        let title = if title.is_empty() { tool["title"].as_str().unwrap_or(&name).to_string() } else { title };
+        let title = if title.is_empty() { tool["title"].as_str().filter(|t| !self.agent.hides_title(t)).unwrap_or(&name).to_string() } else { title };
         let detail = if command.is_empty() { path.or_else(|| input["url"].as_str().map(String::from)).unwrap_or_default() } else { command };
         let shown = self.agent.tool_name(&name, &input);
         self.emit(Ev::Approval(Approval { id: key, tool: shown, title, detail, diff, input: Some(input), ..Default::default() }));
@@ -983,7 +990,7 @@ impl<A: Agent> Client<A> {
         }
         let mut title = self.agent.tool_title(&call.name, &call.input);
         if title.is_empty() {
-            title = t["title"].as_str().filter(|s| *s != call.name).unwrap_or("").to_string();
+            title = t["title"].as_str().filter(|s| *s != call.name && !self.agent.hides_title(s)).unwrap_or("").to_string();
         }
         let has_input = call.input.as_object().is_some_and(|o| !o.is_empty());
         let changed = !call.started || call.name != call.last_name || (!title.is_empty() && title != call.last_title) || (has_input && !call.last_has_input);

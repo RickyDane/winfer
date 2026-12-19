@@ -242,13 +242,26 @@ fn path_of(input: &Value) -> Option<&str> {
     ["Path", "TargetFile", "AbsolutePath", "FilePath", "File", "path", "file_path"].iter().find_map(|k| input[k].as_str()).filter(|p| !p.is_empty())
 }
 
+/// An MCP call's arguments in one short line (`a: 2, b: 3`).
+fn args_summary(args: &Value) -> String {
+    let Some(args) = args.as_object() else { return String::new() };
+    let line = args
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
+        .collect::<Vec<_>>()
+        .join(", ")
+        .replace('\n', " ");
+    if line.chars().count() > 80 { format!("{}…", line.chars().take(79).collect::<String>()) } else { line }
+}
+
 fn title(name: &str, input: &Value) -> String {
     if name == "call_mcp_tool" {
         let args = &input["Arguments"];
         if input["ServerName"].as_str() == Some("winfer") && input["ToolName"].as_str() == Some("bg") {
             return crate::harness::tools::title("bg", args);
         }
-        return super::claude::title(input["ToolName"].as_str().unwrap_or(name), args);
+        let known = super::claude::title(input["ToolName"].as_str().unwrap_or(name), args);
+        return if known.is_empty() { args_summary(args) } else { known };
     }
     if name == "mcp_winfer_bg" {
         return crate::harness::tools::title("bg", input);
@@ -1317,6 +1330,11 @@ impl Agent for Agy {
         title(name, input)
     }
 
+    /// "MCP Tool usage_status" under a "winfer · usage_status" card.
+    fn hides_title(&self, title: &str) -> bool {
+        title.starts_with("MCP Tool ")
+    }
+
     fn todos(&self, name: &str, input: &Value) -> Option<Vec<Todo>> {
         (name == "update_steps").then(|| todos_of(input)).flatten()
     }
@@ -1776,6 +1794,9 @@ mod tests {
         let lazy = json!({ "ServerName": "winfer", "ToolName": "bg", "Arguments": { "action": "list" } });
         assert_eq!(display_name("call_mcp_tool", &lazy), "winfer · bg");
         assert_eq!(title("call_mcp_tool", &lazy), "list");
+        let calc = json!({ "ServerName": "calc", "ToolName": "secret_add", "Arguments": { "a": 2, "b": 3 } });
+        assert_eq!(title("call_mcp_tool", &calc), "a: 2, b: 3");
+        assert!(test_agy(std::sync::mpsc::channel().0, "").hides_title("MCP Tool usage_status"));
         assert_eq!(display_name("mcp_winfer_open_url", &json!({ "url": "http://localhost:1420" })), "winfer · open_url");
     }
 
