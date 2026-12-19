@@ -353,7 +353,7 @@ async fn send_pictures(attach: &str, manager: &BrowserManager, pictures: &mut Ta
         }
         let quality = ADAPT.lock().as_ref().and_then(|a| a.get(attach)).map_or(70, |a| a.quality);
         let began = Instant::now();
-        let (picture, w, h) = match pictures.take(max_width, quality).await {
+        let (shot, w, h) = match pictures.take(quality).await {
             Ok(shot) => shot,
             Err(e) => {
                 if std::env::var_os("WINFER_CONNECT_TRACE").is_some() {
@@ -379,7 +379,7 @@ async fn send_pictures(attach: &str, manager: &BrowserManager, pictures: &mut Ta
             connect::send(&client, json!({"t": "browser.event", "event": "browser://viewport", "payload": payload}));
         }
         let mut hasher = DefaultHasher::new();
-        picture.hash(&mut hasher);
+        shot.hash(&mut hasher);
         let hash = hasher.finish();
         if hash == last {
             if tokio::time::timeout(idle, wake.notified()).await.is_ok() {
@@ -390,6 +390,8 @@ async fn send_pictures(attach: &str, manager: &BrowserManager, pictures: &mut Ta
             continue;
         }
         (last, idle) = (hash, IDLE.0);
+        // Only a new picture is made smaller: most are the same again.
+        let Ok(picture) = tauri::async_runtime::spawn_blocking(move || crate::picture::fit_base64(shot, max_width, quality)).await else { return };
         {
             let mut mirrors = MIRRORS.lock();
             let Some(m) = mirrors.as_mut().and_then(|m| m.get_mut(attach)) else { return };

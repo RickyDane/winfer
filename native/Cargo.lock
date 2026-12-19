@@ -12089,6 +12089,7 @@ dependencies = [
  "base64 0.23.1",
  "dirs 7.0.0",
  "futures-util",
+ "image",
  "libc",
  "openh264",
  "parking_lot",

@@ -187,6 +187,8 @@ Settings → Connect → Relay URL to `http://127.0.0.1:8799` on both. `WINFER_C
   Click, type, go back, open and close a tab. The other machine's own panel keeps showing the page, at its size, all
   the while (narrow its window: the page here follows); with that panel closed the page fills this one (headless) or
   keeps its size (native). An agent there resizing the page: both show the new size. Quit the other: its tabs leave.
+  Watch the same tab from two more machines, one at a smaller window or on the relay: the page on the machine it runs on
+  doesn't flicker or change scale, and neither watching panel jumps between sizes.
   Dev aid: `WINFER_NATIVE_CONNECT_BROWSER=1`, and `WINFER_NATIVE_LAYER=browser` on the other.
 - [ ] Unpair on one side: the other side drops the pairing too.
 

@@ -233,7 +233,9 @@ before the next is sent, so the frame rate follows the link (LAN or relay).
 A server streams a tab's screencast at the size the desktop asks for. A desktop has its own panel, which has the
 workspace's one screencast: it sends pictures of the tab instead, taken in a DevTools session of their own so neither
 that panel nor an agent's page size changes. A headless tab that panel isn't showing gets the size asked for; any other
-keeps its own, which the watching desktop is told with `browser://viewport`. A desktop tells only of the workspaces in
+keeps its own, which the watching desktop is told with `browser://viewport`. Pictures are made smaller (to the width
+the watching panel shows) by winfer, never by Chromium: its scaled screenshot gives the page another size and scale
+until it's taken, which a native view shows as flicker. A desktop tells only of the workspaces in
 its sidebar, and never passes on tabs it shows of other machines. One on an older winfer doesn't answer.
 
 | t | from | fields |

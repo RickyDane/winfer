@@ -158,6 +158,8 @@ async fn pump(device: String, serial: u64) {
                     Ok((bytes, ..)) if hash(&bytes) == last_hash && last_sent.elapsed() < Duration::from_secs(5) => None,
                     Ok((bytes, w, h)) => {
                         last_hash = hash(&bytes);
+                        // A native view's comes at the screen's pixels (`browser_capture`).
+                        let Ok(bytes) = tauri::async_runtime::spawn_blocking(move || winfer_core::picture::fit(&bytes, max_width, quality).unwrap_or(bytes)).await else { continue };
                         Some((bytes, w, h))
                     }
                     Err(e) => {

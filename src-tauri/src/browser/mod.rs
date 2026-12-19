@@ -2779,7 +2779,8 @@ pub async fn browser_watched_size(app: &AppHandle, manager: &BrowserManager, wor
 }
 
 /// A phone's picture of a tab: what its viewport shows, as JPEG at most `max_width` pixels wide,
-/// with the viewport's size in CSS pixels (where the phone's taps land).
+/// with the viewport's size in CSS pixels (where the phone's taps land). A native view's comes at
+/// its own pixels, which the caller makes smaller: a clip would show there (`TabPictures::shoot`).
 #[allow(dead_code)] // used by the native app's phone bridge, not the Tauri app
 pub async fn browser_capture(app: &AppHandle, manager: &BrowserManager, workspace_id: &str, target_id: &str, max_width: u32, quality: u8) -> Res<(Vec<u8>, f64, f64)> {
     let instance = instance(app, manager, workspace_id).await?;
@@ -2793,10 +2794,11 @@ pub async fn browser_capture(app: &AppHandle, manager: &BrowserManager, workspac
     // at that density. Only the picture's size depends on it, not where taps land.
     let ratio = (metrics["visualViewport"]["clientWidth"].as_f64().unwrap_or(width) / width).max(1.0);
     let scale = (max_width.max(200) as f64 / (width * ratio)).min(1.0);
-    let clip = json!({ "x": view["pageX"].as_f64().unwrap_or(0.0), "y": view["pageY"].as_f64().unwrap_or(0.0), "width": width, "height": height, "scale": scale });
-    let shot = instance
-        .call_target(target_id, "Page.captureScreenshot", json!({ "format": "jpeg", "quality": quality.clamp(20, 95), "clip": clip, "optimizeForSpeed": true }))
-        .await?;
+    let mut params = json!({ "format": "jpeg", "quality": quality.clamp(20, 95), "optimizeForSpeed": true });
+    if !embedded::active() {
+        params["clip"] = json!({ "x": view["pageX"].as_f64().unwrap_or(0.0), "y": view["pageY"].as_f64().unwrap_or(0.0), "width": width, "height": height, "scale": scale });
+    }
+    let shot = instance.call_target(target_id, "Page.captureScreenshot", params).await?;
     let bytes = shot["data"]
         .as_str()
         .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
@@ -2821,7 +2823,7 @@ impl TabPictures {
     }
 
     /// What the tab's viewport shows, as base64 JPEG, with its size in CSS pixels.
-    pub async fn take(&mut self, max_width: u32, quality: u8) -> Res<(String, f64, f64)> {
+    pub async fn take(&mut self, quality: u8) -> Res<(String, f64, f64)> {
         let cdp = self.instance.cdp().await?;
         let session = match &self.session {
             Some(session) => session.clone(),
@@ -2832,7 +2834,7 @@ impl TabPictures {
                 session
             }
         };
-        let taken = Self::shoot(&cdp, &session, max_width, quality).await;
+        let taken = Self::shoot(&cdp, &session, quality).await;
         if taken.is_err() {
             // The session may be gone (the browser restarted): the next one takes a new one.
             self.end().await;
@@ -2840,21 +2842,19 @@ impl TabPictures {
         taken
     }
 
-    async fn shoot(cdp: &Cdp, session: &str, max_width: u32, quality: u8) -> Res<(String, f64, f64)> {
+    /// At the page's own pixels: a native view's are the screen's, which can be many more than
+    /// the other desktop shows, so the caller makes it smaller. Never with a `clip`: Chromium
+    /// takes one by giving the page another size, scale and pixel ratio until it's taken, and
+    /// then the one this session had, none, over the panel's and the agent's. A native view
+    /// shows each of those on screen: the page flickers at another scale for every picture.
+    async fn shoot(cdp: &Cdp, session: &str, quality: u8) -> Res<(String, f64, f64)> {
         let metrics = cdp.call("Page.getLayoutMetrics", json!({}), Some(session)).await?;
         let view = &metrics["cssVisualViewport"];
         let (width, height) = (view["clientWidth"].as_f64().unwrap_or(0.0), view["clientHeight"].as_f64().unwrap_or(0.0));
         if width < 1.0 || height < 1.0 {
             return Err("the page has no size yet".into());
         }
-        let mut params = json!({ "format": "jpeg", "quality": clamp_quality(quality), "optimizeForSpeed": true });
-        // A native view is pictured in the screen's pixels, which can be many more than are shown
-        // there. Not for a headless page: a clip would reset its emulated pixel ratio.
-        let ratio = (metrics["visualViewport"]["clientWidth"].as_f64().unwrap_or(width) / width).max(1.0);
-        let scale = max_width.max(200) as f64 / (width * ratio);
-        if embedded::active() && scale < 1.0 {
-            params["clip"] = json!({ "x": view["pageX"].as_f64().unwrap_or(0.0), "y": view["pageY"].as_f64().unwrap_or(0.0), "width": width, "height": height, "scale": scale });
-        }
+        let params = json!({ "format": "jpeg", "quality": clamp_quality(quality), "optimizeForSpeed": true });
         let mut shot = cdp.call("Page.captureScreenshot", params, Some(session)).await?;
         match shot["data"].take() {
             Value::String(data) if !data.is_empty() => Ok((data, width, height)),
