@@ -133,6 +133,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_THEME=light`: starts in this theme (any theme id)
 - `WINFER_NATIVE_SIDEBAR_DENSITY=compact|comfortable`: starts with these sidebar thread rows
 - `WINFER_NATIVE_DEVICE_DEMO=1` (`menu`: with the start menu open): the Devices panel shows two made-up Android devices, one mirrored with a drawn screen; `WINFER_NATIVE_LAYER=devices` opens it
+- `WINFER_NATIVE_CONNECT_SELECT=first|<machine name>|@me|@pair` (with `WINFER_NATIVE_LAYER=settings:connect`): Settings → Connect opens on that machine; `WINFER_NATIVE_CONNECT_CARD=1` also draws its hover card there; `WINFER_NATIVE_MACHINE_FILTER=<machine name>`: the sidebar shows that machine's threads (and its strip)
 - `WINFER_NATIVE_WORKSPACE=<dir>`: opens a workspace for this folder at launch
 - `WINFER_NATIVE_VIEW=start|workspace|overview|home`: starts in this view instead of the start page
 - `WINFER_NATIVE_VOICE=<state>`: shows voice mode's strip (Home's composer) or title bar pill (any other view) in that state with made-up content, without a microphone or a voice: `listening`, `partial`, `transcribing`, `thinking`, `speaking`, `followup`, `interrupted`, `muted`, `offer`, `nospeech`, `error`, `denied`, `modemenu` (listening with the mode menu open)

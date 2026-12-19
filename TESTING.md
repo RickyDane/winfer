@@ -153,6 +153,15 @@ Settings → Connect → Relay URL to `http://127.0.0.1:8799` on both. `WINFER_C
 - [ ] Settings → Connect shows the other instance under "On this network"; Pair → both show the same code; "Codes match"
   on both → each lists the other under Paired machines with "LAN · n ms".
 - [ ] Create pair link on A, paste into "Got a link?" on B → same code on both → paired; "They don't match" cancels on both.
+- [ ] Settings → Connect lists This machine, the paired ones (link, session count) and those nearby; a paired one shows
+  its CPU (with a sparkline), memory, disk and battery (laptops) or uptime, its round trip over the last minutes, its
+  sessions (click opens one), its link and what's on it, and Notifications / Sync memory / Unpair. This machine shows
+  its own numbers and settings. "Pair a machine or server" shows the three ways in; a pairing shows its steps and the
+  code in digits. A winferd from before `machine.get` still shows its load and memory (from its mirror).
+- [ ] A remote workspace in the sidebar names its machine with a chip; hovering it shows the machine's card (link,
+  CPU/memory/disk, sessions, agents, New thread / Terminal / Browser / Files, Details →). Filtered to one machine, the
+  strip shows its CPU, memory and disk; its menu has New thread first and Notifications / Machine details last.
+- [ ] Quit B: after ~10 s A toasts "… went offline"; start B again: "… is back". A blip of a few seconds says nothing.
 - [ ] The sidebar's Connected section lists the other machine's workspaces and sessions with live status; "+" starts a
   session there; right-click → Interrupt / Close on that machine.
 - [ ] Click a remote shell: it opens as a tile "… · <machine>"; typing works; the other machine's tile says "Viewed on
