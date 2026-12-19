@@ -1604,15 +1604,7 @@ impl Root {
         let machine_name = remote_badge.clone();
         let machine_el = || {
             machine_name.as_deref().map(|m| {
-                div()
-                    .flex()
-                    .min_w_0()
-                    .max_w(px(140.0))
-                    .items_center()
-                    .gap_1()
-                    .text_color(c.accent)
-                    .child(Icon::new(IconName::Server).size(crate::theme::ICON_XS).flex_shrink_0())
-                    .child(div().min_w_0().truncate().child(m.to_string()))
+                super::machines::machine_line(c, m, 11.0).max_w(px(180.0)).text_color(c.muted)
             })
         };
         let meta_row = match status {

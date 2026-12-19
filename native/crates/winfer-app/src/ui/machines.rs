@@ -20,6 +20,8 @@ const ASK_WATCHED: Duration = Duration::from_secs(5);
 const ASK_IDLE: Duration = Duration::from_secs(60);
 /// A surface that shows machines keeps them watched this long after it was last drawn.
 const WATCH_FOR: Duration = Duration::from_secs(4);
+/// How long a link stays down before that's said (a blip isn't).
+const GONE_AFTER: Duration = Duration::from_secs(10);
 /// Unanswered asks before a machine counts as one from before `machine.get`.
 const SILENT_AFTER: u8 = 3;
 
@@ -137,6 +139,9 @@ pub struct Live {
     /// When its link last came up or went down (ms since the epoch).
     pub up_since: Option<u64>,
     was_up: bool,
+    /// Its link was up this session, and it was then said to have gone (for the toasts).
+    seen_up: bool,
+    said_gone: bool,
 }
 
 #[derive(Default)]
@@ -235,7 +240,7 @@ pub(super) fn now_ms() -> u64 {
 
 /// A machine's icon: a server's, else by what computer it said it is, else (an older winfer, or
 /// offline) by what its name says.
-pub(super) fn machine_icon(form: Option<&str>, name: &str, server: bool) -> Icon {
+pub(crate) fn machine_icon(form: Option<&str>, name: &str, server: bool) -> Icon {
     if server {
         return Icon::new(IconName::Server);
     }
@@ -304,6 +309,40 @@ fn short_minutes(m: u32) -> String {
     if m >= 60 { format!("{} h {} min", m / 60, m % 60) } else { format!("{m} min") }
 }
 
+/// A paired machine by name from the connection alone (no Root at hand): its icon, link and
+/// the short form of it.
+pub(super) fn peer_glance(name: &str) -> Option<(Icon, Reach, String)> {
+    let connect = crate::connect::get()?;
+    let p = connect.status().peers.into_iter().find(|p| p.name == name)?;
+    let reach = match p.link.via {
+        Some(_) => Reach::Up,
+        None if p.link.relay_connected => Reach::Waiting,
+        None => Reach::Offline,
+    };
+    let short = match (p.link.via, p.link.rtt_ms) {
+        (Some(_), Some(ms)) => format!("{ms} ms"),
+        (Some(via), None) => if via == "lan" { "LAN".into() } else { "Relay".into() },
+        (None, _) if reach == Reach::Waiting => "waiting".into(),
+        _ => "offline".into(),
+    };
+    Some((machine_icon(None, name, p.kind == Kind::Server), reach, short))
+}
+
+/// A machine named inline (a picker's detail line, a header): its icon with the link's dot, the
+/// name and, when known, the round trip.
+pub(super) fn machine_line(c: Colors, name: &str, icon_size: f32) -> Div {
+    let glance = peer_glance(name);
+    let (icon, reach, short) = match glance {
+        Some((i, r, s)) => (i, Some(r), Some(s)),
+        None => (machine_icon(None, name, false), None, None),
+    };
+    div().flex().items_center().gap(SP_2).min_w_0()
+        .child(div().relative().flex_shrink_0().child(icon.size(px(icon_size)))
+            .children(reach.map(|r| div().absolute().right(px(-2.0)).bottom(px(-1.0)).size(px(5.0)).rounded_full().bg(reach_color(r, c)))))
+        .child(div().min_w_0().truncate().child(name.to_string()))
+        .children(short.map(|s| div().flex_shrink_0().text_color(c.subtle).child(format!("· {s}"))))
+}
+
 /// A slim meter track.
 pub(super) fn meter(c: Colors, pct: f32, color: Hsla, h: f32) -> Div {
     let pct = pct.clamp(0.0, 100.0);
@@ -352,7 +391,6 @@ pub(super) fn sparkline(values: Vec<f32>, max: Option<f32>, color: Hsla, fill: b
 pub(super) enum ChipSize {
     Xs,
     Sm,
-    Lg,
 }
 
 /// The one way a machine is named across the app: its kind of computer with a status dot, its
@@ -361,7 +399,6 @@ pub(super) fn chip(c: Colors, m: &MachineView, size: ChipSize, show_link: bool) 
     let (h, text, icon, dot, pad) = match size {
         ChipSize::Xs => (17.0, 10.5, 10.0, 5.0, 4.0),
         ChipSize::Sm => (20.0, 11.5, 12.0, 6.0, 5.0),
-        ChipSize::Lg => (24.0, 12.5, 14.0, 7.0, 7.0),
     };
     let link = show_link && m.reach != Reach::Offline;
     div().flex_shrink_0().flex().items_center().gap(px(pad)).h(px(h)).pl(px(pad)).pr(px(pad + 2.0)).rounded(px(5.0)).border_1().border_color(c.border_strong)
@@ -558,6 +595,38 @@ impl Root {
         if watched {
             cx.notify();
         }
+    }
+
+    /// A paired machine's link came up or went: say so when it went (and stayed gone a while)
+    /// after being up, and when it's back after that.
+    pub(super) fn machine_link_changed(&mut self, peer: &str, up: bool, cx: &mut Context<Self>) {
+        let name = crate::connect::peer_name(peer).unwrap_or_else(|| "A paired machine".into());
+        let live = self.connect.machines.peers.entry(peer.to_string()).or_default();
+        if up {
+            live.seen_up = true;
+            if std::mem::take(&mut live.said_gone) {
+                self.toast(format!("{name} is back"), cx);
+            }
+            return;
+        }
+        if !live.seen_up {
+            return;
+        }
+        let peer = peer.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(GONE_AFTER).await;
+            let _ = this.update(cx, |this, cx| {
+                if crate::connect::get().is_some_and(|c| c.is_up(&peer)) {
+                    return;
+                }
+                let Some(live) = this.connect.machines.peers.get_mut(&peer) else { return };
+                if !live.said_gone {
+                    live.said_gone = true;
+                    this.toast(format!("{name} went offline. Its sessions show again once it's back."), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// A machine's answer to `machine.get`.

@@ -268,20 +268,7 @@ fn machines() -> Vec<(String, String)> {
     crate::connect::get().map(|c| c.status().peers.into_iter().filter(|p| p.link.via.is_some()).map(|p| (p.peer_id, p.name)).collect()).unwrap_or_default()
 }
 
-/// A machine's icon: a server's, else by what computer it said it is, else (an older winfer, or
-/// offline) by what its name says.
-fn machine_icon(form: Option<&str>, name: &str, server: bool) -> Icon {
-    if server {
-        return Icon::new(IconName::Server);
-    }
-    match form.or_else(|| winfer_core::machine::mac_form(name)) {
-        Some("laptop") => Icon::new(IconName::Laptop),
-        Some("mac-studio") => Icon::empty().path("devices/mac-studio.svg"),
-        Some("mac-mini") => Icon::empty().path("devices/mac-mini.svg"),
-        Some("mac-pro") => Icon::new(IconName::PcCase),
-        _ => Icon::new(IconName::Monitor),
-    }
-}
+use crate::ui::root::machines::machine_icon;
 
 pub struct AndroidPanel {
     state: Entity<AppState>,

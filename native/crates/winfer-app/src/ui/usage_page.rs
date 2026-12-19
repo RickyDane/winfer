@@ -267,7 +267,10 @@ impl Root {
         }
         let here = if cfg!(target_os = "macos") { "This Mac" } else { "This machine" };
         let label = self.usage_page.machine.as_deref().map_or_else(|| here.to_string(), |p| crate::connect::peer_name(p).unwrap_or_else(|| "Server".into()));
-        let icon = if self.usage_page.machine.is_some() { IconName::Server } else { IconName::Monitor };
+        let icon = match self.usage_page.machine.as_deref() {
+            Some(peer) => crate::connect::peer_name(peer).and_then(|n| super::machines::peer_glance(&n)).map_or_else(|| Icon::new(IconName::Server), |g| g.0),
+            None => super::machines::machine_icon(Some(winfer_core::machine::form()), "", false),
+        };
         Some(div().id("usage-machine").flex().items_center().gap_1p5().h(px(28.0)).px_2p5().rounded_md().border_1().border_color(c.edge).bg(c.raised).text_size(T_SM).text_color(c.fg).cursor_pointer()
             .hover(move |d| d.bg(c.hover))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -278,7 +281,7 @@ impl Root {
                 }
                 this.open_menu(e.position, Some("Usage of".into()), items, cx);
             }))
-            .child(Icon::new(icon).size(px(13.0)).text_color(c.subtle))
+            .child(icon.size(px(13.0)).text_color(c.subtle))
             .child(label)
             .child(Icon::new(IconName::ChevronDown).size(px(12.0)).text_color(c.subtle)))
     }

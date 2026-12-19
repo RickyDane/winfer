@@ -345,10 +345,15 @@ impl Root {
     /// `connect://peer`: a paired machine came online or went away.
     pub(super) fn on_connect_peer(&mut self, payload: &Value, cx: &mut Context<Self>) {
         let peer = payload["peer"].as_str().unwrap_or_default().to_string();
+        if !crate::connect::is_phone(&peer) {
+            self.machine_link_changed(&peer, payload["up"] == true, cx);
+        }
         if payload["up"] == true {
             self.connect_request(&peer, json!({"t": "panes.get"}), None);
-            self.connect_request(&peer, json!({"t": "machine.get"}), None);
-            self.machines_tick(cx);
+            if !crate::connect::is_phone(&peer) {
+                self.connect_request(&peer, json!({"t": "machine.get"}), None);
+                self.machines_tick(cx);
+            }
             self.memory_greet(&peer);
             self.shared_usage_peer_up(&peer);
             self.viewer.update(cx, |v, cx| v.on_peer_up(&peer, cx));

@@ -776,7 +776,7 @@ impl Root {
     /// Settings → Accounts → Other machines: each paired machine, how many of the sign-ins here
     /// it has (kept in step), and a button that sends it all of them.
     fn machines_section(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<super::settings_kit::Sect> {
-        use super::settings_kit::{badge, orow, plain_icon, rows, sect};
+        use super::settings_kit::{badge, orow, rows, sect};
         use crate::theme::{ICON_XS, SP_3};
         use crate::ui::kit::{Look, button};
         let connect = crate::connect::get()?;
@@ -825,10 +825,24 @@ impl Root {
                 .when(!enabled, |d| d.opacity(0.45).cursor_default())
                 .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| this.push_accounts(None, &pid, None, cx))));
             let sub = div().flex().items_center().gap(SP_3).text_color(color).when_some(icon, |d, i| d.child(Icon::new(i).size(ICON_XS))).child(status);
-            list = list.child(orow(c, Some(plain_icon(c.muted, if server { IconName::Server } else { IconName::Laptop }).into_any_element()), peer_name, None)
+            // Each agent signed in here: lit when its sign-in is kept in step there.
+            let marks = div().flex().items_center().gap(px(6.0)).children(signed_in.iter().filter(|a| !mine.iter().any(|l| l.received && l.local == a.id)).map(|a| {
+                let on = mine.iter().any(|l| !l.received && !l.out_there && l.local == a.id);
+                let tip = format!("{} · {}", a.label, if on { "kept in step there" } else { "not there yet" });
+                div().id(SharedString::from(format!("sync-mark-{peer_id}-{}", a.id))).relative()
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                    .child(crate::ui::code_pickers::mark(c, &a.provider, 14.0, if on { 1.0 } else { 0.3 }))
+                    .when(on, |d| d.child(div().absolute().right(px(-3.0)).bottom(px(-3.0)).size(px(8.0)).rounded_full().border_1().border_color(c.panel).bg(c.success)))
+            }));
+            let tile = match self.machine_view(&peer_id) {
+                Some(m) => super::machines::tile(c, &m, 28.0),
+                None => super::machines::device_tile(c, super::machines::machine_icon(None, &peer_name, server), None, 28.0),
+            };
+            list = list.child(orow(c, Some(tile.into_any_element()), peer_name, None)
                 .when(server, |r| r.badge(badge(c.muted, "Server")))
                 .sub_el(sub)
                 .dim(!up)
+                .right(marks)
                 .right(sync));
         }
         let foot = div().flex().items_center().gap(SP_3).text_size(T_XS).text_color(c.subtle)

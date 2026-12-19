@@ -117,7 +117,7 @@ mod settings_connect;
 #[path = "connect_ui.rs"]
 mod connect_ui;
 #[path = "machines.rs"]
-mod machines;
+pub(crate) mod machines;
 #[path = "connect_folder.rs"]
 mod connect_folder;
 #[path = "memory_ui.rs"]

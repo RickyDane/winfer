@@ -1173,9 +1173,9 @@ impl Root {
             let status = self.task_status(&t, cx);
             let color = shown_color(status, &c);
             let how = match t.mode {
-                TaskMode::Light => "one agent",
-                TaskMode::Fork => "orchestrated",
-                TaskMode::Remote => "on another machine",
+                TaskMode::Light => "one agent".to_string(),
+                TaskMode::Fork => "orchestrated".to_string(),
+                TaskMode::Remote => format!("on {}", t.machine.as_deref().and_then(crate::connect::peer_name).unwrap_or_else(|| "another machine".into())),
             };
             let step = self.fork_step(&t.id, cx);
             let on = self.home.thread.as_deref() == Some(t.id.as_str());

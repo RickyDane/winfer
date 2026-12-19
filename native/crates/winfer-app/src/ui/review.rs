@@ -751,10 +751,15 @@ impl Root {
         for r in &open {
             let peer = r.remote.as_ref().map(|(p, _)| p.clone());
             if grouped && group.as_ref() != Some(&peer) {
-                let label = peer.as_deref().map_or_else(|| "This machine".to_string(), |p| crate::connect::peer_name(p).unwrap_or_else(|| "Server".into()));
-                list = list.child(div().flex().items_center().gap_1p5().px_2p5().pt_2().pb_1().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
-                    .child(Icon::new(if peer.is_some() { IconName::Server } else { IconName::Monitor }).size(px(11.0)))
-                    .child(label.to_uppercase()));
+                let head = div().flex().items_center().gap_1p5().px_2p5().pt_2().pb_1().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle);
+                list = list.child(match peer.as_deref().and_then(|p| self.machine_view(p)) {
+                    // A paired machine's reviews under its chip: its card on hover, its menu on click.
+                    Some(m) => head.child(self.machine_chip(&m, super::machines::ChipSize::Sm, true, SharedString::from(format!("review-machine-{}", m.peer)), c, cx)),
+                    None => {
+                        let label = peer.as_deref().map_or_else(|| "This machine".to_string(), |p| crate::connect::peer_name(p).unwrap_or_else(|| "Server".into()));
+                        head.child(super::machines::machine_icon(peer.is_none().then(winfer_core::machine::form), "", peer.is_some()).size(px(11.0))).child(label.to_uppercase())
+                    }
+                });
                 group = Some(peer);
             }
             let on = selected.as_deref() == Some(&r.id);

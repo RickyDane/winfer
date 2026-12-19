@@ -6,7 +6,7 @@ use super::new_thread::{RemoteTarget, TargetChoice};
 use super::sidebar::monogram_tile;
 use super::*;
 use crate::model::{AppState, NO_PROJECT_LABEL, remote_where_key};
-use crate::theme::{H_INPUT, ICON_SM, ICON_XS, R_MD, SP_1, SP_2, SP_3, SP_4, SP_5, T_SM, T_XS};
+use crate::theme::{H_INPUT, ICON_SM, R_MD, SP_1, SP_2, SP_3, SP_4, SP_5, T_SM, T_XS};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use std::rc::Rc;
 
@@ -152,8 +152,8 @@ pub(super) fn where_rows(c: Colors, id: &'static str, items: &[WhereItem], list:
             .min_w_0()
             .text_size(T_XS)
             .text_color(c.subtle)
-            .when(remote, |d| d.child(Icon::new(IconName::Server).size(ICON_XS)))
-            .child(div().min_w_0().truncate().child(item.detail.clone()));
+            .when(remote, |d| d.child(super::machines::machine_line(c, &item.detail, 11.0)))
+            .when(!remote, |d| d.child(div().min_w_0().truncate().child(item.detail.clone())));
         let pick = on_pick.clone();
         rows = rows.child(
             div()
