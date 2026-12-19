@@ -489,6 +489,18 @@ impl Root {
 
     fn sample_machines(&mut self, cx: &mut Context<Self>) {
         let Some(connect) = crate::connect::get() else { return };
+        // Development aid: the sidebar on one machine's threads (`WINFER_NATIVE_MACHINE_FILTER=<name>`).
+        #[cfg(debug_assertions)]
+        {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if let Ok(name) = std::env::var("WINFER_NATIVE_MACHINE_FILTER")
+                && connect.status().peers.iter().any(|p| p.name == name)
+                && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                self.sidebar.filter_workspace = Some(super::threads::machine_key(&name));
+                cx.notify();
+            }
+        }
         let watched = self.connect.machines.watched();
         let every = if watched { ASK_WATCHED } else { ASK_IDLE };
         let peers = connect.status().peers;
@@ -709,7 +721,7 @@ impl Render for MachineCard {
             .when(!up, |d| d.child(div().px(SP_6).pb(SP_6).text_size(T_XS).text_color(if m.error.is_some() { c.danger } else { c.subtle }).child(m.error.clone().unwrap_or_else(|| "Its sessions show again once it's back.".into()))))
             .child(div().flex().items_center().gap(SP_4).px(SP_6).py(SP_4).border_t_1().border_color(c.border)
                 .child(sessions_line(c, self.sessions, T_XS).flex_1())
-                .child(div().flex().children(self.providers.iter().take(5).map(|p| crate::ui::code_pickers::mark(c, p, 13.0, 1.0)))))
+                .child(div().flex().items_center().gap(px(5.0)).children(self.providers.iter().filter(|p| p.as_str() != "shell").take(6).map(|p| crate::ui::code_pickers::mark(c, p, 13.0, 1.0)))))
             .when(up, |d| d.child(div().flex().gap(SP_1).p(SP_3).border_t_1().border_color(c.border)
                 .child(act("card-thread", IconName::MessageSquare, "New thread", cx))
                 .child(act("card-terminal", IconName::SquareTerminal, "Terminal", cx))

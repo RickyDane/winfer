@@ -5,7 +5,6 @@
 use crate::theme::{R_MD, T_SM};
 use super::commands::{Command, PaneRef};
 use super::menu::{MenuChoice, MenuItem};
-use gpui_kit::component::tooltip::Tooltip;
 use super::*;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -172,35 +171,12 @@ pub struct ServerInfo {
     pub docker: bool,
     /// What it can do that older winferds can't (`transcript`: read_pane of a WinferCode chat).
     pub caps: Vec<String>,
-    /// "load 0.4/8 · mem 2.1/7.8 GB · disk 41% · up 3 d", when it reports them.
-    pub health: Option<String>,
     /// Phones paired with it directly: (device id, name, notifications on).
     pub phones: Vec<(String, String, bool)>,
     pub os: String,
     pub arch: String,
     /// How it was doing when it last sent its mirror (a winferd from before `machine.get`).
     pub stats: Option<super::machines::Stats>,
-}
-
-fn gb(bytes: f64) -> String {
-    format!("{:.1}", bytes / 1e9)
-}
-
-fn health(s: &Value) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(load) = s["load"].as_f64() {
-        parts.push(format!("load {load:.2}/{}", s["cpus"].as_u64().unwrap_or(1)));
-    }
-    if let (Some(used), Some(total)) = (s["memUsed"].as_f64(), s["memTotal"].as_f64()) {
-        parts.push(format!("mem {}/{} GB", gb(used), gb(total)));
-    }
-    if let (Some(used), Some(total)) = (s["diskUsed"].as_f64(), s["diskTotal"].as_f64().filter(|t| *t > 0.0)) {
-        parts.push(format!("disk {:.0}% of {} GB", used / total * 100.0, gb(total)));
-    }
-    if let Some(up) = s["uptime"].as_u64() {
-        parts.push(if up >= 86400 { format!("up {} d", up / 86400) } else { format!("up {} h", up / 3600) });
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 impl ServerInfo {
@@ -210,7 +186,6 @@ impl ServerInfo {
             update: v["update"].as_str().map(str::to_string),
             docker: v["docker"].as_bool().unwrap_or(false),
             caps: v["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect(),
-            health: health(&v["stats"]),
             phones: v["phones"].as_array().into_iter().flatten().filter_map(|p| Some((p["deviceId"].as_str()?.to_string(), p["name"].as_str().unwrap_or("Phone").to_string(), p["push"] == true))).collect(),
             os: v["os"].as_str().unwrap_or_default().to_string(),
             arch: v["arch"].as_str().unwrap_or_default().to_string(),
@@ -2386,32 +2361,42 @@ impl Root {
         Some((peer.peer_id.clone(), up, label))
     }
 
-    /// While the sidebar shows one machine's threads: a line saying whether it's reachable, with
-    /// its menu (new session, workspace, browser, files, update).
+    /// While the sidebar shows one machine's threads: the machine, its link and how it's doing,
+    /// with its card on hover and its menu (new session, workspace, browser, files, update) on click.
     pub(super) fn render_machine_strip(&mut self, filter: Option<&str>, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use super::machines as mx;
         let name = filter?.strip_prefix("machine:")?.to_string();
-        let (peer, up, link) = self.machine_named(&name)?;
-        let mirror = self.connect.mirrors.get(&peer);
-        let health = mirror.and_then(|m| m.server.as_ref()).and_then(|sv| sv.health.clone()).filter(|_| up);
-        let ready = up && mirror.is_some_and(|m| m.loaded);
-        let tip = format!("{name}\n{link}{}", health.map_or(String::new(), |h| format!("\n{h}")));
+        let m = self.machine_view_named(&name)?;
+        self.watch_machines(cx);
+        let peer = m.peer.clone();
+        let ready = m.up() && self.connect.mirrors.get(&peer).is_some_and(|mi| mi.loaded);
+        let card = self.machine_card_view(&m, c, cx);
+        let mini = |label: &'static str, pct: f32| div().flex_1().min_w_0().flex().flex_col().gap(px(3.0))
+            .child(div().flex().justify_between().text_size(px(10.0)).text_color(c.subtle).child(label).child(div().text_color(c.muted).child(format!("{pct:.0}%"))))
+            .child(mx::meter(c, pct, mx::level_color(pct, c), 3.0));
+        let stats = m.stats().filter(|_| m.up()).cloned();
         Some(
-            div().id("machine-strip").flex().items_center().gap_2().mx_1().mb_1().px_2().h(px(30.0)).rounded(R_MD).border_1().border_color(c.edge).bg(super::sidebar::card_bg(c))
-                .text_size(T_SM).text_color(if up { c.fg } else { c.muted })
-                .when(ready, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+            div().id("machine-strip").flex().flex_col().gap(px(7.0)).mx_1().mb_1().px_2().py(px(7.0)).rounded(R_MD).border_1().border_color(c.edge).bg(super::sidebar::card_bg(c))
+                .text_size(T_SM).text_color(if m.up() { c.fg } else { c.muted })
+                .cursor_pointer().hover(move |d| d.bg(c.hover))
+                .hoverable_tooltip(move |_, cx| cx.new(|_| card.clone()).into())
+                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                     let items = this.machine_menu(&peer, None);
                     if ready && !items.is_empty() {
                         this.open_menu(e.position(), None, items, cx);
+                    } else {
+                        this.open_machine(&peer, window, cx);
                     }
                 }))
-                .child(div().relative().size(px(18.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(c.hover)
-                    .child(Icon::new(IconName::Server).size(px(11.0)).text_color(c.muted))
-                    .child(div().absolute().right(px(-2.0)).bottom(px(-2.0)).size(px(6.0)).rounded_full().bg(if up { c.success } else { c.subtle })))
-                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
-                .child(div().flex_shrink_0().text_size(px(10.5)).text_color(c.subtle).child(if up { "online".to_string() } else { "offline".to_string() }))
-                .when(ready, |d| d.child(Icon::new(IconName::Ellipsis).size(px(13.0)).text_color(c.subtle)))
+                .child(div().flex().items_center().gap_2()
+                    .child(mx::tile(c, &m, 22.0))
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
+                    .child(div().flex_shrink_0().text_size(px(10.5)).text_color(c.subtle).child(m.link_short()))
+                    .when(ready, |d| d.child(Icon::new(IconName::Ellipsis).size(px(13.0)).text_color(c.subtle))))
+                .when_some(stats, |d, s| d.child(div().flex().gap(px(10.0)).px(px(1.0))
+                    .children(s.cpu_pct().map(|p| mini("CPU", p)))
+                    .children(s.mem_pct().map(|p| mini("Mem", p)))
+                    .children(s.disk_pct().map(|p| mini("Disk", p)))))
                 .into_any_element(),
         )
     }
@@ -2436,6 +2421,9 @@ impl Root {
     fn remote_machine_menu(&self, peer: &str) -> Vec<MenuItem> {
         let Some(mirror) = self.connect.mirrors.get(peer) else { return Vec::new() };
         let mut items = Vec::new();
+        let first = mirror.workspaces.iter().find(|w| w.0 != crate::model::NO_PROJECT_WORKSPACE_ID).map(|w| w.0.clone());
+        items.push(MenuItem::run("New thread there…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_new_thread(first.clone(), window, cx)));
+        items.push(MenuItem::Separator);
         if let [(ws, _)] = mirror.workspaces.as_slice() {
             items = self.remote_workspace_menu(peer, ws);
             items.push(MenuItem::Separator);
@@ -2462,6 +2450,17 @@ impl Root {
                 }
             }));
         }
+        items.push(MenuItem::Separator);
+        let notify = crate::connect::get().and_then(|c| c.status().peers.into_iter().find(|p| p.peer_id == peer)).is_some_and(|p| p.notify);
+        let p = peer.to_string();
+        items.push(MenuItem::run("Notifications", move |_: &mut Root, _: &mut Window, cx: &mut Context<Root>| {
+            if let Some(connect) = crate::connect::get() {
+                connect.set_notify(&p, !notify);
+            }
+            cx.notify();
+        }).checked(notify));
+        let p = peer.to_string();
+        items.push(MenuItem::run("Machine details…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_machine(&p, window, cx)));
         items
     }
 

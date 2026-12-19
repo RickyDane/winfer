@@ -610,14 +610,12 @@ pub(super) fn project_badge(item: &ThreadItem, c: Colors) -> Div {
     tile.text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).child(monogram(&item.workspace))
 }
 
-/// Purple pill for remote paired machines on thread rows and remote workspace headers.
-/// `up`: whether the machine is reachable (a dot says so), None when it isn't known.
-fn remote_machine_tag(name: &str, up: Option<bool>, c: Colors) -> Div {
-    let purple = crate::theme::hex(if c.light { "#6d48d6" } else { "#c4b5fd" });
-    div().flex_shrink_0().flex().items_center().gap_1().px_1().py(px(1.0)).rounded(px(4.0))
-        .bg(Hsla { a: 0.16, ..purple })
-        .text_size(px(9.5)).line_height(px(11.0)).text_color(purple)
-        .children(up.map(|up| div().size(px(5.0)).flex_shrink_0().rounded_full().bg(if up { c.success } else { c.subtle })))
+/// A paired machine the connection no longer knows (unpaired since): its name in the chip's
+/// shape, without a state.
+fn remote_machine_tag(name: &str, c: Colors) -> Div {
+    div().flex_shrink_0().flex().items_center().gap(px(4.0)).h(px(17.0)).px(px(5.0)).rounded(px(5.0)).border_1().border_color(c.border_strong)
+        .text_size(px(10.5)).text_color(c.muted).whitespace_nowrap()
+        .child(super::machines::machine_icon(None, name, false).size(px(10.0)).text_color(c.subtle))
         .child(name.to_string())
 }
 
@@ -627,15 +625,24 @@ fn remote_tip(machine: &str) -> String {
     format!("On {}", if machine.is_empty() { "a paired machine" } else { machine })
 }
 
-/// Marks the row of a thread on a paired machine, with the server icon its chip has elsewhere.
-fn remote_icon(row: &str, machine: &str, c: Colors) -> Stateful<Div> {
-    let tip = remote_tip(machine);
-    div()
-        .id(SharedString::from(format!("remote-{row}")))
-        .debug_selector(|| "thread-remote".into())
-        .flex_shrink_0()
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .child(Icon::new(IconName::Server).size(px(11.0)).text_color(c.muted))
+impl Root {
+    /// Marks the row of a thread on a paired machine: its kind of computer with a dot for its
+    /// link; the tooltip says how it's doing.
+    fn remote_mark(&self, row: &str, machine: &str, c: Colors) -> Stateful<Div> {
+        let view = self.machine_view_named(machine);
+        let mark = div().id(SharedString::from(format!("remote-{row}"))).debug_selector(|| "thread-remote".into()).relative().flex_shrink_0();
+        match view {
+            Some(m) => mark
+                .tooltip(self.machine_tip(&m))
+                .child(m.icon().size(px(11.0)).text_color(c.muted))
+                .child(div().absolute().right(px(-2.0)).bottom(px(-1.0)).size(px(5.0)).rounded_full().bg(super::machines::reach_color(m.reach, c))),
+            None => {
+                let tip = remote_tip(machine);
+                mark.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(super::machines::machine_icon(None, machine, false).size(px(11.0)).text_color(c.muted))
+            }
+        }
+    }
 }
 
 /// What a pull request link says about itself: its icon, the colour of its checks (muted when
@@ -1573,7 +1580,7 @@ impl Root {
         let foot_icon = if item.branch.is_some() { Icon::new(crate::assets::AppIcon::Worktree) } else { Icon::new(IconName::GitBranch) };
         let discs = |size: Pixels| div().debug_selector(|| "thread-discs".into()).flex_shrink_0().child(thread_model_discs(item, f32::from(size), c));
         let (title_discs, foot_discs) = if foot { (None, Some(discs(px(13.0)))) } else { (Some(discs(ICON_SM)), None) };
-        let remote = item.remote_machine.as_deref().map(|machine| remote_icon(item.id.as_str(), machine, c));
+        let remote = item.remote_machine.as_deref().map(|machine| self.remote_mark(item.id.as_str(), machine, c));
         // Next to the project's name, else (its section names the project) next to the title.
         let (project_remote, title_remote) = if show_workspace { (remote, None) } else { (None, remote) };
 
@@ -1675,7 +1682,7 @@ impl Root {
             return row
                 .child(lead)
                 .child(title_el)
-                .children(item.remote_machine.as_deref().map(|machine| remote_icon(item.id.as_str(), machine, c)))
+                .children(item.remote_machine.as_deref().map(|machine| self.remote_mark(item.id.as_str(), machine, c)))
                 .children(pr_chip)
                 .children(time)
                 .children(status)
@@ -2187,6 +2194,11 @@ impl Root {
                     let remote_ws = local_ws.as_ref().and_then(|w| w.remote.clone());
                     let local_ws = local_ws.filter(|w| w.remote.is_none());
                     let machine = sec.remote_machine.as_deref().and_then(|m| self.machine_named(m));
+                    // The machine's chip: its card on hover, its menu on click.
+                    let machine_chip = sec.remote_machine.as_deref().map(|rm| match self.machine_view_named(rm) {
+                        Some(m) => self.machine_chip(&m, super::machines::ChipSize::Xs, false, SharedString::from(format!("ws-machine-{}", sec.key)), c, cx).into_any_element(),
+                        None => remote_machine_tag(rm, c).into_any_element(),
+                    });
                     let sec_count = self.entry_count(&sec.threads, cx);
                     let is_active_ws = sec.workspace_id.as_deref() == Some(active_ws.as_str());
                     let framed = workspace_card_framed(open, is_active_ws);
@@ -2275,7 +2287,7 @@ impl Root {
                                     let dot_color = hsla(name_hue(&sec.name) / 360.0, 0.65, 0.62, 1.0);
                                     d.child(div().size(px(5.5)).flex_shrink_0().rounded_full().bg(dot_color))
                                 })
-                                .when_some(sec.remote_machine.as_deref(), |d, rm| d.child(remote_machine_tag(rm, machine.as_ref().map(|m| m.1), c))),
+                                .children(machine_chip),
                         )
                         .child(
                             div().flex().items_center().gap_1().flex_shrink_0().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle)

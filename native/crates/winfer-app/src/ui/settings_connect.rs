@@ -374,6 +374,12 @@ impl Root {
                     }))));
 
         let mut out = div().flex().flex_col().gap(px(14.0)).child(header);
+        // Development aid: its hover card, in place (`WINFER_NATIVE_CONNECT_CARD=1`).
+        #[cfg(debug_assertions)]
+        if std::env::var_os("WINFER_NATIVE_CONNECT_CARD").is_some() {
+            let card = self.machine_card_view(m, c, cx);
+            out = out.child(cx.new(|_| card).into_any_element());
+        }
 
         // Why it can't be reached, or a newer winferd for it.
         if !m.up() {
