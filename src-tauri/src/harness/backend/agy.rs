@@ -400,6 +400,8 @@ struct SwarmState {
     /// Workers that posted `[done]` since their last `working` phase.
     worker_done: HashSet<String>,
     coordinator_done: bool,
+    /// The coordinator's turn is still open (it may be about to add workers).
+    turn_open: bool,
     board_emitted_status: Option<String>,
     board_emitted_title: Option<String>,
     board_emitted_posts: u64,
@@ -1036,7 +1038,8 @@ impl Agy {
         if self.swarm.active {
             let any_working = self.subagents.values().any(|s| s.is_swarm && s.status == "running");
             let any_alive = self.subagents.values().any(|s| s.is_swarm && !s.done);
-            let board_status = if any_working {
+            let any_worker = self.subagents.values().any(|s| s.is_swarm);
+            let board_status = if any_working || (!any_worker && self.swarm.turn_open) {
                 "running"
             } else if !any_alive || self.swarm.coordinator_done {
                 "completed"
@@ -1363,6 +1366,10 @@ impl Agent for Agy {
     fn on_cmd(&mut self, _cx: &Ctx, cmd: Cmd) -> Option<Cmd> {
         match cmd {
             Cmd::SetUltracode(on) => self.set_ultracode(on),
+            Cmd::Send(_) | Cmd::Steer(_) => {
+                self.swarm.turn_open = true;
+                return Some(cmd);
+            }
             Cmd::SetModel(ref m) => {
                 self.model = split_effort(m).0.to_string();
                 return Some(cmd);
@@ -1406,6 +1413,7 @@ impl Agent for Agy {
     }
 
     fn on_turn_end(&mut self, _cx: &Ctx, ok: bool) {
+        self.swarm.turn_open = false;
         self.settle_subagents_on_result(ok);
         self.spawning = None;
     }
@@ -1762,6 +1770,29 @@ mod tests {
         let tr_text = format_transcript_log(&std::fs::read_to_string(&w1_log).unwrap());
         assert!(tr_text.contains("• Write /repo/src/os.ts"), "{tr_text}");
 
+        let _ = std::fs::remove_dir_all(&brain);
+    }
+
+    #[test]
+    fn a_new_swarm_board_runs_until_the_turn_ends() {
+        let brain = std::env::temp_dir().join(format!("winfer-agy-board-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&brain);
+        let dir = brain.join("coord").join(".system_generated/swarm");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("members.json"), r#"{"title":"Two files","members":{}}"#).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut b = test_agy(tx, "gemini-4-neon");
+        b.brain_dir = Some(brain.clone());
+        b.session = Some("coord".into());
+        let (etx, _erx) = std::sync::mpsc::channel();
+        let cx = Ctx { events: &etx, session: Some("coord"), model: "gemini-4-neon" };
+        b.on_cmd(&cx, Cmd::Send(Default::default()));
+        b.poll_swarm();
+        let board = |rx: &std::sync::mpsc::Receiver<Ev>| rx.try_iter().filter_map(|e| if let Ev::Task(t) = e { t.status } else { None }).last();
+        // Titled, no worker yet: the coordinator is still setting it up.
+        assert_eq!(board(&rx).as_deref(), Some("running"));
+        b.on_turn_end(&cx, true);
+        assert_eq!(board(&rx).as_deref(), Some("completed"));
         let _ = std::fs::remove_dir_all(&brain);
     }
 
