@@ -1,0 +1,1154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Settings → Connect overhaul — mockups</title>
+<style>
+/* Tokens sampled from the native app's current Connect page (Graphite dark). Prefixed so they
+   don't clash with the host page's own --bg / --fg. */
+:root {
+  --app: #0f0f11; --pnl: #161618; --raised: #1b1b1e; --hov: #1e1e21; --act: #262629;
+  --line: #242426; --line2: #313135; --tx: #ececee; --tx2: #a3a3a8; --tx3: #6f6f75;
+  --acc: #8b7cff; --acc-soft: rgba(139,124,255,.13); --ok: #5fd38d; --ok-soft: rgba(95,211,141,.12);
+  --warn: #f0b44c; --warn-soft: rgba(240,180,76,.12); --bad: #f07070; --bad-soft: rgba(240,112,112,.10);
+  --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  padding: 0 0 28px; font: 13px/1.45 var(--sans); color: var(--tx); -webkit-font-smoothing: antialiased;
+  background: #0a0a0c radial-gradient(circle at 18% 0%, #2a2650 0, transparent 42%) no-repeat;
+  display: flex; flex-direction: column; align-items: center; min-width: 920px;
+}
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+.mono { font-family: var(--mono); }
+svg.i { flex-shrink: 0; display: block; }
+
+/* Review bar */
+.bar { position: sticky; top: 0; z-index: 50; display: flex; gap: 4px; align-items: center; margin: 14px 0 10px; padding: 5px; border-radius: 11px; background: #000c; backdrop-filter: blur(10px); box-shadow: 0 0 0 1px #ffffff12; }
+.bar button { padding: 6px 12px; border-radius: 7px; color: #a1a1aa; font-size: 12.5px; }
+.bar button:hover { color: #fff; background: #ffffff12; }
+.bar button.on { color: #fff; background: var(--acc); }
+.bar .sep { width: 1px; height: 18px; background: #ffffff24; margin: 0 4px; }
+.pitch { max-width: 880px; margin: 0 0 12px; padding: 0 12px; text-align: center; color: #c4c4cc; font-size: 12.5px; }
+
+/* Settings content frame (CONTENT_MAX_W 880, the page's own padding) */
+.frame { position: relative; width: 880px; border-radius: 14px; border: 1px solid #2c2c30; background: var(--pnl); box-shadow: 0 30px 80px #000a; padding: 26px 32px 44px; }
+.close { position: absolute; top: 14px; right: 16px; display: flex; gap: 8px; align-items: center; color: var(--tx3); font-size: 15px; }
+.close kbd { font: 10px var(--mono); padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line2); color: var(--tx3); }
+.ph h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.01em; }
+.ph p { margin: 4px 0 0; color: var(--tx2); font-size: 13px; }
+.ph { display: flex; align-items: flex-end; gap: 16px; margin-bottom: 22px; }
+.ph .grow { flex: 1; }
+
+/* Kit */
+.row-f { display: flex; align-items: center; }
+.grow { flex: 1; min-width: 0; }
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border-radius: 7px; border: 1px solid var(--line2); color: var(--tx); font-size: 12.5px; white-space: nowrap; }
+.btn:hover { background: var(--hov); }
+.btn.pri { background: var(--acc); border-color: transparent; color: #fff; }
+.btn.pri:hover { filter: brightness(1.08); }
+.btn.ghost { border-color: transparent; color: var(--tx2); }
+.btn.ghost:hover { color: var(--tx); }
+.btn.danger { border-color: transparent; color: var(--bad); }
+.btn.danger:hover { background: var(--bad-soft); }
+.btn.xs { height: 24px; padding: 0 8px; font-size: 12px; border-radius: 6px; }
+.btn.acc { color: var(--acc); border-color: rgba(139,124,255,.35); }
+.btn.acc:hover { background: var(--acc-soft); }
+.ib { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; color: var(--tx3); }
+.ib:hover { background: var(--hov); color: var(--tx); }
+.ib.on { color: var(--tx2); }
+.ib.on.acc { color: var(--acc); }
+.badge { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 5px; background: var(--act); color: var(--tx2); font-size: 11px; font-weight: 500; }
+.badge.acc { background: var(--acc-soft); color: var(--acc); }
+.badge.warn { background: var(--warn-soft); color: var(--warn); }
+.chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--line); color: var(--tx2); font-size: 12px; white-space: nowrap; }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--tx3); flex-shrink: 0; }
+.dot.ok { background: var(--ok); } .dot.w { background: var(--acc); } .dot.n { background: var(--warn); } .dot.d { background: var(--ok); } .dot.e { background: var(--bad); }
+.dot.live { position: relative; background: var(--ok); }
+.dot.live::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; border: 1.5px solid var(--ok); opacity: 0; animation: ping 2.4s ease-out infinite; }
+@keyframes ping { 0% { transform: scale(.6); opacity: .7; } 80%, 100% { transform: scale(1.6); opacity: 0; } }
+.pill { display: inline-flex; align-items: center; gap: 7px; height: 22px; padding: 0 9px; border-radius: 11px; font-size: 12px; white-space: nowrap; }
+.pill.ok { background: var(--ok-soft); color: var(--tx); }
+.pill.ok b { font-weight: 500; font-variant-numeric: tabular-nums; }
+.pill.wait { background: var(--act); color: var(--tx2); }
+.pill.off { background: var(--act); color: var(--tx3); }
+.toggle { position: relative; width: 34px; height: 20px; border-radius: 10px; background: var(--act); flex-shrink: 0; transition: background .15s; }
+.toggle::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #d4d4d8; transition: transform .15s; }
+.toggle.on { background: var(--acc); }
+.toggle.on::after { transform: translateX(14px); background: #fff; }
+.field { height: 30px; display: flex; align-items: center; padding: 0 10px; border-radius: 7px; border: 1px solid var(--line2); background: var(--app); color: var(--tx); font-size: 12.5px; }
+.field.mono { font-family: var(--mono); font-size: 12px; color: var(--tx2); }
+.sh { display: flex; align-items: center; gap: 10px; min-height: 28px; margin: 30px 0 10px; }
+.sh h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.sh .hint { color: var(--tx3); font-size: 12.5px; }
+.sh .right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.rows > .r { display: flex; align-items: center; gap: 24px; padding: 12px 0; border-top: 1px solid var(--line); }
+.rows > .r:last-child { border-bottom: 1px solid var(--line); }
+.r .lbl b { display: block; font-weight: 500; font-size: 13px; }
+.r .lbl span { display: block; margin-top: 2px; color: var(--tx3); font-size: 12px; }
+.seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; border: 1px solid var(--line); }
+.seg button { height: 22px; padding: 0 9px; border-radius: 6px; color: var(--tx3); font-size: 12px; }
+.seg button.on { background: var(--act); color: var(--tx); }
+.e2e { display: inline-flex; align-items: center; gap: 6px; color: var(--tx3); font-size: 11.5px; }
+
+/* Device tile */
+.dev { position: relative; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 10px; border: 1px solid var(--line2); color: var(--tx2); flex-shrink: 0; background: linear-gradient(180deg, #ffffff08, transparent); }
+.dev.sm { width: 30px; height: 30px; border-radius: 8px; }
+.dev.lg { width: 52px; height: 52px; border-radius: 13px; }
+.dev .st { position: absolute; right: -3px; bottom: -3px; width: 11px; height: 11px; border-radius: 50%; border: 2.5px solid var(--pnl); background: var(--tx3); }
+.dev .st.ok { background: var(--ok); }
+.dev .st.wait { background: var(--warn); }
+.dev.off { color: var(--tx3); }
+
+/* Provider logos */
+.logos { display: inline-flex; padding-left: 4px; }
+.logo { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; margin-left: -4px; box-shadow: 0 0 0 2px var(--pnl); }
+.logo svg { width: 11px; height: 11px; }
+.logo.claude { background: #d97757; } .logo.codex { background: #ececee; } .logo.agy { background: linear-gradient(135deg, #4f8cff, #a35bff); } .logo.opencode { background: #2c2c30; }
+
+/* Meters */
+.meter { display: grid; grid-template-columns: 82px 1fr 38px 118px; align-items: center; gap: 10px; height: 22px; font-size: 12px; }
+.meter .ml { display: flex; align-items: center; gap: 7px; color: var(--tx2); }
+.meter .ml svg { color: var(--tx3); }
+.track { height: 5px; border-radius: 3px; background: var(--act); overflow: hidden; }
+.track i { display: block; height: 100%; border-radius: 3px; }
+.meter .mv { text-align: right; font-variant-numeric: tabular-nums; color: var(--tx); }
+.meter .md { color: var(--tx3); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meter.muted .track i { background: var(--tx3) !important; opacity: .5; }
+.meter.muted .mv { color: var(--tx3); }
+
+/* ---------- A: Fleet cards ---------- */
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.kpi { padding: 14px 16px 14px 0; }
+.kpi + .kpi { padding-left: 18px; border-left: 1px solid var(--line); }
+.kpi .k { color: var(--tx3); font-size: 11.5px; font-weight: 500; letter-spacing: .02em; }
+.kpi .v { margin-top: 3px; font-size: 22px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.kpi .v span { font-size: 13px; font-weight: 500; color: var(--tx3); letter-spacing: 0; }
+.kpi .v.warn { color: var(--warn); }
+.kpi .s { margin-top: 3px; display: flex; align-items: center; gap: 5px; color: var(--tx3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.grid2 { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 12px; }
+.mc { position: relative; display: flex; flex-direction: column; border: 1px solid var(--line2); border-radius: 12px; transition: border-color .15s, background .15s; }
+.mc:hover { border-color: #3c3c42; background: #ffffff03; }
+.mc-h { display: flex; align-items: center; gap: 12px; padding: 14px 14px 12px; }
+.mc-id { flex: 1; min-width: 0; }
+.mc-id .nm { display: flex; align-items: center; gap: 7px; font-size: 13.5px; font-weight: 600; white-space: nowrap; }
+.mc-id .nm span.t { overflow: hidden; text-overflow: ellipsis; }
+.mc-id .sub { margin-top: 2px; color: var(--tx3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mc-link { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.mc-body { padding: 4px 14px 12px; display: flex; flex-direction: column; gap: 2px; }
+.mc .meter { grid-template-columns: 74px 1fr 34px 96px; }
+.mc-sec { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-top: 1px solid var(--line); font-size: 12px; min-height: 42px; }
+.mc-sec .k { width: 74px; color: var(--tx3); flex-shrink: 0; }
+.as { display: inline-flex; align-items: center; gap: 6px; color: var(--tx2); white-space: nowrap; }
+.as.warn { color: var(--warn); }
+.as + .as { margin-left: 10px; }
+.mc-f { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 14px; border-top: 1px solid var(--line); color: var(--tx3); font-size: 12px; }
+.mc-f .meta { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mc.off .mc-h .nm { color: var(--tx2); }
+.asof { display: flex; align-items: center; gap: 6px; color: var(--tx3); font-size: 11.5px; margin-bottom: 2px; }
+.err { display: flex; align-items: center; gap: 8px; margin: 0 14px 10px; padding: 7px 8px 7px 10px; border-radius: 8px; background: var(--bad-soft); color: var(--bad); font-size: 12px; }
+.err span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ghost-card { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; border: 1px dashed var(--line2); border-radius: 12px; padding: 22px; text-align: center; color: var(--tx3); }
+.ghost-card .nm { color: var(--tx); font-weight: 600; font-size: 13.5px; }
+.radar { position: relative; width: 46px; height: 46px; display: grid; place-items: center; color: var(--tx2); }
+.radar::before, .radar::after { content: ""; position: absolute; inset: 0; border-radius: 50%; border: 1px solid var(--acc); opacity: 0; animation: radar 3s ease-out infinite; }
+.radar::after { animation-delay: 1.5s; }
+@keyframes radar { 0% { transform: scale(.5); opacity: .6; } 100% { transform: scale(1.5); opacity: 0; } }
+.me { display: flex; align-items: center; gap: 14px; padding: 4px 0 14px; }
+.me .nm { font-weight: 600; font-size: 14px; display: flex; gap: 8px; align-items: center; }
+.me .sub { color: var(--tx3); font-size: 12px; margin-top: 2px; }
+.reach { display: flex; gap: 6px; margin-left: auto; }
+.menu-w { position: relative; }
+.menu { display: none; position: absolute; right: 0; bottom: 34px; z-index: 20; width: 210px; padding: 5px; border-radius: 10px; background: #1f1f23; border: 1px solid var(--line2); box-shadow: 0 16px 40px #000c; }
+.menu.open { display: block; }
+.menu button { display: flex; width: 100%; align-items: center; gap: 9px; height: 30px; padding: 0 9px; border-radius: 6px; color: var(--tx2); font-size: 12.5px; text-align: left; }
+.menu button:hover { background: var(--act); color: var(--tx); }
+.menu button.bad { color: var(--bad); }
+.menu hr { border: 0; border-top: 1px solid var(--line2); margin: 5px 2px; }
+.menu kbd { margin-left: auto; font: 10.5px var(--mono); color: var(--tx3); }
+.drop { position: relative; }
+.pairpop { display: none; position: absolute; right: 0; top: 34px; z-index: 30; width: 330px; padding: 6px; border-radius: 12px; background: #1f1f23; border: 1px solid var(--line2); box-shadow: 0 20px 50px #000d; }
+.pairpop.open { display: block; }
+.pairpop button { display: flex; gap: 11px; width: 100%; padding: 9px 10px; border-radius: 8px; text-align: left; }
+.pairpop button:hover { background: var(--act); }
+.pairpop b { display: block; font-weight: 500; font-size: 13px; }
+.pairpop span { display: block; color: var(--tx3); font-size: 12px; margin-top: 1px; }
+.pairpop svg { margin-top: 2px; color: var(--tx2); }
+
+/* ---------- B: Master–detail ---------- */
+.mdw { display: grid; grid-template-columns: 236px minmax(0,1fr); border-top: 1px solid var(--line); margin-top: -4px; min-height: 760px; }
+.mlist { border-right: 1px solid var(--line); padding: 10px 12px 10px 0; display: flex; flex-direction: column; gap: 1px; }
+.grp { padding: 14px 8px 6px; color: var(--tx3); font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; display: flex; }
+.grp span { margin-left: auto; letter-spacing: 0; text-transform: none; font-weight: 500; }
+.li { display: flex; align-items: center; gap: 10px; padding: 7px 8px; border-radius: 9px; text-align: left; width: 100%; }
+.li:hover { background: var(--hov); }
+.li.on { background: var(--act); }
+.li .t { flex: 1; min-width: 0; }
+.li .t > b { display: block; font-weight: 500; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.li .t > span { display: block; color: var(--tx3); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cnt { min-width: 20px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--act); color: var(--tx2); font-size: 11px; display: grid; place-items: center; font-variant-numeric: tabular-nums; }
+.li.on .cnt { background: #34343a; }
+.cnt.warn { background: var(--warn-soft); color: var(--warn); }
+.addm { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 8px; border-radius: 9px; border: 1px dashed var(--line2); color: var(--tx2); font-size: 12.5px; }
+.addm:hover { color: var(--tx); border-color: #45454b; }
+.detail { padding: 18px 0 0 24px; min-width: 0; }
+.dh { display: flex; align-items: center; gap: 14px; }
+.dh h2 { margin: 0; font-size: 17px; font-weight: 600; display: flex; align-items: center; gap: 8px; letter-spacing: -.01em; }
+.dh > .who { flex: 1; min-width: 0; }
+.dh .sub { display: flex; align-items: center; gap: 8px; margin-top: 5px; color: var(--tx3); font-size: 12px; white-space: nowrap; overflow: hidden; }
+.dh .sub > * { flex-shrink: 0; }
+.dh .acts { margin-left: auto; display: flex; align-items: center; gap: 4px; align-self: flex-start; }
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px; margin-top: 20px; }
+.tile { border: 1px solid var(--line2); border-radius: 11px; padding: 11px 12px 10px; min-width: 0; }
+.tile .k { display: flex; align-items: center; gap: 6px; color: var(--tx3); font-size: 11.5px; }
+.tile .v { margin-top: 6px; font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.02em; white-space: nowrap; }
+.tile .v span { font-size: 12px; color: var(--tx3); font-weight: 500; letter-spacing: 0; }
+.tile .s { margin-top: 2px; color: var(--tx3); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile .track { margin-top: 9px; }
+.tile .spark { margin-top: 4px; width: 100%; }
+.blk { margin-top: 26px; }
+.bh { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+.bh h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.bh .hint { color: var(--tx3); font-size: 12px; }
+.bh .right { margin-left: auto; display: flex; gap: 12px; align-items: center; color: var(--tx3); font-size: 12px; }
+.bh a { color: var(--acc); text-decoration: none; font-size: 12px; }
+.lg { display: inline-flex; align-items: center; gap: 6px; }
+.lg i { width: 12px; height: 2px; border-radius: 1px; background: var(--ok); display: inline-block; }
+.lg i.rel { background: repeating-linear-gradient(90deg, var(--acc) 0 3px, transparent 3px 5px); }
+.chart { position: relative; height: 96px; border-bottom: 1px solid var(--line); }
+.chart svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.chart .gl { position: absolute; left: 0; right: 0; border-top: 1px dashed #2a2a2e; }
+.chart .gl span { position: absolute; right: 0; top: -15px; font-size: 10.5px; color: var(--tx3); font-variant-numeric: tabular-nums; }
+.chart-x { display: flex; justify-content: space-between; margin-top: 5px; color: var(--tx3); font-size: 10.5px; }
+.ses > .s { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid var(--line); font-size: 12.5px; }
+.ses > .s:last-child { border-bottom: 1px solid var(--line); }
+.ses .ttl { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ses .where { display: flex; align-items: center; gap: 5px; color: var(--tx3); font-size: 12px; white-space: nowrap; }
+.ses .tm { width: 128px; text-align: right; color: var(--tx3); font-size: 12px; white-space: nowrap; }
+.ses .tm.warn { color: var(--warn); }
+.ses .s .logo { margin-left: 0; box-shadow: none; }
+.two { display: grid; grid-template-columns: minmax(0,1.15fr) minmax(0,1fr); gap: 28px; }
+.kv { display: grid; grid-template-columns: 96px 1fr; font-size: 12.5px; }
+.kv > div { padding: 8px 0; border-top: 1px solid var(--line); min-width: 0; }
+.kv > div:nth-last-child(-n+2) { border-bottom: 1px solid var(--line); }
+.kv .k { color: var(--tx3); }
+.kv .v { display: flex; align-items: center; gap: 7px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kv .v .mono { font-size: 11.5px; color: var(--tx2); }
+.oni { display: flex; flex-direction: column; gap: 12px; font-size: 12.5px; }
+.oni .k { color: var(--tx3); font-size: 11.5px; margin-bottom: 6px; }
+.oni .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.prov { display: inline-flex; align-items: center; gap: 7px; height: 24px; padding: 0 9px 0 4px; border-radius: 12px; border: 1px solid var(--line); color: var(--tx2); font-size: 12px; }
+.prov .logo { margin: 0; box-shadow: none; width: 16px; height: 16px; }
+.prov .logo svg { width: 10px; height: 10px; }
+.banner { display: flex; align-items: center; gap: 10px; margin-top: 16px; padding: 10px 10px 10px 12px; border-radius: 9px; font-size: 12.5px; }
+.banner.bad { background: var(--bad-soft); color: var(--bad); }
+.banner.acc { background: var(--acc-soft); color: var(--tx); }
+.banner.acc svg { color: var(--acc); }
+.banner .grow { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- C: Network map + table ---------- */
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: -6px 0 18px; }
+.tabs button { display: flex; align-items: center; gap: 7px; height: 36px; padding: 0 12px; color: var(--tx3); font-size: 13px; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tabs button:hover { color: var(--tx2); }
+.tabs button.on { color: var(--tx); border-bottom-color: var(--acc); }
+.tabs .cnt { height: 17px; font-size: 10.5px; }
+.map { position: relative; height: 250px; border-radius: 12px; border: 1px solid var(--line); overflow: hidden;
+  background: radial-gradient(circle at 50% 56%, #8b7cff14 0, transparent 46%), radial-gradient(#ffffff0c 1px, transparent 1.2px) 0 0 / 18px 18px; }
+.map svg.lines { position: absolute; inset: 0; }
+.node { position: absolute; transform: translate(-50%, -50%); display: flex; align-items: center; gap: 10px; padding: 8px 12px 8px 8px; border-radius: 12px; border: 1px solid var(--line2); background: #19191c; box-shadow: 0 8px 24px #0008; white-space: nowrap; }
+.node b { display: block; font-size: 12.5px; font-weight: 600; }
+.node span { display: block; font-size: 11.5px; color: var(--tx3); font-variant-numeric: tabular-nums; }
+.node.me { border-color: rgba(139,124,255,.55); box-shadow: 0 0 0 4px #8b7cff14, 0 8px 24px #0008; }
+.node.off { opacity: .6; border-style: dashed; }
+.node .bub { position: absolute; top: -8px; right: -8px; height: 18px; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--acc); color: #fff; font-size: 10.5px; font-weight: 600; display: grid; place-items: center; box-shadow: 0 0 0 2px var(--pnl); }
+.node .bub.warn { background: var(--warn); color: #1a1205; }
+.relay { position: absolute; transform: translate(-50%, -50%); display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 12px; border: 1px dashed var(--line2); background: #161618; color: var(--tx3); font-size: 11.5px; }
+.lab { position: absolute; transform: translate(-50%, -50%); padding: 1px 7px; border-radius: 9px; background: #161618; border: 1px solid var(--line); font-size: 11px; color: var(--tx2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lab.bad { color: var(--bad); border-color: #f0707040; }
+.maplegend { position: absolute; left: 14px; top: 12px; display: flex; gap: 14px; color: var(--tx3); font-size: 11px; }
+.maplegend i { display: inline-block; width: 16px; height: 0; border-top: 2px solid var(--ok); vertical-align: middle; margin-right: 6px; }
+.maplegend i.r { border-top: 2px dashed var(--acc); }
+.maplegend i.o { border-top: 2px dotted var(--tx3); }
+.tbl { margin-top: 8px; }
+.th, .tr { display: grid; grid-template-columns: minmax(0,1fr) 104px 78px 96px 70px 88px 66px 18px; align-items: center; gap: 12px; }
+.th { padding: 8px 0; color: var(--tx3); font-size: 11.5px; font-weight: 500; }
+.tr { padding: 10px 0; border-top: 1px solid var(--line); font-size: 12.5px; cursor: pointer; }
+.tr:hover { background: linear-gradient(90deg, transparent, #ffffff04 8%, #ffffff04 92%, transparent); }
+.tr .who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.tr .who > div { min-width: 0; }
+.tr .who b { display: inline; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tr .who .os { display: block; color: var(--tx3); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tr .who .nmr { display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; }
+.tr .who .nmr b { overflow: hidden; text-overflow: ellipsis; }
+.cellm { display: flex; flex-direction: column; gap: 4px; font-variant-numeric: tabular-nums; }
+.cellm .track { height: 4px; }
+.cellm small { color: var(--tx3); font-size: 11px; }
+.na { color: var(--tx3); }
+.ver { display: flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
+.ver svg { color: var(--acc); }
+.agd { display: flex; gap: 8px; font-variant-numeric: tabular-nums; }
+.agd span { display: inline-flex; align-items: center; gap: 4px; }
+.chev { transition: transform .15s; color: var(--tx3); }
+.tr.open .chev { transform: rotate(90deg); }
+.xp { display: none; padding: 4px 0 16px 44px; border-top: 1px dashed var(--line); }
+.xp.open { display: block; }
+.xp .cols { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 22px; padding-top: 12px; }
+.xp .k { color: var(--tx3); font-size: 11.5px; margin-bottom: 7px; }
+.xp .line { display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 3px 0; color: var(--tx2); }
+.xp .acts { display: flex; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.tbl-end { border-top: 1px solid var(--line); }
+
+/* ---------- Pairing flow ---------- */
+.methods { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px; }
+.mth { display: flex; flex-direction: column; gap: 6px; padding: 14px; border-radius: 12px; border: 1px solid var(--line2); text-align: left; }
+.mth:hover { border-color: #3c3c42; }
+.mth.on { border-color: rgba(139,124,255,.6); background: #8b7cff0a; }
+.mth .ic { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; background: var(--act); color: var(--tx2); margin-bottom: 4px; }
+.mth.on .ic { background: var(--acc-soft); color: var(--acc); }
+.mth b { font-weight: 600; font-size: 13px; }
+.mth span { color: var(--tx3); font-size: 12px; line-height: 1.45; }
+.stlab { display: flex; align-items: center; gap: 8px; margin: 26px 0 10px; color: var(--tx3); font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+.stlab::after { content: ""; flex: 1; border-top: 1px dashed var(--line2); }
+.flow { border: 1px solid var(--line2); border-radius: 12px; padding: 18px; }
+.steps { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; font-size: 12px; color: var(--tx3); }
+.steps .stp { display: flex; align-items: center; gap: 7px; }
+.steps .n { display: grid; place-items: center; width: 19px; height: 19px; border-radius: 50%; border: 1px solid var(--line2); font-size: 10.5px; font-weight: 600; }
+.steps .stp.on { color: var(--tx); }
+.steps .stp.on .n { background: var(--acc); border-color: transparent; color: #fff; }
+.steps .stp.done .n { background: var(--ok-soft); border-color: transparent; color: var(--ok); }
+.steps .bar2 { flex: 0 0 28px; height: 1px; background: var(--line2); }
+.linkbox { display: flex; align-items: center; gap: 10px; padding: 5px 5px 5px 12px; border-radius: 9px; border: 1px solid var(--line2); background: var(--app); }
+.linkbox .mono { flex: 1; min-width: 0; font-size: 12px; color: var(--tx2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ring { position: relative; width: 54px; height: 54px; flex-shrink: 0; }
+.ring svg { transform: rotate(-90deg); }
+.ring span { position: absolute; inset: 0; display: grid; place-items: center; font: 600 12px var(--mono); }
+.wait-row { display: flex; align-items: center; gap: 16px; margin-top: 16px; }
+.wait-row .t b { display: block; font-weight: 500; }
+.wait-row .t span { color: var(--tx3); font-size: 12px; }
+.warnline { display: flex; align-items: center; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--warn); font-size: 12px; }
+.code { display: flex; gap: 6px; align-items: center; }
+.code i { display: grid; place-items: center; width: 38px; height: 50px; border-radius: 9px; border: 1px solid var(--line2); background: var(--app); font: 600 26px var(--mono); font-style: normal; color: var(--tx); }
+.code .gap { width: 10px; }
+.cmp { display: flex; align-items: center; gap: 22px; }
+.peerid { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 10px; border: 1px solid var(--line); margin-top: 14px; }
+.peerid b { display: block; font-weight: 600; }
+.peerid span { color: var(--tx3); font-size: 12px; }
+.okring { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: var(--ok-soft); color: var(--ok); flex-shrink: 0; }
+.cmdbox { margin-top: 12px; padding: 10px 12px; border-radius: 9px; background: var(--app); border: 1px solid var(--line2); font: 11.5px/1.6 var(--mono); color: var(--tx2); display: flex; gap: 10px; align-items: flex-start; }
+.cmdbox code { flex: 1; word-break: break-all; }
+.cmdbox .p { color: var(--acc); }
+.check { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; font-size: 12.5px; }
+.check div { display: flex; align-items: center; gap: 9px; color: var(--tx2); }
+.check .ok { color: var(--ok); } .check .spin { color: var(--warn); } .check .todo { color: var(--tx3); }
+.spinning { animation: spin 1.1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.note { margin-top: 18px; color: var(--tx3); font-size: 12px; text-align: center; }
+
+/* ---------- Everywhere else (gallery) ---------- */
+.gallery { width: 1000px; display: flex; flex-direction: column; gap: 18px; }
+.gs { border-radius: 14px; border: 1px solid #2c2c30; background: #121214; padding: 20px 22px 22px; box-shadow: 0 20px 60px #0008; }
+.gs > h3 { margin: 0; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+.gs > h3 .no { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 6px; background: var(--acc-soft); color: var(--acc); font-size: 11px; }
+.gs > p { margin: 5px 0 16px 30px; color: var(--tx3); font-size: 12.5px; max-width: 820px; }
+.gs > p b { color: var(--tx2); font-weight: 500; }
+.ba { display: flex; gap: 22px; align-items: flex-start; }
+.ba > div { min-width: 0; }
+.cap { font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--tx3); margin-bottom: 8px; }
+.cap.new { color: var(--acc); }
+/* the app's chrome */
+.side { width: 264px; background: var(--app); border-radius: 12px; border: 1px solid var(--line); padding: 8px 6px 10px; font-size: 13px; flex-shrink: 0; }
+.side .gl2 { padding: 10px 8px 4px; color: var(--tx3); font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; display: flex; align-items: center; gap: 6px; }
+.side .gl2 span { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 500; }
+.wsh { display: flex; align-items: center; gap: 7px; height: 28px; padding: 0 8px; border-radius: 7px; color: var(--tx); font-size: 12.5px; font-weight: 500; }
+.wsh:hover { background: var(--hov); }
+.wsh .mono2, .picker .mono2 { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; background: var(--act); color: var(--tx2); font-size: 9px; font-weight: 600; flex-shrink: 0; }
+.wsh .n { margin-left: auto; color: var(--tx3); font-size: 10.5px; font-weight: 400; display: flex; align-items: center; gap: 4px; }
+.th2 { display: flex; align-items: center; gap: 8px; height: 26px; padding: 0 8px 0 31px; border-radius: 7px; color: var(--tx2); font-size: 12.5px; }
+.th2:hover { background: var(--hov); }
+.th2 .tt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.th2 .tm2 { color: var(--tx3); font-size: 10.5px; }
+.th2 .tm2.warn { color: var(--warn); }
+.oldtag { display: inline-flex; align-items: center; gap: 4px; padding: 1px 4px; border-radius: 4px; background: rgba(196,181,253,.16); color: #c4b5fd; font-size: 9.5px; line-height: 11px; flex-shrink: 0; font-weight: 400; }
+/* machine row in the sidebar */
+.mrow { position: relative; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 6px 0 6px; border-radius: 8px; }
+.mrow:hover { background: var(--hov); }
+.mrow .g { position: relative; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; border: 1px solid var(--line2); color: var(--tx2); flex-shrink: 0; }
+.mrow .g .st { position: absolute; right: -3px; bottom: -3px; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--app); background: var(--ok); }
+.mrow .g .st.wait { background: var(--warn); }
+.mrow .nm2 { flex: 1; min-width: 0; font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mrow .lat { color: var(--tx3); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.mrow.off { opacity: .62; }
+.mrow .ell { color: var(--tx3); opacity: 0; }
+.mrow:hover .ell { opacity: 1; }
+.nest { position: relative; margin-left: 16px; padding-left: 4px; }
+.nest::before { content: ""; position: absolute; left: 0; top: 2px; bottom: 8px; border-left: 1px solid var(--line2); }
+.nest .wsh { padding-left: 8px; }
+.nest .th2 { padding-left: 31px; }
+.cnt2 { min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--act); color: var(--tx2); font-size: 10px; display: grid; place-items: center; font-variant-numeric: tabular-nums; }
+.cnt2.warn { background: var(--warn-soft); color: var(--warn); }
+/* machine chip: the one way a machine is named across the app */
+.mchip { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px 0 5px; border-radius: 6px; border: 1px solid var(--line2); color: var(--tx2); font-size: 11.5px; white-space: nowrap; flex-shrink: 0; background: #ffffff04; }
+.mchip .gw { position: relative; display: grid; place-items: center; color: var(--tx2); }
+.mchip .gw i { position: absolute; right: -2px; bottom: -1px; width: 6px; height: 6px; border-radius: 50%; border: 1.5px solid var(--pnl); background: var(--ok); }
+.mchip .gw i.wait { background: var(--warn); } .mchip .gw i.off { background: var(--tx3); }
+.mchip .ms { color: var(--tx3); font-variant-numeric: tabular-nums; }
+.mchip.xs { height: 17px; font-size: 10.5px; padding: 0 5px 0 4px; gap: 4px; border-radius: 5px; }
+.mchip.lg { height: 24px; font-size: 12.5px; padding: 0 9px 0 7px; gap: 6px; border-radius: 7px; }
+/* hover card */
+.hcard { width: 340px; border-radius: 12px; background: #1c1c20; border: 1px solid var(--line2); box-shadow: 0 20px 50px #000c; overflow: hidden; flex-shrink: 0; }
+.hcard .hh { display: flex; align-items: center; gap: 10px; padding: 12px; }
+.hcard .hh b { display: flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; }
+.hcard .hh span.s2 { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--tx3); font-size: 11.5px; margin-top: 1px; }
+.hcard .mm { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px; padding: 0 12px 12px; }
+.hcard .mm div { font-size: 11px; color: var(--tx3); }
+.hcard .mm b { display: block; color: var(--tx); font-weight: 500; font-size: 12px; margin: 1px 0 4px; font-variant-numeric: tabular-nums; }
+.hcard .mm .track { height: 4px; }
+.hcard .hs { display: flex; align-items: center; gap: 0; padding: 9px 12px; border-top: 1px solid var(--line); font-size: 12px; }
+.hcard .ha { display: flex; gap: 2px; padding: 6px; border-top: 1px solid var(--line); }
+.hcard .ha button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 6px 0; border-radius: 7px; color: var(--tx2); font-size: 10.5px; }
+.hcard .ha button:hover { background: var(--act); color: var(--tx); }
+.hcard .hu { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--tx3); }
+.hcard .hu a { color: var(--acc); text-decoration: none; margin-left: auto; }
+/* context menu */
+.cmenu { width: 290px; padding: 5px; border-radius: 11px; background: #1c1c20; border: 1px solid var(--line2); box-shadow: 0 20px 50px #000c; flex-shrink: 0; }
+.cmenu .mh { display: flex; align-items: center; gap: 9px; padding: 7px 8px 9px; border-bottom: 1px solid var(--line2); margin-bottom: 4px; }
+.cmenu .mh b { display: block; font-size: 12.5px; }
+.cmenu .mh span { display: block; font-size: 11px; color: var(--tx3); }
+.cmenu .it { display: flex; align-items: center; gap: 9px; height: 29px; padding: 0 8px; border-radius: 6px; color: var(--tx2); font-size: 12.5px; }
+.cmenu .it:hover, .cmenu .it.hl { background: var(--act); color: var(--tx); }
+.cmenu .it svg { color: var(--tx3); }
+.cmenu .it kbd { margin-left: auto; font: 10.5px var(--mono); color: var(--tx3); }
+.cmenu .it .r { margin-left: auto; }
+.cmenu hr { border: 0; border-top: 1px solid var(--line2); margin: 4px 2px; }
+.cmenu .lbl2 { padding: 6px 8px 3px; font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--tx3); }
+.oldmenu { width: 290px; padding: 5px; border-radius: 9px; background: #1c1c20; border: 1px solid var(--line2); font-size: 12.5px; color: var(--tx2); flex-shrink: 0; }
+.oldmenu div { padding: 6px 8px; } .oldmenu hr { border: 0; border-top: 1px solid var(--line2); margin: 4px 2px; }
+/* where picker */
+.picker { width: 420px; border-radius: 12px; background: #1c1c20; border: 1px solid var(--line2); box-shadow: 0 20px 50px #000c; overflow: hidden; flex-shrink: 0; }
+.picker .q { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 12px; border-bottom: 1px solid var(--line2); color: var(--tx3); font-size: 13px; }
+.picker .pg { display: flex; align-items: center; gap: 8px; padding: 9px 12px 4px; font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--tx3); }
+.picker .pg .meta { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 500; display: flex; align-items: center; gap: 6px; }
+.picker .pi { display: flex; align-items: center; gap: 10px; height: 32px; margin: 0 5px; padding: 0 8px; border-radius: 7px; font-size: 12.5px; }
+.picker .pi.hl { background: var(--act); }
+.picker .pi .d { margin-left: auto; color: var(--tx3); font-size: 11.5px; font-family: var(--mono); }
+.picker .pi.dis { opacity: .45; }
+.picker .foot { display: flex; gap: 14px; padding: 8px 12px; border-top: 1px solid var(--line2); color: var(--tx3); font-size: 11px; margin-top: 5px; }
+/* thread header */
+.thead { width: 100%; border-radius: 12px; border: 1px solid var(--line); background: var(--pnl); overflow: hidden; }
+.thead .bar3 { display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.thead .crumb { display: flex; align-items: center; gap: 6px; color: var(--tx3); }
+.thead .crumb b { color: var(--tx); font-weight: 500; }
+.thead .lost { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: var(--warn-soft); color: var(--warn); font-size: 12px; border-bottom: 1px solid #f0b44c26; }
+.thead .lost .grow { color: var(--tx2); }
+.thead .bodyx { padding: 14px 16px; color: var(--tx3); font-size: 12.5px; height: 64px; }
+/* terminal tile */
+.term { width: 100%; border-radius: 10px; border: 1px solid var(--line2); background: #0c0c0e; overflow: hidden; font-family: var(--mono); font-size: 11.5px; }
+.term .tb { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px 0 10px; border-bottom: 1px solid var(--line); font-family: var(--sans); font-size: 12px; color: var(--tx2); background: #121214; }
+.term .tbody { position: relative; padding: 10px 12px; height: 128px; color: #9a9aa2; line-height: 1.55; }
+.term .ov { position: absolute; inset: 0; display: grid; place-items: center; background: #0c0c0ecc; backdrop-filter: blur(1.5px); }
+.term .ovc { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--line2); background: #19191c; font-family: var(--sans); font-size: 12.5px; color: var(--tx); }
+.term .ovc span { color: var(--tx3); font-size: 11.5px; display: block; }
+/* usage seg */
+.useg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; border: 1px solid var(--line2); background: var(--app); }
+.useg button { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 6px; color: var(--tx3); font-size: 12.5px; }
+.useg button.on { background: var(--act); color: var(--tx); }
+.useg button .dot { width: 6px; height: 6px; }
+.oldpill { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--line2); background: var(--raised); font-size: 12.5px; }
+/* accounts sync rows */
+.srows > .sr { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-top: 1px solid var(--line); font-size: 12.5px; }
+.srows > .sr:last-child { border-bottom: 1px solid var(--line); }
+.srows .who2 b { display: flex; align-items: center; gap: 7px; font-weight: 500; }
+.srows .who2 > span { display: flex; align-items: center; gap: 10px; margin-top: 3px; color: var(--tx3); font-size: 11.5px; }
+.sync { display: inline-flex; align-items: center; gap: 4px; }
+.sync .logo { margin: 0; box-shadow: none; width: 15px; height: 15px; }
+.sync .logo svg { width: 9px; height: 9px; }
+.sync.miss .logo { filter: grayscale(1); opacity: .35; }
+.sync .ck { color: var(--ok); } .sync.miss .ck { color: var(--tx3); }
+/* toasts */
+.toasts { display: flex; flex-direction: column; gap: 8px; width: 360px; flex-shrink: 0; }
+.toast { display: flex; align-items: center; gap: 11px; padding: 10px 10px 10px 12px; border-radius: 11px; background: #1f1f23; border: 1px solid var(--line2); box-shadow: 0 14px 36px #000b; font-size: 12.5px; }
+.toast b { display: block; font-weight: 500; }
+.toast span.s3 { display: block; color: var(--tx3); font-size: 11.5px; margin-top: 1px; }
+/* misc */
+.task { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); font-size: 12.5px; width: 100%; }
+.task .tt { flex: 1; min-width: 0; }
+.task .tt > span { display: block; color: var(--tx3); font-size: 11.5px; margin-top: 2px; }
+.oldtxt { color: var(--tx3); font-size: 12px; font-style: italic; }
+.dpanel { width: 360px; border-radius: 12px; border: 1px solid var(--line); background: var(--pnl); padding: 10px; flex-shrink: 0; }
+.dpanel .dh2 { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--tx2); margin-bottom: 8px; }
+.dsel { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line2); background: var(--app); font-size: 12.5px; }
+.dev2 { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-top: 1px solid var(--line); font-size: 12.5px; }
+.dev2 span { color: var(--tx3); font-size: 11.5px; margin-left: auto; }
+</style>
+</head>
+<body>
+<div class="bar" id="bar">
+  <button data-v="a" class="on">A · Fleet cards</button>
+  <button data-v="b">B · Master–detail</button>
+  <button data-v="c">C · Network map</button>
+  <span class="sep"></span>
+  <button data-v="p">Pairing flow</button>
+  <span class="sep"></span>
+  <button data-v="s">Everywhere else</button>
+</div>
+<p class="pitch" id="pitch"></p>
+<div class="frame" id="frame">
+  <div class="close"><kbd>esc</kbd>✕</div>
+  <div id="view"></div>
+</div>
+<div class="gallery" id="gallery" style="display:none"></div>
+
+<script>
+// ---------- icons (Lucide paths) ----------
+const P = {
+  server: '<rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 6h.01M6 18h.01"/>',
+  monitor: '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/>',
+  laptop: '<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/>',
+  studio: '<rect x="3.5" y="7" width="17" height="11" rx="2.5"/><path d="M7.5 14.5h3"/><circle cx="16" cy="14.5" r=".6"/>',
+  mini: '<rect x="2.5" y="9" width="19" height="7" rx="2"/><path d="M6 12.5h.01"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  belloff: '<path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><path d="m2 2 20 20"/>',
+  brain: '<path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+  lock: '<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  wifi: '<path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.86a10 10 0 0 1 14 0"/><path d="M8.5 16.43a5 5 0 0 1 7 0"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+  cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
+  cpu: '<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>',
+  mem: '<path d="M6 19v-3M10 19v-3M14 19v-3M18 19v-3M8 11V9M16 11V9M12 11V9M2 15h20"/><path d="M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.84V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.84Z"/>',
+  disk: '<path d="M22 12H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M6 16h.01M10 16h.01"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+  battery: '<rect width="16" height="10" x="2" y="7" rx="2"/><path d="M22 11v2"/><path d="M6 11v2"/><path d="M10 11v2"/>',
+  activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+  more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  retry: '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
+  terminal: '<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>',
+  folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  phone: '<rect width="14" height="20" x="5" y="2" rx="2"/><path d="M12 18h.01"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4M12 17h.01"/>',
+  plus: '<path d="M5 12h14M12 5v14"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  chevr: '<path d="m9 18 6-6-6-6"/>',
+  chevd: '<path d="m6 9 6 6 6-6"/>',
+  up: '<circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/>',
+  box: '<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5M12 22V12"/>',
+  branch: '<path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+  key: '<path d="M2.59 17.41A2 2 0 0 0 2 18.83V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.17a2 2 0 0 0 1.42-.59l.81-.81a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5"/>',
+  unlink: '<path d="m18.84 12.25 1.72-1.71a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="m5.17 11.75-1.71 1.71a5 5 0 0 0 7.07 7.07l1.71-1.71"/><path d="M8 2v3M2 8h3M16 19v3M19 16h3"/>',
+  ext: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  chart: '<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="m19 9-5 5-4-4-3 3"/>',
+  msg: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>',
+  pencil: '<path d="M21.17 6.81a1 1 0 0 0-3.99-3.99L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/>',
+  scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/>',
+  shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+  loader: '<path d="M21 12a9 9 0 1 1-6.22-8.56"/>',
+};
+const I = (n, s = 15, cls = '') => `<svg class="i ${cls}" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
+const LOGO = {
+  claude: '<svg viewBox="0 0 24 24"><g stroke="#fff" stroke-width="2.6" stroke-linecap="round"><path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6 6 18"/></g></svg>',
+  codex: '<svg viewBox="0 0 24 24"><path d="M12 3.8 19.1 7.9v8.2L12 20.2 4.9 16.1V7.9Z" fill="none" stroke="#111" stroke-width="2.6" stroke-linejoin="round"/></svg>',
+  agy: '<svg viewBox="0 0 24 24"><path d="M12 4 4.5 20h4l3.5-8 3.5 8h4z" fill="#fff"/></svg>',
+  opencode: '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="none" stroke="#ececee" stroke-width="2.6"/></svg>',
+};
+const PNAME = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', opencode: 'opencode' };
+const logo = p => `<span class="logo ${p}" title="${PNAME[p]}">${LOGO[p]}</span>`;
+const logos = ps => `<span class="logos">${ps.map(logo).join('')}</span>`;
+
+// ---------- data ----------
+function series(n, base, jit, seed) {
+  let s = seed; const r = () => (s = (s * 9301 + 49297) % 233280) / 233280;
+  return Array.from({ length: n }, () => Math.max(1, base + (r() - .5) * 2 * jit + (r() > .93 ? jit * 2.2 : 0)));
+}
+const M = [
+  { id: 'srv', name: 'dane-server', kind: 'server', form: 'server', os: 'Ubuntu 24.04', arch: 'x86_64', docker: true, ver: '0.48.2', update: '0.49.0',
+    state: 'up', via: 'lan', rtt: 43, hist: series(48, 42, 5, 7), addr: '192.168.178.20:57063', relay: 'relay.winfer.dev · standby',
+    cpu: 16, load: 'load 1.24 / 8', cpuHist: series(32, 16, 7, 3), mem: [5.1, 15.6], disk: [210, 512], uptime: '12 d', uptimeLong: '12 d 4 h',
+    agents: { working: 3, input: 1, done: 2 }, ws: ['winfer', 'homelab', 'api-gateway'], prov: ['claude', 'codex', 'opencode'],
+    phones: 1, reviews: 2, threads: 14, paired: 'Mar 4', pairedLong: 'Mar 4, 2026', notify: true, memory: null, key: '7F3A 91C2 0B5E 44D8',
+    sessions: [
+      { st: 'n', title: 'Migrate homelab to Traefik v3', prov: 'claude', ws: 'homelab', br: 'traefik-v3', t: 'Wants approval · 2 min' },
+      { st: 'w', title: 'API rate limiter per token', prov: 'codex', ws: 'api-gateway', br: 'rate-limit', t: '12 min' },
+      { st: 'w', title: 'Nebula release notes', prov: 'claude', ws: 'winfer', br: 'main', t: '4 min' },
+      { st: 'w', title: 'Flaky e2e on CI', prov: 'opencode', ws: 'winfer', br: 'fix-e2e', t: '31 min' },
+      { st: 'd', title: 'Bump dependencies', prov: 'codex', ws: 'api-gateway', br: 'deps', t: 'Done 1 h ago' },
+    ] },
+  { id: 'mbp', name: 'MacBook Pro von Ricky', short: 'MacBook Pro', kind: 'desktop', form: 'laptop', os: 'macOS 26.1', arch: 'arm64', ver: '0.49.0',
+    state: 'up', via: 'lan', rtt: 4, hist: series(48, 4, 1.4, 11), addr: '192.168.178.42:57063', relay: 'relay.winfer.dev · standby',
+    cpu: 26, load: 'load 3.1 / 12', cpuHist: series(32, 26, 11, 5), mem: [18.2, 36], disk: [680, 1000], battery: 72, uptime: '3 d', uptimeLong: '3 d 7 h',
+    agents: { working: 2, input: 0, done: 1 }, ws: ['winfer', 'dotfiles'], prov: ['claude', 'codex', 'agy'],
+    threads: 9, paired: 'Jan 18', pairedLong: 'Jan 18, 2026', notify: true, memory: true, key: 'C4D1 5E77 A2F0 9B13',
+    sessions: [
+      { st: 'w', title: 'Machines UI overhaul', prov: 'claude', ws: 'winfer', br: 'machines-ui-overhaul', t: '8 min' },
+      { st: 'w', title: 'zsh prompt cleanup', prov: 'agy', ws: 'dotfiles', br: 'main', t: '2 min' },
+      { st: 'd', title: 'Toasts stay on top on Windows', prov: 'codex', ws: 'winfer', br: 'win-toasts', t: 'Done 45 min ago' },
+    ] },
+  { id: 'pc', name: 'PC-RP-WORKS', kind: 'desktop', form: 'desktop', os: 'Windows 11', arch: 'x86_64', ver: '0.48.0',
+    state: 'waiting', lastSeen: '2 h ago', error: 'WebSocket protocol error: Connection reset without closing handshake',
+    addr: '192.168.178.57:57063', relay: 'relay.winfer.dev · connected', cpu: 8, load: 'load 0.6 / 16', mem: [11.4, 32], disk: [1210, 2000], uptime: '—',
+    agents: { done: 4 }, ws: ['game-engine', 'winfer'], prov: ['claude', 'codex'], threads: 6, paired: 'Feb 2', pairedLong: 'Feb 2, 2026',
+    notify: true, memory: true, key: '19BE 0C3A 66D4 E801', sessions: [] },
+];
+const ME = { name: 'Mac Studio von Ricky', form: 'studio', os: 'macOS 26.1', arch: 'arm64', ver: '0.49.0', lan: '192.168.178.31:57063', relay: 'relay.winfer.dev' };
+const NEAR = { name: 'Mac mini', form: 'mini', addr: '192.168.178.61', os: 'macOS 26.0' };
+const pct = (a, b) => Math.round(a / b * 100);
+const size = v => v >= 1000 ? (v / 1000).toFixed(v % 1000 ? 1 : 0) + ' TB' : v + ' GB';
+const formIcon = f => ({ server: 'server', laptop: 'laptop', desktop: 'monitor', studio: 'studio', mini: 'mini' })[f];
+const barCol = p => p >= 90 ? 'var(--bad)' : p >= 75 ? 'var(--warn)' : 'var(--acc)';
+const shortName = m => m.short || m.name;
+
+// ---------- pieces ----------
+let gid = 0;
+function spark(vals, w, h, color = 'var(--ok)', fill = true) {
+  const max = Math.max(...vals) * 1.2, n = vals.length;
+  const pts = vals.map((v, i) => [(i * w / (n - 1)).toFixed(1), (h - 1 - v / max * (h - 2)).toFixed(1)]);
+  const d = 'M' + pts.map(p => p.join(' ')).join(' L');
+  const id = 'sg' + (++gid);
+  return `<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="display:block">
+    <defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".3"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+    ${fill ? `<path d="${d} L${w} ${h} L0 ${h} Z" fill="url(#${id})"/>` : ''}
+    <path d="${d}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>`;
+}
+function devTile(m, cls = '') {
+  const st = m.state === 'up' ? 'ok' : m.state === 'waiting' ? 'wait' : m.state === 'me' ? 'ok' : '';
+  return `<div class="dev ${cls} ${m.state !== 'up' && m.state !== 'me' && m.state ? 'off' : ''}">${I(formIcon(m.form), cls === 'lg' ? 24 : cls === 'sm' ? 15 : 18)}${m.state ? `<i class="st ${st}"></i>` : ''}</div>`;
+}
+function linkPill(m) {
+  if (m.state === 'up') return `<span class="pill ok"><i class="dot live"></i>${m.via === 'lan' ? 'LAN' : 'Relay'} · <b data-rtt="${m.id}">${m.rtt} ms</b></span>`;
+  if (m.state === 'waiting') return `<span class="pill wait"><i class="dot" style="background:var(--warn)"></i>Waiting · seen ${m.lastSeen}</span>`;
+  return `<span class="pill off"><i class="dot"></i>Offline</span>`;
+}
+function linkText(m) {
+  if (m.state === 'up') return `${m.via === 'lan' ? 'LAN' : 'Relay'} · <span data-rtt="${m.id}">${m.rtt} ms</span>`;
+  return `Waiting · seen ${m.lastSeen}`;
+}
+function meter(label, icon, p, detail, muted) {
+  return `<div class="meter ${muted ? 'muted' : ''}"><span class="ml">${I(icon, 13)}${label}</span><span class="track"><i style="width:${p}%;background:${barCol(p)}"></i></span><span class="mv">${p}%</span><span class="md">${detail}</span></div>`;
+}
+function agentsLine(a) {
+  const out = [];
+  if (a.working) out.push(`<span class="as"><i class="dot w"></i>${a.working} working</span>`);
+  if (a.input) out.push(`<span class="as warn"><i class="dot n"></i>${a.input} needs you</span>`);
+  if (a.done) out.push(`<span class="as"><i class="dot d"></i>${a.done} done</span>`);
+  return out.join('') || '<span class="as" style="color:var(--tx3)">No sessions</span>';
+}
+const running = m => (m.agents.working || 0) + (m.agents.input || 0);
+function menuHtml(m) {
+  return `<div class="menu">
+    <button>${I('msg', 14)}Show its threads</button>
+    <button>${I('terminal', 14)}New terminal there</button>
+    <button>${I('chart', 14)}Usage on ${shortName(m)}</button>
+    <button>${I('copy', 14)}Copy diagnostics</button>
+    <hr><button class="bad">${I('unlink', 14)}Unpair…</button></div>`;
+}
+function toggle(on) { return `<button class="toggle ${on ? 'on' : ''}" onclick="this.classList.toggle('on')"></button>`; }
+function thisMachineRows() {
+  return `<div class="rows">
+    <div class="r"><div class="lbl grow"><b>Connect</b><span>Keeps this machine reachable by the machines it's paired with.</span></div>${toggle(true)}</div>
+    <div class="r"><div class="lbl grow"><b>Name</b><span>How paired machines see this one.</span></div><div class="field" style="width:220px">${ME.name}</div></div>
+    <div class="r"><div class="lbl grow"><b>Discoverable on this network</b><span>Machines nearby can ask to pair; you still confirm a code. Port 57063.</span></div>${toggle(true)}</div>
+    <div class="r"><div class="lbl grow"><b>Relay URL</b><span>Where pairings meet off the same network. Traffic is end-to-end encrypted.</span></div><div class="row-f" style="gap:8px"><div class="field mono" style="width:220px">https://${ME.relay}</div><button class="btn" style="color:var(--tx3)">Save</button></div></div>
+  </div>`;
+}
+function meLine(extraRight = '') {
+  return `<div class="me">${devTile({ ...ME, state: 'me' })}<div><div class="nm">${ME.name}<span class="badge acc">This Mac</span></div><div class="sub">${ME.os} · ${ME.arch} · winfer ${ME.ver}</div></div>
+    <div class="reach"><span class="chip">${I('wifi', 13)}LAN <span class="mono" style="font-size:11px;color:var(--tx3)">:57063</span><i class="dot ok"></i></span><span class="chip">${I('globe', 13)}Relay<i class="dot ok"></i></span>${extraRight}</div></div>`;
+}
+
+// ---------- A: Fleet cards ----------
+function cardA(m) {
+  const off = m.state !== 'up';
+  const meta = off ? `Paired ${m.paired} · ${m.threads} threads` : [`Up ${m.uptime}`, m.phones ? `${m.phones} phone` : '', m.reviews ? `<span style="color:var(--acc)">${m.reviews} reviews</span>` : '', m.update ? "" : `${m.threads} threads`].filter(Boolean).join(' · ');
+  const battery = m.battery ? meter('Battery', 'battery', m.battery, '5 h left', false) : '';
+  return `<article class="mc ${off ? 'off' : ''}">
+    <div class="mc-h">${devTile(m)}
+      <div class="mc-id"><div class="nm"><span class="t">${m.name}</span>${m.kind === 'server' ? '<span class="badge">Server</span>' : ''}</div>
+        <div class="sub">${m.os} · ${m.arch}${m.docker ? ' · Docker' : ''} · v${m.ver}</div></div>
+      <div class="mc-link">${linkPill(m)}${!off ? `<span data-spark="${m.id}" data-w="76" data-h="16">${spark(m.hist.slice(-24), 76, 16)}</span>` : ''}</div>
+    </div>
+    ${m.error ? `<div class="err">${I('alert', 13)}<span title="${m.error}">${m.error}</span><button class="btn xs" style="color:var(--tx);border-color:#f0707040">${I('retry', 12)}Retry</button></div>` : ''}
+    <div class="mc-body">
+      ${off ? `<div class="asof">${I('clock', 12)}Last known, ${m.lastSeen}</div>` : ''}
+      ${meter('CPU', 'cpu', m.cpu, m.load, off)}
+      ${meter('Memory', 'mem', pct(m.mem[0], m.mem[1]), `${m.mem[0]} / ${m.mem[1]} GB`, off)}
+      ${meter('Disk', 'disk', pct(m.disk[0], m.disk[1]), `${size(m.disk[1] - m.disk[0])} free`, off)}
+      ${battery}
+    </div>
+    <div class="mc-sec"><span class="k">Sessions</span><span class="grow row-f">${agentsLine(m.agents)}</span>${logos(m.prov)}</div>
+    <div class="mc-sec"><span class="k">Workspaces</span><span class="grow row-f" style="gap:6px;overflow:hidden">${m.ws.map(w => `<span class="chip">${I('folder', 12)}${w}</span>`).join('')}</span></div>
+    <footer class="mc-f"><span class="meta">${meta}</span>
+      ${m.update ? `<button class="btn xs acc">${I('up', 13)}Update to ${m.update}</button>` : ''}
+      <button class="ib on" title="Notifications: on">${I(m.notify ? 'bell' : 'belloff', 15)}</button>
+      ${m.memory != null ? `<button class="ib on acc" title="Jarvis memory: synced">${I('brain', 15)}</button>` : ''}
+      <div class="menu-w"><button class="ib" onclick="openMenu(event,this)">${I('more', 16)}</button>${menuHtml(m)}</div>
+    </footer>
+  </article>`;
+}
+function viewA() {
+  return `<header class="ph"><div class="grow"><h1>Connect</h1><p>Your machines and servers, and everything running on them.</p></div>
+      <span class="e2e">${I('lock', 12)}End-to-end encrypted</span>
+      <div class="drop"><button class="btn pri" onclick="openPop(event)">${I('plus', 14)}Pair a machine${I('chevd', 13)}</button>
+        <div class="pairpop" id="pairpop">
+          <button>${I('link', 16)}<div><b>Create a pair link</b><span>Paste it into Connect on the other machine.</span></div></button>
+          <button>${I('scan', 16)}<div><b>Use a link or address</b><span>One the other machine made, or host:port.</span></div></button>
+          <button>${I('server', 16)}<div><b>Add a server…</b><span>One command installs winferd and pairs it.</span></div></button>
+        </div></div>
+    </header>
+    <div class="kpis">
+      <div class="kpi"><div class="k">Online</div><div class="v">2<span> of 3</span></div><div class="s"><i class="dot ok"></i><i class="dot ok"></i><i class="dot" style="background:var(--warn)"></i>&nbsp;PC-RP-WORKS waiting</div></div>
+      <div class="kpi"><div class="k">Sessions running</div><div class="v">6</div><div class="s">${logos(['claude', 'codex', 'agy', 'opencode'])}&nbsp;on 2 machines</div></div>
+      <div class="kpi"><div class="k">Needs you</div><div class="v warn">1</div><div class="s">Traefik v3 on dane-server</div></div>
+      <div class="kpi"><div class="k">Links</div><div class="v"><span data-rtt="mbp" style="font-size:22px;color:var(--tx);font-weight:600">4</span><span> – 43 ms</span></div><div class="s">${I('wifi', 12)}All on LAN · relay standby</div></div>
+    </div>
+    <div class="sh"><h2>Paired machines</h2><span class="hint">3 machines</span>
+      <div class="right"><div class="seg"><button class="on">All</button><button>Online</button><button>Servers</button></div></div></div>
+    <div class="grid2">
+      ${M.map(cardA).join('')}
+      <div class="ghost-card"><div class="radar">${I(formIcon(NEAR.form), 22)}</div>
+        <div><div class="nm">${NEAR.name}</div><div style="margin-top:2px;font-size:12px">On this network · ${NEAR.os} · <span class="mono" style="font-size:11px">${NEAR.addr}</span></div></div>
+        <button class="btn">${I('link', 13)}Pair</button>
+        <div style="font-size:11.5px">You'll both confirm a 6-digit code.</div></div>
+    </div>
+    <div class="sh"><h2>This machine</h2></div>
+    ${meLine()}
+    ${thisMachineRows()}`;
+}
+
+// ---------- B: Master–detail ----------
+let selB = 'srv';
+function itemB(m) {
+  const r = running(m), warn = m.agents.input;
+  return `<button class="li ${selB === m.id ? 'on' : ''}" onclick="selB='${m.id}';render()">${devTile(m, 'sm')}
+    <div class="t"><b>${shortName(m)}</b><span>${linkText(m)}</span></div>${r ? `<span class="cnt ${warn ? 'warn' : ''}">${r}</span>` : ''}</button>`;
+}
+function detailB(m) {
+  const off = m.state !== 'up';
+  const memP = pct(m.mem[0], m.mem[1]), diskP = pct(m.disk[0], m.disk[1]);
+  const last = m.battery
+    ? `<div class="tile"><div class="k">${I('battery', 13)}Battery</div><div class="v">${m.battery}<span>%</span></div><div class="s">On battery · 5 h left</div><div class="track"><i style="width:${m.battery}%;background:var(--ok)"></i></div></div>`
+    : `<div class="tile"><div class="k">${I('clock', 13)}Uptime</div><div class="v">${m.uptimeLong}</div><div class="s">${off ? 'last known' : 'since Dec 7, 06:12'}</div></div>`;
+  const lat = m.hist, sorted = [...lat].sort((a, b) => a - b), p50 = Math.round(sorted[Math.floor(sorted.length * .5)]), p95 = Math.round(sorted[Math.floor(sorted.length * .95)]);
+  const max = Math.ceil(Math.max(...lat) * 1.2 / 5) * 5;
+  return `<div class="dh">${devTile(m, 'lg')}
+      <div class="who"><h2>${m.name}${m.kind === 'server' ? '<span class="badge">Server</span>' : ''}</h2>
+        <div class="sub">${linkPill(m)}<span>${m.os} · ${m.arch}${m.docker ? ' · Docker' : ''}</span><span>·</span><span>winfer ${m.ver}</span>${m.update ? `<span class="badge acc">${m.update} available</span>` : ''}</div></div>
+      <div class="acts"><button class="btn">${I('msg', 14)}Threads <span style="color:var(--tx3)">${m.threads}</span></button>
+        <button class="ib on" title="Notifications">${I('bell', 15)}</button>
+        <div class="menu-w"><button class="ib" onclick="openMenu(event,this,true)">${I('more', 16)}</button>${menuHtml(m).replace('class="menu"', 'class="menu" style="top:34px;bottom:auto"')}</div></div>
+    </div>
+    ${m.error ? `<div class="banner bad">${I('alert', 15)}<div class="grow"><b style="font-weight:500">Can't reach it.</b> ${m.error}</div><button class="btn xs" style="color:var(--tx)">${I('retry', 12)}Retry now</button></div>` : ''}
+    ${m.update ? `<div class="banner acc">${I('up', 15)}<div class="grow">winferd ${m.update} is out. Updating restarts it; its sessions come back on their own.</div><button class="btn xs pri">Update now</button></div>` : ''}
+    <div class="tiles">
+      <div class="tile"><div class="k">${I('cpu', 13)}CPU</div><div class="v">${m.cpu}<span>%</span></div><div class="s">${m.load}</div>${off ? '' : `<span data-spark="${m.id}-cpu" data-w="150" data-h="22" data-col="var(--acc)">${spark(m.cpuHist, 150, 22, 'var(--acc)')}</span>`}</div>
+      <div class="tile"><div class="k">${I('mem', 13)}Memory</div><div class="v">${m.mem[0]}<span> / ${m.mem[1]} GB</span></div><div class="s">${memP}% used</div><div class="track"><i style="width:${memP}%;background:${barCol(memP)}"></i></div></div>
+      <div class="tile"><div class="k">${I('disk', 13)}Disk</div><div class="v">${diskP}<span>%</span></div><div class="s">${size(m.disk[1] - m.disk[0])} free · ${size(m.disk[1])}</div><div class="track"><i style="width:${diskP}%;background:${barCol(diskP)}"></i></div></div>
+      ${last}
+    </div>
+    ${off ? '' : `<div class="blk"><div class="bh"><h3>Latency</h3><span class="hint">last 4 min · p50 ${p50} ms · p95 ${p95} ms</span>
+        <div class="right"><span class="lg"><i></i>LAN</span><span class="lg"><i class="rel"></i>Relay (standby)</span></div></div>
+      <div class="chart">${[0, .5, 1].map(f => `<div class="gl" style="top:${(1 - f) * 100}%"><span>${Math.round(max * f)} ms</span></div>`).join('')}
+        <span data-chart="${m.id}" data-max="${max}">${chartSvg(lat, max)}</span></div>
+      <div class="chart-x"><span>4 min ago</span><span>2 min</span><span>now</span></div></div>`}
+    <div class="blk"><div class="bh"><h3>Sessions</h3><span class="hint">${off ? 'last known' : `${running(m)} running${m.agents.done ? ` · ${m.agents.done} done` : ''}`}</span><div class="right"><a href="#">Show in sidebar →</a></div></div>
+      ${m.sessions.length ? `<div class="ses">${m.sessions.map(s => `<div class="s"><i class="dot ${s.st}"></i>${logo(s.prov)}<span class="ttl">${s.title}</span>
+        <span class="where">${I('folder', 12)}${s.ws}&nbsp;&nbsp;${I('branch', 12)}<span class="mono" style="font-size:11px">${s.br}</span></span><span class="tm ${s.st === 'n' ? 'warn' : ''}">${s.t}</span></div>`).join('')}</div>`
+        : `<div style="padding:18px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);color:var(--tx3);font-size:12.5px;text-align:center">Its 4 finished sessions show again once it's back.</div>`}
+    </div>
+    <div class="blk two">
+      <div><div class="bh"><h3>Connection</h3></div><div class="kv">
+        <div class="k">Path</div><div class="v">${off ? `<i class="dot" style="background:var(--warn)"></i>Waiting for it on the relay` : `<i class="dot ok"></i>Direct over LAN`}</div>
+        <div class="k">Address</div><div class="v"><span class="mono">${m.addr}</span></div>
+        <div class="k">Relay</div><div class="v"><span class="mono">${m.relay}</span></div>
+        <div class="k">Encryption</div><div class="v">${I('shield', 13)}Noise · key <span class="mono">${m.key}</span></div>
+        <div class="k">Paired</div><div class="v">${m.pairedLong}${off ? ` · seen ${m.lastSeen}` : ''}</div>
+      </div></div>
+      <div class="oni"><div class="bh" style="margin-bottom:0"><h3>On it</h3></div>
+        <div><div class="k">Workspaces · ${m.ws.length}</div><div class="chips">${m.ws.map(w => `<span class="chip">${I('folder', 12)}${w}</span>`).join('')}</div></div>
+        <div><div class="k">Agents installed</div><div class="chips">${m.prov.map(p => `<span class="prov">${logo(p)}${PNAME[p]}</span>`).join('')}</div></div>
+        ${m.phones ? `<div><div class="k">Phones paired with it</div><div class="chips"><span class="chip">${I('phone', 12)}iPhone 17 Pro${I('bell', 12)}</span></div></div>` : ''}
+      </div>
+    </div>
+    <div class="blk"><div class="bh"><h3>Preferences</h3></div><div class="rows">
+      <div class="r"><div class="lbl grow"><b>Notifications</b><span>Its agents finishing or needing you notify here.</span></div>${toggle(m.notify)}</div>
+      ${m.memory != null ? `<div class="r"><div class="lbl grow"><b>Sync Jarvis memory</b><span>Both desktops share what Jarvis remembers.</span></div>${toggle(m.memory)}</div>` : ''}
+      <div class="r"><div class="lbl grow"><b>Unpair ${shortName(m)}</b><span>Neither machine reaches the other's sessions until you pair again.</span></div><button class="btn danger" style="border-color:#f0707040">${I('unlink', 14)}Unpair…</button></div>
+    </div></div>`;
+}
+function chartSvg(vals, max) {
+  const w = 560, h = 96, n = vals.length;
+  const pts = vals.map((v, i) => [(i * w / (n - 1)).toFixed(1), (h - v / max * h).toFixed(1)]);
+  const d = 'M' + pts.map(p => p.join(' ')).join(' L');
+  return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><defs><linearGradient id="cg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5fd38d" stop-opacity=".22"/><stop offset="1" stop-color="#5fd38d" stop-opacity="0"/></linearGradient></defs>
+    <path d="${d} L${w} ${h} L0 ${h} Z" fill="url(#cg)"/><path d="${d}" fill="none" stroke="#5fd38d" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
+    <circle cx="${pts[n - 1][0]}" cy="${pts[n - 1][1]}" r="3" fill="#5fd38d" vector-effect="non-scaling-stroke"/></svg>`;
+}
+function viewB() {
+  const m = M.find(x => x.id === selB);
+  return `<header class="ph"><div class="grow"><h1>Connect</h1><p>Pair your other machines and servers.</p></div><span class="e2e">${I('lock', 12)}End-to-end encrypted</span></header>
+    <div class="mdw">
+      <aside class="mlist">
+        <div class="grp" style="padding-top:6px">This machine</div>
+        <button class="li">${devTile({ ...ME, state: 'me' }, 'sm')}<div class="t"><b>Mac Studio</b><span>LAN + relay · reachable</span></div></button>
+        <div class="grp">Paired<span>3</span></div>
+        ${M.map(itemB).join('')}
+        <div class="grp">On this network</div>
+        <div class="li">${devTile({ form: NEAR.form }, 'sm')}<div class="t"><b>${NEAR.name}</b><span>Not paired</span></div><button class="btn xs">Pair</button></div>
+        <button class="addm">${I('plus', 14)}Pair a machine or server</button>
+      </aside>
+      <section class="detail">${detailB(m)}</section>
+    </div>`;
+}
+
+// ---------- C: Network map + table ----------
+let openC = 'pc', tabC = 'machines';
+function mapC() {
+  // node anchors in a 816×250 box
+  const me = [408, 140], mbp = [138, 78], srv = [680, 78], pc = [680, 204], relay = [408, 30], nb = [138, 204];
+  const line = (a, b, cls) => `<path d="M${a[0]} ${a[1]} L${b[0]} ${b[1]}" class="${cls}"/>`;
+  const flow = (a, b, dur) => `<circle r="2.6" fill="#5fd38d"><animateMotion dur="${dur}s" repeatCount="indefinite" path="M${a[0]} ${a[1]} L${b[0]} ${b[1]}"/></circle>
+                                <circle r="2.6" fill="#5fd38d" opacity=".7"><animateMotion dur="${dur}s" begin="${dur / 2}s" repeatCount="indefinite" path="M${b[0]} ${b[1]} L${a[0]} ${a[1]}"/></circle>`;
+  const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const at = (p, html, cls = 'node') => `<div class="${cls}" style="left:${p[0]}px;top:${p[1]}px">${html}</div>`;
+  const node = (m, p) => at(p, `${devTile(m, 'sm')}<div><b>${shortName(m)}</b><span>${m.state === 'up' ? `${running(m)} running · up ${m.uptime}` : `seen ${m.lastSeen}`}</span></div>${running(m) ? `<i class="bub ${m.agents.input ? 'warn' : ''}">${running(m)}</i>` : ''}`, `node ${m.state !== 'up' ? 'off' : ''}`);
+  return `<div class="map"><svg class="lines" width="816" height="250" viewBox="0 0 816 250">
+      <style>.lan{stroke:#5fd38d;stroke-width:1.6;opacity:.75}.rel{stroke:#8b7cff;stroke-width:1.2;stroke-dasharray:4 4;opacity:.45}.off{stroke:#6f6f75;stroke-width:1.4;stroke-dasharray:1.5 5;stroke-linecap:round}.nb{stroke:#3a3a40;stroke-width:1.2;stroke-dasharray:2 4}</style>
+      ${line(me, relay, 'rel')}${line(relay, pc, 'rel')}${line(relay, srv, 'rel')}
+      ${line(me, mbp, 'lan')}${line(me, srv, 'lan')}${line(me, pc, 'off')}${line(me, nb, 'nb')}
+      ${flow(me, mbp, 1.4)}${flow(me, srv, 2.6)}
+    </svg>
+    ${at(relay, `${I('cloud', 13)}relay.winfer.dev`, 'relay')}
+    ${at(mid(me, mbp), '<span data-rtt="mbp">4 ms</span> · LAN', 'lab')}
+    ${at(mid(me, srv), '<span data-rtt="srv">43 ms</span> · LAN', 'lab')}
+    ${at([mid(me, pc)[0] - 6, mid(me, pc)[1] + 8], `${'✕'} no route`, 'lab bad')}
+    ${at(me, `${devTile({ ...ME, state: 'me' }, 'sm')}<div><b>Mac Studio</b><span>this Mac · :57063</span></div>`, 'node me')}
+    ${node(M[1], mbp)}${node(M[0], srv)}${node(M[2], pc)}
+    ${at(nb, `${devTile({ form: 'mini' }, 'sm')}<div><b>Mac mini</b><span>nearby · not paired</span></div><button class="btn xs" style="margin-left:6px">Pair</button>`, 'node off')}
+    <div class="maplegend"><span><i></i>LAN</span><span><i class="r"></i>Relay</span><span><i class="o"></i>Unreachable</span></div>
+  </div>`;
+}
+function rowC(m) {
+  const off = m.state !== 'up', memP = pct(m.mem[0], m.mem[1]), diskP = pct(m.disk[0], m.disk[1]), a = m.agents;
+  const cell = (p, small) => off ? `<span class="na">—</span>` : `<div class="cellm"><span>${p}%<small> ${small}</small></span><span class="track"><i style="width:${p}%;background:${barCol(p)}"></i></span></div>`;
+  return `<div class="tr ${openC === m.id ? 'open' : ''}" onclick="openC=openC==='${m.id}'?null:'${m.id}';render()">
+      <div class="who">${devTile(m, 'sm')}<div><div class="nmr"><b>${m.name}</b>${m.kind === 'server' ? '<span class="badge">Server</span>' : ''}</div><span class="os">${m.os} · ${m.arch}</span></div></div>
+      <div>${off ? `<span class="pill wait" style="padding:0 8px"><i class="dot" style="background:var(--warn)"></i>${m.lastSeen}</span>` : `<div class="row-f" style="gap:8px"><span style="font-variant-numeric:tabular-nums"><span data-rtt="${m.id}">${m.rtt} ms</span></span><span data-spark="${m.id}" data-w="44" data-h="14">${spark(m.hist.slice(-16), 44, 14)}</span></div><small style="color:var(--tx3);font-size:11px">LAN</small>`}</div>
+      <div>${cell(m.cpu, '')}</div>
+      <div>${off ? '<span class="na">—</span>' : `<div class="cellm"><span>${m.mem[0]}<small> / ${m.mem[1]} GB</small></span><span class="track"><i style="width:${memP}%;background:${barCol(memP)}"></i></span></div>`}</div>
+      <div>${cell(diskP, '')}</div>
+      <div class="agd">${off ? '<span class="na">—</span>' : `${a.working ? `<span><i class="dot w"></i>${a.working}</span>` : ''}${a.input ? `<span style="color:var(--warn)"><i class="dot n"></i>${a.input}</span>` : ''}${a.done ? `<span style="color:var(--tx3)"><i class="dot d"></i>${a.done}</span>` : ''}`}</div>
+      <div class="ver">${m.ver}${m.update ? I('up', 13) : ''}</div>
+      <div>${I('chevr', 15, 'chev')}</div>
+    </div>
+    <div class="xp ${openC === m.id ? 'open' : ''}">
+      ${m.error ? `<div class="banner bad" style="margin-top:12px">${I('alert', 15)}<div class="grow">${m.error}</div><button class="btn xs" style="color:var(--tx)">${I('retry', 12)}Retry now</button><button class="btn xs ghost">${I('copy', 12)}Copy diagnostics</button></div>` : ''}
+      <div class="cols">
+        <div><div class="k">Connection</div>
+          <div class="line">${off ? '<i class="dot" style="background:var(--warn)"></i>Relay connected, waiting for it' : '<i class="dot ok"></i>Direct over LAN'}</div>
+          <div class="line"><span class="mono" style="font-size:11.5px">${m.addr}</span></div>
+          <div class="line">${I('shield', 13)}Noise · <span class="mono" style="font-size:11.5px">${m.key.slice(0, 9)}</span></div>
+          <div class="line">${I('clock', 13)}Paired ${m.pairedLong}${off ? '' : ` · up ${m.uptimeLong}`}</div></div>
+        <div><div class="k">On it</div>
+          <div class="line">${I('folder', 13)}${m.ws.join(', ')}</div>
+          <div class="line">${logos(m.prov)}<span>${m.prov.map(p => PNAME[p]).join(', ')}</span></div>
+          <div class="line">${I('msg', 13)}${m.threads} threads${m.reviews ? ` · <span style="color:var(--acc)">${m.reviews} reviews waiting</span>` : ''}</div>
+          ${m.phones ? `<div class="line">${I('phone', 13)}iPhone 17 Pro paired with it</div>` : ''}</div>
+        <div><div class="k">Here</div>
+          <div class="line" style="justify-content:space-between">Notifications ${toggle(m.notify)}</div>
+          ${m.memory != null ? `<div class="line" style="justify-content:space-between">Sync Jarvis memory ${toggle(m.memory)}</div>` : `<div class="line" style="color:var(--tx3)">Servers don't sync memory.</div>`}</div>
+      </div>
+      <div class="acts"><button class="btn">${I('msg', 14)}Show its threads</button><button class="btn">${I('terminal', 14)}New terminal there</button><button class="btn">${I('chart', 14)}Usage</button>
+        ${m.update ? `<button class="btn acc">${I('up', 14)}Update to ${m.update}</button>` : ''}<span class="grow"></span><button class="btn danger">${I('unlink', 14)}Unpair…</button></div>
+    </div>`;
+}
+function viewC() {
+  const tabs = `<div class="tabs">
+      <button class="${tabC === 'machines' ? 'on' : ''}" onclick="tabC='machines';render()">${I('server', 14)}Machines <span class="cnt">3</span></button>
+      <button class="${tabC === 'pair' ? 'on' : ''}" onclick="tabC='pair';render()">${I('link', 14)}Pair</button>
+      <button class="${tabC === 'me' ? 'on' : ''}" onclick="tabC='me';render()">${I('studio', 14)}This machine</button></div>`;
+  const head = `<header class="ph"><div class="grow"><h1>Connect</h1><p>Pair your other machines and servers.</p></div><span class="e2e">${I('lock', 12)}End-to-end encrypted</span><button class="btn pri" onclick="tabC='pair';render()">${I('plus', 14)}Pair a machine</button></header>`;
+  if (tabC === 'pair') return head + tabs + pairingBody(true);
+  if (tabC === 'me') return head + tabs + meLine() + thisMachineRows();
+  return head + tabs + mapC() + `<div class="tbl"><div class="th"><span>Machine</span><span>Link</span><span>CPU</span><span>Memory</span><span>Disk</span><span>Sessions</span><span>Version</span><span></span></div>
+    ${M.map(rowC).join('')}<div class="tbl-end"></div></div>`;
+}
+
+// ---------- Pairing flow ----------
+function pairingBody(compact) {
+  const ringP = .78, C = 2 * Math.PI * 23;
+  return `${compact ? '' : `<div class="sh" style="margin-top:0"><h2>Pair a machine</h2><span class="hint">Open its sessions here, and yours there. Both sides get full control.</span><div class="right"><span class="e2e">${I('lock', 12)}End-to-end encrypted</span></div></div>`}
+    <div class="methods">
+      <button class="mth on"><span class="ic">${I('link', 16)}</span><b>Create a pair link</b><span>A one-time link to paste into Connect on the other machine.</span></button>
+      <button class="mth"><span class="ic">${I('scan', 16)}</span><b>Use a link or address</b><span>Paste the link the other machine made, or its host:port.</span></button>
+      <button class="mth"><span class="ic">${I('server', 16)}</span><b>Add a server</b><span>One command over SSH or Docker installs winferd and pairs it.</span></button>
+    </div>
+
+    <div class="stlab">State 1 · waiting for the other machine</div>
+    <div class="flow">
+      <div class="steps"><span class="stp on"><span class="n">1</span>Share the link</span><span class="bar2"></span><span class="stp"><span class="n">2</span>It joins</span><span class="bar2"></span><span class="stp"><span class="n">3</span>Compare the code</span></div>
+      <div class="linkbox"><span class="mono">winfer-connect:#p=eyJoIjoiNGYxYzI5YjAiLCJuIjoiTWFjIFN0dWRpbyB2b24gUmlja3kiLCJyIjoid3NzOi8vcmVsYXkud2luZmVyLmRldiJ9</span><button class="btn xs">${I('copy', 12)}Copy</button></div>
+      <div class="wait-row">
+        <div class="ring"><svg width="54" height="54"><circle cx="27" cy="27" r="23" fill="none" stroke="#262629" stroke-width="3"/><circle cx="27" cy="27" r="23" fill="none" stroke="#8b7cff" stroke-width="3" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - ringP)}"/></svg><span>7:48</span></div>
+        <div class="t grow"><b>Waiting for the other machine…</b><span>On it: Settings → Connect → Use a link. Or on a server: <span class="mono" style="font-size:11.5px">winferd pair '&lt;link&gt;'</span></span></div>
+        <button class="btn">Cancel</button>
+      </div>
+      <div class="warnline">${I('alert', 13)}Whoever has this link can pair with full control: only paste it on your own machines.</div>
+    </div>
+
+    <div class="stlab">State 2 · compare the code</div>
+    <div class="flow">
+      <div class="steps"><span class="stp done"><span class="n">${I('check', 11)}</span>Share the link</span><span class="bar2"></span><span class="stp done"><span class="n">${I('check', 11)}</span>It joined</span><span class="bar2"></span><span class="stp on"><span class="n">3</span>Compare the code</span></div>
+      <div class="cmp">
+        <div class="code"><i>4</i><i>8</i><i>2</i><span class="gap"></span><i>9</i><i>1</i><i>3</i></div>
+        <div class="grow"><div style="font-weight:600;font-size:14px">Does the MacBook Air show 482 913?</div><div style="color:var(--tx3);font-size:12px;margin-top:3px">Confirm on both screens. A different code means someone else has the link.</div></div>
+        <div style="display:flex;flex-direction:column;gap:6px"><button class="btn pri">${I('check', 14)}Codes match</button><button class="btn ghost">They don't match</button></div>
+      </div>
+      <div class="peerid">${devTile({ form: 'laptop' })}<div class="grow"><b>MacBook Air</b><span>macOS 26.1 · arm64 · winfer 0.49.0 · joined over LAN from <span class="mono" style="font-size:11.5px">192.168.178.70</span></span></div><span class="badge">Desktop</span></div>
+    </div>
+
+    <div class="stlab">State 3 · paired</div>
+    <div class="flow" style="display:flex;align-items:center;gap:16px">
+      <span class="okring">${I('check', 22)}</span>
+      <div class="grow"><div style="font-weight:600;font-size:14px">Paired with MacBook Air</div><div style="color:var(--tx3);font-size:12px;margin-top:2px">Its sessions show in the sidebar as threads. LAN · 3 ms</div></div>
+      <button class="btn ghost">${I('bell', 14)}Notifying</button><button class="btn ghost" style="color:var(--acc)">${I('brain', 14)}Memory synced</button><button class="btn">Show its threads</button>
+    </div>
+
+    <div class="stlab">Add a server</div>
+    <div class="flow">
+      <div class="row-f" style="gap:10px"><span style="font-weight:600">Run this on the server</span><span class="grow"></span><div class="seg"><button class="on">Linux / macOS</button><button>Docker</button></div></div>
+      <div class="cmdbox"><span class="p">$</span><code>curl -fsSL https://winfer.danehub.com/install.sh | sh -s -- --pair 'winfer-connect:#p=eyJoIjoiNGYxYzI5YjAi…'</code><button class="btn xs">${I('copy', 12)}Copy</button></div>
+      <div class="check">
+        <div class="ok">${I('check', 14)}Link made, expires in 9:12</div>
+        <div class="spin">${I('loader', 14, 'spinning')}Waiting for winferd to call in…</div>
+        <div class="todo">${I('clock', 14)}Compare the code it prints</div>
+      </div>
+      <div class="warnline">${I('alert', 13)}The command holds a one-time link with full control: only run it on your own servers.</div>
+    </div>`;
+}
+function viewP() {
+  return `<header class="ph"><div class="grow"><h1>Connect</h1><p>Pair your other machines and servers.</p></div></header>` + pairingBody(false) +
+    `<div class="note">In A this opens from “Pair a machine”; in B from “Pair a machine or server”; in C it is the Pair tab.</div>`;
+}
+
+// ---------- Everywhere else ----------
+function mchip(m, size = '', ms = true) {
+  const st = m.state === 'up' || m.state === 'me' ? '' : m.state === 'waiting' ? 'wait' : 'off';
+  const s = size === 'xs' ? 10 : size === 'lg' ? 14 : 12;
+  return `<span class="mchip ${size}"><span class="gw">${I(formIcon(m.form), s)}<i class="${st}"></i></span>${m.chipName || shortName(m)}${ms && m.state === 'up' ? `<span class="ms" data-rtt="${m.id}">${m.rtt} ms</span>` : ''}${m.state === 'waiting' ? '<span class="ms">waiting</span>' : ''}</span>`;
+}
+function hoverCard(m) {
+  const memP = pct(m.mem[0], m.mem[1]), diskP = pct(m.disk[0], m.disk[1]);
+  const mm = (k, v, p) => `<div>${k}<b>${v}</b><span class="track" style="display:block"><i style="width:${p}%;background:${barCol(p)}"></i></span></div>`;
+  return `<div class="hcard">
+    <div class="hh">${devTile(m)}<div class="grow" style="min-width:0"><b>${m.name}${m.kind === 'server' ? '<span class="badge">Server</span>' : ''}</b><span class="s2">${m.os} · winfer ${m.ver}</span></div>
+      <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">${linkPill(m)}<span data-spark="${m.id}" data-w="64" data-h="14">${spark(m.hist.slice(-24), 64, 14)}</span></div></div>
+    <div class="mm">${mm('CPU', m.cpu + '%', m.cpu)}${mm('Memory', `${m.mem[0]} / ${m.mem[1]} GB`, memP)}${mm('Disk', size(m.disk[1] - m.disk[0]) + ' free', diskP)}</div>
+    <div class="hs">${agentsLine(m.agents)}<span class="grow"></span>${logos(m.prov)}</div>
+    <div class="ha"><button>${I('msg', 15)}New thread</button><button>${I('terminal', 15)}Terminal</button><button>${I('globe', 15)}Browser</button><button>${I('folder', 15)}Files</button><button>${I('chart', 15)}Usage</button></div>
+    ${m.update ? `<div class="hu">${I('up', 13)}<span>winferd ${m.update} is out</span><a href="#">Update and restart</a></div>` : `<div class="hu">${I('clock', 12)}<span>Up ${m.uptime} · paired ${m.paired}</span><a href="#">Details →</a></div>`}
+  </div>`;
+}
+const mono = (t) => `<span class="mono2">${t}</span>`;
+function sidebarBefore() {
+  const tag = (n) => `<span class="oldtag"><i class="dot ok" style="width:5px;height:5px"></i>${n}</span>`;
+  const srv = `<span style="color:var(--tx3)">${I('server', 11)}</span>`;
+  return `<div class="side">
+    <div class="wsh">${mono('W')}winfer<span class="n">3 ${I('chevd', 11)}</span></div>
+    <div class="th2"><i class="dot w"></i><span class="tt">Machines UI overhaul</span><span class="tm2">8m</span></div>
+    <div class="th2"><i class="dot d"></i><span class="tt">Toasts on Windows</span><span class="tm2">1h</span></div>
+    <div class="wsh">${mono('H')}homelab ${tag('dane-server')}<span class="n">2 ${I('chevd', 11)}</span></div>
+    <div class="th2">${srv}<span class="tt">Migrate homelab to Traefik v3</span><span class="tm2">2m</span></div>
+    <div class="th2">${srv}<span class="tt">Grafana alerts</span><span class="tm2">3h</span></div>
+    <div class="wsh">${mono('A')}api-gateway ${tag('dane-server')}<span class="n">2 ${I('chevr', 11)}</span></div>
+    <div class="wsh">${mono('W')}winfer ${tag('dane-server')}<span class="n">2 ${I('chevr', 11)}</span></div>
+    <div class="wsh">${mono('W')}winfer ${tag('MacBook Pro von…')}<span class="n">2 ${I('chevr', 11)}</span></div>
+    <div class="wsh">${mono('D')}dotfiles ${tag('MacBook Pro von…')}<span class="n">1 ${I('chevr', 11)}</span></div>
+    <div class="wsh" style="opacity:.7">${mono('G')}game-engine <span class="oldtag" style="color:#a1a1aa;background:#ffffff10"><i class="dot" style="width:5px;height:5px"></i>PC-RP-WORKS</span><span class="n">0 ${I('chevr', 11)}</span></div>
+  </div>`;
+}
+function mrow(m, open = true, hl = false) {
+  const st = m.state === 'up' ? '' : 'wait', r = running(m);
+  return `<div class="mrow ${m.state !== 'up' ? 'off' : ''}" style="${hl ? 'background:var(--hov)' : ''}"><span class="g">${I(formIcon(m.form), 12)}<i class="st ${st}"></i></span>
+    <span class="nm2">${shortName(m)}</span>
+    ${m.state === 'up' ? `<span class="lat"><span data-rtt="${m.id}">${m.rtt} ms</span></span>${r ? `<span class="cnt2 ${m.agents.input ? 'warn' : ''}">${r}</span>` : ''}` : `<span class="lat">waiting · ${m.lastSeen.replace(' ago', '')}</span>`}
+    <span class="ell">${I('more', 14)}</span>${m.state === 'up' ? I(open ? 'chevd' : 'chevr', 11, 'chev') : ''}</div>`;
+}
+function sidebarAfter() {
+  return `<div class="side">
+    <div class="wsh">${mono('W')}winfer<span class="n">3 ${I('chevd', 11)}</span></div>
+    <div class="th2"><i class="dot w"></i><span class="tt">Machines UI overhaul</span><span class="tm2">8m</span></div>
+    <div class="th2"><i class="dot d"></i><span class="tt">Toasts on Windows</span><span class="tm2">1h</span></div>
+    <div class="gl2">Machines<span>2 of 3 online</span></div>
+    ${mrow(M[0], true, true)}
+    <div class="nest">
+      <div class="wsh">${mono('H')}homelab<span class="n">2 ${I('chevd', 11)}</span></div>
+      <div class="th2"><i class="dot n"></i><span class="tt">Migrate homelab to Traefik v3</span><span class="tm2 warn">needs you</span></div>
+      <div class="th2"><i class="dot d"></i><span class="tt">Grafana alerts</span><span class="tm2">3h</span></div>
+      <div class="wsh">${mono('A')}api-gateway<span class="n">2 ${I('chevr', 11)}</span></div>
+      <div class="wsh">${mono('W')}winfer<span class="n">2 ${I('chevr', 11)}</span></div>
+    </div>
+    ${mrow(M[1], false)}
+    ${mrow(M[2], false)}
+  </div>`;
+}
+function stripBefore() {
+  return `<div class="side" style="padding:8px 6px"><div style="display:flex;align-items:center;gap:8px;height:30px;padding:0 8px;border-radius:8px;border:1px solid var(--line2);background:#ffffff05;font-size:12.5px">
+    <span style="position:relative;display:grid;place-items:center;width:18px;height:18px;border-radius:5px;background:var(--hov);color:var(--tx3)">${I('server', 11)}<i class="dot ok" style="position:absolute;right:-2px;bottom:-2px;width:6px;height:6px"></i></span>
+    <b style="font-weight:500;flex:1">dane-server</b><span style="color:var(--tx3);font-size:10.5px">online</span><span style="color:var(--tx3)">${I('more', 13)}</span></div></div>`;
+}
+function stripAfter() {
+  const m = M[0], memP = pct(m.mem[0], m.mem[1]), diskP = pct(m.disk[0], m.disk[1]);
+  const mini = (k, p) => `<span style="display:flex;align-items:center;gap:5px;flex:1;min-width:0"><span style="color:var(--tx3)">${k}</span><span class="track" style="flex:1;height:3px"><i style="width:${p}%;background:${barCol(p)}"></i></span></span>`;
+  return `<div class="side" style="padding:8px 6px"><div style="border-radius:10px;border:1px solid var(--line2);background:#ffffff04;padding:8px 8px 9px">
+    <div style="display:flex;align-items:center;gap:8px"><span class="dev sm" style="width:26px;height:26px;border-radius:7px">${I('server', 13)}<i class="st ok" style="border-color:var(--app)"></i></span>
+      <div style="flex:1;min-width:0"><b style="font-weight:600;font-size:12.5px;display:block">dane-server</b><span style="color:var(--tx3);font-size:11px">LAN · <span data-rtt="srv">43 ms</span> · up 12 d</span></div>
+      <span data-spark="srv" data-w="44" data-h="16">${spark(m.hist.slice(-16), 44, 16)}</span><span style="color:var(--tx3)">${I('more', 14)}</span></div>
+    <div style="display:flex;gap:10px;margin-top:9px;font-size:10.5px">${mini('CPU', m.cpu)}${mini('Mem', memP)}${mini('Disk', diskP)}</div>
+    <div style="display:flex;align-items:center;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:11px">${agentsLine(m.agents).replaceAll('as"', 'as" style="font-size:11px"')}</div>
+  </div></div>`;
+}
+function menuBefore() {
+  return `<div class="oldmenu"><div>Show its browser</div><div>Browse files…</div><div>New workspace (folder or git clone)…</div><hr><div>Update winferd 0.48.2 → 0.49.0 and restart it</div></div>`;
+}
+function menuAfter() {
+  return `<div class="cmenu">
+    <div class="mh">${devTile(M[0], 'sm')}<div class="grow"><b>dane-server</b><span>LAN · 43 ms · 4 running · up 12 d</span></div></div>
+    <div class="it hl">${I('msg', 14)}New thread on dane-server<kbd>⌘N</kbd></div>
+    <div class="it">${I('terminal', 14)}New terminal</div>
+    <div class="it">${I('globe', 14)}Show its browser</div>
+    <div class="it">${I('folder', 14)}Browse files…</div>
+    <div class="it">${I('plus', 14)}New workspace (folder or git clone)…</div>
+    <hr>
+    <div class="it" style="color:var(--tx)">${I('up', 14)}<span>Update winferd</span><span class="r badge acc">0.48.2 → 0.49.0</span></div>
+    <hr>
+    <div class="it">${I('bell', 14)}Notifications<span class="r" style="color:var(--acc)">${I('check', 14)}</span></div>
+    <div class="it">${I('chart', 14)}Usage on dane-server</div>
+    <div class="it">${I('server', 14)}Machine details…</div>
+  </div>`;
+}
+function picker() {
+  const pi = (l, n, d, hl, dis) => `<div class="pi ${hl ? 'hl' : ''} ${dis ? 'dis' : ''}">${mono(l)}<span>${n}</span><span class="d">${d}</span></div>`;
+  return `<div class="picker">
+    <div class="q">${I('scan', 14)}Where should it run?<span style="margin-left:auto;font-size:11px">${I('chevd', 12)}</span></div>
+    <div class="pg">${I('studio', 12)}This Mac</div>
+    ${pi('W', 'winfer', '~/Coding/winfer', true)}${pi('D', 'dotfiles', '~/dotfiles')}
+    <div class="pg">${I('server', 12)}dane-server<span class="meta"><i class="dot ok" style="width:6px;height:6px"></i>LAN · 43 ms · <span style="color:var(--warn)">1 needs you</span></span></div>
+    ${pi('H', 'homelab', '~/homelab')}${pi('A', 'api-gateway', '~/srv/api')}${pi('W', 'winfer', '~/winfer')}
+    <div class="pg">${I('laptop', 12)}MacBook Pro<span class="meta"><i class="dot ok" style="width:6px;height:6px"></i>LAN · 4 ms</span></div>
+    ${pi('W', 'winfer', '~/Coding/winfer')}
+    <div class="pg">${I('monitor', 12)}PC-RP-WORKS<span class="meta"><i class="dot" style="width:6px;height:6px;background:var(--warn)"></i>waiting · seen 2 h ago</span></div>
+    ${pi('G', 'game-engine', 'starts once it\'s back', false, true)}
+    <div class="foot"><span>↑↓ move</span><span>↵ start here</span><span>⌘O open folder…</span><span style="margin-left:auto">Tab: next machine</span></div>
+  </div>`;
+}
+function threadHeader() {
+  return `<div class="thead">
+    <div class="bar3"><span class="crumb">${mchip(M[0], '', false)}${I('chevr', 12)}homelab${I('chevr', 12)}<b>Migrate homelab to Traefik v3</b></span><span class="grow"></span>${logo('claude')}<span class="badge warn">Needs you</span></div>
+    <div class="lost">${I('wifi', 14)}<div class="grow"><b style="color:var(--warn);font-weight:500">dane-server dropped off.</b> The agent keeps running there; you'll see what it did once it's back. Reconnecting in 4 s…</div><button class="btn xs" style="color:var(--tx)">${I('retry', 12)}Retry now</button></div>
+    <div class="bodyx">Thread content…</div>
+  </div>`;
+}
+function terminalTile() {
+  return `<div class="term"><div class="tb">${I('terminal', 13)}<span>zsh — homelab</span><span class="grow"></span>${mchip(M[0], 'xs')}<span style="color:var(--tx3)">${I('more', 13)}</span></div>
+    <div class="tbody">ricky@dane-server:~/homelab$ docker compose ps<br>traefik&nbsp;&nbsp;&nbsp;&nbsp;running&nbsp;&nbsp;0.0.0.0:443<br>grafana&nbsp;&nbsp;&nbsp;&nbsp;running&nbsp;&nbsp;3000/tcp<br>ricky@dane-server:~/homelab$ ▍
+      <div class="ov"><div class="ovc">${I('loader', 16, 'spinning')}<div><b style="font-weight:500">Reconnecting to dane-server…</b><span>Attempt 3 · last output 40 s ago · the shell keeps running there</span></div><button class="btn xs">Retry</button></div></div></div></div>`;
+}
+function smallPairs() {
+  return `<div class="grid2" style="gap:14px 26px">
+    <div><div class="cap">Usage · machine picker</div><div style="display:flex;flex-direction:column;gap:10px">
+      <div class="row-f" style="gap:10px"><span class="oldtxt" style="width:46px">today</span><span class="oldpill">${I('server', 13)}dane-server${I('chevd', 12)}</span></div>
+      <div class="row-f" style="gap:10px"><span class="oldtxt" style="width:46px;color:var(--acc);font-style:normal">new</span><div class="useg"><button>${I('studio', 13)}This Mac</button><button class="on">${I('server', 13)}dane-server<i class="dot ok"></i></button><button>${I('laptop', 13)}MacBook Pro<i class="dot ok"></i></button></div></div></div></div>
+    <div><div class="cap">Review · whose work it is</div><div style="display:flex;flex-direction:column;gap:10px">
+      <div class="row-f" style="gap:10px;font-size:12.5px"><span class="oldtxt" style="width:46px">today</span><b style="font-weight:600">Claude Code</b><span style="color:var(--tx3);display:flex;gap:4px;align-items:center">${I('server', 11)}on dane-server</span><span class="mono" style="color:var(--tx3);font-size:11.5px">traefik-v3</span></div>
+      <div class="row-f" style="gap:10px;font-size:12.5px"><span class="oldtxt" style="width:46px;color:var(--acc);font-style:normal">new</span><b style="font-weight:600">Claude Code</b>${mchip(M[0], 'xs')}<span class="mono" style="color:var(--tx3);font-size:11.5px;display:inline-flex;gap:4px;align-items:center">${I('branch', 11)}traefik-v3</span></div></div></div>
+    <div><div class="cap">Home · task rows</div><div style="display:flex;flex-direction:column;gap:10px">
+      <div class="row-f" style="gap:10px"><span class="oldtxt" style="width:46px">today</span><div class="task"><i class="dot w"></i><div class="tt">Migrate homelab to Traefik v3<span>on another machine · 2 min</span></div></div></div>
+      <div class="row-f" style="gap:10px"><span class="oldtxt" style="width:46px;color:var(--acc);font-style:normal">new</span><div class="task"><i class="dot n"></i><div class="tt">Migrate homelab to Traefik v3<span style="display:flex;align-items:center;gap:6px">${mchip(M[0], 'xs', false)}<span style="color:var(--warn)">needs you</span> · 2 min</span></div></div></div></div></div>
+    <div><div class="cap">Devices panel · which machine's phones</div><div style="display:flex;flex-direction:column;gap:10px">
+      <div class="row-f" style="gap:10px"><span class="oldtxt" style="width:46px">today</span><span class="oldpill">${I('monitor', 13)}PC-RP-WORKS (offline)${I('chevd', 12)}</span></div>
+      <div class="row-f" style="gap:10px;align-items:flex-start"><span class="oldtxt" style="width:46px;color:var(--acc);font-style:normal;margin-top:7px">new</span><div class="dpanel" style="width:100%">
+        <div class="dsel">${mchip(M[0], '', true)}<span style="color:var(--tx3);font-size:11.5px">2 devices</span><span style="margin-left:auto;color:var(--tx3)">${I('chevd', 12)}</span></div>
+        <div class="dev2" style="margin-top:6px;border-top:0">${I('phone', 14)}Pixel 9 <span>USB · mirroring at 60 fps</span></div>
+        <div class="dev2">${I('phone', 14)}iPhone 17 simulator <span>view only: install AXe there</span></div></div></div></div></div>
+  </div>`;
+}
+function accountsRows() {
+  const syn = (p, ok) => `<span class="sync ${ok ? '' : 'miss'}">${logo(p)}<span class="ck">${I(ok ? 'check' : 'more', 11)}</span></span>`;
+  return `<div class="srows">
+    <div class="sr">${devTile(M[0], 'sm')}<div class="who2 grow"><b>dane-server<span class="badge">Server</span></b><span>${syn('claude', 1)}${syn('codex', 1)}${syn('agy', 0)}<span>·</span>LAN · 43 ms</span></div><span style="color:var(--tx3);font-size:12px">2 of 3 synced</span><button class="btn pri">Sync 1 sign-in</button></div>
+    <div class="sr">${devTile(M[1], 'sm')}<div class="who2 grow"><b>MacBook Pro von Ricky</b><span>${syn('claude', 1)}${syn('codex', 1)}${syn('agy', 1)}<span>·</span>refreshed 12 min ago</span></div><span style="color:var(--ok);font-size:12px;display:flex;gap:5px;align-items:center">${I('check', 13)}All synced</span><button class="btn">Sync again</button></div>
+    <div class="sr" style="opacity:.6">${devTile(M[2], 'sm')}<div class="who2 grow"><b>PC-RP-WORKS</b><span>${syn('claude', 1)}${syn('codex', 0)}<span>·</span>waiting · seen 2 h ago</span></div><span style="color:var(--tx3);font-size:12px">Syncs when it's back</span><button class="btn" style="opacity:.5">Sync 1 sign-in</button></div>
+  </div>`;
+}
+function toasts() {
+  return `<div class="toasts">
+    <div class="toast">${devTile(M[1], 'sm')}<div class="grow"><b>MacBook Pro is back</b><span class="s3">LAN · 4 ms · 2 sessions running there</span></div><button class="btn xs ghost">Show</button></div>
+    <div class="toast">${devTile({ ...M[2], state: 'waiting' }, 'sm')}<div class="grow"><b>PC-RP-WORKS went offline</b><span class="s3">Its 4 sessions keep their place in the sidebar.</span></div></div>
+    <div class="toast">${devTile(M[0], 'sm')}<div class="grow"><b>winferd 0.49.0 for dane-server</b><span class="s3">Updating restarts it; sessions come back.</span></div><button class="btn xs acc">Update</button></div>
+  </div>`;
+}
+function viewS() {
+  const sec = (n, title, text, body) => `<section class="gs"><h3><span class="no">${n}</span>${title}</h3><p>${text}</p>${body}</section>`;
+  const chipRow = (sz) => M.map(m => mchip(m, sz)).join('') + mchip({ ...ME, state: 'me', chipName: 'This Mac' }, sz, false);
+  return [
+    sec(1, 'One machine chip, everywhere', 'Today a machine is a <b>purple pill</b> in the sidebar, a bare <b>server icon + “on X”</b> in Review, “<b>on another machine</b>” on Home tasks and “<b>(offline)</b>” in the device picker. One chip replaces all of them: the machine\'s own kind of computer (server, laptop, desktop, Mac mini, Studio), a status dot, and the round trip when it helps. Hovering any chip opens the machine card.',
+      `<div class="ba"><div><div class="cap">Today</div><div class="row-f" style="gap:8px"><span class="oldtag"><i class="dot ok" style="width:5px;height:5px"></i>dane-server</span><span style="color:var(--tx3);font-size:12px;display:flex;gap:4px;align-items:center">${I('server', 11)}on dane-server</span><span class="oldtxt">on another machine</span></div></div>
+       <div class="grow"><div class="cap new">New · xs / sm / lg</div><div style="display:flex;flex-direction:column;gap:8px"><div class="row-f" style="gap:6px">${chipRow('xs')}</div><div class="row-f" style="gap:6px">${chipRow('')}</div><div class="row-f" style="gap:6px">${chipRow('lg')}</div></div></div></div>`),
+    sec(2, 'Sidebar: machines get their own place', 'Remote workspaces stop being mixed into yours with a tag each. Under <b>Machines</b>, each paired machine is one row (kind, status, round trip, sessions running, a needs-you count) with its workspaces nested under it. An unreachable machine collapses to one dim row. Hover a machine for its card; right-click for its menu.',
+      `<div class="ba"><div><div class="cap">Today</div>${sidebarBefore()}</div><div><div class="cap new">New</div>${sidebarAfter()}</div><div><div class="cap new">Hover: machine card</div>${hoverCard(M[0])}</div></div>`),
+    sec(3, 'Filtered to one machine, and its menu', 'The strip at the top of the sidebar when it shows one machine\'s threads carries its health (CPU, memory, disk, live round trip) instead of “online”. The machine menu gets a header saying what it is, new thread and terminal first, the update as a highlighted item, and its notifications and usage.',
+      `<div class="ba"><div><div class="cap">Today</div>${stripBefore()}<div style="height:12px"></div>${menuBefore()}</div><div><div class="cap new">New</div>${stripAfter()}</div><div><div class="cap new">New · right-click</div>${menuAfter()}</div></div>`),
+    sec(4, 'Where a new thread runs', 'Today remote workspaces sit in the same list with the machine name as grey detail, and offline machines vanish. Grouped by machine instead, each group headed with its status and what\'s waiting there; an unreachable machine stays listed, greyed, so it doesn\'t look unpaired.',
+      `<div class="ba"><div>${picker()}</div><div class="grow"><div class="cap new">Thread on a paired machine</div>${threadHeader()}<div style="height:16px"></div><div class="cap new">Its terminal, while the link is down</div>${terminalTile()}</div></div>`),
+    sec(5, 'Usage, Review, Home and Devices', 'Small changes, same chip: Usage switches machines with a segmented control instead of a dropdown pill; Review and Home name the machine with the chip; the devices panel picks a machine with status and device count.', smallPairs()),
+    sec(6, 'Accounts → Other machines, and connection toasts', 'Which sign-ins each machine already has, per agent, instead of one “Sync N sign-ins” button. Machines coming back, dropping off and winferd updates show as toasts with the machine\'s icon.',
+      `<div class="ba"><div class="grow">${accountsRows()}</div>${toasts()}</div>`),
+  ].join('');
+}
+
+// ---------- shell ----------
+const PITCH = {
+  a: 'A · Fleet cards — a summary strip, then one card per machine: live link with latency sparkline, CPU / memory / disk, sessions by state, agents, workspaces, update. Unreachable ones keep their last numbers. Nearby machines appear as a card to pair.',
+  b: 'B · Master–detail — machines in a list on the left (with session counts), everything about the selected one on the right: stat tiles, live latency chart, its sessions, connection and encryption, what\'s on it, its preferences. Click machines in the list.',
+  c: 'C · Network map — a live map of how this Mac reaches each machine (LAN, relay, unreachable), then a dense table. Click a row to expand it. Tabs keep pairing and this machine\'s settings off the main view.',
+  s: 'Everywhere else — every other place a paired machine shows up: sidebar, machine strip and menu, the where-to-run picker, a remote thread and terminal, Usage, Review, Home, Devices, Accounts and toasts.',
+  p: 'Pairing flow — the same for every layout: pick how, then one panel per step with a countdown ring, the code in large digits next to who\'s asking, and a server install checklist.',
+};
+let V = 'a';
+function render() {
+  const g = V === 's';
+  document.getElementById('frame').style.display = g ? 'none' : '';
+  document.getElementById('gallery').style.display = g ? '' : 'none';
+  if (g) document.getElementById('gallery').innerHTML = viewS(); else document.getElementById('view').innerHTML = { a: viewA, b: viewB, c: viewC, p: viewP }[V]();
+  document.getElementById('pitch').textContent = PITCH[V];
+}
+document.getElementById('bar').addEventListener('click', e => {
+  const b = e.target.closest('button[data-v]'); if (!b) return;
+  V = b.dataset.v; document.querySelectorAll('#bar button').forEach(x => x.classList.toggle('on', x === b)); render();
+});
+function closeAll() { document.querySelectorAll('.menu.open,.pairpop.open').forEach(m => m.classList.remove('open')); }
+function openMenu(e, btn) { e.stopPropagation(); const m = btn.nextElementSibling, was = m.classList.contains('open'); closeAll(); if (!was) m.classList.add('open'); }
+function openPop(e) { e.stopPropagation(); const m = document.getElementById('pairpop'), was = m.classList.contains('open'); closeAll(); if (!was) m.classList.add('open'); }
+document.addEventListener('click', closeAll);
+
+// Live: the links' round trips move, as the app's 5 s pings would.
+let seed = 99; const rnd = () => (seed = (seed * 9301 + 49297) % 233280) / 233280;
+setInterval(() => {
+  for (const m of M) {
+    if (m.state !== 'up') continue;
+    const base = m.id === 'mbp' ? 4 : 42, jit = m.id === 'mbp' ? 1.4 : 5;
+    const v = Math.max(1, base + (rnd() - .5) * 2 * jit);
+    m.hist.push(v); m.hist.shift(); m.rtt = Math.round(v);
+    const c = Math.max(2, Math.min(95, m.cpuHist[m.cpuHist.length - 1] + (rnd() - .5) * 8)); m.cpuHist.push(c); m.cpuHist.shift();
+    document.querySelectorAll(`[data-rtt="${m.id}"]`).forEach(el => el.textContent = el.closest('.kpi') ? m.rtt : `${m.rtt} ms`);
+    document.querySelectorAll(`[data-spark="${m.id}"]`).forEach(el => el.innerHTML = spark(m.hist.slice(-(+el.dataset.w > 60 ? 24 : 16)), +el.dataset.w, +el.dataset.h));
+    document.querySelectorAll(`[data-spark="${m.id}-cpu"]`).forEach(el => el.innerHTML = spark(m.cpuHist, +el.dataset.w, +el.dataset.h, 'var(--acc)'));
+    document.querySelectorAll(`[data-chart="${m.id}"]`).forEach(el => el.innerHTML = chartSvg(m.hist, +el.dataset.max));
+  }
+}, 1600);
+render();
+</script>
+</body>
+</html>
