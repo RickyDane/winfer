@@ -1,6 +1,7 @@
 //! The backends behind `winfer code`. Each runs on its own thread and owns its process
 //! or HTTP stream; the TUI talks to it through a [`Handle`].
 
+pub mod acp;
 pub mod agy;
 pub mod chatgpt;
 pub mod claude;
@@ -30,10 +31,11 @@ pub enum Kind {
     ChatGpt,
     Claude,
     Codex,
-    /// Google Antigravity's CLI (`agy`).
+    /// Google Antigravity's CLI, over ACP (`agy acp`).
     Agy,
     /// Cursor's CLI (`cursor-agent`).
     Cursor,
+    /// OpenCode, over ACP (`opencode acp`).
     OpenCode,
     /// The pi coding agent (`pi`).
     Pi,

@@ -1,18 +1,15 @@
-//! OpenCode bridge: `opencode acp`, OpenCode's Agent Client Protocol server (JSON-RPC over
-//! stdio). One process holds the session: prompts stream back as `session/update`s, permission
-//! prompts come as `session/request_permission` requests answered by the TUI (or by the bridge
-//! itself, per mode), and `session/cancel` interrupts. Model, effort and the plan agent are the
-//! session's config options.
+//! OpenCode bridge: `opencode acp`, OpenCode's Agent Client Protocol server, through winfer's
+//! ACP client ([`super::acp`]). Model, effort and the plan agent are the session's config options;
+//! the `task` tool's subagents become tasks.
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::acp::{self, Agent, Call, Ctx};
 use super::{In, LineProcess, Opts};
-use crate::harness::diff;
-use crate::harness::event::{Approval, Cmd, Compacted, Compaction, Decision, Ev, Events, Mode, ModelInfo, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
+use crate::harness::event::{Ev, Events, Mode, ModelInfo, TaskEv};
 use crate::harness::tools::short_path;
 
 /// The models `opencode` offers, as `opencode/<provider>/<model>` specs; empty when it isn't installed.
@@ -100,771 +97,69 @@ fn config_env(existing: Option<&str>) -> String {
     config.to_string()
 }
 
-/// winfer's MCP servers (`name → { command, args, env }`, or `{ type: "http", url }`) as ACP's `mcpServers`.
-fn mcp_servers(servers: &serde_json::Map<String, Value>) -> Value {
-    let pairs = |v: &Value| -> Vec<Value> {
-        v.as_object().into_iter().flatten().map(|(k, v)| json!({ "name": k, "value": v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()) })).collect()
-    };
-    servers
-        .iter()
-        .map(|(name, s)| match s["url"].as_str() {
-            Some(url) => json!({ "type": "http", "name": name, "url": url, "headers": pairs(&s["headers"]) }),
-            None => json!({
-                "name": name,
-                "command": s["command"].as_str().unwrap_or(""),
-                "args": s["args"].as_array().cloned().unwrap_or_default(),
-                "env": pairs(&s["env"]),
-            }),
-        })
-        .collect()
-}
+/// OpenCode as an ACP [`Agent`]: `opencode acp`.
+pub struct OpenCode;
 
-/// What a request of ours was for, by its JSON-RPC id.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Pending {
-    Init,
-    Session,
-    /// Switching the model; the effort is set after it (its levels are the model's).
-    Model,
-    Config,
-    Effort,
-    Prompt,
-}
+impl Agent for OpenCode {
+    fn name(&self) -> &'static str {
+        "OpenCode"
+    }
 
-#[derive(Default)]
-struct Call {
-    name: String,
-    kind: String,
-    input: Value,
-    started: bool,
-    /// Last emitted (name, title, has_input) so updates only re-emit when richer info arrives.
-    last_name: String,
-    last_title: String,
-    last_has_input: bool,
-    /// Output text already shown.
-    shown: usize,
-    /// The file before a `write`, for its diff.
-    before: Option<String>,
-    /// The diff its permission prompt showed.
-    diff: Option<String>,
-    /// A `task` call announced as a subagent.
-    subagent: bool,
-}
+    fn command(&self, _opts: &Opts) -> (String, Vec<String>, Vec<(String, String)>) {
+        let config = config_env(std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref());
+        ("opencode".into(), vec!["acp".into()], vec![("OPENCODE_CONFIG_CONTENT".into(), config)])
+    }
 
-/// A permission prompt waiting on the user: OpenCode's request id and its options.
-struct Ask {
-    rpc: Value,
-    options: Vec<Value>,
-}
+    fn mode_value(&self, mode: Mode) -> &'static str {
+        if mode.plans() { "plan" } else { "build" }
+    }
 
-struct Bridge {
-    events: Events,
-    /// Lines for OpenCode, written by `run`.
-    outbox: Vec<Value>,
-    seq: u64,
-    pending: HashMap<u64, Pending>,
-    cwd: String,
-    mcp: Value,
-    resume: Option<String>,
-    session: Option<String>,
-    mode: Mode,
-    bg_owner: String,
-    /// The model and effort asked for (`provider/model`, OpenCode's effort level).
-    model: String,
-    effort: Option<String>,
-    /// The session's config options (model, effort, mode), as OpenCode last sent them.
-    config: Value,
-    shown_model: String,
-    /// A turn is open (TurnStart sent, TurnDone not yet).
-    busy: bool,
-    /// The running prompt's request id.
-    prompt: Option<u64>,
-    queue: VecDeque<UserMsg>,
-    /// Goes before the first message (ACP has no system prompt).
-    prefix: Option<String>,
-    allowed: Vec<String>,
-    calls: HashMap<String, Call>,
-    asks: HashMap<String, Ask>,
-    usage: Usage,
-    turn_tokens: TurnTokens,
-}
+    fn tool_title(&self, name: &str, input: &Value) -> String {
+        title(name, input)
+    }
 
-pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
-    let config = config_env(std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref());
-    let mut proc = match LineProcess::spawn("opencode", &["acp".to_string()], &[("OPENCODE_CONFIG_CONTENT", &config)], &opts.cwd, me) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = events.send(Ev::Exited(e));
+    /// The `task` tool is a subagent. OpenCode sends nothing from its session, so what's known
+    /// of it is what it was asked and, at the end, its report.
+    fn on_tool(&mut self, cx: &Ctx, id: &str, call: &mut Call) {
+        if call.name != "task" || call.subagent {
             return;
         }
-    };
-    let mut b = Bridge::new(&opts, events);
-    crate::harness::bg::set_mode(&b.bg_owner, b.mode);
-    b.request("initialize", json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false, "session": { "compaction": {} } } }), Pending::Init);
-    loop {
-        for out in std::mem::take(&mut b.outbox) {
-            if let Err(e) = proc.write(&out) {
-                b.emit(Ev::Error(format!("couldn't reach OpenCode: {e}")));
-            }
-        }
-        match super::recv(&rx) {
-            None => return,
-            Some(In::Line(line)) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    b.on_message(&v);
-                }
-            }
-            Some(In::Closed) => {
-                let _ = b.events.send(Ev::Exited(format!("OpenCode stopped: {}", proc.exit_reason())));
-                return;
-            }
-            Some(In::Cmd(cmd)) => {
-                if !b.on_cmd(cmd) {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-impl Bridge {
-    fn new(opts: &Opts, events: Events) -> Self {
-        // `provider/model#variant` picks the variant as the effort.
-        let (model, variant) = match opts.model.split_once('#') {
-            Some((m, v)) => (m.to_string(), Some(v.to_string())),
-            None => (opts.model.clone(), None),
-        };
-        Bridge {
-            events,
-            outbox: Vec::new(),
-            seq: 0,
-            pending: HashMap::new(),
-            cwd: opts.cwd.to_string_lossy().into_owned(),
-            mcp: mcp_servers(&opts.mcp),
-            resume: opts.resume.clone(),
-            session: None,
-            mode: opts.mode,
-            bg_owner: opts.bg_owner.clone(),
-            model,
-            effort: opts.effort.clone().or(variant),
-            config: Value::Null,
-            shown_model: String::new(),
-            busy: false,
-            prompt: None,
-            queue: VecDeque::new(),
-            prefix: opts.system.clone().filter(|_| opts.resume.is_none()),
-            allowed: opts.allowed_commands.clone(),
-            calls: HashMap::new(),
-            asks: HashMap::new(),
-            usage: Usage::default(),
-            turn_tokens: TurnTokens::default(),
-        }
-    }
-
-    fn emit(&self, ev: Ev) {
-        let _ = self.events.send(ev);
-    }
-
-    fn request(&mut self, method: &str, params: Value, kind: Pending) -> u64 {
-        self.seq += 1;
-        self.pending.insert(self.seq, kind);
-        self.outbox.push(json!({ "jsonrpc": "2.0", "id": self.seq, "method": method, "params": params }));
-        self.seq
-    }
-
-    fn respond(&mut self, id: Value, result: Value) {
-        self.outbox.push(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-    }
-
-    fn set_option(&mut self, id: &str, value: &str, kind: Pending) {
-        let Some(session) = self.session.clone() else { return };
-        self.request("session/set_config_option", json!({ "sessionId": session, "configId": id, "value": value }), kind);
-    }
-
-    /// The session's value of a config option (`model`, `effort`, `mode`).
-    fn option(&self, id: &str) -> Option<&Value> {
-        self.config.as_array()?.iter().find(|o| o["id"] == id)
-    }
-
-    fn agent(mode: Mode) -> &'static str {
-        if matches!(mode, Mode::Plan | Mode::YoloPlan) { "plan" } else { "build" }
-    }
-
-    /// Ready for prompts: the session is there and its settings applied.
-    fn ready(&self) -> bool {
-        self.session.is_some() && !self.pending.values().any(|p| matches!(p, Pending::Session | Pending::Model | Pending::Config | Pending::Effort))
-    }
-
-    fn set_effort(&mut self) {
-        let Some(option) = self.option("effort") else {
-            if self.effort.is_some() {
-                self.emit(Ev::Notice("This model has no effort levels in OpenCode.".into()));
-            }
-            return;
-        };
-        let level = match self.effort.as_deref() {
-            None | Some("") => "default",
-            Some("minimal") => "low",
-            Some(e) => e,
-        }
-        .to_string();
-        let offered = option["options"].as_array().into_iter().flatten().any(|o| o["value"] == level.as_str());
-        if offered {
-            self.set_option("effort", &level, Pending::Effort);
-        } else {
-            self.emit(Ev::Notice(format!("Effort `{level}` isn't available for this model in OpenCode.")));
-        }
-    }
-
-    fn on_cmd(&mut self, cmd: Cmd) -> bool {
-        match cmd {
-            Cmd::Send(msg) => self.send(msg),
-            Cmd::Steer(msg) if self.busy => {
-                self.emit(Ev::Notice("OpenCode takes this after the current turn.".into()));
-                self.queue.push_back(msg);
-            }
-            Cmd::Steer(msg) => self.send(msg),
-            Cmd::Interrupt => {
-                self.queue.clear();
-                for (_, ask) in std::mem::take(&mut self.asks) {
-                    self.respond(ask.rpc, json!({ "outcome": { "outcome": "cancelled" } }));
-                }
-                if let (Some(session), Some(_)) = (self.session.clone(), self.prompt) {
-                    self.outbox.push(json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session } }));
-                } else if self.busy {
-                    // Not sent yet (the session is still starting).
-                    self.busy = false;
-                    self.emit(Ev::TurnDone);
-                }
-            }
-            Cmd::Approve(id, decision) => {
-                let kind = match decision {
-                    Decision::Allow => "allow_once",
-                    Decision::Always => "allow_always",
-                    Decision::Deny => "reject_once",
-                };
-                self.answer(&id, kind);
-            }
-            Cmd::Answer(id, _) => self.answer(&id, "allow_once"),
-            Cmd::SetModel(model) => {
-                let (model, variant) = match model.split_once('#') {
-                    Some((m, v)) => (m.to_string(), Some(v.to_string())),
-                    None => (model, None),
-                };
-                self.model = model.clone();
-                if variant.is_some() {
-                    self.effort = variant;
-                }
-                if !model.is_empty() {
-                    self.set_option("model", &model, Pending::Model);
-                }
-            }
-            Cmd::SetEffort(e) => {
-                self.effort = e;
-                self.set_effort();
-            }
-            Cmd::SetMode(mode) => {
-                let was = Self::agent(self.mode);
-                self.mode = mode;
-                crate::harness::bg::set_mode(&self.bg_owner, mode);
-                if Self::agent(mode) != was {
-                    self.set_option("mode", Self::agent(mode), Pending::Config);
-                }
-            }
-            Cmd::Compact => self.send(UserMsg { text: "/compact".into(), images: Vec::new(), skill: None }),
-            // OpenCode compacts the session on its own when it fills up.
-            Cmd::SetCompaction { .. } => {}
-            // Its subagents (if any) run on the main model.
-            Cmd::SetSubagent { .. } | Cmd::SetUltracode(_) => {}
-            Cmd::Undo { .. } => self.emit(Ev::Undone(Err("OpenCode can't undo a turn from winfer code.".into()))),
-            Cmd::StopTask(id) if crate::harness::bg::stop(&id) => {}
-            Cmd::StopTask(_) => self.emit(Ev::Notice("OpenCode's sub-agents can't be stopped on their own; Esc stops the turn.".into())),
-            // Only Claude Code and Codex have accounts to move between.
-            Cmd::Failover(_) => {}
-            Cmd::Shutdown => return false,
-        }
-        true
-    }
-
-    fn send(&mut self, msg: UserMsg) {
-        if self.busy {
-            self.queue.push_back(msg);
-            return;
-        }
-        self.busy = true;
-        self.emit(Ev::TurnStart);
-        self.queue.push_front(msg);
-        self.flush();
-    }
-
-    /// Sends the next queued message once the session is ready and no prompt is running.
-    fn flush(&mut self) {
-        if self.prompt.is_some() || !self.ready() {
-            return;
-        }
-        let Some(msg) = self.queue.pop_front() else { return };
-        if !self.busy {
-            self.busy = true;
-            self.emit(Ev::TurnStart);
-        }
-        let mut text = match &msg.skill {
-            Some(skill) => format!("/{skill} {}", msg.text).trim_end().to_string(),
-            None => msg.text.clone(),
-        };
-        // Commands go as they are (the system prompt waits for the first real message).
-        if !text.starts_with('/') {
-            if let Some(prefix) = self.prefix.take() {
-                text = format!("{prefix}\n\n{text}");
-            }
-        }
-        let mut prompt = vec![json!({ "type": "text", "text": text })];
-        for path in &msg.images {
-            if let Some((media, data)) = crate::harness::tools::image_base64(path) {
-                prompt.push(json!({ "type": "image", "mimeType": media, "data": data }));
-            }
-        }
-        self.calls.clear();
-        (self.usage.turn, self.usage.turn_input, self.usage.turn_cached, self.usage.turn_streamed, self.usage.turn_active_ms) = (0, 0, 0, 0, 0);
-        self.turn_tokens = TurnTokens::default();
-        self.turn_tokens.window_start(std::time::Instant::now());
-        let session = self.session.clone().unwrap_or_default();
-        self.prompt = Some(self.request("session/prompt", json!({ "sessionId": session, "prompt": prompt }), Pending::Prompt));
-    }
-
-    /// Answers a permission prompt with the option of that kind.
-    fn answer(&mut self, id: &str, kind: &str) {
-        let Some(ask) = self.asks.remove(id) else { return };
-        let option = ask
-            .options
-            .iter()
-            .find(|o| o["kind"] == kind)
-            .or_else(|| ask.options.iter().find(|o| o["kind"].as_str().is_some_and(|k| k.starts_with(&kind[..kind.find('_').unwrap_or(0)]))))
-            .and_then(|o| o["optionId"].as_str());
-        let outcome = match option {
-            Some(option) => json!({ "outcome": { "outcome": "selected", "optionId": option } }),
-            None => json!({ "outcome": { "outcome": "cancelled" } }),
-        };
-        self.respond(ask.rpc, outcome);
-        if self.prompt.is_some() && self.calls.is_empty() && self.asks.is_empty() {
-            self.turn_tokens.window_start(std::time::Instant::now());
-        }
-    }
-
-    fn on_message(&mut self, v: &Value) {
-        match (v.get("method").and_then(Value::as_str), v.get("id")) {
-            (Some(method), Some(id)) => self.on_request(method, id.clone(), &v["params"]),
-            (Some("session/update"), None) => self.on_update(&v["params"]),
-            (Some(_), None) => {}
-            (None, Some(id)) => {
-                let Some(kind) = id.as_u64().and_then(|id| self.pending.remove(&id)) else { return };
-                self.on_response(kind, v);
-                self.flush();
-            }
-            (None, None) => {}
-        }
-    }
-
-    fn on_response(&mut self, kind: Pending, v: &Value) {
-        let error = v.get("error").map(|e| {
-            let message = e["message"].as_str().unwrap_or("request failed");
-            match e["data"].as_str().or_else(|| e["data"]["message"].as_str()) {
-                Some(data) if !data.is_empty() && data != message => format!("{message}: {data}"),
-                _ => message.to_string(),
-            }
-        });
-        let result = &v["result"];
-        match kind {
-            Pending::Init => {
-                if let Some(e) = error {
-                    self.emit(Ev::Exited(format!("OpenCode didn't start: {e}")));
-                    return;
-                }
-                let params = json!({ "sessionId": self.resume, "cwd": self.cwd, "mcpServers": self.mcp });
-                match self.resume.clone() {
-                    Some(_) => self.request("session/resume", params, Pending::Session),
-                    None => self.request("session/new", json!({ "cwd": self.cwd, "mcpServers": self.mcp }), Pending::Session),
-                };
-            }
-            Pending::Session => {
-                if let Some(e) = error {
-                    if self.resume.take().is_some() {
-                        // The session is gone: start a new one.
-                        self.emit(Ev::Notice(format!("Couldn't continue the OpenCode session ({e}); starting a new one.")));
-                        self.request("session/new", json!({ "cwd": self.cwd, "mcpServers": self.mcp }), Pending::Session);
-                    } else {
-                        self.emit(Ev::Exited(format!("OpenCode couldn't start a session: {e}")));
-                    }
-                    return;
-                }
-                let id = result["sessionId"].as_str().map(str::to_string).or_else(|| self.resume.clone()).unwrap_or_default();
-                self.session = Some(id.clone());
-                self.emit(Ev::Session(id));
-                self.config = result["configOptions"].clone();
-                let current = self.option("model").and_then(|o| o["currentValue"].as_str()).unwrap_or("").to_string();
-                if !self.model.is_empty() && self.model != current {
-                    let model = self.model.clone();
-                    self.set_option("model", &model, Pending::Model);
-                } else if self.effort.is_some() {
-                    self.set_effort();
-                }
-                let agent = Self::agent(self.mode);
-                if self.option("mode").and_then(|o| o["currentValue"].as_str()).is_some_and(|m| m != agent) {
-                    self.set_option("mode", agent, Pending::Config);
-                }
-                if !self.pending.values().any(|p| *p == Pending::Model) {
-                    self.show_model();
-                }
-            }
-            Pending::Model | Pending::Config | Pending::Effort => {
-                match error {
-                    Some(e) if kind == Pending::Effort => self.emit(Ev::Notice(format!("OpenCode didn't take the effort: {e}"))),
-                    Some(e) => self.emit(Ev::Error(format!("OpenCode: {e}"))),
-                    None => {
-                        if result["configOptions"].is_array() {
-                            self.config = result["configOptions"].clone();
-                        }
-                    }
-                }
-                if kind == Pending::Model && self.effort.is_some() {
-                    self.set_effort();
-                }
-                self.show_model();
-            }
-            Pending::Prompt => {
-                self.prompt = None;
-                if let Some(e) = error {
-                    self.emit(Ev::Error(e));
-                }
-                let now = std::time::Instant::now();
-                let u = &result["usage"];
-                if u.is_object() {
-                    let n = |k: &str| u[k].as_u64().unwrap_or(0);
-                    let input = n("inputTokens") + n("cachedReadTokens") + n("cachedWriteTokens");
-                    // OpenCode ACP reports reasoning tokens separately in `thoughtTokens`
-                    // (`totalTokens = input + output + thoughtTokens + cache`). Add them to output
-                    // unless `totalTokens` shows they are already included in `outputTokens`.
-                    let raw_output = n("outputTokens");
-                    let thought = n("thoughtTokens");
-                    let total = n("totalTokens");
-                    let output = if thought > 0 && (total == 0 || total >= input + raw_output + thought) {
-                        raw_output + thought
-                    } else {
-                        raw_output.max(thought)
-                    };
-                    self.usage.input += input;
-                    self.usage.cached += n("cachedReadTokens");
-                    self.usage.output += output;
-                    self.usage.turn_input = input;
-                    self.usage.turn_cached = n("cachedReadTokens");
-                    self.turn_tokens.exact(output);
-                    self.turn_tokens.turn_done_window(output, now);
-                    self.emit_usage();
-                } else {
-                    self.turn_tokens.window_pause(now);
-                }
-                match result["stopReason"].as_str() {
-                    Some("max_tokens") => self.emit(Ev::Notice("The model hit its output limit.".into())),
-                    Some("max_turn_requests") => self.emit(Ev::Notice("OpenCode stopped: too many steps in one turn.".into())),
-                    Some("refusal") => self.emit(Ev::Notice("The model declined to continue.".into())),
-                    _ => {}
-                }
-                // Prompts it never answered and unfinished calls end with the turn.
-                for (_, ask) in std::mem::take(&mut self.asks) {
-                    self.respond(ask.rpc, json!({ "outcome": { "outcome": "cancelled" } }));
-                }
-                for (id, call) in std::mem::take(&mut self.calls) {
-                    if call.subagent {
-                        self.emit(Ev::Task(TaskEv { id, status: Some("stopped".into()), ..Default::default() }));
-                    }
-                }
-                self.busy = false;
-                self.emit(Ev::TurnDone);
-            }
-        }
-    }
-
-    fn show_model(&mut self) {
-        let current = self.option("model").and_then(|o| o["currentValue"].as_str()).unwrap_or("").to_string();
-        if !current.is_empty() && current != self.shown_model {
-            self.shown_model = current.clone();
-            self.emit(Ev::Model(current));
-        }
-    }
-
-    fn emit_usage(&self) {
-        let mut u = self.usage.clone();
-        u.turn = self.turn_tokens.now();
-        u.turn_streamed = self.turn_tokens.streamed_total();
-        u.turn_active_ms = self.turn_tokens.active_ms();
-        self.emit(Ev::Usage(u));
-    }
-
-    fn on_request(&mut self, method: &str, id: Value, p: &Value) {
-        if method != "session/request_permission" {
-            self.outbox.push(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("winfer code doesn't support {method}") } }));
-            return;
-        }
-        self.turn_tokens.window_pause(std::time::Instant::now());
-        let tool = &p["toolCall"];
-        let call_id = tool["toolCallId"].as_str().unwrap_or("").to_string();
-        self.track(tool, true);
-        let call = self.calls.get(&call_id);
-        let name = call.map(|c| c.name.clone()).unwrap_or_default();
-        let kind = call.map(|c| c.kind.clone()).unwrap_or_default();
-        let input = call.map(|c| c.input.clone()).unwrap_or(Value::Null);
-        let key = format!("p{}", id.as_u64().map(|n| n.to_string()).unwrap_or_else(|| id.to_string()));
-        self.asks.insert(key.clone(), Ask { rpc: id, options: p["options"].as_array().cloned().unwrap_or_default() });
-        let command = input["command"].as_str().unwrap_or("");
-        let allowed = !command.is_empty() && self.allowed.iter().any(|c| command == c || command.starts_with(&format!("{c} ")));
-        let auto = match self.mode {
-            Mode::Yolo | Mode::YoloPlan => true,
-            Mode::AutoEdit => kind == "edit",
-            Mode::Ask | Mode::Plan => false,
-        };
-        if auto || allowed {
-            self.answer(&key, "allow_once");
-            return;
-        }
-        let diff = content_diff(&tool["content"]);
-        if let Some(c) = self.calls.get_mut(&call_id) {
-            c.diff = diff.clone();
-        }
-        let title = title(&name, &input);
-        let title = if title.is_empty() { tool["title"].as_str().unwrap_or(&name).to_string() } else { title };
-        let detail = match command {
-            "" => input["path"].as_str().or(input["url"].as_str()).unwrap_or("").to_string(),
-            c => c.to_string(),
-        };
-        self.emit(Ev::Approval(Approval { id: key, tool: name, title, detail, diff, ..Default::default() }));
-    }
-
-    /// Records what a `tool_call` / `tool_call_update` tells about a call, showing its card
-    /// immediately (even while `pending` / streaming arguments) and refining it as input arrives.
-    fn track(&mut self, t: &Value, _asking: bool) {
-        let Some(id) = t["toolCallId"].as_str() else { return };
-        let call = self.calls.entry(id.to_string()).or_default();
-        if let Some(name) = t["name"].as_str() {
-            call.name = name.to_string();
-        } else if call.name.is_empty() {
-            call.name = t["title"].as_str().unwrap_or("tool").to_string();
-        }
-        if let Some(kind) = t["kind"].as_str() {
-            call.kind = kind.to_string();
-        }
-        if t["rawInput"].as_object().is_some_and(|o| !o.is_empty()) {
-            call.input = t["rawInput"].clone();
-        }
-        if call.name == "write" && call.before.is_none() {
-            call.before = call.input["path"].as_str().or(call.input["filePath"].as_str()).map(|p| std::fs::read_to_string(p).unwrap_or_default());
-        }
-        let mut title = title(&call.name, &call.input);
-        if title.is_empty() {
-            title = t["title"].as_str().filter(|s| *s != call.name).unwrap_or("").to_string();
-        }
-        let has_input = call.input.as_object().is_some_and(|o| !o.is_empty());
-        let changed = !call.started || call.name != call.last_name || (!title.is_empty() && title != call.last_title) || (has_input && !call.last_has_input);
-        if changed {
-            call.started = true;
-            call.last_name = call.name.clone();
-            if !title.is_empty() {
-                call.last_title = title.clone();
-            }
-            call.last_has_input = call.last_has_input || has_input;
-            let ev = Ev::ToolStart { id: id.to_string(), name: call.name.clone(), title, input: call.input.clone() };
-            let _ = self.events.send(ev);
-        }
-        // The `task` tool is a subagent. OpenCode sends nothing from its session, so what's known
-        // of it is what it was asked and, at the end, its report.
-        if call.name == "task"
-            && !call.subagent
-            && let Some(agent) = call.input["subagent_type"].as_str()
-        {
-            call.subagent = true;
-            let text = |key: &str| call.input[key].as_str().map(str::to_string);
-            let _ = self.events.send(Ev::Task(TaskEv {
-                id: id.to_string(),
-                tool_id: Some(id.to_string()),
-                title: text("description"),
-                description: text("description"),
-                agent: Some(agent.to_string()),
-                prompt: text("prompt"),
-                status: Some("running".into()),
-                ..Default::default()
-            }));
-        }
-    }
-
-    fn compaction(&self, status: Option<&str>, error: Option<&str>) {
-        self.emit(Ev::Compaction(match status {
-            Some("in_progress" | "started") => Compaction::Started,
-            Some("completed") => Compaction::Done(Compacted::default()),
-            Some("failed") => Compaction::Failed(error.map(String::from)),
-            Some("cancelled") => Compaction::Failed(None),
-            _ => return,
+        let Some(agent) = call.input["subagent_type"].as_str() else { return };
+        call.subagent = true;
+        let text = |key: &str| call.input[key].as_str().map(str::to_string);
+        cx.emit(Ev::Task(TaskEv {
+            id: id.to_string(),
+            tool_id: Some(id.to_string()),
+            title: text("description"),
+            description: text("description"),
+            agent: Some(agent.to_string()),
+            prompt: text("prompt"),
+            status: Some("running".into()),
+            ..Default::default()
         }));
     }
 
-    fn on_update(&mut self, p: &Value) {
-        // Subagents' sessions (OpenCode's child-session updates) aren't shown.
-        if p["sessionId"].as_str().is_some_and(|s| Some(s) != self.session.as_deref()) {
+    fn on_tool_end(&mut self, cx: &Ctx, id: &str, call: &Call, ok: bool, output: &str, update: &Value) {
+        if !call.subagent {
             return;
         }
-        let u = &p["update"];
-        let text = || u["content"]["text"].as_str().unwrap_or("").to_string();
-        let id = || u["messageId"].as_str().unwrap_or("msg").to_string();
-        match u["sessionUpdate"].as_str().unwrap_or("") {
-            "agent_message_chunk" => {
-                let text = text();
-                if self.turn_tokens.streamed(&text) {
-                    self.emit_usage();
-                }
-                self.emit(Ev::TextDelta { id: id(), text });
-            }
-            "agent_thought_chunk" => {
-                let text = text();
-                if self.turn_tokens.streamed(&text) {
-                    self.emit_usage();
-                }
-                self.emit(Ev::ReasoningDelta { id: id(), text });
-            }
-            "tool_call" | "tool_call_update" => self.tool_update(u),
-            "plan" => {
-                let todos = u["entries"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|e| Todo { content: e["content"].as_str().unwrap_or("").to_string(), status: e["status"].as_str().unwrap_or("pending").to_string() })
-                    .collect();
-                self.emit(Ev::Todos(todos));
-            }
-            "usage_update" => {
-                self.usage.context = u["used"].as_u64().unwrap_or(self.usage.context);
-                self.usage.window = u["size"].as_u64().unwrap_or(self.usage.window);
-                if let Some(cost) = u["cost"]["amount"].as_f64() {
-                    self.usage.cost = Some(cost);
-                }
-                self.emit_usage();
-            }
-            "available_commands_update" => {
-                let skills = u["availableCommands"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|c| Some(Skill { name: c["name"].as_str()?.to_string(), description: c["description"].as_str().unwrap_or("").to_string() }))
-                    .collect();
-                self.emit(Ev::Skills(skills));
-            }
-            "config_option_update" => {
-                if u["configOptions"].is_array() {
-                    self.config = u["configOptions"].clone();
-                    self.show_model();
-                }
-            }
-            "compaction_update" => {
-                if let Some(parts) = u["summary"].as_array() {
-                    let summary: String = parts.iter().filter_map(|p| p["text"].as_str()).collect();
-                    self.emit(Ev::Compaction(Compaction::Summary(summary)));
-                }
-                self.compaction(u["status"].as_str(), u["error"].as_str());
-            }
-            "compaction_summary_chunk" => self.emit(Ev::Compaction(Compaction::Delta(text()))),
-            // Versions before those updates.
-            "session_info_update" => {
-                let c = &u["_meta"]["opencode/compaction"];
-                self.compaction(c["status"].as_str(), c["error"]["message"].as_str());
-            }
-            _ => {}
+        let report = task_report(output);
+        if !report.is_empty() {
+            cx.emit(Ev::Sub { task: id.to_string(), ev: Box::new(Ev::Text { id: format!("{id}-report"), text: report.to_string() }) });
         }
+        let model = &update["rawOutput"]["metadata"]["model"];
+        let model = model["providerID"].as_str().zip(model["modelID"].as_str()).map(|(p, m)| format!("{p}/{m}"));
+        cx.emit(Ev::Task(TaskEv { id: id.to_string(), status: Some(if ok { "done" } else { "failed" }.into()), model, ..Default::default() }));
     }
+}
 
-    fn tool_update(&mut self, u: &Value) {
-        self.track(u, false);
-        let Some(id) = u["toolCallId"].as_str() else { return };
-        let Some(call) = self.calls.get_mut(id) else { return };
-        let output = content_text(&u["content"]);
-        let status = u["status"].as_str().unwrap_or("");
-        // `pending` arrives while the model is still streaming tool-call arguments; pause only once
-        // the tool actually starts executing (`in_progress`) or asks for permission (`on_request`).
-        if status == "in_progress" {
-            self.turn_tokens.window_pause(std::time::Instant::now());
-        }
-        if status == "in_progress" && output.len() > call.shown && output.is_char_boundary(call.shown) {
-            let chunk = output[call.shown..].to_string();
-            call.shown = output.len();
-            let _ = self.events.send(Ev::ToolOutput { id: id.to_string(), chunk });
-            return;
-        }
-        if !matches!(status, "completed" | "failed") {
-            return;
-        }
-        let Some(call) = self.calls.remove(id) else { return };
-        let ok = status == "completed";
-        let output = if output.is_empty() { u["rawOutput"]["error"].as_str().unwrap_or("").to_string() } else { output };
-        let diff = if ok { edit_diff(&call, u) } else { None };
-        if call.subagent {
-            let report = task_report(&output);
-            if !report.is_empty() {
-                self.emit(Ev::Sub { task: id.to_string(), ev: Box::new(Ev::Text { id: format!("{id}-report"), text: report.to_string() }) });
-            }
-            let model = &u["rawOutput"]["metadata"]["model"];
-            let model = model["providerID"].as_str().zip(model["modelID"].as_str()).map(|(p, m)| format!("{p}/{m}"));
-            self.emit(Ev::Task(TaskEv { id: id.to_string(), status: Some(if ok { "done" } else { "failed" }.into()), model, ..Default::default() }));
-        }
-        self.emit(Ev::ToolEnd { id: id.to_string(), ok, output, diff });
-        if self.prompt.is_some() && self.calls.is_empty() && self.asks.is_empty() {
-            self.turn_tokens.window_start(std::time::Instant::now());
-        }
-    }
+pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
+    acp::run(OpenCode, opts, rx, me, events);
 }
 
 /// A `task` result without the wrapping OpenCode puts around the subagent's report.
 fn task_report(output: &str) -> &str {
     output.split_once("<task_result>").map_or(output, |(_, rest)| rest.rsplit_once("</task_result>").map_or(rest, |(report, _)| report)).trim()
-}
-
-/// The text parts of a tool call's ACP `content`.
-fn content_text(content: &Value) -> String {
-    content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["type"] == "content")
-        .filter_map(|c| c["content"]["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The diff parts of a tool call's ACP `content` (`{ type: "diff", path, oldText, newText }`).
-fn content_diff(content: &Value) -> Option<String> {
-    let out: String = content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["type"] == "diff")
-        .map(|c| diff::unified(&short_path(c["path"].as_str().unwrap_or("")), c["oldText"].as_str().unwrap_or(""), c["newText"].as_str().unwrap_or("")))
-        .collect();
-    (!out.is_empty()).then_some(out)
-}
-
-/// The diff a finished edit made: OpenCode's own, else from what its input says.
-fn edit_diff(call: &Call, u: &Value) -> Option<String> {
-    if let Some(d) = content_diff(&u["content"]) {
-        return Some(d);
-    }
-    let patches: String = u["rawOutput"]["metadata"]["files"].as_array().into_iter().flatten().filter_map(|f| f["patch"].as_str()).collect();
-    if !patches.is_empty() {
-        return Some(patches);
-    }
-    if call.diff.is_some() {
-        return call.diff.clone();
-    }
-    let input = &call.input;
-    let path = short_path(input["path"].as_str().or(input["filePath"].as_str())?);
-    match call.name.as_str() {
-        "edit" => Some(diff::unified(&path, input["oldString"].as_str()?, input["newString"].as_str()?)),
-        "write" => Some(diff::unified(&path, call.before.as_deref().unwrap_or(""), input["content"].as_str()?)),
-        _ => None,
-    }
 }
 
 /// A one-line summary of an OpenCode tool call for its card.
@@ -896,8 +191,9 @@ pub fn title(name: &str, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::event::{Cmd, Compacted, Compaction, Decision, UserMsg};
 
-    fn bridge(mode: Mode) -> (Bridge, Receiver<Ev>) {
+    fn bridge(mode: Mode) -> (acp::Client<OpenCode>, Receiver<Ev>) {
         let (tx, rx) = channel();
         let opts = Opts {
             cwd: "/tmp".into(),
@@ -916,7 +212,7 @@ mod tests {
             sub_effort: None,
             account: None,
         };
-        let mut b = Bridge::new(&opts, tx);
+        let mut b = acp::Client::new(OpenCode, &opts, tx);
         b.session = Some("ses_1".into());
         (b, rx)
     }
@@ -1022,7 +318,7 @@ mod tests {
     fn mcp_servers_become_acp_servers() {
         let mut servers = serde_json::Map::new();
         servers.insert("winfer".into(), json!({ "command": "/bin/winfer", "args": ["mcp-stdio"], "env": { "A": "1" } }));
-        let acp = mcp_servers(&servers);
+        let acp = acp::mcp_servers(&servers);
         assert_eq!(acp[0], json!({ "name": "winfer", "command": "/bin/winfer", "args": ["mcp-stdio"], "env": [{ "name": "A", "value": "1" }] }));
     }
 
