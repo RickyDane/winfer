@@ -133,6 +133,7 @@ fn run(args: &[String]) {
     }
     eprintln!("winferd {} · {} · data in {}", env!("CARGO_PKG_VERSION"), connect.status().name, backend::data_dir().display());
     on_stop_signal();
+    winfer_core::machine::warm();
     loop {
         std::thread::sleep(Duration::from_secs(1));
         if STOPPING.load(std::sync::atomic::Ordering::Relaxed) {

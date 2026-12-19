@@ -593,6 +593,16 @@ impl Host {
         let ok = || json!({"t": "ack", "ok": true});
         let no = |e: &str| json!({"t": "ack", "ok": false, "error": e});
         match kind {
+            // How this server is doing, for its card on the paired desktops (off this thread: the
+            // first reading samples the CPU).
+            "machine.get" => {
+                let (peer, id) = (peer.to_string(), msg["id"].clone());
+                std::thread::spawn(move || {
+                    let mut info = winfer_core::machine::info(crate::update::VERSION);
+                    info["id"] = id;
+                    send_to(&peer, info);
+                });
+            }
             "panes.get" => {
                 if !peer.starts_with("phone:") {
                     connect::subscribe(peer);

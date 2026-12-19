@@ -176,6 +176,10 @@ pub struct ServerInfo {
     pub health: Option<String>,
     /// Phones paired with it directly: (device id, name, notifications on).
     pub phones: Vec<(String, String, bool)>,
+    pub os: String,
+    pub arch: String,
+    /// How it was doing when it last sent its mirror (a winferd from before `machine.get`).
+    pub stats: Option<super::machines::Stats>,
 }
 
 fn gb(bytes: f64) -> String {
@@ -208,6 +212,9 @@ impl ServerInfo {
             caps: v["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect(),
             health: health(&v["stats"]),
             phones: v["phones"].as_array().into_iter().flatten().filter_map(|p| Some((p["deviceId"].as_str()?.to_string(), p["name"].as_str().unwrap_or("Phone").to_string(), p["push"] == true))).collect(),
+            os: v["os"].as_str().unwrap_or_default().to_string(),
+            arch: v["arch"].as_str().unwrap_or_default().to_string(),
+            stats: super::machines::Stats::parse(&v["stats"]),
         })
     }
 }
@@ -215,6 +222,8 @@ impl ServerInfo {
 #[derive(Default)]
 pub(super) struct ConnectClient {
     pub mirrors: HashMap<String, Mirror>,
+    /// What each paired machine is and how it's doing (`machine.get`), and its link over time.
+    pub machines: super::machines::Machines,
     /// Sessions there whose thread was closed here (peer, pane): not listed again while they run.
     pub dismissed: HashMap<(String, String), Instant>,
     /// This machine's threads as the others were last told, and when.
@@ -363,6 +372,8 @@ impl Root {
         let peer = payload["peer"].as_str().unwrap_or_default().to_string();
         if payload["up"] == true {
             self.connect_request(&peer, json!({"t": "panes.get"}), None);
+            self.connect_request(&peer, json!({"t": "machine.get"}), None);
+            self.machines_tick(cx);
             self.memory_greet(&peer);
             self.shared_usage_peer_up(&peer);
             self.viewer.update(cx, |v, cx| v.on_peer_up(&peer, cx));
@@ -690,6 +701,8 @@ impl Root {
             crate::connect::send(&peer, a);
         };
         match kind {
+            "machine.get" => self.answer_machine_get(&peer, msg, cx),
+            "machine" => self.on_machine_info(&peer, msg, cx),
             "hello" | "mem.hello" | "mem.delta" | "mem.ack" => self.on_memory_message(&peer, msg, cx),
             "workspace.remove" => {
                 let key = msg["workspaceId"].as_str().or(msg["name"].as_str()).unwrap_or_default().to_string();
@@ -2474,7 +2487,7 @@ impl Root {
         items
     }
 
-    fn browse_remote_files(&mut self, peer: &str, ws: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn browse_remote_files(&mut self, peer: &str, ws: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let start = ws.and_then(|id| self.connect.mirrors.get(peer)?.workspace_roots.get(id).cloned());
         self.update_state(cx, |s| {
             s.browser_open = true;
@@ -2484,7 +2497,7 @@ impl Root {
         self.viewer.update(cx, |v, cx| v.browse_remote(Some(peer), start, window, cx));
     }
 
-    fn show_remote_browser(&mut self, peer: &str, ws: Option<&str>, cx: &mut Context<Self>) {
+    pub(super) fn show_remote_browser(&mut self, peer: &str, ws: Option<&str>, cx: &mut Context<Self>) {
         let shown = self.browser.update(cx, |b, cx| b.show_server(peer, ws, cx));
         if shown {
             self.reveal_browser(cx);

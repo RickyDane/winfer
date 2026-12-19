@@ -22,6 +22,8 @@ pub(super) struct ConnectPage {
     prompted: Option<String>,
     /// The link being shown is for a server: show the install commands (`Some(docker)`).
     server: Option<bool>,
+    /// The machine shown on the right: a peer id, `ME` or `PAIR`; None picks one.
+    pub selected: Option<String>,
 }
 
 /// The relay's installer and the published image (native/crates/winferd).
