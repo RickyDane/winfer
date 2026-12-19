@@ -104,7 +104,12 @@ impl MachineInfo {
     /// "macOS 26.1 · arm64".
     pub fn system(&self) -> String {
         let os = if self.os_name.is_empty() { os_label(&self.os) } else { self.os_name.clone() };
-        [os, self.arch.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+        let arch = match self.arch.as_str() {
+            "aarch64" => "arm64".to_string(),
+            "x86_64" => "x64".to_string(),
+            a => a.to_string(),
+        };
+        [os, arch].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
     }
 }
 
@@ -263,7 +268,13 @@ pub(super) fn level_color(pct: f32, c: Colors) -> Hsla {
 }
 
 pub(super) fn gb(bytes: f64) -> String {
-    if bytes >= 1e12 { format!("{:.1} TB", bytes / 1e12) } else { format!("{:.1} GB", bytes / 1e9) }
+    if bytes >= 1e12 {
+        format!("{:.1} TB", bytes / 1e12)
+    } else if bytes >= 100e9 {
+        format!("{:.0} GB", bytes / 1e9)
+    } else {
+        format!("{:.1} GB", bytes / 1e9)
+    }
 }
 
 /// "12 d 4 h", "3 h 10 min", "8 min".
@@ -376,7 +387,7 @@ pub(super) fn device_tile(c: Colors, icon: Icon, reach: Option<Reach>, size: f32
 }
 
 /// "● 3 working  ● 1 needs you  ● 2 done" for a machine's sessions.
-pub(super) fn sessions_line(c: Colors, working: usize, input: usize, done: usize, size: Pixels) -> Div {
+pub(super) fn sessions_line(c: Colors, (working, input, done, total): (usize, usize, usize, usize), size: Pixels) -> Div {
     let item = |color: Hsla, text: String, fg: Hsla| div().flex().items_center().gap(SP_2).flex_shrink_0().text_color(fg).child(div().size(px(6.0)).rounded_full().bg(color)).child(text);
     let mut row = div().flex().items_center().gap(SP_5).text_size(size).min_w_0().overflow_hidden();
     if working > 0 {
@@ -388,7 +399,11 @@ pub(super) fn sessions_line(c: Colors, working: usize, input: usize, done: usize
     if done > 0 {
         row = row.child(item(c.success, format!("{done} done"), c.muted));
     }
-    if working + input + done == 0 {
+    let idle = total.saturating_sub(working + input + done);
+    if idle > 0 {
+        row = row.child(item(c.subtle, format!("{idle} idle"), c.muted));
+    }
+    if total == 0 {
         row = row.child(div().text_color(c.subtle).child("No sessions"));
     }
     row
@@ -601,19 +616,19 @@ impl Root {
     /// The card a machine's chip shows on hover: what it is, its link, its numbers, its sessions
     /// and what can be started there.
     pub(super) fn machine_card_view(&self, m: &MachineView, c: Colors, cx: &mut Context<Self>) -> MachineCard {
-        let (working, input, done) = self.machine_sessions(&m.peer);
+        let sessions = self.machine_sessions(&m.peer);
         let providers = self.connect.mirrors.get(&m.peer).map(|mi| mi.providers.iter().map(|(id, _)| id.clone()).collect()).unwrap_or_default();
         let rtt: Vec<f32> = self.connect.machines.peers.get(&m.peer).map(|l| l.rtt.iter().rev().take(40).rev().cloned().collect()).unwrap_or_default();
-        MachineCard { root: cx.entity().downgrade(), m: m.clone(), c, working, input, done, providers, rtt }
+        MachineCard { root: cx.entity().downgrade(), m: m.clone(), c, sessions, providers, rtt }
     }
 
-    /// A machine's sessions: (working, needing you, done).
-    pub(super) fn machine_sessions(&self, peer: &str) -> (usize, usize, usize) {
+    /// A machine's sessions: (working, needing you, done, all of them).
+    pub(super) fn machine_sessions(&self, peer: &str) -> (usize, usize, usize, usize) {
         use crate::model::AgentStatus as S;
-        let Some(mirror) = self.connect.mirrors.get(peer) else { return (0, 0, 0) };
-        let live = mirror.panes.iter().filter(|p| !p.archived);
+        let Some(mirror) = self.connect.mirrors.get(peer) else { return (0, 0, 0, 0) };
+        let live: Vec<_> = mirror.panes.iter().filter(|p| !p.archived && !p.orchestrator).collect();
         let (mut w, mut n, mut d) = (0, 0, 0);
-        for p in live {
+        for p in &live {
             match p.status {
                 S::Working => w += 1,
                 S::NeedsInput => n += 1,
@@ -621,7 +636,7 @@ impl Root {
                 _ => {}
             }
         }
-        (w, n, d)
+        (w, n, d, live.len())
     }
 
     /// Opens Settings → Connect on a machine.
@@ -644,9 +659,7 @@ pub struct MachineCard {
     root: WeakEntity<Root>,
     m: MachineView,
     c: Colors,
-    working: usize,
-    input: usize,
-    done: usize,
+    sessions: (usize, usize, usize, usize),
     providers: Vec<String>,
     rtt: Vec<f32>,
 }
@@ -695,7 +708,7 @@ impl Render for MachineCard {
             .children(numbers)
             .when(!up, |d| d.child(div().px(SP_6).pb(SP_6).text_size(T_XS).text_color(if m.error.is_some() { c.danger } else { c.subtle }).child(m.error.clone().unwrap_or_else(|| "Its sessions show again once it's back.".into()))))
             .child(div().flex().items_center().gap(SP_4).px(SP_6).py(SP_4).border_t_1().border_color(c.border)
-                .child(sessions_line(c, self.working, self.input, self.done, T_XS).flex_1())
+                .child(sessions_line(c, self.sessions, T_XS).flex_1())
                 .child(div().flex().children(self.providers.iter().take(5).map(|p| crate::ui::code_pickers::mark(c, p, 13.0, 1.0)))))
             .when(up, |d| d.child(div().flex().gap(SP_1).p(SP_3).border_t_1().border_color(c.border)
                 .child(act("card-thread", IconName::MessageSquare, "New thread", cx))
@@ -756,7 +769,7 @@ mod tests {
             "stats": {"cpus": 12, "load": 3.1, "cpu": 26.4, "memTotal": 36e9, "memUsed": 18e9, "diskTotal": 1e12, "diskUsed": 6.8e11, "uptime": 266400,
                 "battery": {"percent": 72, "charging": false, "plugged": false, "minutes": 303}}}"#).unwrap();
         let info = MachineInfo::parse(&v);
-        assert_eq!(info.system(), "macOS 26.1 · aarch64");
+        assert_eq!(info.system(), "macOS 26.1 · arm64");
         let s = info.stats.unwrap();
         assert_eq!(s.cpu_pct(), Some(26.4));
         assert_eq!(s.mem_pct().map(f32::round), Some(50.0));
