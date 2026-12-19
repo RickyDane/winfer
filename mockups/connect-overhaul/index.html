@@ -588,7 +588,7 @@ const M = [
     ] },
   { id: 'pc', name: 'PC-RP-WORKS', kind: 'desktop', form: 'desktop', os: 'Windows 11', arch: 'x86_64', ver: '0.48.0',
     state: 'waiting', lastSeen: '2 h ago', error: 'WebSocket protocol error: Connection reset without closing handshake',
-    addr: '192.168.178.57:57063', relay: 'relay.winfer.dev · connected', cpu: 8, load: 'load 0.6 / 16', mem: [11.4, 32], disk: [1210, 2000], uptime: '—',
+    addr: '192.168.178.57:57063', relay: 'relay.winfer.dev · connected', cpu: 8, load: 'load 0.6 / 16', mem: [11.4, 32], disk: [1210, 2000], uptime: '—', uptimeLong: '—',
     agents: { done: 4 }, ws: ['game-engine', 'winfer'], prov: ['claude', 'codex'], threads: 6, paired: 'Feb 2', pairedLong: 'Feb 2, 2026',
     notify: true, memory: true, key: '19BE 0C3A 66D4 E801', sessions: [] },
 ];
@@ -730,7 +730,7 @@ function detailB(m) {
   const last = m.battery
     ? `<div class="tile"><div class="k">${I('battery', 13)}Battery</div><div class="v">${m.battery}<span>%</span></div><div class="s">On battery · 5 h left</div><div class="track"><i style="width:${m.battery}%;background:var(--ok)"></i></div></div>`
     : `<div class="tile"><div class="k">${I('clock', 13)}Uptime</div><div class="v">${m.uptimeLong}</div><div class="s">${off ? 'last known' : 'since Dec 7, 06:12'}</div></div>`;
-  const lat = m.hist, sorted = [...lat].sort((a, b) => a - b), p50 = Math.round(sorted[Math.floor(sorted.length * .5)]), p95 = Math.round(sorted[Math.floor(sorted.length * .95)]);
+  const lat = m.hist || [1], sorted = [...lat].sort((a, b) => a - b), p50 = Math.round(sorted[Math.floor(sorted.length * .5)]), p95 = Math.round(sorted[Math.floor(sorted.length * .95)]);
   const max = Math.ceil(Math.max(...lat) * 1.2 / 5) * 5;
   return `<div class="dh">${devTile(m, 'lg')}
       <div class="who"><h2>${m.name}${m.kind === 'server' ? '<span class="badge">Server</span>' : ''}</h2>
