@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>winfer code · Swarm timeline</title>
+<style>
+:root {
+  --app: #0f0f11; --panel: #161618; --raised: #1e1e21; --hover: #1c1c1f; --active: #262628;
+  --border: #232325; --border2: #2d2d2f;
+  --fg: #ececee; --muted: #9d9da6; --subtle: #66666e;
+  --accent: #8b7cff; --ok: #5fd38d; --warn: #f2b84b; --bad: #f07171;
+  --faint: rgba(236, 236, 238, .06); --stage: #0b0b0d; --shadow: #0009;
+  --sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+  color-scheme: dark;
+}
+:root.light {
+  --app: #ececf0; --panel: #f7f7f9; --raised: #ffffff; --hover: #efeff3; --active: #e4e4ea;
+  --border: #e5e5ea; --border2: #d9d9df;
+  --fg: #18181b; --muted: #55555e; --subtle: #8e8e97;
+  --accent: #4f5ff0; --ok: #16a34a; --warn: #b7740c; --bad: #dc2626;
+  --faint: rgba(24, 24, 27, .05); --stage: #dcdce3; --shadow: #0002;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { font: 13px/1.5 var(--sans); letter-spacing: -.003em; color: var(--fg); background: var(--stage); display: flex; flex-direction: column; align-items: center; padding: 18px 18px 56px; gap: 12px; -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; letter-spacing: inherit; }
+.i { flex-shrink: 0; display: block; }
+.grow { flex: 1; }
+.num { font-variant-numeric: tabular-nums; }
+.sub { color: var(--subtle); }
+.mut { color: var(--muted); }
+code { font: 12px var(--mono); color: var(--fg); background: var(--faint); padding: 0 3px; border-radius: 3px; overflow-wrap: anywhere; }
+.who { font-weight: 500; color: var(--fg); }
+.arr { color: var(--subtle); margin: 0 4px; }
+.lnk { color: var(--muted); font-size: 12px; }
+.lnk:hover { color: var(--fg); }
+.lnk.danger:hover { color: var(--bad); }
+
+/* review chrome */
+.bar { width: 1180px; display: flex; align-items: center; gap: 18px; font-size: 12.5px; }
+.bar .ttl { font-weight: 600; }
+.bar .tabs { display: flex; gap: 2px; }
+.bar .tabs button { height: 26px; padding: 0 10px; border-radius: 6px; color: var(--subtle); }
+.bar .tabs button:hover { color: var(--fg); }
+.bar .tabs button.on { color: var(--fg); background: var(--faint); }
+.bar #theme { color: var(--subtle); }
+.pitch { width: 1180px; margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; max-width: 1180px; }
+
+/* window */
+.win { width: 1180px; height: 760px; border-radius: 12px; border: 1px solid var(--border2); background: var(--panel); overflow: hidden; box-shadow: 0 24px 70px var(--shadow); display: flex; flex-direction: column; }
+.tb { height: 32px; flex-shrink: 0; display: flex; align-items: center; padding: 0 12px; background: var(--app); border-bottom: 1px solid var(--border); font-size: 12px; color: var(--subtle); }
+.tl { display: flex; gap: 7px; margin-right: 14px; }
+.tl i { width: 11px; height: 11px; border-radius: 50%; background: var(--active); }
+.pane { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }
+.phd { height: 44px; flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: 0 18px; border-bottom: 1px solid var(--border); }
+.phd .t { font-weight: 500; }
+.tx { flex: 1; overflow: auto; padding: 28px 0 12px; }
+.col { max-width: 720px; margin: 0 auto; padding: 0 24px; }
+.mu { margin-left: auto; width: fit-content; max-width: 540px; padding: 9px 13px; border-radius: 12px; background: var(--raised); border: 1px solid var(--border); margin-bottom: 22px; }
+.ma p { margin: 0 0 12px; }
+.trow { display: flex; gap: 8px; color: var(--subtle); font-size: 12.5px; margin: 0 0 12px; }
+.cz { flex-shrink: 0; padding: 0 0 16px; }
+.composer { border: 1px solid var(--border2); border-radius: 12px; background: var(--raised); padding: 11px 13px 9px; }
+.composer .ph { color: var(--subtle); min-height: 36px; }
+.composer .cr { display: flex; align-items: center; gap: 14px; color: var(--subtle); font-size: 12px; }
+.send { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: var(--active); color: var(--subtle); }
+
+/* dock */
+.dock { margin: 0 0 8px; padding: 10px 14px 11px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); cursor: pointer; }
+.dock:hover { border-color: var(--border2); }
+.d1 { display: flex; align-items: center; gap: 10px; height: 20px; }
+.d1 .nm { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.d2 { margin-top: 5px; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); min-width: 0; }
+.d2 .s { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; animation: pu 2.2s ease-in-out infinite; }
+@keyframes pu { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.mk { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+
+/* timeline view */
+.tv { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.tvh { height: 48px; flex-shrink: 0; display: flex; align-items: center; gap: 14px; padding: 0 14px 0 22px; border-bottom: 1px solid var(--border); }
+.tvh .nm { font-weight: 500; }
+.tog { display: flex; gap: 2px; }
+.tog button { height: 26px; padding: 0 10px; border-radius: 6px; color: var(--subtle); font-size: 12.5px; }
+.tog button:hover { color: var(--fg); }
+.tog button.on { color: var(--fg); background: var(--faint); }
+.x { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 6px; color: var(--subtle); }
+.x:hover { color: var(--fg); background: var(--faint); }
+.tvb { flex: 1; display: flex; min-height: 0; }
+.chart { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 18px 0 16px 22px; }
+.cht { display: flex; }
+.labels { width: 148px; flex-shrink: 0; padding-top: 30px; }
+.lab { height: 62px; display: flex; flex-direction: column; justify-content: center; cursor: pointer; transition: opacity .15s; }
+.lab .n { font-size: 13px; color: var(--fg); }
+.lab .s { font-size: 11.5px; color: var(--subtle); display: flex; align-items: center; gap: 6px; }
+.lab.dim { opacity: .38; }
+.lab.on .n { font-weight: 500; }
+svg text { font-family: var(--sans); }
+.dot { cursor: pointer; }
+.key { margin-top: auto; display: flex; gap: 22px; color: var(--subtle); font-size: 11.5px; padding-left: 148px; align-items: center; }
+.key svg { display: inline-block; vertical-align: -2px; margin-right: 7px; }
+.insp { width: 352px; flex-shrink: 0; border-left: 1px solid var(--border); overflow: auto; padding: 22px 24px 24px; display: flex; flex-direction: column; gap: 22px; }
+.lb { font-size: 11.5px; color: var(--subtle); margin-bottom: 7px; }
+.prose { font-size: 13px; line-height: 1.62; color: color-mix(in srgb, var(--fg) 90%, var(--muted)); }
+.prose p { margin: 0 0 8px; } .prose p:last-child { margin: 0; }
+.prose ul { margin: 4px 0 8px; padding-left: 16px; } .prose li { margin: 3px 0; }
+.prose li::marker { color: var(--subtle); }
+.prog { display: flex; gap: 3px; margin-top: 8px; }
+.prog i { flex: 1; height: 2px; border-radius: 1px; background: var(--active); }
+.prog i.done { background: var(--fg); } .prog i.working { background: var(--accent); }
+.kv { display: flex; flex-direction: column; }
+.kv .r { display: flex; align-items: baseline; gap: 12px; padding: 7px 0; border-top: 1px solid var(--border); font-size: 12.5px; }
+.kv .r:first-child { border-top: 0; }
+.kv .r .k { color: var(--fg); min-width: 0; flex: 1; }
+.kv .r .v { color: var(--subtle); white-space: nowrap; }
+.kv .r .v.acc { color: var(--accent); }
+.kv .r .v.ok { color: var(--ok); }
+.ph1 { font-size: 13.5px; display: flex; align-items: baseline; flex-wrap: wrap; }
+.meta { font-size: 12px; color: var(--subtle); margin-top: 3px; }
+.meta .tag { color: var(--muted); }
+.links { display: flex; gap: 16px; }
+.chain { display: flex; flex-direction: column; gap: 0; }
+.chain .c { display: flex; gap: 10px; font-size: 12.5px; padding: 6px 0; color: var(--muted); }
+.chain .c .t { color: var(--subtle); font-variant-numeric: tabular-nums; width: 38px; flex-shrink: 0; }
+.chain .c.cur { color: var(--fg); }
+.steps .c { font-family: var(--mono); font-size: 11.5px; }
+.wn { font-size: 16px; font-weight: 500; }
+
+/* messages view */
+.msgs { flex: 1; overflow: auto; padding: 20px 0 24px; }
+.msgs .in { max-width: 700px; margin: 0 auto; padding: 0 24px; }
+.m { display: flex; gap: 16px; padding: 11px 0; }
+.m .t { width: 38px; flex-shrink: 0; color: var(--subtle); font-size: 12px; font-variant-numeric: tabular-nums; padding-top: 1px; }
+.m .b { flex: 1; min-width: 0; }
+.m .h { font-size: 13px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 0; }
+.m .h .tag { color: var(--subtle); font-size: 12px; margin-left: 8px; }
+.m .h .tag.ready { color: var(--accent); }
+.m .h .tag.done { color: var(--ok); }
+.m .prose { margin-top: 3px; }
+.m.fold { color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.m.fold:hover { color: var(--fg); }
+.clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.more { color: var(--subtle); font-size: 12px; margin-top: 3px; }
+.more:hover { color: var(--fg); }
+.sep { display: flex; align-items: center; gap: 12px; color: var(--subtle); font-size: 11.5px; margin: 8px 0 4px 54px; }
+.sep::after { content: ""; height: 1px; flex: 1; background: var(--border); }
+
+/* states */
+.states { width: 1180px; display: flex; flex-direction: column; gap: 14px; }
+.st { border-radius: 12px; border: 1px solid var(--border2); background: var(--panel); padding: 22px 0 18px; display: flex; gap: 0; }
+.st .cap { width: 280px; flex-shrink: 0; padding: 2px 28px 0; font-size: 12.5px; color: var(--muted); line-height: 1.6; }
+.st .cap b { display: block; color: var(--fg); font-weight: 500; margin-bottom: 2px; }
+.st .ctx { flex: 1; min-width: 0; padding-right: 60px; }
+.rep { border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px 14px; background: var(--panel); }
+.rep .rh { display: flex; align-items: center; gap: 10px; }
+.rep .rh .n { font-weight: 500; }
+.rep .rows { margin-top: 12px; }
+.rep .rows .r { display: flex; gap: 14px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 12.5px; }
+.rep .rows .r .w { width: 72px; flex-shrink: 0; color: var(--fg); }
+.rep .rows .r .o { color: var(--muted); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rep .rf { display: flex; align-items: center; gap: 16px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="bar"><span class="ttl">Swarm</span><span class="sub">winfer code · Antigravity /swarm</span><span class="grow"></span><div class="tabs" id="tabs"></div><button id="theme">Light</button></div>
+<p class="pitch" id="pitch"></p>
+<div id="stage"></div>
+
+<script>
+// ---------- icons (Lucide, 1.6 stroke) ----------
+const P = {
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  up: '<path d="m5 12 7-7 7 7M12 19V5"/>',
+  chevu: '<path d="m18 15-6-6-6 6"/>',
+  more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+};
+const I = (n, s = 14, c = 'currentColor', w = 1.6) => `<svg class="i" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="${c}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
+const agy = (s = 14, c = 'var(--muted)') => `<svg class="i" width="${s}" height="${s}" viewBox="0 0 24 24"><path fill="${c}" d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/></svg>`;
+
+// ---------- data (shaped like agy's members.json / plan.json / board.jsonl) ----------
+const SW = { title: 'ExileLens verification & polish', goal: 'Fix PoE 2 tooltip parsing and trade filters, polish the overlay, then re-verify tests and the app bundle.' };
+const WK = {
+  parser:   { task: 'Fix PoE 2 weapon & advanced-tooltip parsing', status: 'done', end: 11.6, tools: 48, model: 'Gemini 4 Neon', thread: 'Item parsing' },
+  trade:    { task: 'Trade filters, confidence caps, outlier buckets', status: 'done', end: 13.7, tools: 31, model: 'Gemini 4 Neon', thread: 'Trade pricing' },
+  overlay:  { task: 'Polish the overlay: price card, loading & error states', status: 'working', step: 'OverlayView.swift', tools: 22, model: 'Gemini 4 Neon', thread: 'Overlay polish' },
+  verifier: { task: 'swift test, build_app.sh, relaunch the app', status: 'waiting', waitFor: 'overlay', tools: 19, model: 'Gemini 4 Flash', thread: 'Verification' },
+  monitor:  { task: 'Watch the board for stalls', status: 'watching', tools: 3, model: 'Gemini 4 Flash', thread: 'Verification' },
+};
+const LANES = ['coordinator', 'parser', 'trade', 'overlay', 'verifier', 'monitor'];
+const DELIV = ['parser', 'trade', 'overlay', 'verifier'];
+const THREADS = [['Item parsing', 'parser'], ['Trade pricing', 'trade'], ['Overlay polish', 'overlay'], ['Verification', 'verifier']];
+const NOW = 17.0, T = 18;
+const WORK = { coordinator: [[0, .6], [4.9, 5.3], [11.7, 11.9], [14.1, 14.4]], parser: [[.3, 11.6]], trade: [[1.7, 13.7]], overlay: [[.5, NOW]], verifier: [[.4, 3.2], [6.6, 7.0], [10.1, 10.4], [12.4, 13.5]], monitor: [[8.7, 9.0], [16.0, 16.3]] };
+const POSTS = [
+  [1, 'coordinator', 0.1, 'brief', '@parser You own `ItemParser.swift` and `ItemParserTests.swift`. Fix PoE 2 weapon and advanced-tooltip parsing: inline Item Level, standalone damage lines, `{ … }` mod headers, inline roll ranges. Leave `PriceEstimator.swift` to @trade. Post `[parser-ready]` once `ParsedItem` carries the new fields, `[done]` with the tests you added.'],
+  [2, 'coordinator', 0.2, 'brief', '@trade You own `PriceEstimator.swift` and `TradeTests.swift`. Move ilvl/quality into typeFilters, cap confidence on broad searches, keep exact +X skill-level filters. Wait for `[parser-ready]` from @parser first.'],
+  [3, 'coordinator', 0.2, 'brief', '@overlay You own `Sources/ExileLens/Overlay*`. Polish the price card: loading skeleton, error banner, confidence badge. Don\'t touch ExileLensCore. Post `[ready-for-verify]` to @verifier when done.'],
+  [4, 'coordinator', 0.3, 'brief', '@verifier You are QA and never edit sources. When a worker posts `[ready-for-verify]`, run `swift test` and `build_app.sh`, relaunch `dist/ExileLens.app`, and report back to the owner.'],
+  [5, 'coordinator', 0.4, 'brief', '@monitor You are this swarm\'s stall monitor. Post only to break a stall.'],
+  [6, 'parser', 1.5, '', '@trade [parser-ready] `ParsedItem` now carries `itemLevel`, `quality`, `requirements` and exact mod kinds (`.enchant`, `.implicit`, `.explicit`, `.rune`).'],
+  [7, 'trade', 2.0, '', '@parser Does inline `Requires:` parsing land in the same struct?'],
+  [8, 'parser', 2.3, '', '@trade Yes, `requirements` on `ParsedItem`, inline and block form.'],
+  [9, 'overlay', 2.8, '', 'Reading `OverlayView.swift` and `PriceCard.swift`; starting with the loading skeleton.'],
+  [10, 'verifier', 3.0, '', 'Baseline: `swift test` 31/33 passing, 2 failures in `ItemParserTests`, expected while @parser is on them.'],
+  [11, 'parser', 3.6, '', '@verifier Both failures are the advanced-tooltip cases.'],
+  [12, 'trade', 4.2, '', 'Moving `ilvl` and `quality` from `miscFilters` into `typeFilters` to match `/api/trade2/data/filters`.'],
+  [13, 'overlay', 4.9, '', '@coordinator Is `PriceEstimate.note` safe to show verbatim, or should the overlay rephrase it?'],
+  [14, 'coordinator', 5.2, '', '@overlay Verbatim, single line, truncated with a tooltip.'],
+  [15, 'parser', 5.9, '', 'Inline `Item Level 70` and standalone damage lines parse; on to `{ … }` mod headers.'],
+  [16, 'trade', 6.4, '', 'Capping `confidence` at `.low` from 5000 matches and `.medium` from 1000.'],
+  [17, 'verifier', 6.8, '', '@trade The `TradeTests` fixtures have 1200 matches, so the `.medium` cap changes one assertion.'],
+  [18, 'trade', 7.1, '', '@verifier Good catch, updating `testTrimmedMeanAndBucketsResistExtremeOutliers`.'],
+  [19, 'overlay', 7.7, '', 'Loading skeleton done; error banner next.'],
+  [20, 'parser', 8.3, '', 'Exact `+X` skill-level filters kept: `+3 to Level of all Melee Skills` stays `minValue == 3`.'],
+  [21, 'monitor', 8.9, '', 'Everyone posted in the last 3 minutes. No stall.'],
+  [22, 'trade', 9.4, '', 'Broad-search note added in `buildEstimate` when there is no other note and 5000+ matches.'],
+  [23, 'parser', 9.9, '', 'Added `testParsesTempestHungerAdvancedTooltipAndExactSkillLevelFilter`.'],
+  [24, 'verifier', 10.3, '', '@parser Ran your new test locally; it passes.'],
+  [25, 'overlay', 10.8, '', 'Error banner wired to `PriceEstimator.Error`; on to the confidence badge.'],
+  [26, 'trade', 11.2, '', 'Running `swift test` before handing off.'],
+  [27, 'parser', 11.6, '', '@coordinator [done] Weapon and advanced-tooltip parsing fixed: Tempest Hunger, inline Item Level, standalone damage lines, `{ … }` mod headers, inline roll ranges.\n- Added `testParsesTempestHungerAdvancedTooltipAndExactSkillLevelFilter`.\n- `swift test` 35/35.'],
+  [28, 'coordinator', 11.8, '', '@parser Thanks. Stand by for notes from @verifier.'],
+  [29, 'trade', 12.3, '', '@verifier [ready-for-verify] `ilvl` and `quality` now live in `typeFilters`. Confidence is capped at `.low` from 5000 matches and `.medium` from 1000, and `buildEstimate` adds a broad-search note.\n- `testTrimmedMeanAndBucketsResistExtremeOutliers` covers 1500 and 10 000 matches.\n- `+3 to Level of all Melee Skills` is auto-selected with `minValue == 3`.'],
+  [30, 'verifier', 13.4, '', '@trade @parser [done] `swift test` 35/35, no warnings. `build_app.sh` succeeded with no warnings, and `codesign` is valid on `dist/ExileLens.app`.'],
+  [31, 'trade', 13.7, '', '@coordinator [done] Filters match `/api/trade2/data/filters`; confidence is capped; outlier buckets resist extremes.'],
+  [32, 'overlay', 14.0, '', '@coordinator Should the confidence badge show on `.low` too, or hide it?'],
+  [33, 'coordinator', 14.3, '', '@overlay Show it on every level, `.low` muted, with the broad-search note as its tooltip.'],
+  [34, 'monitor', 16.2, '', '@overlay Nothing from you since #32. Still on the badge?'],
+  [35, 'overlay', 16.5, '', '@monitor Still on it. Badge done, wiring the tooltip, about three minutes.'],
+  [36, 'verifier', 16.8, '', '@overlay Standing by for `[ready-for-verify]`; I\'ll relaunch the app when it lands.'],
+].map(([seq, agent, t, kind, text]) => ({ seq, agent, t, kind, text }));
+const STEPS = [['12:44', 'Read PriceCard.swift'], ['12:45', 'Edit PriceCard.swift  +31 −8'], ['12:46', 'swift build  ·  no warnings'], ['now', 'Editing OverlayView.swift']];
+
+// ---------- helpers ----------
+const S = { tab: 0, sel: null, view: 'timeline', open: new Set(), light: false };
+const esc = x => x.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const clock = t => `12:${String(30 + Math.floor(t)).padStart(2, '0')}`;
+const ago = t => { const d = NOW - t; return d < 1 ? `${Math.round(d * 60)}s` : `${Math.round(d)}m`; };
+function parse(p) {
+  let t = p.text.trim(); const to = []; let m;
+  while ((m = t.match(/^@(\w+)\s+/))) { to.push(m[1]); t = t.slice(m[0].length); }
+  let tag = null; if ((m = t.match(/^\[([\w-]+)\]\s*/))) { tag = m[1]; t = t.slice(m[0].length); }
+  return { to, tag, body: t };
+}
+const tagText = t => t.replace(/-/g, ' ');
+const tagCls = t => !t ? '' : t === 'done' ? 'done' : /ready/.test(t) ? 'ready' : '';
+const inl = x => esc(x).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/(^|[\s(])@(\w+)/g, '$1<span class="who">$2</span>');
+function md(s) {
+  let out = '', list = false;
+  for (const l of s.split('\n')) {
+    if (/^\s*- /.test(l)) { if (!list) { out += '<ul>'; list = true; } out += `<li>${inl(l.replace(/^\s*- /, ''))}</li>`; }
+    else { if (list) { out += '</ul>'; list = false; } if (l.trim()) out += `<p>${inl(l)}</p>`; }
+  }
+  return out + (list ? '</ul>' : '');
+}
+const head = p => { const q = parse(p); return `<span class="who">${p.agent}</span>${q.to.length ? `<span class="arr">→</span><span class="mut">${q.to.join(', ')}</span>` : ''}`; };
+const doneCount = () => DELIV.filter(n => WK[n].status === 'done').length;
+const briefOf = n => POSTS.find(p => p.kind === 'brief' && parse(p).to[0] === n);
+const related = n => POSTS.filter(p => p.kind !== 'brief' && (p.agent === n || parse(p).to.includes(n)));
+
+function laneStatus(n) {
+  if (n === 'coordinator') return '<span>idle</span>';
+  const w = WK[n];
+  if (w.status === 'done') return `<span>done ${clock(w.end)}</span>`;
+  if (w.status === 'working') return `<span class="pulse"></span><span style="color:var(--muted)">${w.step}</span>`;
+  if (w.status === 'waiting') return `<span>waiting on ${w.waitFor}</span>`;
+  return `<span>${w.status}</span>`;
+}
+
+// micro timeline: the dock's signature, one hairline per worker
+function micro(w = 132, h = 20, opts = {}) {
+  const ws = opts.lanes || DELIV.concat('monitor');
+  const end = opts.end || NOW, span = opts.T || T;
+  const x = t => 1 + t / span * (w - 2), gap = h / ws.length;
+  let g = '';
+  ws.forEach((n, i) => {
+    const y = gap * i + gap / 2;
+    for (const [a, b] of WORK[n] || []) {
+      const live = !opts.done && WK[n] && WK[n].status === 'working' && b >= NOW;
+      g += `<line x1="${x(a)}" x2="${x(Math.min(b, end))}" y1="${y}" y2="${y}" stroke="${live ? 'var(--accent)' : opts.done ? 'var(--fg)' : 'var(--muted)'}" stroke-width="1.6" stroke-linecap="round" opacity="${opts.done ? .5 : 1}"/>`;
+    }
+  });
+  return `<svg width="${w}" height="${h}" style="display:block">${g}</svg>`;
+}
+
+// ---------- chart ----------
+function chart(sel) {
+  const W = 1180 - 2 - 352 - 22 - 148 - 28, LH = 62, top = 30;
+  const x = t => 4 + t / T * (W - 16), y = n => top + LANES.indexOf(n) * LH + LH / 2;
+  const selPost = sel && sel.post ? POSTS.find(p => p.seq === sel.post) : null;
+  const selW = sel && sel.worker;
+  const focus = n => (!selW && !selPost) || n === selW || (selPost && (selPost.agent === n || parse(selPost).to.includes(n)));
+  const linked = p => selW && (p.agent === selW || parse(p).to.includes(selW));
+  let g = '';
+  for (let m = 0; m <= T; m += 5) g += `<text x="${x(m)}" y="${top - 14}" fill="var(--subtle)" font-size="11" text-anchor="${m ? 'middle' : 'start'}" class="num">${clock(m)}</text>`;
+  for (const n of LANES) {
+    const o = focus(n) ? 1 : .3;
+    g += `<line x1="${x(0)}" x2="${x(NOW)}" y1="${y(n)}" y2="${y(n)}" stroke="var(--border)" stroke-width="1" opacity="${o}"/>`;
+    for (const [a, b] of WORK[n]) {
+      const live = n === 'overlay' && b >= NOW;
+      g += `<line x1="${x(a)}" x2="${x(b)}" y1="${y(n)}" y2="${y(n)}" stroke="${live ? 'var(--accent)' : 'var(--fg)'}" stroke-width="2" stroke-linecap="round" opacity="${(live ? 1 : .42) * o}"/>`;
+    }
+  }
+  // waiting: verifier since its last activity
+  const wo = focus('verifier') ? 1 : .3;
+  g += `<line x1="${x(13.6)}" x2="${x(NOW)}" y1="${y('verifier')}" y2="${y('verifier')}" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="1 4" stroke-linecap="round" opacity="${wo}"/>`;
+  // now
+  g += `<line x1="${x(NOW)}" x2="${x(NOW)}" y1="${top - 6}" y2="${top + LANES.length * LH - 6}" stroke="var(--accent)" stroke-width="1" opacity=".55"/><text x="${x(NOW)}" y="${top - 14}" fill="var(--accent)" font-size="11" text-anchor="middle">now</text>`;
+  // handoffs: tagged posts always; plain mentions only when their post or worker is selected
+  let paths = '', dots = '';
+  for (const p of POSTS) {
+    const q = parse(p);
+    const isSel = selPost && selPost.seq === p.seq;
+    const show = (q.tag && p.kind !== 'brief') || isSel || linked(p);
+    if (show) for (const tgt of q.to) {
+      if (!LANES.includes(tgt)) continue;
+      const x1 = x(p.t), y1 = y(p.agent), y2 = y(tgt), d = y2 > y1 ? 1 : -1;
+      const hi = isSel || (linked(p) && selW);
+      const dim = (selPost && !isSel) || (selW && !linked(p));
+      paths += `<line x1="${x1}" x2="${x1}" y1="${y1 + d * 6}" y2="${y2 - d * 4}" stroke="${hi ? 'var(--accent)' : 'var(--fg)'}" stroke-width="${hi ? 1.3 : 1}" opacity="${hi ? .9 : dim ? .07 : .22}"/>`;
+      paths += `<path d="M${x1 - 3} ${y2 - d * 7} L${x1} ${y2 - d * 3.5} L${x1 + 3} ${y2 - d * 7}" fill="none" stroke="${hi ? 'var(--accent)' : 'var(--fg)'}" stroke-width="${hi ? 1.3 : 1}" stroke-linecap="round" stroke-linejoin="round" opacity="${hi ? .9 : dim ? .07 : .35}"/>`;
+    }
+    const o = (selPost && !isSel && selPost.agent !== p.agent) || (selW && !linked(p)) ? .28 : 1;
+    let mark;
+    if (p.kind === 'brief') {
+      const tx = x(p.t) + 3, ty = y(q.to[0]);
+      mark = `<circle class="dot" data-post="${p.seq}" cx="${tx}" cy="${ty}" r="2.4" fill="var(--panel)" stroke="var(--muted)" stroke-width="1" opacity="${selW && q.to[0] !== selW ? .3 : 1}"><title>Brief from coordinator · #${p.seq}</title></circle>`;
+      if (p.seq === 1) mark += `<circle class="dot" data-post="1" cx="${x(.25)}" cy="${y('coordinator')}" r="2.6" fill="var(--muted)" stroke="var(--panel)" stroke-width="1.5"><title>5 briefs</title></circle>`;
+    } else if (q.tag === 'done') {
+      mark = `<g class="dot" data-post="${p.seq}" opacity="${o}"><circle cx="${x(p.t)}" cy="${y(p.agent)}" r="5.5" fill="var(--panel)" stroke="var(--ok)" stroke-width="1.4"/><path d="M${x(p.t) - 2.4} ${y(p.agent)} l1.7 1.7 3.2-3.3" fill="none" stroke="var(--ok)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><title>#${p.seq} ${p.agent} · done</title></g>`;
+    } else if (q.tag) {
+      mark = `<circle class="dot" data-post="${p.seq}" cx="${x(p.t)}" cy="${y(p.agent)}" r="4.5" fill="var(--panel)" stroke="var(--fg)" stroke-width="1.4" opacity="${o}"><title>#${p.seq} ${p.agent} · ${tagText(q.tag)}</title></circle>`;
+    } else {
+      const c = p.agent === 'monitor' && q.to.length ? 'var(--warn)' : 'var(--muted)';
+      mark = `<circle class="dot" data-post="${p.seq}" cx="${x(p.t)}" cy="${y(p.agent)}" r="2.6" fill="${c}" stroke="var(--panel)" stroke-width="1.5" opacity="${o}"><title>#${p.seq} ${p.agent}</title></circle>`;
+    }
+    if (isSel) mark += `<circle cx="${x(p.t)}" cy="${y(p.agent)}" r="9" fill="none" stroke="var(--accent)" stroke-width="1"/>`;
+    dots += mark;
+  }
+  const lbl = `<text x="${x(NOW) - 8}" y="${y('verifier') - 9}" fill="var(--subtle)" font-size="11" text-anchor="end" opacity="${wo}">waiting on overlay</text>`;
+  return `<svg width="${W}" height="${top + LANES.length * LH}" style="display:block;overflow:visible">${g}${paths}${dots}${lbl}</svg>`;
+}
+
+// ---------- inspector ----------
+function inspOverview() {
+  const latest = POSTS.at(-1);
+  return `<div><div class="lb">Goal</div><div class="prose">${SW.goal}</div></div>
+  <div><div class="lb" style="display:flex"><span>Progress</span><span class="grow"></span><span class="num">${doneCount()} of ${DELIV.length}</span></div>
+    <div class="prog">${DELIV.map(n => `<i class="${WK[n].status}"></i>`).join('')}</div>
+    <div class="kv" style="margin-top:12px">${THREADS.map(([t, n]) => { const s = WK[n].status; return `<div class="r"><span class="k">${t}</span><span class="v ${s === 'working' ? 'acc' : ''}">${s === 'done' ? `done ${clock(WK[n].end)}` : s === 'working' ? 'in progress' : 'waiting'}</span></div>`; }).join('')}</div></div>
+  <div><div class="lb">Latest</div><div class="ph1">${head(latest)}<span class="grow"></span><span class="sub num" style="font-size:12px">${ago(latest.t)} ago</span></div><div class="prose" style="margin-top:4px">${md(parse(latest).body)}</div></div>
+  <div class="links"><button class="lnk" data-view="messages">All messages</button><button class="lnk danger">Stop swarm</button></div>`;
+}
+function inspPost(seq) {
+  const p = POSTS.find(x => x.seq === seq), q = parse(p);
+  const replies = POSTS.filter(r => r.seq > p.seq && parse(r).to.includes(p.agent) && q.to.includes(r.agent)).slice(0, 2);
+  const tagCol = t => t === 'done' ? 'var(--ok)' : 'var(--accent)';
+  return `<div><div class="ph1">${head(p)}</div><div class="meta"><span class="num">${clock(p.t)}</span> · #${p.seq}${q.tag ? ` · <span style="color:${tagCol(q.tag)}">${tagText(q.tag)}</span>` : p.kind === 'brief' ? ' · brief' : ''}</div></div>
+  <div class="prose">${md(q.body)}</div>
+  ${replies.length ? `<div><div class="lb">What came of it</div><div class="chain">${replies.map(r => { const rq = parse(r); return `<div class="c" data-post="${r.seq}" style="cursor:pointer"><span class="t">${clock(r.t)}</span><span><span class="who">${r.agent}</span>${rq.tag ? ` <span style="color:${tagCol(rq.tag)}">${tagText(rq.tag)}</span>` : ''} · ${inl(rq.body.split('\n')[0])}</span></div>`; }).join('')}</div></div>` : ''}
+  <div class="links"><button class="lnk">Open ${p.agent}'s thread</button><button class="lnk" data-view="messages">Show in messages</button></div>`;
+}
+function inspWorker(n) {
+  if (n === 'coordinator') return inspOverview();
+  const w = WK[n], b = parse(briefOf(n));
+  const live = w.status === 'working';
+  const rel = related(n);
+  return `<div><div class="wn">${n}</div><div class="mut" style="font-size:12.5px;margin-top:2px">${w.task}</div>
+    <div style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:12.5px">${live ? `<span class="pulse"></span><span>Editing <code>${w.step}</code></span>` : `<span class="mut" style="display:flex;gap:6px">${laneStatus(n)}</span>`}</div>
+    <div class="meta" style="margin-top:6px">${w.model} · ${w.tools} tools · ${w.thread}</div></div>
+  ${live ? `<div><div class="lb">Steps</div><div class="chain steps">${STEPS.map(([t, s], i) => `<div class="c ${i === STEPS.length - 1 ? 'cur' : ''}"><span class="t" style="font-family:var(--sans)">${t}</span><span>${s}</span></div>`).join('')}</div></div>` : ''}
+  <div><div class="lb">Brief</div><div class="prose" style="color:var(--muted)">${md(b.body)}</div></div>
+  <div><div class="lb">Messages · ${rel.length}</div><div class="chain">${rel.slice(-5).map(r => { const rq = parse(r); return `<div class="c" data-post="${r.seq}" style="cursor:pointer"><span class="t">${clock(r.t)}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${r.agent === n ? (rq.to.length ? `<span class="arr" style="margin-left:0">→</span>${rq.to.join(', ')} · ` : '') : `<span class="who">${r.agent}</span> · `}${inl(rq.body.split('\n')[0])}</span></div>`; }).join('')}</div></div>
+  <div class="links"><button class="lnk">Open thread</button><button class="lnk">Message ${n}</button>${live ? `<button class="lnk danger">Stop</button>` : ''}</div>`;
+}
+
+// ---------- views ----------
+function win(inner) { return `<div class="win"><div class="tb"><span class="tl"><i></i><i></i><i></i></span>ExileLens</div>${inner}</div>`; }
+const paneHead = () => `<div class="phd">${agy(14)}<span class="t">Verify and polish ExileLens</span><span class="sub" style="font-size:12px">Gemini 4 Neon</span><span class="grow"></span><button class="x">${I('more', 15)}</button></div>`;
+function transcript() {
+  return `<div class="tx"><div class="col">
+    <div class="mu">/swarm Verify and polish ExileLens: fix the PoE 2 tooltip parsing, tighten the trade filters, polish the overlay, then re-run tests and the app build.</div>
+    <div class="ma"><p>Four workstreams: parsing and trade filters first, with trade waiting on the parser's new fields; the overlay alongside; a verifier re-runs <code>swift test</code> and <code>build_app.sh</code> as each piece lands.</p></div>
+    <div class="trow">${I('check', 13)}<span>Started a swarm · 4 workstreams, 5 workers</span></div>
+    <div class="ma"><p>Everyone is briefed. I'll answer their questions on the board and report back when verification passes.</p></div>
+  </div></div>`;
+}
+const composer = () => `<div class="composer"><div class="ph">Message the coordinator</div><div class="cr"><span style="display:flex;align-items:center;gap:6px">${agy(12, 'var(--subtle)')}Gemini 4 Neon</span><span>Swarm</span><span class="grow"></span><span class="send">${I('up', 13)}</span></div></div>`;
+function dock(kind = 'running') {
+  if (kind === 'done') return `<div class="dock"><div class="d1">${I('check', 14, 'var(--ok)')}<span class="nm">${SW.title}</span><span class="sub num">done in 20:36</span><span class="grow"></span>${micro(132, 20, { end: 20.6, T: 20.6, done: true })}<button class="lnk" style="margin-left:6px">Timeline</button><button class="x" style="width:20px;height:20px">${I('x', 13)}</button></div></div>`;
+  const line = kind === 'stalled' ? `<span class="mk" style="background:var(--warn)"></span><span class="s" style="color:var(--fg)">overlay has been quiet for 6 minutes</span><span class="s">monitor nudged it, no reply</span><span class="grow"></span><button class="lnk">Open thread</button>`
+    : kind === 'failed' ? `<span class="mk" style="background:var(--bad)"></span><span class="s" style="color:var(--fg)">trade stopped</span><span class="s"><code>swift test</code> failed twice in TradeTests</span><span class="grow"></span><button class="lnk">See error</button>`
+    : `<span class="pulse"></span><span class="s"><span class="who">overlay</span> is editing OverlayView.swift<span class="sub">  ·  </span>verifier waits on overlay</span>`;
+  const ratio = kind === 'failed' ? '1 of 4 · 1 stopped' : '2 of 4';
+  return `<div class="dock" data-open="1"><div class="d1">${agy(14)}<span class="nm">${SW.title}</span><span class="sub num">${ratio}</span><span class="grow"></span>${micro()}<span class="sub num" style="font-size:12px;width:34px;text-align:right">16:48</span>${I('chevu', 14, 'var(--subtle)')}</div><div class="d2">${line}</div></div>`;
+}
+function timelineView() {
+  const sel = S.sel;
+  const selW = sel && sel.worker;
+  const head = `<div class="tvh"><span class="nm">${SW.title}</span><span class="sub num" style="font-size:12px">${doneCount()} of ${DELIV.length} done · 16:48 · 36 messages</span><span class="grow"></span>
+    <div class="tog"><button class="${S.view === 'timeline' ? 'on' : ''}" data-view="timeline">Timeline</button><button class="${S.view === 'messages' ? 'on' : ''}" data-view="messages">Messages</button></div><button class="x" data-close="1" title="Back to the conversation">${I('x', 15)}</button></div>`;
+  if (S.view === 'messages') return `<div class="tv">${head}${messages()}</div>`;
+  const labels = LANES.map(n => `<div class="lab ${selW && selW !== n ? 'dim' : ''} ${selW === n ? 'on' : ''}" data-worker="${n}"><span class="n">${n}</span><span class="s">${laneStatus(n)}</span></div>`).join('');
+  const insp = sel && sel.post ? inspPost(sel.post) : selW ? inspWorker(selW) : inspOverview();
+  const key = `<div class="key">
+    <span><svg width="18" height="6"><line x1="1" x2="17" y1="3" y2="3" stroke="var(--fg)" stroke-width="2" stroke-linecap="round" opacity=".42"/></svg>working</span>
+    <span><svg width="18" height="6"><line x1="1" x2="17" y1="3" y2="3" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="1 4" stroke-linecap="round"/></svg>waiting</span>
+    <span><svg width="10" height="10"><circle cx="5" cy="5" r="3.6" fill="none" stroke="var(--fg)" stroke-width="1.3"/></svg>handoff</span>
+    <span><svg width="12" height="12"><circle cx="6" cy="6" r="4.8" fill="none" stroke="var(--ok)" stroke-width="1.3"/></svg>done</span>
+    <span><svg width="8" height="8"><circle cx="4" cy="4" r="2.6" fill="var(--muted)"/></svg>message</span>
+    <span class="grow"></span><span style="padding-right:22px">Click a lane or a dot</span></div>`;
+  return `<div class="tv">${head}<div class="tvb"><div class="chart"><div class="cht"><div class="labels">${labels}</div><div>${chart(sel)}</div></div>${key}</div><div class="insp">${insp}</div></div></div>`;
+}
+function messages() {
+  const early = POSTS.filter(p => p.kind !== 'brief' && p.seq < 29);
+  const briefs = POSTS.filter(p => p.kind === 'brief');
+  const showB = S.open.has('briefs'), showE = S.open.has('early');
+  const row = p => {
+    const q = parse(p), id = 'p' + p.seq, open = S.open.has(id);
+    const long = q.body.length > 260 || q.body.includes('\n');
+    return `<div class="m"><span class="t">${clock(p.t)}</span><div class="b"><div class="h">${head(p)}${q.tag ? `<span class="tag ${tagCls(q.tag)}">${tagText(q.tag)}</span>` : ''}</div><div class="prose ${long && !open ? 'clamp' : ''}">${md(q.body)}</div>${long ? `<button class="more" data-tog="${id}">${open ? 'Less' : 'More'}</button>` : ''}</div></div>`;
+  };
+  return `<div class="msgs"><div class="in">
+    <div class="m fold" data-tog="briefs"><span class="t">12:30</span><div class="b"><span class="who">coordinator</span> briefed ${briefs.map(b => parse(b).to[0]).join(', ')}<span class="sub">  ${showB ? '' : '›'}</span></div></div>
+    ${showB ? briefs.map(row).join('') : ''}
+    ${showE ? early.map(row).join('') : `<div class="m fold" data-tog="early"><span class="t"></span><div class="b">${early.length} earlier messages <span class="sub">›</span></div></div>`}
+    <div class="sep">last 5 minutes</div>
+    ${POSTS.filter(p => p.seq >= 29).map(row).join('')}
+  </div></div>`;
+}
+function viewMain() {
+  if (S.tab === 0) return win(`<div class="pane">${paneHead()}${transcript()}<div class="cz"><div class="col">${dock()}${composer()}</div></div></div>`);
+  return win(`<div class="pane">${paneHead()}${timelineView()}<div class="cz" style="padding-top:14px;border-top:1px solid var(--border)"><div class="col">${composer()}</div></div></div>`);
+}
+function viewStates() {
+  const ctx = d => `<div class="ctx">${d}${composer()}</div>`;
+  const rows = [['parser', 'Weapon and advanced-tooltip parsing fixed; 35/35 tests'], ['trade', 'Filters match trade2; confidence capped; outliers resist'], ['overlay', 'Loading skeleton, error banner, confidence badge on every level'], ['verifier', '35/35 tests, no warnings, relaunched dist/ExileLens.app']];
+  const report = `<div class="rep"><div class="rh">${I('check', 15, 'var(--ok)')}<span class="n">Swarm finished</span><span class="sub">· ${SW.title}</span><span class="grow"></span><span class="sub num" style="font-size:12px">20:36 · 4 workers · 39 messages</span></div>
+    <div class="prose" style="margin-top:10px">Fixed PoE 2 weapon and advanced-tooltip parsing, moved ilvl and quality to type filters, capped broad-match confidence, polished the overlay, verified 35/35 tests and a clean build, and relaunched <code>dist/ExileLens.app</code>.</div>
+    <div class="rows">${rows.map(([n, o]) => `<div class="r"><span class="w">${n}</span><span class="o">${o}</span></div>`).join('')}</div>
+    <div class="rf">${micro(260, 16, { end: 20.6, T: 20.6, done: true, lanes: DELIV })}<span class="grow"></span><button class="lnk">Timeline</button><button class="lnk">Messages</button></div></div>`;
+  return `<div class="states">
+    <div class="st"><div class="cap"><b>Running</b>One quiet line. Progress as a ratio, activity as a micro timeline, and a sentence for what is happening now.</div>${ctx(dock())}</div>
+    <div class="st"><div class="cap"><b>Needs a look</b>Color only when something needs you. A stall the monitor could not break…</div>${ctx(dock('stalled'))}</div>
+    <div class="st"><div class="cap"><b>&nbsp;</b>…or a worker that stopped on an error.</div>${ctx(dock('failed'))}</div>
+    <div class="st"><div class="cap"><b>Finished</b>The dock settles into a receipt; the timeline stays one click away.</div>${ctx(dock('done'))}</div>
+    <div class="st"><div class="cap"><b>Report in the transcript</b>Kept after the turn: the coordinator's summary, one outcome per worker taken from its own done message, and the whole run as a strip.</div><div class="ctx"><div class="ma"><p class="mut">All four workstreams landed and verification passed.</p></div>${report}</div></div>
+  </div>`;
+}
+const TABS = ['Conversation', 'Timeline', 'Handoff', 'Worker', 'Messages', 'States'];
+const PITCH = [
+  'While a swarm runs, a single quiet line sits above the composer: the goal, how many workstreams are done, a micro timeline of who is working, and one sentence for what is happening now. Click it to open the timeline.',
+  'The timeline takes the transcript\'s place; the composer stays. One lane per member: a line while it works, dots for its messages, rings for handoffs, a check where it finished, a dotted tail while it waits on someone. With nothing selected, the right side sums up the run.',
+  'Click a dot to read the message. Its handoff lights up, everything else steps back, and the inspector follows the thread to what came of it.',
+  'Click a lane to focus one worker: its brief, its live steps, its messages, and the only actions that matter (open its thread, message it, stop it).',
+  'Messages is the board as plain reading: time, who to whom, what they said. Briefs and older messages fold away; no badges, and no color except a handoff\'s state.',
+  'Color appears only for state that needs you or is final: amber for a stall, red for an error, green for done. Everything else is type, weight and hairlines.',
+];
+function render() {
+  document.getElementById('tabs').innerHTML = TABS.map((t, i) => `<button data-tab="${i}" class="${S.tab === i ? 'on' : ''}">${t}</button>`).join('');
+  document.getElementById('pitch').textContent = PITCH[S.tab];
+  document.getElementById('stage').innerHTML = S.tab === 5 ? viewStates() : viewMain();
+}
+function setTab(i) {
+  S.tab = i; S.view = i === 4 ? 'messages' : 'timeline';
+  S.sel = i === 2 ? { post: 29 } : i === 3 ? { worker: 'overlay' } : null;
+}
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-tab],[data-view],[data-post],[data-worker],[data-tog],[data-open],[data-close],#theme');
+  if (!t) return;
+  if (t.id === 'theme') { S.light = !S.light; document.documentElement.classList.toggle('light', S.light); t.textContent = S.light ? 'Dark' : 'Light'; return; }
+  if (t.dataset.tab) setTab(+t.dataset.tab);
+  else if (t.dataset.view) { S.view = t.dataset.view; S.tab = t.dataset.view === 'messages' ? 4 : S.sel && S.sel.post ? 2 : S.sel && S.sel.worker ? 3 : 1; }
+  else if (t.dataset.post) { const seq = +t.dataset.post; S.sel = S.sel && S.sel.post === seq ? null : { post: seq }; S.tab = S.sel ? 2 : 1; S.view = 'timeline'; }
+  else if (t.dataset.worker) { const n = t.dataset.worker; S.sel = S.sel && S.sel.worker === n ? null : { worker: n }; S.tab = S.sel && n !== 'coordinator' ? 3 : 1; }
+  else if (t.dataset.tog) { S.open.has(t.dataset.tog) ? S.open.delete(t.dataset.tog) : S.open.add(t.dataset.tog); }
+  else if (t.dataset.open) setTab(1);
+  else if (t.dataset.close) setTab(0);
+  render();
+});
+render();
+</script>
+</body>
+</html>

@@ -150,6 +150,19 @@ impl CodeTask {
     }
 }
 
+/// The swarm view: its timeline or all its messages, and what the inspector shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwarmView {
+    pub messages: bool,
+    pub pick: Option<SwarmPick>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SwarmPick {
+    Post(u64),
+    Member(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sheet {
     TaskLog,
@@ -286,6 +299,11 @@ pub struct CodeState {
     pub turn_out_base: u64,
     pub log_task: Option<String>,
     pub task_log: Option<(String, Option<String>, Option<String>)>,
+    /// The swarm board's posts, read, and the board (id, post count) they were last asked for.
+    pub swarm_posts: Vec<super::swarm::Post>,
+    pub swarm_asked: Option<(String, u64)>,
+    /// The swarm's timeline, open in a window over the chat.
+    pub swarm_view: Option<SwarmView>,
     pub mode: Mode,
     pub effort: String,
     pub ultracode: bool,
@@ -338,7 +356,7 @@ impl Default for CodeState {
             clears: 0,
             session: None, model: String::new(), actual_model: None, models: Vec::new(), files: None, cwd: None, backend_session: None,
             title: None, branch: None, trim_at: 0, compact_at: 0, mcp: Vec::new(), sessions: None, breakdown: None, btw: Vec::new(),
-            sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
+            sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, swarm_posts: Vec::new(), swarm_asked: None, swarm_view: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
             items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), subs: Default::default(), pane_spots: Default::default(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
             usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, turn_times: Default::default(), turn_from: None, spent: Default::default(), exited: None, paused_until: None, queued: 0,
             account: None,
@@ -700,6 +718,25 @@ impl CodeState {
         })
     }
 
+    /// Asks for the swarm board's posts when it has new ones (its post count changed).
+    fn ask_swarm_posts(&mut self) {
+        let Some(board) = self.swarm_board() else { return };
+        let want = (board.ev.id.clone(), board.ev.tools.unwrap_or(0));
+        if self.swarm_asked.as_ref() != Some(&want) {
+            if self.swarm_asked.as_ref().is_none_or(|(id, _)| *id != want.0) {
+                self.swarm_posts.clear();
+            }
+            self.outbox.push(Cmd::TaskLog(want.0.clone()));
+            self.swarm_asked = Some(want);
+        }
+    }
+
+    /// The swarm as the dock and its timeline show it, at `now`.
+    pub fn swarm(&self, now: u64) -> Option<super::swarm::Swarm<'_>> {
+        let board = self.swarm_board()?;
+        Some(super::swarm::Swarm::build(board, &self.tasks, &self.swarm_posts, self.busy, now))
+    }
+
     pub fn open_task_log(&mut self, id: &str) {
         self.log_task = Some(id.to_string());
         self.task_log = None;
@@ -894,6 +931,7 @@ impl CodeState {
                         sub.items.insert(0, Item::User { key: key(), text: prompt, at: now, images: Vec::new() });
                     }
                 }
+                self.ask_swarm_posts();
             }
             Ev::Todos { todos } => {
                 let all_done = !todos.is_empty() && todos.iter().all(Todo::settled);
@@ -1042,7 +1080,10 @@ impl CodeState {
             }
             Ev::Sessions { sessions } => self.sessions = Some(sessions),
             Ev::ContextBreakdown { tokens, parts } => self.breakdown = Some((tokens, parts)),
-            Ev::TaskLog { id, text, file } => {
+            Ev::TaskLog { id, text, file, posts } => {
+                if let Some(posts) = posts.filter(|_| self.swarm_board().is_some_and(|b| b.ev.id == id)) {
+                    self.swarm_posts = super::swarm::Post::read(posts);
+                }
                 if self.log_task.as_deref() == Some(&id) {
                     self.task_log = Some((id, text, file));
                 }
@@ -1067,6 +1108,9 @@ impl CodeState {
                 self.turn_from = None;
                 self.approvals.clear();
                 self.tasks.clear();
+                self.swarm_posts.clear();
+                self.swarm_asked = None;
+                self.swarm_view = None;
                 self.subs.clear();
                 self.pane_spots.clear();
                 self.todos.clear();
@@ -2089,5 +2133,29 @@ mod tests {
         s.apply(ev(json!({ "type": "task", "id": "swarm-board:s1", "status": "completed" })));
         let later = now_ms() + TREE_LINGER_MS + 1000;
         assert!(s.tree_agents(later).is_empty());
+    }
+
+    #[test]
+    fn swarm_board_posts_are_asked_for_when_new_ones_land() {
+        let mut s = CodeState::default();
+        let asks = |s: &mut CodeState| std::mem::take(&mut s.outbox).into_iter().filter(|c| matches!(c, Cmd::TaskLog(id) if id == "swarm-board:s1")).count();
+        s.apply(ev(json!({ "type": "task", "id": "swarm-board:s1", "agent": "swarm-board", "title": "Web OS", "description": "Build it.", "tools": 2, "status": "running" })));
+        assert_eq!(asks(&mut s), 1);
+        s.apply(ev(json!({ "type": "task", "id": "w1", "agent": "shell", "title": "shell", "status": "running" })));
+        assert_eq!(asks(&mut s), 0, "no new posts, no ask");
+        // Posts arrive with the board's log even while another task's sheet is open.
+        s.open_task_log("w1");
+        s.apply(ev(json!({ "type": "task_log", "id": "swarm-board:s1", "text": "…", "posts": [
+            { "seq": 1, "agent": "coordinator", "kind": "brief", "text": "@shell You own it.", "time": "12:30:24", "at": 1_800_000_000_000i64 },
+            { "seq": 2, "agent": "shell", "text": "@coordinator [done] Built.", "time": "12:32:26", "at": 1_800_000_120_000i64 },
+        ] })));
+        assert_eq!(s.swarm_posts.len(), 2);
+        assert_eq!(s.swarm_posts[1].tag.as_deref(), Some("done"));
+        assert!(s.task_log.is_none(), "the open sheet is another task's");
+        s.apply(ev(json!({ "type": "task", "id": "swarm-board:s1", "tools": 3 })));
+        assert_eq!(asks(&mut s), 1);
+        let swarm = s.swarm(1_800_000_200_000).unwrap();
+        assert_eq!((swarm.title.as_str(), swarm.goal.as_deref()), ("Web OS", Some("Build it.")));
+        assert_eq!(swarm.members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["coordinator", "shell"]);
     }
 }

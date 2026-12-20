@@ -4,7 +4,7 @@
 
 use crate::theme::{T_MD, T_SM, T_XS};
 use super::commands::Command;
-use super::usage::{Account, Wake, left_now, overall_left, tightest, usage_key};
+use super::usage::{Account, Wake, is_snapshot_unusable, is_window_unverified_reset, left_now, overall_left, tightest, usage_key};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -65,7 +65,18 @@ pub(super) struct Failover {
 
 /// A plan limit on the Accounts page: label, a bar of what's used, "34% left" and the time to its reset.
 pub(super) fn account_limit(w: &super::usage::UsageWindow, now: f64, c: Colors) -> Div {
+    account_limit_with_state(w, false, now, c)
+}
+
+pub(super) fn account_limit_with_state(w: &super::usage::UsageWindow, unverified_reset: bool, now: f64, c: Colors) -> Div {
     use crate::theme::{SP_5, T_XS};
+    if unverified_reset {
+        return div().flex().items_center().gap(SP_5).text_size(T_XS)
+            .child(div().w(px(40.0)).flex_shrink_0().truncate().text_color(c.subtle).child(w.label.clone()))
+            .child(div().flex_1().min_w_0().h(px(4.0)).rounded_full().bg(c.active))
+            .child(div().w(px(60.0)).flex_shrink_0().flex().justify_end().text_color(c.warning).child("—"))
+            .child(div().w(px(52.0)).flex_shrink_0().flex().justify_end().text_color(c.warning).child("refresh"));
+    }
     let left = left_now(w, now);
     let color = if left <= 10.0 { c.danger } else if left <= 30.0 { c.warning } else { c.muted };
     let used = (100.0 - left) / 100.0;
@@ -615,7 +626,13 @@ impl Root {
                                     Ok(())
                                 }, cx);
                             })))
-                } else if let Some(snap) = self.usage.snapshots.get(&usage_key(&account.id)).filter(|s| tightest(Some(s), now).is_some()) {
+                } else if let Some(snap) = {
+                    let key = usage_key(&account.id);
+                    let poll = self.usage.poll.get(&key);
+                    self.usage.snapshots.get(&key).filter(|s| !is_snapshot_unusable(s, poll, now) && tightest(Some(s), now).is_some())
+                } {
+                    let key = usage_key(&account.id);
+                    let poll = self.usage.poll.get(&key);
                     // The plan's limits (the 5-hour and weekly windows), tightest first.
                     let mut windows: Vec<&super::usage::UsageWindow> = snap.windows.iter().filter(|w| w.kind != "month-credit").collect();
                     if windows.is_empty() {
@@ -624,32 +641,38 @@ impl Root {
                     windows.truncate(2);
                     let mut lims = div().flex().flex_col().gap(SP_2);
                     for w in windows {
-                        lims = lims.child(account_limit(w, now, c));
+                        lims = lims.child(account_limit_with_state(w, is_window_unverified_reset(w, snap, poll, now), now, c));
                     }
                     lims
                 } else {
                     let key = usage_key(&account.id);
                     let poll = self.usage.poll.get(&key);
+                    let kind = poll.and_then(|p| p.error_kind);
                     let (text, color, tip) = if self.usage.in_flight.contains(&key) {
                         ("Refreshing usage…".to_string(), c.subtle, None)
-                    } else if let Some(kind) = poll.and_then(|p| p.error_kind) {
+                    } else if let Some(kind) = kind {
                         let msg = match kind {
                             super::usage::UsageErrorKind::RateLimited => "Rate limited — retrying later",
-                            super::usage::UsageErrorKind::AuthExpired => "Sign-in expired — run once to renew",
+                            super::usage::UsageErrorKind::AuthExpired => "Sign-in expired — sign in again",
                             super::usage::UsageErrorKind::Transient => "Couldn't refresh usage — retrying",
                         };
                         (msg.to_string(), c.warning, poll.and_then(|p| p.last_error.clone()))
                     } else {
                         ("No usage reported yet".to_string(), c.subtle, None)
                     };
-                    div().child(
+                    let show_sign_in = kind == Some(super::usage::UsageErrorKind::AuthExpired) && !is_default(&account.id);
+                    let (sid, slabel) = (account.id.clone(), account.label.clone());
+                    div().flex().items_center().gap(SP_4).child(
                         div()
                             .id(SharedString::from(format!("acct-usage-status-{}", account.id)))
                             .text_size(T_SM)
                             .text_color(color)
                             .when_some(tip, |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
                             .child(text),
-                    )
+                    ).when(show_sign_in, |d| {
+                        d.child(small_btn(format!("reauth-{}", account.id), Look::Line).child("Sign in")
+                            .on_click(cx.listener(move |this, _, _, cx| this.sign_in(sid.clone(), slabel.clone(), cx))))
+                    })
                 };
 
                 // Use earlier, the rest in a menu, and whether it's in the rotation.

@@ -390,6 +390,8 @@ struct Subagent {
 struct SwarmState {
     active: bool,
     title: String,
+    /// The plan's one-line goal (`plan.json` `goal.line`), sent as the board's description.
+    goal: Option<String>,
     members_sig: Option<(u64, std::time::SystemTime)>,
     plan_sig: Option<(u64, std::time::SystemTime)>,
     plan_tasks: HashMap<String, String>,
@@ -406,6 +408,7 @@ struct SwarmState {
     board_emitted_title: Option<String>,
     board_emitted_posts: u64,
     board_emitted_last: Option<String>,
+    board_emitted_goal: Option<String>,
 }
 
 fn percent_decode(s: &str) -> String {
@@ -536,6 +539,69 @@ pub(crate) fn format_board_log(raw: &str) -> String {
     } else {
         posts.join("\n\n")
     }
+}
+
+/// Parses an Antigravity `/swarm` `board.jsonl` tail into posts for winfer's swarm timeline:
+/// `seq`, `agent`, `kind` (`brief` or empty), `channel`, `text` as written, `time` as the board
+/// stamps it (local `HH:MM:SS`) and `at`, that time in Unix ms. Lines cut by the tail are skipped.
+pub(crate) fn board_posts(raw: &str) -> Vec<Value> {
+    raw.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| v["text"].as_str().is_some_and(|t| !t.trim().is_empty()))
+        .map(|v| {
+            let stamp = v["time"].as_str().unwrap_or("");
+            json!({
+                "seq": v["seq"].as_u64(),
+                "agent": v["agent"].as_str().unwrap_or("unknown"),
+                "kind": v["kind"].as_str().unwrap_or(""),
+                "channel": v["channel"].as_str().filter(|c| *c != "main").unwrap_or(""),
+                "text": v["text"].as_str().unwrap_or("").trim(),
+                "time": stamp.split_whitespace().last().unwrap_or(stamp),
+                "at": board_time_ms(stamp),
+            })
+        })
+        .collect()
+}
+
+/// A board stamp (`2026-11-26 12:30:24`, local time) in Unix ms.
+fn board_time_ms(stamp: &str) -> Option<i64> {
+    let (date, time) = stamp.trim().split_once(' ')?;
+    let mut d = date.split('-').map(|n| n.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let mut t = time.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, min, sec) = (t.next()??, t.next()??, t.next().flatten().unwrap_or(0));
+    // Days since 1970-01-01 of a calendar date (Howard Hinnant's algorithm).
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let local = days * 86_400 + h * 3600 + min * 60 + sec;
+    Some((local - local_offset(local)) * 1000)
+}
+
+/// Seconds local time is ahead of UTC around `secs` (Unix seconds).
+#[cfg(unix)]
+fn local_offset(secs: i64) -> i64 {
+    let time = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&time, &mut tm) };
+    tm.tm_gmtoff as i64
+}
+
+/// Seconds local time is ahead of UTC around `secs` (Unix seconds).
+#[cfg(windows)]
+fn local_offset(secs: i64) -> i64 {
+    let time = secs as libc::time_t;
+    let (mut local, mut utc): (libc::tm, libc::tm) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    unsafe {
+        libc::localtime_s(&mut local, &time);
+        libc::gmtime_s(&mut utc, &time);
+    }
+    let of_day = |t: &libc::tm| t.tm_hour as i64 * 3600 + t.tm_min as i64 * 60 + t.tm_sec as i64;
+    // Local and UTC are at most a day apart; across New Year the day of the year wraps.
+    let days = if local.tm_year == utc.tm_year { (local.tm_yday - utc.tm_yday) as i64 } else if local.tm_year > utc.tm_year { 1 } else { -1 };
+    days * 86_400 + of_day(&local) - of_day(&utc)
 }
 
 /// Whether a board post begins with `[done]` (optionally preceded by `@mentions`).
@@ -897,6 +963,9 @@ impl Agy {
                                 self.swarm.title = t.trim().to_string();
                             }
                         }
+                        if let Some(line) = v["goal"]["line"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            self.swarm.goal = Some(line.to_string());
+                        }
                         if let Some(tasks) = v["tasks"].as_object() {
                             for (name, desc) in tasks {
                                 if let Some(s) = desc.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1050,15 +1119,18 @@ impl Agy {
             let changed = self.swarm.board_emitted_status.as_deref() != Some(board_status)
                 || self.swarm.board_emitted_title.as_deref() != Some(title.as_str())
                 || self.swarm.board_emitted_posts != self.swarm.board_posts
-                || self.swarm.board_emitted_last != self.swarm.last_post;
+                || self.swarm.board_emitted_last != self.swarm.last_post
+                || self.swarm.board_emitted_goal != self.swarm.goal;
             if changed {
                 self.swarm.board_emitted_status = Some(board_status.to_string());
                 self.swarm.board_emitted_title = Some(title.clone());
                 self.swarm.board_emitted_posts = self.swarm.board_posts;
                 self.swarm.board_emitted_last = self.swarm.last_post.clone();
+                self.swarm.board_emitted_goal = self.swarm.goal.clone();
                 updates.push(TaskEv {
                     id: format!("swarm-board:{session}"),
                     title: Some(title),
+                    description: self.swarm.goal.clone(),
                     agent: Some("swarm-board".into()),
                     tools: Some(self.swarm.board_posts),
                     last: self.swarm.last_post.clone(),
@@ -1452,6 +1524,19 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn board_stamps_turn_into_unix_ms_in_order() {
+        let a = super::board_time_ms("2026-11-26 12:30:24").unwrap();
+        let b = super::board_time_ms("2026-11-26 12:41:21").unwrap();
+        assert_eq!(b - a, (10 * 60 + 57) * 1000);
+        assert!(super::board_time_ms("not a time").is_none());
+        let raw = "{\"seq\":1,\"agent\":\"coordinator\",\"time\":\"2026-11-26 12:30:24\",\"kind\":\"brief\",\"text\":\"@shell You own it\"}\n{\"seq\":2,\"agent\":\"shell\",\"text\":\"  \"}\n{\"seq\":3,";
+        let posts = super::board_posts(raw);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["text"], "@shell You own it");
+        assert_eq!(posts[0]["at"], a);
+    }
+
     use super::*;
     use crate::harness::backend::acp::tests::opts;
 
@@ -1769,6 +1854,13 @@ mod tests {
         assert!(board_text.contains("#1 coordinator [brief] · 11:46:38") && board_text.contains("#3 shell-architect · 11:48:00"), "{board_text}");
         let tr_text = format_transcript_log(&std::fs::read_to_string(&w1_log).unwrap());
         assert!(tr_text.contains("• Write /repo/src/os.ts"), "{tr_text}");
+        // The board also parses into posts for the timeline, each stamped in Unix ms.
+        let posts = board_posts(&std::fs::read_to_string(swarm_dir.join("board.jsonl")).unwrap());
+        assert_eq!(posts[0]["seq"], 1);
+        assert_eq!(posts[0]["kind"], "brief");
+        assert_eq!(posts[0]["time"], "11:46:38");
+        assert!(posts[0]["at"].as_i64().is_some_and(|ms| ms > 1_700_000_000_000), "{posts:?}");
+        assert_eq!(posts[2]["agent"], "shell-architect");
 
         let _ = std::fs::remove_dir_all(&brain);
     }

@@ -866,7 +866,9 @@ impl Serve {
                     .task_files
                     .get(&id)
                     .and_then(|f| read_task_log(std::path::Path::new(f)));
-                out(&json!({ "type": "task_log", "id": id, "text": text, "file": self.task_files.get(&id) }));
+                // A swarm's board also goes out as posts, for the timeline.
+                let posts = self.task_files.get(&id).filter(|f| f.ends_with("board.jsonl")).and_then(|f| read_board_posts(std::path::Path::new(f)));
+                out(&json!({ "type": "task_log", "id": id, "text": text, "file": self.task_files.get(&id), "posts": posts }));
             }
             "btw" => self.btw(s("id"), s("question")),
             "export" => {
@@ -995,6 +997,12 @@ fn read_task_log(path: &std::path::Path) -> Option<String> {
         _ => super::tui::app::clean_log(&raw),
     };
     Some(formatted)
+}
+
+/// An Antigravity swarm's `board.jsonl` as posts (see [`backend::agy::board_posts`]).
+fn read_board_posts(path: &std::path::Path) -> Option<Vec<Value>> {
+    let raw = super::tui::app::read_tail(path, super::tui::app::TASK_LOG_MAX).ok()?;
+    Some(backend::agy::board_posts(&raw))
 }
 
 /// Raw mode on the PTY: no echo of our own input, and no canonical-mode line limit.
