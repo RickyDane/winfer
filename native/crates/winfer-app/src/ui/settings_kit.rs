@@ -457,8 +457,7 @@ pub(super) fn kbd(c: Colors, _mono: &SharedString, text: &str) -> Div {
 
 /// A key cap (the mockup's `kbd`).
 pub(super) fn kbd_key(c: Colors, text: &str) -> Div {
-    div().flex_shrink_0().h(px(17.0)).min_w(px(18.0)).px(px(5.0)).flex().items_center().justify_center().rounded(px(4.0)).bg(c.hover).border_1().border_color(c.border)
-        .text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child(text.to_string())
+    crate::ui::kit::kbd_key(c, text)
 }
 
 /// A line above a tab's content, with shortcuts or a control on the right.

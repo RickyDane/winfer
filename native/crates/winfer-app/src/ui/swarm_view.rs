@@ -350,53 +350,33 @@ impl CodeView {
         // Side by side, the window fits the chart (and keeps that height across tabs and picks);
         // stacked, it takes the pane's height and scrolls.
         let room = (pane.height / px(1.0) - 2.0 * MODAL_PAD).max(240.0);
-        let fit = 172.0 + s.members.len() as f32 * LANE_H;
+        let fit = 184.0 + s.members.len() as f32 * LANE_H;
         let card_h = if wide { fit.clamp(440.0, MODAL_H).min(room) } else { room.min(MODAL_H) };
         let toggle = |id: &'static str, text: &'static str, on: bool, messages: bool| {
-            div()
-                .id(id)
-                .h(px(26.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .rounded(px(6.0))
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .when(on, |d| d.bg(c.hover).text_color(c.fg))
-                .when(!on, |d| d.text_color(c.subtle).hover(move |d| d.text_color(c.fg)))
-                .on_click(cx.listener(move |this, _, _, cx| this.swarm_set(cx, |v| if let Some(v) = v { v.messages = messages })))
-                .child(text)
+            super::kit::modal_tab(c, id, on).on_click(cx.listener(move |this, _, _, cx| this.swarm_set(cx, |v| if let Some(v) = v { v.messages = messages }))).child(text)
         };
         let shown = s.posts.iter().filter(|p| !p.brief).count();
+        // The frame's header, as Settings' chrome: what the swarm is, its tabs, Esc and close.
         let head = div()
-            .h(px(48.0))
+            .h(px(36.0))
+            .mb(px(6.0))
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(14.0))
-            .pl(px(22.0))
-            .pr(px(14.0))
-            .border_b_1()
-            .border_color(c.border)
+            .gap(px(12.0))
+            .pl(px(12.0))
             .child(div().min_w_0().truncate().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(s.title.clone()))
             .when(wide, |d| d.child(div().flex_shrink_0().text_size(T_SM).text_color(c.subtle).child(format!("{} of {} done · {} · {} message{}", s.done(), s.total(), run_len(s.end - s.start), shown, if shown == 1 { "" } else { "s" }))))
             .child(div().flex_1())
             .child(div().flex().gap(px(2.0)).child(toggle("sw-tab-timeline", "Timeline", !view.messages, false)).child(toggle("sw-tab-messages", "Messages", view.messages, true)))
+            .child(div().w(px(4.0)))
+            .child(super::kit::kbd_key(c, "esc"))
             .child(
-                div()
-                    .id("sw-close")
+                super::kit::icon_button(c, "sw-close", true)
                     .debug_selector(|| "sw-close".to_string())
-                    .size(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .text_color(c.subtle)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
                     .tooltip(tip("Close"))
                     .on_click(cx.listener(|this, _, _, cx| this.swarm_set(cx, |v| *v = None)))
-                    .child(Icon::new(IconName::X).size(px(15.0))),
+                    .child(Icon::new(IconName::X).size(px(14.0))),
             );
         let body = if view.messages {
             self.swarm_messages(&s, c, cx).into_any_element()
@@ -415,36 +395,16 @@ impl CodeView {
                 div().id("sw-stack").flex_1().min_h_0().overflow_y_scroll().child(chart).child(div().border_t_1().border_color(c.border).child(insp)).into_any_element()
             }
         };
-        let card = div()
-            .id("sw-card")
+        let card = super::kit::modal_frame(c, "sw-card")
             .debug_selector(|| "sw-view".to_string())
             .w(px(card_w))
             .h(px(card_h))
             .max_w_full()
             .max_h_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded_xl()
-            .border_1()
-            .border_color(c.edge)
-            .bg(c.raised)
-            .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(head)
-            .child(body);
-        let scrim = div()
-            .id("sw-scrim")
+            .child(super::kit::modal_inset(c).child(body));
+        let scrim = super::kit::modal_backdrop(c, "sw-scrim")
             .debug_selector(|| "sw-scrim".to_string())
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(Hsla { a: 0.5, ..black() })
-            .occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.swarm_set(cx, |v| *v = None)))
             .child(super::code_view::rise(card, "sw-card-in", 0, 12.0));
         Some(scrim.with_animation("sw-scrim-in", Animation::new(Duration::from_millis(180)), |d, t| d.opacity(t)).into_any_element())
@@ -588,11 +548,11 @@ impl CodeView {
                 1.0
             };
             let visual: AnyElement = if p.brief {
-                div().size(px(5.0)).rounded_full().border_1().border_color(c.muted).bg(c.raised).into_any_element()
+                div().size(px(5.0)).rounded_full().border_1().border_color(c.muted).bg(c.panel).into_any_element()
             } else if p.is_done() {
-                div().size(px(11.0)).rounded_full().border(px(1.4)).border_color(c.success).bg(c.raised).flex().items_center().justify_center().child(Icon::new(IconName::Check).size(px(7.0)).text_color(c.success)).into_any_element()
+                div().size(px(11.0)).rounded_full().border(px(1.4)).border_color(c.success).bg(c.panel).flex().items_center().justify_center().child(Icon::new(IconName::Check).size(px(7.0)).text_color(c.success)).into_any_element()
             } else if p.tag.is_some() {
-                div().size(px(9.0)).rounded_full().border(px(1.4)).border_color(c.fg).bg(c.raised).into_any_element()
+                div().size(px(9.0)).rounded_full().border(px(1.4)).border_color(c.fg).bg(c.panel).into_any_element()
             } else {
                 let monitor = s.member(&p.agent).is_some_and(|m| m.monitor) && !p.to.is_empty();
                 div().size(px(5.2)).rounded_full().bg(if monitor { c.warning } else { c.muted }).into_any_element()
@@ -846,7 +806,7 @@ impl CodeView {
                                 .when(long && !open, |d| d.max_h(px(64.0)).overflow_hidden())
                                 .child(prose(format!("sw-mdm-{}", p.seq), &p.body, c, false))
                                 // Fades the cut line out instead of slicing it.
-                                .when(long && !open, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(24.0)).bg(linear_gradient(180.0, linear_color_stop(Hsla { a: 0.0, ..c.raised }, 0.0), linear_color_stop(c.raised, 1.0))))),
+                                .when(long && !open, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(24.0)).bg(linear_gradient(180.0, linear_color_stop(Hsla { a: 0.0, ..c.panel }, 0.0), linear_color_stop(c.panel, 1.0))))),
                         )
                         .when(long, |d| d.child(div().id(SharedString::from(format!("sw-more-{}", p.seq))).mt(px(3.0)).text_size(T_SM).text_color(c.subtle).cursor_pointer().hover(move |d| d.text_color(c.fg)).on_click(toggle(key.clone())).child(if open { "Less" } else { "More" }))),
                 )

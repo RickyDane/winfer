@@ -315,41 +315,32 @@ impl CodeView {
             };
             (None, div().id("cw-sheet-body").flex_1().min_h_0().overflow_y_scroll().p_3().child(body).into_any_element())
         };
+        // In the frame above the content, as Settings' chrome: what the sheet is, Esc and close.
         let title_bar = div()
+            .h(px(34.0))
+            .mb(px(6.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap_2()
-            .when(is_task_log, |d| d.px_3().pt_2().pb_1p5())
-            .when(!is_task_log, |d| d.px_4().py_3())
+            .pl(px(10.0))
             .child(Icon::new(icon).size(px(14.0)).text_color(c.accent))
+            .child(div().flex_1().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
+            .child(super::kit::kbd_key(c, "esc"))
             .child(
-                div()
-                    .flex_1()
-                    .text_size(T_MD)
-                    .when(is_task_log, |d| d.line_height(px(16.0)))
-                    .text_color(c.fg)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .id("cw-sheet-x")
-                    .p_0p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(c.subtle)
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                super::kit::icon_button(c, "cw-sheet-x", true)
+                    .tooltip(super::kit::tip("Close"))
                     .on_click(cx.listener(|this, _, _, cx| this.set_sheet(None, cx)))
                     .child(Icon::new(IconName::X).size(px(14.0))),
             );
-        let scrim = div().id("cw-sheet-scrim").absolute().top_0().left_0().size_full().flex().items_center().justify_center().bg(Hsla { a: 0.5, ..black() }).p_4().occlude()
+        // The frame adds its border and padding round the content, which keeps the sheet's width.
+        let frame_w = if wide { TASK_LOG_SHEET_W } else { 440.0 } + 2.0 * (super::kit::MODAL_FRAME + 1.0);
+        let scrim = super::kit::modal_backdrop(c, "cw-sheet-scrim").p_4()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.set_sheet(None, cx)))
             .child(
-                rise(div().id("cw-sheet").w(px(if wide { TASK_LOG_SHEET_W } else { 440.0 })).max_w_full().max_h_full().flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                rise(super::kit::modal_frame(c, "cw-sheet").w(px(frame_w)).max_w_full().max_h_full()
                     .child(title_bar)
-                    .children(fixed_header)
-                    .child(body_area), SharedString::from(format!("sheet-in-{title}")), 0, 12.0),
+                    .child(super::kit::modal_inset(c).children(fixed_header).child(body_area)), SharedString::from(format!("sheet-in-{title}")), 0, 12.0),
             );
         scrim.with_animation(SharedString::from(format!("sheet-scrim-{title}")), Animation::new(std::time::Duration::from_millis(180)), |d, t| d.opacity(t)).into_any_element()
     }

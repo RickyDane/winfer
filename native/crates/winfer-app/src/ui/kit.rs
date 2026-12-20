@@ -16,6 +16,39 @@ pub fn icon_button(c: Colors, id: impl Into<ElementId>, small: bool) -> Stateful
     div().id(id).size(size).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
 }
 
+/// A key cap, such as the `esc` beside a modal's close button.
+pub fn kbd_key(c: Colors, text: &str) -> Div {
+    div().flex_shrink_0().h(px(17.0)).min_w(px(18.0)).px(px(5.0)).flex().items_center().justify_center().rounded(px(4.0)).bg(c.hover).border_1().border_color(c.border)
+        .text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child(text.to_string())
+}
+
+/// The frame of a modal window round its content, as in Settings.
+pub const MODAL_FRAME: f32 = 8.0;
+
+/// What lies behind a modal window: the pane under the theme's scrim, the window centred on it.
+/// Closing on a click here is the caller's (`on_mouse_down`); the window stops its own clicks.
+pub fn modal_backdrop(c: Colors, id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).absolute().top_0().left_0().size_full().flex().items_center().justify_center().bg(c.scrim).occlude()
+}
+
+/// A modal window as Settings draws it: the app's color as a frame round its content, which sits
+/// in a [`modal_inset`]. A header can go in the frame above the inset.
+pub fn modal_frame(c: Colors, id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).flex().flex_col().p(px(MODAL_FRAME)).rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.app).shadow_2xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// A modal window's content, inset in its [`modal_frame`] on the panel color.
+pub fn modal_inset(c: Colors) -> Div {
+    div().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(10.0)).border_1().border_color(c.edge).bg(c.panel).overflow_hidden()
+}
+
+/// A tab in a modal's frame, as Settings' page list marks the open page.
+pub fn modal_tab(c: Colors, id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    let d = div().id(id).h(px(26.0)).px(px(10.0)).flex().items_center().rounded(R_MD).border_1().text_size(T_SM).cursor_pointer();
+    if on { d.bg(c.raised).border_color(c.edge).text_color(c.fg).font_weight(FontWeight::MEDIUM) } else { d.border_color(transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)) }
+}
+
 /// How a [`button`] looks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Look {

@@ -195,14 +195,15 @@ impl CodeView {
         let hover_kind = self.usage_sheet.hover_kind.clone();
 
         // 1. Header ------------------------------------------------------------------------------
+        // In the frame above the content, as Settings' chrome.
         let header = div()
+            .h(px(34.0))
+            .mb(px(6.0))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap_2p5()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(c.border)
+            .pl(px(4.0))
             .child(
                 div()
                     .size(px(26.0))
@@ -243,18 +244,10 @@ impl CodeView {
                         )
                     }),
             )
+            .child(super::kit::kbd_key(c, "esc"))
             .child(
-                div()
-                    .id("cw-sheet-x")
-                    .size(px(26.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.0))
-                    .cursor_pointer()
-                    .text_color(c.subtle)
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                super::kit::icon_button(c, "cw-sheet-x", true)
+                    .tooltip(super::kit::tip("Close"))
                     .on_click(cx.listener(|this, _, _, cx| this.set_sheet(None, cx)))
                     .child(Icon::new(IconName::X).size(px(14.0))),
             );
@@ -425,38 +418,21 @@ impl CodeView {
             .child(compact_btn);
 
         // Modal Shell + Scrim --------------------------------------------------------------------
-        let panel = div()
-            .id("cw-sheet")
-            .w(px(556.0))
+        let panel = super::kit::modal_frame(c, "cw-sheet")
+            .w(px(556.0 + 2.0 * (super::kit::MODAL_FRAME + 1.0)))
             .max_w_full()
             .max_h_full()
-            .flex()
-            .flex_col()
-            .rounded(px(14.0))
-            .border_1()
-            .border_color(c.edge)
-            .bg(c.raised)
-            .shadow_lg()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
-            .child(top_summary)
-            .child(tabs)
-            .child(div().id("cw-sheet-body").flex_1().min_h_0().overflow_y_scroll().px_4().py_3p5().child(body_content))
-            .child(footer);
+            .child(
+                super::kit::modal_inset(c)
+                    .child(top_summary)
+                    .child(tabs)
+                    .child(div().id("cw-sheet-body").flex_1().min_h_0().overflow_y_scroll().px_4().py_3p5().child(body_content))
+                    .child(footer),
+            );
 
-        let scrim = div()
-            .id("cw-sheet-scrim")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(c.scrim)
+        let scrim = super::kit::modal_backdrop(c, "cw-sheet-scrim")
             .p_4()
-            .occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.set_sheet(None, cx)))
             .child(super::code_view::rise(panel, SharedString::from("sheet-in-Usage"), 0, 12.0));
 
