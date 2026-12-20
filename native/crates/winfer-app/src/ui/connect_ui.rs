@@ -744,7 +744,16 @@ impl Root {
             "account.sync" => {
                 let peer = peer.clone();
                 let msg = msg.clone();
-                crate::backend::background(move || winfer_core::accounts_sync::on_sync(&peer, &msg));
+                cx.spawn(async move |this, cx| {
+                    let updated = crate::backend::background(move || winfer_core::accounts_sync::on_sync(&peer, &msg))
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(account_id) = updated {
+                        let _ = this.update(cx, |this, cx| this.on_account_credentials_synced(&account_id, cx));
+                    }
+                })
+                .detach();
             }
             "account.state" => {
                 winfer_core::accounts_sync::on_state(&peer, msg);

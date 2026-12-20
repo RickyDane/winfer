@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use winfer_backend::usage_history;
 use winfer_core::backend;
-use winfer_core::usage::{Poller, Range, UsageWindow, due_targets, fetch, limits_json, load_accounts, now_ms, tokens_json};
+use winfer_core::usage::{Poller, Range, UsageWindow, due_targets, fetch_with_meta, limits_json, load_accounts, now_ms, tokens_json};
 
 static POLLER: std::sync::LazyLock<Mutex<Poller>> = std::sync::LazyLock::new(Mutex::default);
 /// The token history (90 days of hourly rows) and when it was read.
@@ -45,6 +45,7 @@ pub fn poll(manual: bool) {
         due_targets(&p.accounts, &p.poll, manual, now_ms())
     };
     let mut claudes = 0;
+    let mut refreshed_any = false;
     for (provider, account) in targets {
         if provider == "claude" {
             if claudes > 0 {
@@ -52,10 +53,35 @@ pub fn poll(manual: bool) {
             }
             claudes += 1;
         }
-        let outcome = fetch(&provider, account.clone());
-        POLLER.lock().apply(&provider, account.as_deref(), outcome, now_ms());
+        let result = fetch_with_meta(&provider, account.clone());
+        if result.credentials_refreshed {
+            refreshed_any = true;
+        }
+        POLLER.lock().apply(&provider, account.as_deref(), result.outcome, now_ms());
     }
     POLLER.lock().save();
+    if refreshed_any && !winfer_core::accounts_sync::links().is_empty() {
+        winfer_core::accounts_sync::tick(|peer, msg| {
+            let up = winfer_core::connect::get().is_some_and(|c| c.is_up(peer));
+            if up {
+                winfer_core::connect::send(peer, msg);
+            }
+            up
+        });
+    }
+}
+
+/// Clears auth-expired backoff when a paired machine pushes refreshed credentials and re-polls.
+pub fn on_credentials_synced(account_id: &str) {
+    let key = winfer_core::usage::usage_key(account_id);
+    if let Some(state) = POLLER.lock().poll.get_mut(&key)
+        && state.error_kind == Some(winfer_core::usage::UsageErrorKind::AuthExpired)
+    {
+        state.next_allowed_at = 0.0;
+        state.last_error = None;
+        state.error_kind = None;
+    }
+    std::thread::spawn(|| poll(false));
 }
 
 /// Each agent pane's context as its last report gave it (`source`: its transcript), for

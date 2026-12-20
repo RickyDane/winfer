@@ -1144,32 +1144,12 @@ pub enum Fetch {
     None,
 }
 
-/// Reads one agent account's limits from its service (blocking).
+pub use crate::usage_auth::{FetchResult, fetch_with_meta};
+
+/// Reads one agent account's limits from its service (blocking), automatically renewing
+/// expired OAuth access tokens when possible.
 pub fn fetch(provider: &str, account: Option<String>) -> Fetch {
-    use winfer_backend::usage;
-    let parse = |v: Option<Value>| v.and_then(|v| serde_json::from_value::<Snapshot>(v).ok());
-    match provider {
-        "claude" => match tauri::async_runtime::block_on(usage::usage_claude_detailed(account)) {
-            Ok(s) => parse(serde_json::to_value(s).ok()).map_or(Fetch::Err(UsageErrorKind::Transient, "Invalid usage response.".into(), None), Fetch::Ok),
-            Err(usage::ClaudeUsageError::RateLimited { retry_after_secs, message }) => Fetch::Err(UsageErrorKind::RateLimited, message, retry_after_secs),
-            Err(usage::ClaudeUsageError::AuthExpired(message)) => Fetch::Err(UsageErrorKind::AuthExpired, message, None),
-            Err(usage::ClaudeUsageError::Transient(message)) => Fetch::Err(UsageErrorKind::Transient, message, None),
-        },
-        "agy" => match tauri::async_runtime::block_on(usage::usage_agy()) {
-            Ok(s) => parse(serde_json::to_value(s).ok()).map_or(Fetch::None, Fetch::Ok),
-            Err(msg) => {
-                let kind = if msg.contains("limiting how often") {
-                    UsageErrorKind::RateLimited
-                } else if msg.contains("expired") || msg.contains("unavailable") {
-                    UsageErrorKind::AuthExpired
-                } else {
-                    UsageErrorKind::Transient
-                };
-                Fetch::Err(kind, msg, None)
-            }
-        },
-        _ => parse(tauri::async_runtime::block_on(usage::usage_codex(account)).and_then(|s| serde_json::to_value(s).ok())).map_or(Fetch::None, Fetch::Ok),
-    }
+    fetch_with_meta(provider, account).outcome
 }
 
 /// The accounts, and Claude Code's own cached readings of them (blocking).

@@ -951,10 +951,16 @@ impl Root {
             if line {
                 head = head.child(ident);
             } else {
+                let single_poll = (!multi).then(|| self.usage.poll.get(&counted[0])).flatten();
                 let mut rows = div().flex_1().min_w_0().flex().flex_col().gap(SP_1);
                 for (label, w) in &flat {
-                    let reset = w.resets_at.map(|r| if r > now { reset_short(r, now) } else { "full".into() }).unwrap_or_default();
-                    rows = rows.child(limit_row(&c, &short_window_label(label), Some(left_now(w, now)), reset, px(36.0), px(64.0), px(48.0)));
+                    let unverified = is_window_unverified_reset(w, &agg, single_poll, now);
+                    let (left, reset) = if unverified {
+                        (None, "refresh".into())
+                    } else {
+                        (Some(left_now(w, now)), w.resets_at.map(|r| if r > now { reset_short(r, now) } else { "full".into() }).unwrap_or_default())
+                    };
+                    rows = rows.child(limit_row(&c, &short_window_label(label), left, reset, px(36.0), px(64.0), px(48.0)));
                 }
                 head = head.child(div().w(px(220.0)).flex_shrink_0().child(ident)).child(rows);
             }
@@ -1008,6 +1014,7 @@ impl Root {
                 .child(div().truncate().text_size(T_SM).text_color(c.muted).child(identity))
                 .children(self.machine_chips(key, now, &c).map(|chips| div().flex().child(chips)))
                 .when(stale, |d| d.child(div().text_size(T_XS).text_color(c.warning).child(format!("Stale · {} ago", duration(now - snap.at))))));
+        let poll = self.usage.poll.get(key);
         let cells = if line {
             let spark = match flat.first() {
                 Some((_, w)) => self.account_spark(key, provider, w, now, c),
@@ -1015,8 +1022,13 @@ impl Root {
             };
             let mut pcts = div().flex().flex_shrink_0().gap(SP_6);
             for (label, w) in flat.iter().take(3) {
-                let left = left_now(w, now);
-                let (text, color) = if left <= 0.5 { ("Limit".to_string(), c.danger) } else { (format!("{}%", left.round()), limit_pct_color(left, c)) };
+                let unverified = is_window_unverified_reset(w, snap, poll, now);
+                let (text, color) = if unverified {
+                    ("—".to_string(), c.warning)
+                } else {
+                    let left = left_now(w, now);
+                    if left <= 0.5 { ("Limit".to_string(), c.danger) } else { (format!("{}%", left.round()), limit_pct_color(left, c)) }
+                };
                 pcts = pcts.child(div().w(px(46.0)).flex().flex_col().items_end()
                     .child(div().text_size(T_SM).text_color(color).child(text))
                     .child(div().text_size(T_XS).text_color(c.subtle).child(short_window_label(label))));
@@ -1025,8 +1037,13 @@ impl Root {
         } else {
             let mut rows = div().flex_1().min_w_0().flex().flex_col().gap(SP_1);
             for (label, w) in &flat {
-                let reset = w.resets_at.map(|r| if r > now { reset_short(r, now) } else { "full".into() }).unwrap_or_default();
-                rows = rows.child(limit_row(&c, &short_window_label(label), Some(left_now(w, now)), reset, px(36.0), px(64.0), px(48.0)));
+                let unverified = is_window_unverified_reset(w, snap, poll, now);
+                let (left, reset) = if unverified {
+                    (None, "refresh".into())
+                } else {
+                    (Some(left_now(w, now)), w.resets_at.map(|r| if r > now { reset_short(r, now) } else { "full".into() }).unwrap_or_default())
+                };
+                rows = rows.child(limit_row(&c, &short_window_label(label), left, reset, px(36.0), px(64.0), px(48.0)));
             }
             rows
         };

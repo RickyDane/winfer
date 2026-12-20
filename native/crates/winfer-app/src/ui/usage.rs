@@ -313,6 +313,45 @@ impl Root {
         self.ask_shared_usage(true);
     }
 
+    /// Smart refresh when opening the Usage popover: refreshes accounts that are due, stale, or
+    /// previously hit a non-rate-limited error >30s ago (e.g. right after waking from sleep),
+    /// while strictly respecting 429 rate-limit backoff and fresh poll intervals.
+    pub(super) fn refresh_usage_on_open(&mut self, cx: &mut Context<Self>) {
+        let now = now_ms();
+        const OPEN_RETRY_COOLDOWN_MS: f64 = 30_000.0;
+        for (key, state) in &mut self.usage.poll {
+            if state.error_kind == Some(UsageErrorKind::RateLimited) {
+                continue;
+            }
+            if now - state.last_attempt_at < OPEN_RETRY_COOLDOWN_MS {
+                continue;
+            }
+            let stale_or_errored = state.last_error.is_some()
+                || self.usage.snapshots.get(key).is_some_and(|s| s.is_stale(now) || s.is_expired(now));
+            if stale_or_errored {
+                state.next_allowed_at = 0.0;
+            }
+        }
+        self.refresh_usage(false, cx);
+        self.ask_shared_usage(false);
+    }
+
+    /// Called when a paired machine pushes refreshed credentials via `account.sync`: clears any
+    /// stale auth-expired error and immediately re-polls that account's limits.
+    pub(super) fn on_account_credentials_synced(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        let key = usage_key(account_id);
+        if let Some(state) = self.usage.poll.get_mut(&key)
+            && state.error_kind == Some(UsageErrorKind::AuthExpired)
+        {
+            state.next_allowed_at = 0.0;
+            state.last_error = None;
+            state.error_kind = None;
+        }
+        let provider = accounts::provider_of(account_id).to_string();
+        let arg = (!account_id.ends_with(":default")).then(|| account_id.to_string());
+        self.refresh_one(provider, arg, cx);
+    }
+
     /// Loads the latest accounts first (avoiding startup races where extra accounts aren't loaded
     /// yet), seeds any missing Claude accounts from Claude Code's local cache, then refreshes due targets.
     fn refresh_usage(&mut self, manual: bool, cx: &mut Context<Self>) {
@@ -417,83 +456,48 @@ impl Root {
                 cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
             }
             let (p, a) = (provider.clone(), account.clone());
-            enum FetchOutcome {
-                Ok(Value),
-                Err(UsageErrorKind, String, Option<u64>),
-                None,
+            let result = tauri::async_runtime::spawn_blocking(move || winfer_core::usage::fetch_with_meta(&p, a))
+                .await
+                .unwrap_or(winfer_core::usage::FetchResult {
+                    outcome: winfer_core::usage::Fetch::None,
+                    credentials_refreshed: false,
+                });
+
+            // If we rotated a linked account's refresh token, sync it to paired machines right away
+            // instead of waiting up to 30 seconds for the periodic tick.
+            if result.credentials_refreshed && !winfer_core::accounts_sync::links().is_empty() {
+                let _ = backend::background(|| {
+                    winfer_core::accounts_sync::tick(|peer, msg| {
+                        let up = crate::connect::get().is_some_and(|c| c.is_up(peer));
+                        if up {
+                            crate::connect::send(peer, msg);
+                        }
+                        up
+                    });
+                });
             }
-            let outcome = tauri::async_runtime::spawn(async move {
-                if p == "claude" {
-                    match usage::usage_claude_detailed(a).await {
-                        Ok(s) => match serde_json::to_value(s) {
-                            Ok(v) => FetchOutcome::Ok(v),
-                            Err(e) => FetchOutcome::Err(UsageErrorKind::Transient, e.to_string(), None),
-                        },
-                        Err(usage::ClaudeUsageError::RateLimited { retry_after_secs, message }) => {
-                            FetchOutcome::Err(UsageErrorKind::RateLimited, message, retry_after_secs)
-                        }
-                        Err(usage::ClaudeUsageError::AuthExpired(message)) => {
-                            FetchOutcome::Err(UsageErrorKind::AuthExpired, message, None)
-                        }
-                        Err(usage::ClaudeUsageError::Transient(message)) => {
-                            FetchOutcome::Err(UsageErrorKind::Transient, message, None)
-                        }
-                    }
-                } else if p == "agy" {
-                    match usage::usage_agy().await {
-                        Ok(s) => match serde_json::to_value(s) {
-                            Ok(v) => FetchOutcome::Ok(v),
-                            Err(e) => FetchOutcome::Err(UsageErrorKind::Transient, e.to_string(), None),
-                        },
-                        Err(msg) => {
-                            let kind = if msg.contains("limiting how often") {
-                                UsageErrorKind::RateLimited
-                            } else if msg.contains("expired") || msg.contains("unavailable") {
-                                UsageErrorKind::AuthExpired
-                            } else {
-                                UsageErrorKind::Transient
-                            };
-                            FetchOutcome::Err(kind, msg, None)
-                        }
-                    }
-                } else {
-                    match usage::usage_codex(a).await.and_then(|s| serde_json::to_value(s).ok()) {
-                        Some(v) => FetchOutcome::Ok(v),
-                        None => FetchOutcome::None,
-                    }
-                }
-            })
-            .await
-            .unwrap_or(FetchOutcome::None);
 
             let live_claude = provider == "claude";
             let _ = this.update(cx, |this, cx| {
                 this.usage.in_flight.remove(&key);
                 let now = now_ms();
-                match outcome {
-                    FetchOutcome::Ok(value) => {
-                        if let Ok(mut snapshot) = serde_json::from_value::<Snapshot>(value) {
-                            let state = this.usage.poll.entry(key.clone()).or_default();
-                            apply_poll_success(state, &provider, now);
-                            if live_claude {
-                                this.usage.claude_live_at.insert(key.clone(), now);
-                            }
-                            snapshot.provider = key;
-                            this.record_usage(snapshot, cx);
-                        } else {
-                            let has = this.usage.snapshots.contains_key(&key);
-                            let state = this.usage.poll.entry(key.clone()).or_default();
-                            apply_poll_error(state, UsageErrorKind::Transient, "Invalid usage response.".into(), None, has, now);
-                            cx.notify();
+                match result.outcome {
+                    winfer_core::usage::Fetch::Ok(mut snapshot) => {
+                        let state = this.usage.poll.entry(key.clone()).or_default();
+                        apply_poll_success(state, &provider, now);
+                        if live_claude {
+                            this.usage.claude_live_at.insert(key.clone(), now);
                         }
+                        snapshot.provider = key;
+                        this.record_usage(snapshot, cx);
                     }
-                    FetchOutcome::Err(kind, message, retry_after_secs) => {
+                    winfer_core::usage::Fetch::Err(kind, message, retry_after_secs) => {
                         let has = this.usage.snapshots.get(&key).is_some_and(|s| !s.windows.is_empty());
                         let state = this.usage.poll.entry(key.clone()).or_default();
                         apply_poll_error(state, kind, message, retry_after_secs, has, now);
                         cx.notify();
                     }
-                    FetchOutcome::None => {
+                    winfer_core::usage::Fetch::None => {
                         let state = this.usage.poll.entry(key.clone()).or_default();
                         state.last_attempt_at = now;
                         cx.notify();
@@ -848,6 +852,7 @@ impl Root {
                         this.usage.popover = if this.usage.popover.is_some() { None } else { Some(toggle.clone()) };
                         if this.usage.popover.is_some() {
                             this.ensure_usage_history(cx);
+                            this.refresh_usage_on_open(cx);
                         }
                         cx.notify();
                     }))
