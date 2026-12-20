@@ -74,17 +74,58 @@ pub fn btn(c: Colors, id: impl Into<ElementId>, look: Look, size: Size, enabled:
     let d = div().id(id).h(h).flex_shrink_0().flex().items_center().justify_center().gap(gap).px(pad).rounded(radius)
         .text_size(text).font_weight(FontWeight::MEDIUM).whitespace_nowrap();
     let d = match look {
-        Look::Ghost => d.text_color(c.muted).when(enabled, |d| d.hover(move |d| d.bg(c.hover).text_color(c.fg)).active(move |d| d.bg(c.active).text_color(c.fg))),
-        Look::Line => d.bg(c.raised).text_color(c.fg).border_1().border_color(c.border_strong).shadow(shadow_xs(c))
-            .when(enabled, |d| d.hover(move |d| d.bg(c.active)).active(move |d| d.bg(blend(c.active, c.border_strong, 0.4)))),
-        Look::Primary => d.bg(c.primary).text_color(c.on_primary).shadow(primary_shadow(c))
-            .when(enabled, |d| d.hover(move |d| d.bg(c.primary_hover)).active(move |d| d.bg(c.primary_press))),
-        Look::Danger => d.text_color(c.danger).when(enabled, |d| d.hover(move |d| d.bg(alpha(c.danger, 0.12))).active(move |d| d.bg(alpha(c.danger, 0.18)))),
-        Look::DangerSolid => d.bg(c.danger).text_color(white())
-            .when(enabled, |d| d.hover(move |d| d.bg(blend(c.danger, white(), 0.12))).active(move |d| d.bg(blend(c.danger, black(), 0.12)))),
-        Look::Warn => d.text_color(c.warning).when(enabled, |d| d.hover(move |d| d.bg(alpha(c.warning, 0.12))).active(move |d| d.bg(alpha(c.warning, 0.18)))),
+        Look::Line => d.border_1().border_color(c.border_strong).shadow(shadow_xs(c)),
+        Look::Primary => d.shadow(primary_shadow(c)),
+        _ => d,
     };
+    let d = paint(d, c, look, State::Rest)
+        .when(enabled, |d| d.hover(move |d| paint(d, c, look, State::Hover)).active(move |d| paint(d, c, look, State::Press)));
     d.when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.4))
+}
+
+/// A button's state, for [`fill`]; [`btn_as`] draws one held, for the kit gallery.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Rest,
+    Hover,
+    Press,
+}
+
+/// A look's face and text colour in a state (`None`: no face, the surface shows through).
+pub fn fill(c: Colors, look: Look, state: State) -> (Option<Hsla>, Hsla) {
+    use State::*;
+    let tint = |color: Hsla| match state {
+        Rest => (None, color),
+        Hover => (Some(alpha(color, 0.12)), color),
+        Press => (Some(alpha(color, 0.18)), color),
+    };
+    match look {
+        Look::Ghost => match state {
+            Rest => (None, c.muted),
+            Hover => (Some(c.hover), c.fg),
+            Press => (Some(c.active), c.fg),
+        },
+        Look::Line => (Some(match state { Rest => c.raised, Hover => c.active, Press => blend(c.active, c.border_strong, 0.4) }), c.fg),
+        Look::Primary => (Some(match state { Rest => c.primary, Hover => c.primary_hover, Press => c.primary_press }), c.on_primary),
+        Look::Danger => tint(c.danger),
+        Look::DangerSolid => (Some(match state { Rest => c.danger, Hover => blend(c.danger, white(), 0.12), Press => blend(c.danger, black(), 0.12) }), white()),
+        Look::Warn => tint(c.warning),
+    }
+}
+
+fn paint<S: Styled>(d: S, c: Colors, look: Look, state: State) -> S {
+    let (face, text) = fill(c, look, state);
+    let d = d.text_color(text);
+    match face {
+        Some(face) => d.bg(face),
+        None => d,
+    }
+}
+
+/// A [`btn`] held in `state` (no hover of its own): what hovering or pressing it looks like.
+#[cfg(debug_assertions)]
+pub fn btn_as(c: Colors, id: impl Into<ElementId>, look: Look, size: Size, state: State) -> Stateful<Div> {
+    paint(btn(c, id, look, size, false).opacity(1.0), c, look, state)
 }
 
 /// The ink button's shadow: a soft drop, plus a faint light edge on dark themes.

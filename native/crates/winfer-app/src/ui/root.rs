@@ -128,6 +128,9 @@ mod observe_ui;
 mod settings_code;
 #[path = "settings_kit.rs"]
 mod settings_kit;
+#[cfg(debug_assertions)]
+#[path = "kit_gallery.rs"]
+mod kit_gallery;
 #[path = "settings_agents.rs"]
 mod settings_agents;
 #[path = "settings_system.rs"]
@@ -2730,6 +2733,11 @@ impl Render for Root {
             (s.theme.clone(), s.view(), s.sidebar_open, s.browser_open, s.browser_width as f32, tree, zoomed)
         };
         let c = theme::colors(&theme_id);
+        // Development aid: every kit control in each state, over the app (`WINFER_NATIVE_KIT=1`).
+        #[cfg(debug_assertions)]
+        let kit_gallery = std::env::var_os("WINFER_NATIVE_KIT").map(|_| kit_gallery::gallery(c));
+        #[cfg(not(debug_assertions))]
+        let kit_gallery: Option<Div> = None;
         // Home's opening brief: when the user comes to Home after a while away.
         // Home's own chat, not a thread's full page (which Home's chat also draws).
         let home_on = view == View::Home && self.home.thread.is_none();
@@ -2961,7 +2969,7 @@ impl Render for Root {
             .children(approval)
             .children(whats_new)
             .children(usage_info)
-            
+            .children(kit_gallery)
             .children(toasts)
             .children(drag_shield)
             // Last child: runs after every chat's transcript, hiding pages of chats not drawn; and
