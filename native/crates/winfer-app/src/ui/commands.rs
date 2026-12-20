@@ -218,7 +218,7 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     add("Mod+Shift+O", Some("Ctrl+Shift+Alt+O"), "Overview of all threads".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Toggle)));
     add("Mod+Shift+P", Some("Ctrl+Shift+Alt+P"), "Panes of this project".into(), "Workspaces", false, None, fixed(C::WorkspaceTab));
     add("Mod+Shift+Y", Some("Ctrl+Shift+Alt+Y"), "Archived sessions".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Archive))));
-    add("Mod+Shift+G", Some("Ctrl+Shift+Alt+G"), "Branches, worktrees & pull requests".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Branches))));
+    add("Mod+Shift+G", Some("Ctrl+Shift+Alt+G"), "Git: branches, worktrees & pull requests".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Branches))));
     add("Mod+Shift+A", Some("Ctrl+Shift+Alt+A"), "Archive or restore pane".into(), "Threads and panes", false, None, fixed(C::ToggleArchiveFocused));
     let overlay = |overlay| C::Overlay { overlay, provider: None };
     add("Mod+O", None, "Session progress".into(), "Threads and panes", false, None, fixed(overlay(Overlay::Progress)));

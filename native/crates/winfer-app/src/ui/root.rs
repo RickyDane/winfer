@@ -1985,10 +1985,12 @@ impl Root {
                                 .on_click(set(View::Archive)),
                         )
                     })
-                    // The Branches page shows its tab only while open (it is reached from the sidebar).
-                    .when(view == View::Branches, |d| {
-                        d.child(tab("tab-branches", IconName::GitBranch, "Branches".into(), workspace_tab::lit_tab(&view, in_group) == Some(workspace_tab::TitleTab::Branches)))
-                    })
+                    // The Git page: every project's branches, worktrees and pull requests.
+                    .child(
+                        tab("tab-branches", IconName::GitBranch, "Git".into(), workspace_tab::lit_tab(&view, in_group) == Some(workspace_tab::TitleTab::Branches))
+                            .tooltip(crate::ui::code_view::tip("Branches, worktrees & pull requests (⇧⌘G)"))
+                            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::View(commands::ViewTarget::Set(View::Branches)), window, cx))),
+                    )
                     .children(self.render_page_tabs(c, cx)),
             )
             .child(

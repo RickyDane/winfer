@@ -2054,7 +2054,7 @@ impl Root {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.execute(Command::NewThread { workspace_id: None }, window, cx);
                                 }))
-                                .child(Icon::new(IconName::SquarePen).size(ICON_SM)),
+                                .child(Icon::new(IconName::Plus).size(ICON_SM)),
                         ),
                 ),
             c,

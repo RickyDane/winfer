@@ -1012,7 +1012,7 @@ impl Root {
                         .w(px(578.0))
                         // Header: what this is, and the way out.
                         .child(
-                            crate::ui::kit::modal_head(c, Some(IconName::SquarePen), "New thread")
+                            crate::ui::kit::modal_head(c, Some(IconName::Plus), "New thread")
                                 .child(div().flex_shrink_0().text_size(T_SM).text_color(c.subtle).child("Pick where it runs and who runs it."))
                                 .child(crate::ui::kit::kbd_key(c, "esc"))
                                 .child(crate::ui::kit::modal_close(c, "nt-close").on_click(cx.listener(|this, _, _, cx| {

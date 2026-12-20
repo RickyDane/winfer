@@ -181,6 +181,15 @@ fn azure_repo(remote: &str) -> Option<AzureRepo> {
     Some(AzureRepo { org: org.into(), project: project.into(), repo: repo.into() })
 }
 
+/// An Azure DevOps remote's repository as shown (`dev.azure.com/org/project/_git/repo`) and its
+/// web page; None for any other host.
+pub(super) fn azure_web(remote: &str) -> Option<(String, String)> {
+    let at = azure_repo(remote)?;
+    let mut url = url::Url::parse("https://dev.azure.com").ok()?;
+    url.path_segments_mut().ok()?.extend([&at.org, &at.project, "_git", &at.repo]);
+    Some((format!("dev.azure.com/{}/{}/_git/{}", at.org, at.project, at.repo), url.into()))
+}
+
 impl AzureRepo {
     fn org_url(&self) -> String {
         format!("https://dev.azure.com/{}", self.org)

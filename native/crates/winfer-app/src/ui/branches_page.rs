@@ -1,4 +1,4 @@
-//! Branches: every local project's branches, worktrees and pull requests on one page, to look
+//! The Git page: every local project's branches, worktrees and pull requests on one page, to look
 //! over and clean up. Each project leads with where it comes from (its remote, default branch, the
 //! branch its folder is on), then its Local branches (and the worktrees they're checked out in),
 //! its Remote branches, or its Pull requests. Deleting asks first and says what would be lost; a
@@ -215,6 +215,9 @@ pub(super) fn read_repo(dir: &Path) -> Result<RepoView, String> {
 
 /// How a remote's URL reads ("github.com/owner/repo"), and its web page when it's on a known host.
 pub(super) fn remote_web(url: &str) -> (String, Option<String>) {
+    if let Some((shown, web)) = super::pull_requests::azure_web(url) {
+        return (shown, Some(web));
+    }
     let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
     let shown = if let Some(rest) = trimmed.strip_prefix("git@") {
         rest.replacen(':', "/", 1)
@@ -716,7 +719,7 @@ impl Root {
             )
             .child(
                 div().flex_1().min_w_0().flex().flex_col()
-                    .child(div().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Branches"))
+                    .child(div().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Git"))
                     .child(div().text_size(T_SM).text_color(c.muted).truncate().child("Your projects' branches, worktrees and pull requests. Clean up what's done.")),
             )
             .child(search_box)
@@ -1314,6 +1317,10 @@ mod tests {
         assert_eq!(remote_web("git@github.com:me/repo.git"), ("github.com/me/repo".into(), Some("https://github.com/me/repo".into())));
         assert_eq!(remote_web("https://user:token@gitlab.com/g/p.git"), ("gitlab.com/g/p".into(), Some("https://gitlab.com/g/p".into())));
         assert_eq!(remote_web("/srv/git/origin.git"), ("/srv/git/origin".into(), None));
+        // Azure DevOps, over ssh or https (with its user name), links its repository's page.
+        let azure = ("dev.azure.com/acme/Web%20App/_git/site".replace("%20", " "), Some("https://dev.azure.com/acme/Web%20App/_git/site".to_string()));
+        assert_eq!(remote_web("git@ssh.dev.azure.com:v3/acme/Web%20App/site"), azure);
+        assert_eq!(remote_web("https://acme@dev.azure.com/acme/Web%20App/_git/site"), azure);
     }
 
     #[test]
