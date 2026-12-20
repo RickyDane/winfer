@@ -4,7 +4,7 @@
 //! collapsed `"Other harnesses ▸"` list (WinferCode is shown by default). Starting opens the
 //! focused thread immediately with its composer (or terminal) focused and sends no initial turn.
 
-use crate::theme::{ICON_SM, ICON_XS, R_LG, R_SM, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XS};
+use crate::theme::{ICON_SM, ICON_XS, R_LG, R_MD, R_SM, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XS};
 use super::home::FirstMessage;
 use super::settings_kit::{seg_item, seg_track, switch};
 use super::sidebar::monogram_tile;
@@ -12,11 +12,12 @@ use crate::ui::kit::{Look, Size, chip};
 use super::where_picker::{OnPick, WhereList, WherePick, where_items, where_rows, where_search};
 use super::*;
 use crate::code::protocol::Mode;
-use crate::model::{AppState, NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID};
+use crate::model::{AppState, NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID, WorktreeInfo};
 use crate::ui::code_pickers::mark;
 use crate::ui::code_view::tip;
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use std::path::Path;
+use winfer_backend::worktree::{self, Branch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteTarget {
@@ -51,8 +52,16 @@ pub(super) struct NewThreadUi {
     show_other_harnesses: bool,
     /// Override for git worktree creation (`None` = follow workspace default; always `false` for No project).
     use_worktree: Option<bool>,
-    /// The new worktree's branch name; empty: winfer names it from the work.
+    /// The new worktree's branch name; empty: winfer names it from the work. An existing branch's
+    /// name checks that branch out instead (see `BranchPlan`).
     branch: Entity<InputState>,
+    /// The picked project's branches, for the Branch field's suggestions: the folder they're
+    /// for, and what was read (`None` while reading; an empty list outside git).
+    branches: Option<(String, Option<RepoBranches>)>,
+    /// The suggestion the arrow keys are on.
+    branch_cursor: Option<usize>,
+    /// An existing branch is being checked out before the thread starts.
+    starting: bool,
     error: Option<String>,
 }
 
@@ -188,6 +197,82 @@ pub(super) fn other_harnesses_label(expanded: bool, picked: Option<&str>) -> Str
 
 pub use winfer_core::folders::same_folder;
 
+/// A branch suggestion's height.
+const BRANCH_ROW_H: f32 = 28.0;
+
+/// A local project's branches, for the Branch field's suggestions.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RepoBranches {
+    /// Local branches (newest first), then remote ones with no local twin.
+    pub list: Vec<Branch>,
+    /// The project's own checkout, and the branch it's on (what a new branch starts from).
+    pub main: String,
+    pub base: String,
+    /// The linked worktrees: a thread for a branch that has one opens there.
+    pub worktrees: Vec<WorktreeInfo>,
+}
+
+/// Reads a project's branches and worktrees (git: off the UI thread). `None`: not a git repository.
+/// A few quick git calls, so a name typed and started at once is already known.
+fn read_repo_branches(dir: &Path) -> Option<RepoBranches> {
+    let list = worktree::branches(dir).ok()?;
+    let git = |at: &Path, args: &[&str]| worktree::git_with_timeout(at, args, std::time::Duration::from_secs(10)).ok();
+    // The main checkout is listed first, even from inside a linked worktree.
+    let porcelain = git(dir, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    let main = porcelain.lines().next().and_then(|l| l.strip_prefix("worktree ")).unwrap_or_default().to_string();
+    let base = git(Path::new(&main), &["symbolic-ref", "--quiet", "--short", "HEAD"]).or_else(|| git(Path::new(&main), &["rev-parse", "--short", "HEAD"])).unwrap_or_default();
+    // A branch's worktree, as the sidebar's list has it (its base: the main checkout's branch);
+    // not one whose folder is gone.
+    let worktrees = list
+        .iter()
+        .filter_map(|b| Some((b, b.checked_out_at.as_deref()?)))
+        .filter(|(_, at)| !same_folder(at, &main) && Path::new(at).is_dir())
+        .map(|(b, at)| WorktreeInfo { repo: main.clone(), path: at.to_string(), branch: b.name.clone(), base: base.clone() })
+        .collect();
+    Some(RepoBranches { list, main, base, worktrees })
+}
+
+/// What starting does with the Branch field's text.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum BranchPlan {
+    /// A new branch with this name; `None`: winfer names it.
+    New(Option<String>),
+    /// An existing branch, checked out in a new worktree; a remote one ("origin/x") gets a local
+    /// branch that tracks it.
+    Existing(Branch),
+    /// A branch that already has a worktree: the thread works in it.
+    Reuse(WorktreeInfo),
+    /// A branch checked out in the project's own folder, which can't get a second checkout.
+    InProjectFolder(String),
+}
+
+/// What `name` (normalized, see `normalize_branch_name`) means in `repo`: an existing branch by
+/// its name ("origin/x" for a remote one, or just "x" when one remote alone has it), else a new one.
+pub(super) fn branch_plan(name: Option<&str>, repo: Option<&RepoBranches>) -> BranchPlan {
+    let (Some(name), Some(repo)) = (name, repo) else { return BranchPlan::New(name.map(str::to_string)) };
+    let found = repo.list.iter().find(|b| b.name == name).or_else(|| {
+        let mut remote = repo.list.iter().filter(|b| b.remote && b.name.split_once('/').is_some_and(|(_, short)| short == name));
+        match (remote.next(), remote.next()) {
+            (Some(b), None) => Some(b),
+            _ => None,
+        }
+    });
+    let Some(b) = found else { return BranchPlan::New(Some(name.to_string())) };
+    match b.checked_out_at.as_deref() {
+        None => BranchPlan::Existing(b.clone()),
+        Some(at) if same_folder(at, &repo.main) => BranchPlan::InProjectFolder(b.name.clone()),
+        // Checked out in a folder git knows but the list doesn't (being removed): git says why.
+        Some(at) => repo.worktrees.iter().find(|w| same_folder(&w.path, at)).cloned().map_or_else(|| BranchPlan::Existing(b.clone()), BranchPlan::Reuse),
+    }
+}
+
+/// The branches the Branch field suggests for what's typed: every word in the name, any case.
+pub(super) fn branch_matches<'a>(list: &'a [Branch], typed: &str) -> Vec<&'a Branch> {
+    let typed = typed.to_lowercase();
+    let words: Vec<&str> = typed.split_whitespace().collect();
+    list.iter().filter(|b| words.iter().all(|w| b.name.to_lowercase().contains(w))).collect()
+}
+
 /// Reuses an existing local user workspace pointing at `path`, or creates a new workspace via the
 /// standard add-workspace flow. Returns `(workspace_id, workspace_name)`.
 pub fn find_or_create_workspace_for_folder(state: &mut AppState, path: &str) -> (String, String) {
@@ -252,10 +337,11 @@ impl Root {
             InputEvent::Change => {
                 if let Some(nt) = this.sidebar.new_thread.as_mut() {
                     nt.error = None;
+                    nt.branch_cursor = None;
                 }
                 cx.notify();
             }
-            InputEvent::PressEnter { .. } => this.submit_new_thread(window, cx),
+            InputEvent::PressEnter { .. } => this.branch_enter(window, cx),
             _ => {}
         })
         .detach();
@@ -267,6 +353,9 @@ impl Root {
             show_other_harnesses,
             use_worktree: None,
             branch,
+            branches: None,
+            branch_cursor: None,
+            starting: false,
             error: None,
         });
         self.focused_view = None;
@@ -311,7 +400,8 @@ impl Root {
     }
 
     /// Development aid (`WINFER_NATIVE_LAYER=new-thread+others+shared+branch`): the other
-    /// harnesses open, no worktree, the keyboard in the Branch field.
+    /// harnesses open, no worktree, the keyboard in the Branch field (`branch=feature/x`: with
+    /// that typed in it).
     #[cfg(debug_assertions)]
     pub(super) fn new_thread_dev_flags(&mut self, flags: &[&str], window: &mut Window, cx: &mut Context<Self>) {
         let Some(nt) = self.sidebar.new_thread.as_mut() else { return };
@@ -319,8 +409,13 @@ impl Root {
         if flags.contains(&"shared") {
             nt.use_worktree = Some(false);
         }
-        if flags.contains(&"branch") {
-            nt.branch.read(cx).focus_handle(cx).focus(window, cx);
+        let typed = flags.iter().find_map(|f| f.strip_prefix("branch=")).map(str::to_string);
+        if flags.contains(&"branch") || typed.is_some() {
+            let input = nt.branch.clone();
+            input.update(cx, |st, cx| {
+                st.set_value(typed.unwrap_or_default(), window, cx);
+                st.focus(window, cx);
+            });
         }
     }
 
@@ -352,6 +447,7 @@ impl Root {
         provider: String,
         use_worktree: Option<bool>,
         worktree_branch: Option<String>,
+        existing_worktree: Option<WorktreeInfo>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -372,6 +468,7 @@ impl Root {
                 Err(err) => {
                     if let Some(nt) = self.sidebar.new_thread.as_mut() {
                         nt.error = Some(err);
+                        nt.starting = false;
                     } else {
                         self.toast(err, cx);
                     }
@@ -382,7 +479,7 @@ impl Root {
         }
 
         let mode = (provider == "winfer").then(|| effective_mode(&target_choice, None, self.welcome.default_mode).id().to_string());
-        let first = FirstMessage { attachments: Vec::new(), mode, worktree_branch };
+        let first = FirstMessage { attachments: Vec::new(), mode, worktree_branch, existing_worktree };
         let mut resolved: Option<ResolvedTarget> = None;
         self.update_state(cx, |s| {
             resolved = Some(resolve_target(s, &target_choice, use_worktree));
@@ -397,6 +494,7 @@ impl Root {
             Err(err) => {
                 if let Some(nt) = self.sidebar.new_thread.as_mut() {
                     nt.error = Some(err);
+                    nt.starting = false;
                 } else {
                     self.toast(err, cx);
                 }
@@ -418,25 +516,152 @@ impl Root {
 
     fn submit_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(nt) = self.sidebar.new_thread.as_ref() else { return };
+        if nt.starting {
+            return;
+        }
         let target_choice = nt.target.clone();
         let use_worktree = nt.use_worktree;
         let typed = nt.branch.read(cx).value().to_string();
-        // The name is only asked for, and only used, when the thread gets a worktree of its own.
-        let worktree_branch = match self.new_thread_worktree(cx) {
-            true => match winfer_backend::worktree::normalize_branch_name(&typed) {
-                Ok(b) => b,
-                Err(e) => {
-                    if let Some(nt) = self.sidebar.new_thread.as_mut() {
-                        nt.error = Some(e);
-                    }
-                    cx.notify();
-                    return;
-                }
-            },
-            false => None,
-        };
         let provider = self.new_thread_provider(cx);
-        self.launch_new_thread(target_choice, provider, use_worktree, worktree_branch, window, cx);
+        // The name is only asked for, and only used, when the thread gets a worktree of its own.
+        if !self.new_thread_worktree(cx) {
+            self.launch_new_thread(target_choice, provider, use_worktree, None, None, window, cx);
+            return;
+        }
+        let name = match worktree::normalize_branch_name(&typed) {
+            Ok(b) => b,
+            Err(e) => return self.new_thread_error(e, cx),
+        };
+        match branch_plan(name.as_deref(), self.new_thread_repo(cx)) {
+            BranchPlan::New(name) => self.launch_new_thread(target_choice, provider, use_worktree, name, None, window, cx),
+            BranchPlan::Reuse(info) => self.launch_new_thread(target_choice, provider, use_worktree, None, Some(info), window, cx),
+            BranchPlan::InProjectFolder(name) => self.new_thread_error(format!("“{name}” is checked out in the project folder. Turn off Own worktree to work there."), cx),
+            BranchPlan::Existing(branch) => {
+                // Checked out first (a second or so), then the thread starts in its worktree.
+                let Some((dir, _)) = self.sidebar.new_thread.as_ref().and_then(|nt| nt.branches.clone()) else { return };
+                if let Some(nt) = self.sidebar.new_thread.as_mut() {
+                    nt.starting = true;
+                    nt.error = None;
+                }
+                cx.notify();
+                cx.spawn_in(window, async move |this, cx| {
+                    let made = tauri::async_runtime::spawn(worktree::worktree_from_branch(backend::app().clone(), dir, branch.name, None, Some(false)))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                    let _ = this.update_in(cx, |this, window, cx| match made {
+                        // Closed meanwhile: the worktree stays, listed under the project's branches.
+                        Ok(_) if this.sidebar.new_thread.is_none() => {}
+                        Ok(i) => {
+                            let info = WorktreeInfo { repo: i.repo, path: i.path, branch: i.branch, base: i.base };
+                            this.launch_new_thread(target_choice, provider, use_worktree, None, Some(info), window, cx);
+                        }
+                        Err(e) => {
+                            if let Some(nt) = this.sidebar.new_thread.as_mut() {
+                                nt.starting = false;
+                            }
+                            this.new_thread_error(e, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn new_thread_error(&mut self, error: String, cx: &mut Context<Self>) {
+        if let Some(nt) = self.sidebar.new_thread.as_mut() {
+            nt.error = Some(error);
+        }
+        cx.notify();
+    }
+
+    /// The picked local project's folder, when the thread gets a worktree there.
+    fn new_thread_repo_dir(&self, cx: &App) -> Option<String> {
+        let TargetChoice::Workspace(id) = &self.sidebar.new_thread.as_ref()?.target else { return None };
+        if !self.new_thread_worktree(cx) {
+            return None;
+        }
+        self.state.read(cx).workspaces.iter().find(|w| &w.id == id).map(|w| w.root_dir.clone())
+    }
+
+    /// The branches read for the picked project, once read.
+    fn new_thread_repo(&self, cx: &App) -> Option<&RepoBranches> {
+        let dir = self.new_thread_repo_dir(cx)?;
+        match self.sidebar.new_thread.as_ref()?.branches.as_ref()? {
+            (read_for, Some(repo)) if *read_for == dir => Some(repo),
+            _ => None,
+        }
+    }
+
+    /// Reads the picked project's branches unless they're read (or being read) already.
+    fn load_new_thread_branches(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.new_thread_repo_dir(cx) else { return };
+        let Some(nt) = self.sidebar.new_thread.as_mut() else { return };
+        if nt.branches.as_ref().is_some_and(|(read_for, _)| *read_for == dir) {
+            return;
+        }
+        nt.branches = Some((dir.clone(), None));
+        nt.branch_cursor = None;
+        cx.spawn(async move |this, cx| {
+            let path = dir.clone();
+            let repo = tauri::async_runtime::spawn_blocking(move || read_repo_branches(Path::new(&path))).await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                if let Some(nt) = this.sidebar.new_thread.as_mut()
+                    && let Some((read_for, slot)) = nt.branches.as_mut()
+                    && *read_for == dir
+                {
+                    *slot = Some(repo.unwrap_or_default());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The suggestions under the Branch field for what's typed in it.
+    fn new_thread_branch_matches(&self, cx: &App) -> Vec<Branch> {
+        let Some(repo) = self.new_thread_repo(cx) else { return Vec::new() };
+        let typed = self.sidebar.new_thread.as_ref().map(|nt| nt.branch.read(cx).value().to_string()).unwrap_or_default();
+        branch_matches(&repo.list, &typed).into_iter().cloned().collect()
+    }
+
+    /// Enter in the Branch field: takes the suggestion the arrows are on, else starts the thread.
+    fn branch_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.sidebar.new_thread.as_ref().and_then(|nt| nt.branch_cursor);
+        match at.and_then(|i| self.new_thread_branch_matches(cx).into_iter().nth(i)) {
+            Some(b) => self.fill_branch(&b.name, window, cx),
+            None => self.submit_new_thread(window, cx),
+        }
+    }
+
+    fn step_branch_cursor(&mut self, down: bool, cx: &mut Context<Self>) {
+        let len = self.new_thread_branch_matches(cx).len();
+        let Some(nt) = self.sidebar.new_thread.as_mut() else { return };
+        nt.branch_cursor = match (nt.branch_cursor, down) {
+            _ if len == 0 => None,
+            (None, true) => Some(0),
+            (None, false) => Some(len - 1),
+            (Some(i), true) => Some((i + 1).min(len - 1)),
+            (Some(0), false) => None,
+            (Some(i), false) => Some(i - 1),
+        };
+        cx.notify();
+    }
+
+    /// Puts an existing branch's name in the Branch field (the keyboard stays there).
+    fn fill_branch(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(nt) = self.sidebar.new_thread.as_mut() else { return };
+        let input = nt.branch.clone();
+        input.update(cx, |st, cx| {
+            st.set_value(name.to_string(), window, cx);
+            st.focus(window, cx);
+        });
+        if let Some(nt) = self.sidebar.new_thread.as_mut() {
+            nt.branch_cursor = None;
+            nt.error = None;
+        }
+        cx.notify();
     }
 
     /// Whether the thread the dialog starts gets its own git worktree: a local project's
@@ -494,9 +719,10 @@ impl Root {
     }
 
     pub(super) fn render_new_thread(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (focus, target, show_other_harnesses, use_worktree, branch, error) = {
+        self.load_new_thread_branches(cx);
+        let (focus, target, show_other_harnesses, use_worktree, branch, branch_cursor, starting, error) = {
             let nt = self.sidebar.new_thread.as_ref()?;
-            (nt.focus.clone(), nt.target.clone(), nt.show_other_harnesses, nt.use_worktree, nt.branch.clone(), nt.error.clone())
+            (nt.focus.clone(), nt.target.clone(), nt.show_other_harnesses, nt.use_worktree, nt.branch.clone(), nt.branch_cursor, nt.starting, nt.error.clone())
         };
         let c = *c;
         let selected_provider = self.new_thread_provider(cx);
@@ -551,13 +777,13 @@ impl Root {
         };
 
         // ---- Options, as settings rows: Harness (local projects), Worktree, Branch (with a worktree) ----
-        let opt_row = |icon: IconName, label: &str, desc: String, control: AnyElement| {
+        let opt_row = |icon: IconName, label: &str, desc: String, desc_color: Hsla, control: AnyElement| {
             div().flex().items_center().gap(SP_6).min_h(px(48.0)).py(SP_3).border_t_1().border_color(c.border)
                 .child(div().flex_1().min_w_0().flex().items_start().gap(SP_5)
                     .child(div().mt(px(1.0)).flex_shrink_0().text_color(c.subtle).child(Icon::new(icon).size(ICON_SM)))
                     .child(div().min_w_0().flex().flex_col()
                         .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.to_string()))
-                        .child(div().text_size(T_SM).text_color(c.muted).child(desc))))
+                        .child(div().text_size(T_SM).text_color(desc_color).truncate().child(desc))))
                 .child(div().flex_shrink_0().flex().items_center().child(control))
         };
         fn pick_provider(pid: &str, cx: &mut Context<Root>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -592,7 +818,7 @@ impl Root {
                         .child(Icon::new(if show_other_harnesses { IconName::ChevronUp } else { IconName::ChevronDown }).size(ICON_XS)),
                 );
             }
-            let row = opt_row(IconName::Bot, "Harness", if is_winfer { "winfer's own agent.".to_string() } else { format!("{selected_provider_name} in a terminal.") }, track.into_any_element());
+            let row = opt_row(IconName::Bot, "Harness", if is_winfer { "winfer's own agent.".to_string() } else { format!("{selected_provider_name} in a terminal.") }, c.muted, track.into_any_element());
             // The other harnesses, open under the row: chips, the picked one raised.
             let others = (show_other_harnesses && !other_harnesses.is_empty()).then(|| {
                 let mut chips = div().flex().flex_wrap().gap(SP_3).pb(SP_4).pl(px(26.0));
@@ -613,13 +839,112 @@ impl Root {
                     cx.notify();
                 }))
                 .child(switch(c, effective_worktree));
-            opt_row(IconName::GitBranch, "Own worktree", if effective_worktree { "A branch and folder of its own.".into() } else { "Works in the shared checkout.".into() }, toggle.into_any_element())
+            opt_row(IconName::GitBranch, "Own worktree", if effective_worktree { "A branch and folder of its own.".into() } else { "Works in the shared checkout.".into() }, c.muted, toggle.into_any_element())
         });
-        // The worktree's branch: only asked for when the thread gets one.
+        // The worktree's branch: only asked for when the thread gets one. A new branch's name, or an
+        // existing branch's (suggested under the field while it has the keyboard).
         let branch_row = (has_git_target && effective_worktree).then(|| {
             let focused = branch.read(cx).focus_handle(cx).is_focused(window);
-            let field = crate::ui::kit::focused(crate::ui::kit::field_box(c, false).w(px(210.0)).child(div().flex_1().min_w_0().child(Input::new(&branch).appearance(false).text_size(T_MD))), c, focused);
-            opt_row(IconName::Tag, "Branch", "Empty: winfer names it.".into(), field.into_any_element())
+            let typed = branch.read(cx).value().to_string();
+            let repo = self.new_thread_repo(cx).cloned();
+            let reading = show_local_options && repo.is_none();
+            let plan = match worktree::normalize_branch_name(&typed) {
+                Ok(name) => Some(branch_plan(name.as_deref(), repo.as_ref())),
+                Err(_) => None,
+            };
+            let base = repo.as_ref().map(|r| r.base.clone()).filter(|b| !b.is_empty());
+            let folder = |p: &str| p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(p).to_string();
+            let (desc, desc_color, mark) = match &plan {
+                None => ("Not a name git takes.".to_string(), c.danger, None),
+                Some(BranchPlan::New(None)) if repo.as_ref().is_some_and(|r| !r.list.is_empty()) => ("Empty: winfer names it. Or pick a branch.".to_string(), c.muted, None),
+                Some(BranchPlan::New(None)) => ("Empty: winfer names it.".to_string(), c.muted, None),
+                Some(BranchPlan::New(Some(_))) => (base.map_or_else(|| "A new branch.".to_string(), |b| format!("A new branch from {b}.")), c.muted, Some((IconName::Plus, c.subtle))),
+                Some(BranchPlan::Existing(b)) if b.remote => (format!("Tracks {}.", b.name), c.muted, Some((IconName::Check, c.accent))),
+                Some(BranchPlan::Existing(_)) => ("Checks out the existing branch.".to_string(), c.muted, Some((IconName::Check, c.accent))),
+                Some(BranchPlan::Reuse(info)) => (format!("Works in its worktree, {}.", folder(&info.path)), c.muted, Some((IconName::Check, c.accent))),
+                Some(BranchPlan::InProjectFolder(_)) => ("Checked out in the project folder.".to_string(), c.warning, Some((IconName::CircleAlert, c.warning))),
+            };
+            // Existing branches, in a popover under the field while it has the keyboard; not when it
+            // would only repeat the branch already named, or say nothing matches (the line says so).
+            let matches = repo.as_ref().map(|r| branch_matches(&r.list, &typed)).unwrap_or_default();
+            let picked = match &plan {
+                Some(BranchPlan::Existing(b)) => Some(b.name.clone()),
+                Some(BranchPlan::Reuse(info)) => Some(info.branch.clone()),
+                Some(BranchPlan::InProjectFolder(n)) => Some(n.clone()),
+                _ => None,
+            };
+            let only_the_pick = matches.len() == 1 && picked.as_deref() == Some(matches[0].name.as_str());
+            let worth_showing = if typed.trim().is_empty() { true } else { !matches.is_empty() && !only_the_pick };
+            let suggestions = (focused && show_local_options && worth_showing).then(|| {
+                let mono = crate::fonts::mono(cx);
+                let main = repo.as_ref().map(|r| r.main.clone()).unwrap_or_default();
+                let mut list = div().id("nt-branches").flex().flex_col().max_h(px(BRANCH_ROW_H * 5.5 + 6.0)).overflow_y_scroll().p(px(3.0));
+                let note = |text: &'static str| div().h(px(BRANCH_ROW_H)).flex().items_center().px(SP_4).text_size(T_SM).text_color(c.subtle).child(text);
+                if reading {
+                    list = list.child(note("Reading branches…"));
+                } else if repo.as_ref().is_some_and(|r| r.list.is_empty()) {
+                    list = list.child(note("No branches yet: not a git repository, or nothing committed."));
+                }
+                for (i, b) in matches.iter().enumerate() {
+                    let on = picked.as_deref() == Some(b.name.as_str());
+                    let in_main = b.checked_out_at.as_deref().is_some_and(|at| same_folder(at, &main));
+                    let detail = match (&b.checked_out_at, b.remote) {
+                        _ if in_main => "project folder".to_string(),
+                        (Some(at), _) => folder(at),
+                        (None, true) => "remote".to_string(),
+                        (None, false) => String::new(),
+                    };
+                    let name = b.name.clone();
+                    list = list.child(
+                        div()
+                            .id(("nt-branch", i))
+                            .h(px(BRANCH_ROW_H))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(SP_4)
+                            .px(SP_4)
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .when(branch_cursor == Some(i), |d| d.bg(c.hover))
+                            .hover(|d| d.bg(c.hover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.fill_branch(&name, window, cx);
+                            }))
+                            .child(div().flex_shrink_0().text_color(c.subtle).child(Icon::new(if b.remote { IconName::Cloud } else if b.checked_out_at.is_some() { IconName::FolderGit2 } else { IconName::GitBranch }).size(ICON_XS)))
+                            .child(div().min_w_0().flex_1().truncate().font_family(mono.clone()).text_size(T_SM).text_color(if in_main { c.subtle } else { c.fg }).child(b.name.clone()))
+                            .when(!detail.is_empty(), |d| d.child(div().flex_shrink_0().max_w(px(150.0)).truncate().text_size(T_XS).text_color(if in_main { c.warning } else { c.subtle }).child(detail)))
+                            .when_some(b.last_commit_at, |d, at| d.child(div().flex_shrink_0().w(px(28.0)).text_right().text_size(T_XS).text_color(c.subtle).child(super::dialogs::relative_time(at as f64))))
+                            .child(div().flex_shrink_0().w(ICON_XS).text_color(c.accent).when(on, |d| d.child(Icon::new(IconName::Check).size(ICON_XS)))),
+                    );
+                }
+                div()
+                    .id("nt-branch-pop")
+                    .w(px(340.0))
+                    .occlude()
+                    .rounded(R_MD)
+                    .border_1()
+                    .border_color(c.edge)
+                    .bg(c.raised)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(list)
+            });
+            let field = crate::ui::kit::focused(
+                crate::ui::kit::field_box(c, false)
+                    .w(px(232.0))
+                    .child(div().flex_1().min_w_0().child(Input::new(&branch).appearance(false).text_size(T_MD)))
+                    .when_some(mark, |d, (icon, color)| d.child(div().flex_shrink_0().text_color(color).child(Icon::new(icon).size(ICON_XS)))),
+                c,
+                focused,
+            );
+            // The popover hangs from the field's bottom right, over the dialog: nothing below moves.
+            let control = div().relative().child(field).when_some(suggestions, |d, pop| {
+                d.child(div().absolute().bottom_0().right_0().child(deferred(anchored().anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.0)).child(div().pt(SP_3).child(pop))).with_priority(10)))
+            });
+            opt_row(IconName::Tag, "Branch", desc, desc_color, control.into_any_element())
         });
 
         let footer_hint = match (&selected_ws_info, &selected_remote) {
@@ -648,11 +973,20 @@ impl Root {
                     let m = e.keystroke.modifiers;
                     let primary = if cfg!(target_os = "macos") { m.platform && !m.control } else { m.control && !m.platform };
                     let in_branch = this.sidebar.new_thread.as_ref().is_some_and(|nt| nt.branch.read(cx).focus_handle(cx).is_focused(window));
+                    let on_suggestion = this.sidebar.new_thread.as_ref().is_some_and(|nt| nt.branch_cursor.is_some());
                     if in_branch && k == "enter" && !m.modified() {
                         cx.stop_propagation();
-                        this.submit_new_thread(window, cx);
-                    } else if in_branch && matches!(k, "up" | "down") {
-                        // The field moves its own cursor.
+                        this.branch_enter(window, cx);
+                    } else if in_branch && matches!(k, "up" | "down") && !m.modified() {
+                        // The arrows walk the branch suggestions.
+                        cx.stop_propagation();
+                        this.step_branch_cursor(k == "down", cx);
+                    } else if in_branch && on_suggestion && k == "escape" {
+                        cx.stop_propagation();
+                        if let Some(nt) = this.sidebar.new_thread.as_mut() {
+                            nt.branch_cursor = None;
+                        }
+                        cx.notify();
                     } else if k == "enter" && primary && !m.alt && !m.shift {
                         cx.stop_propagation();
                         this.submit_new_thread(window, cx);
@@ -732,10 +1066,10 @@ impl Root {
                                         .child("Cancel"),
                                 )
                                 .child(
-                                    crate::ui::kit::btn(c, "nt-submit", Look::Primary, Size::Md, true)
+                                    crate::ui::kit::btn(c, "nt-submit", Look::Primary, Size::Md, !starting)
                                         .on_click(cx.listener(|this, _, window, cx| this.submit_new_thread(window, cx)))
-                                        .child("Start thread")
-                                        .child(div().text_size(T_XS).font_weight(FontWeight::NORMAL).opacity(0.6).child(enter_hint)),
+                                        .child(if starting { "Checking out…" } else { "Start thread" })
+                                        .when(!starting, |d| d.child(div().text_size(T_XS).font_weight(FontWeight::NORMAL).opacity(0.6).child(enter_hint))),
                                 ),
                         ),
                 )
@@ -918,5 +1252,76 @@ mod tests {
         let (primary2, others2) = split_harnesses(&s);
         assert_eq!(primary2, None);
         assert_eq!(others2.len(), 2);
+    }
+
+    fn branch(name: &str, remote: bool, at: Option<&str>) -> winfer_backend::worktree::Branch {
+        winfer_backend::worktree::Branch { name: name.into(), remote, last_commit_at: None, checked_out_at: at.map(String::from), upstream: None }
+    }
+
+    fn repo() -> super::RepoBranches {
+        let tree = crate::model::WorktreeInfo { repo: "/r".into(), path: "/wt/fix".into(), branch: "fix".into(), base: "main".into() };
+        super::RepoBranches {
+            list: vec![branch("main", false, Some("/r")), branch("fix", false, Some("/wt/fix")), branch("feature/login", false, None), branch("origin/release", true, None), branch("up/x", true, None), branch("origin/x", true, None)],
+            main: "/r".into(),
+            base: "main".into(),
+            worktrees: vec![tree],
+        }
+    }
+
+    #[test]
+    fn branch_plan_checks_out_existing_branches_and_names_new_ones() {
+        use super::{BranchPlan, branch_plan};
+        let r = repo();
+        assert_eq!(branch_plan(None, Some(&r)), BranchPlan::New(None));
+        assert_eq!(branch_plan(Some("feature/new"), Some(&r)), BranchPlan::New(Some("feature/new".into())));
+        assert_eq!(branch_plan(Some("feature/login"), Some(&r)), BranchPlan::Existing(branch("feature/login", false, None)));
+        // A remote branch by its full name, or by its short one when only one remote has it.
+        assert_eq!(branch_plan(Some("origin/release"), Some(&r)), BranchPlan::Existing(branch("origin/release", true, None)));
+        assert_eq!(branch_plan(Some("release"), Some(&r)), BranchPlan::Existing(branch("origin/release", true, None)));
+        assert_eq!(branch_plan(Some("x"), Some(&r)), BranchPlan::New(Some("x".into())));
+        // A branch with a worktree is worked on there; the project folder's can't get a second one.
+        assert!(matches!(branch_plan(Some("fix"), Some(&r)), BranchPlan::Reuse(t) if t.path == "/wt/fix"));
+        assert_eq!(branch_plan(Some("main"), Some(&r)), BranchPlan::InProjectFolder("main".into()));
+        // Branches not read (yet, or on another machine): the name is a new branch's.
+        assert_eq!(branch_plan(Some("main"), None), BranchPlan::New(Some("main".into())));
+    }
+
+    #[test]
+    fn branch_matches_every_word_in_any_case() {
+        let r = repo();
+        let names = |typed: &str| super::branch_matches(&r.list, typed).into_iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names("").len(), r.list.len());
+        assert_eq!(names("LOG"), vec!["feature/login"]);
+        assert_eq!(names("origin x"), vec!["origin/x"]);
+        assert!(names("nothing").is_empty());
+    }
+
+    #[test]
+    fn reads_a_repos_branches_and_worktrees() {
+        let dir = std::env::temp_dir().join(format!("winfer-nt-branches-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&["branch", "feature/login"]);
+        git(&["branch", "fix"]);
+        let tree = dir.join("fix");
+        git(&["worktree", "add", "-q", tree.to_str().unwrap(), "fix"]);
+
+        let read = super::read_repo_branches(&repo).expect("a git repository");
+        assert_eq!(read.base, "main");
+        let mut names: Vec<&str> = read.list.iter().map(|b| b.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["feature/login", "fix", "main"]);
+        assert_eq!(super::branch_plan(Some("main"), Some(&read)), super::BranchPlan::InProjectFolder("main".into()));
+        assert!(matches!(super::branch_plan(Some("fix"), Some(&read)), super::BranchPlan::Reuse(t) if super::same_folder(&t.path, tree.to_str().unwrap())));
+        assert!(matches!(super::branch_plan(Some("feature/login"), Some(&read)), super::BranchPlan::Existing(_)));
+        assert!(super::read_repo_branches(&dir).is_none(), "not a git repository");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
