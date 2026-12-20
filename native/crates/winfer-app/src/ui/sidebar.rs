@@ -1960,16 +1960,18 @@ impl Root {
             Some(key) => format!("Showing {} only · change the project filter", self.filter_label(key)),
             None => "Filter threads by project".to_string(),
         };
+        // The tools inside the search box: 22px, so they sit in its 28px with a pixel to spare.
+        const TOOL: Pixels = px(22.0);
         let filter_button = filter_on.then(|| {
             let on = active_filter.is_some();
             div()
                 .id("sidebar-filter")
-                .size(H_BTN)
+                .size(TOOL)
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(R_SM)
+                .rounded(px(5.0))
                 .cursor_pointer()
                 .when(on, |d| d.bg(c.accent_soft).text_color(c.accent).hover(move |d| d.bg(c.active)))
                 .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
@@ -1989,20 +1991,20 @@ impl Root {
                 .child(Icon::new(IconName::ListFilter).size(ICON_SM))
         });
 
-        // Top row 2: the search field, then the folder (add workspace), the project filter
-        // (Lifecycle only) and `+` (new thread) beside it.
+        // Top row 2: one box: the search field, then the folder (add workspace), the project
+        // filter (Lifecycle only) and new thread inside it, after a hairline.
         let clear_search_input = search_input.clone();
         let search_focused = search_input.read(cx).focus_handle(cx).is_focused(window);
-        let search_field = crate::ui::kit::focused(
+        let search_row = crate::ui::kit::focused(
             div()
-                .flex_1()
-                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(SP_3)
                 .h(H_BTN)
+                .mt(SP_3)
+                .mb(SP_1)
                 .pl(SP_4)
-                .pr(SP_1)
+                .pr(px(2.0))
                 .rounded(R_SM)
                 .bg(c.raised)
                 .border_1()
@@ -2030,32 +2032,34 @@ impl Root {
                             }))
                             .child(Icon::new(IconName::X).size(px(11.0))),
                     )
-                }),
+                })
+                .child(div().w(px(1.0)).h(px(14.0)).flex_shrink_0().bg(c.border_strong))
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .child(
+                            crate::ui::kit::icon_button(c, "new-workspace", true)
+                                .size(TOOL)
+                                .tooltip(|window, cx| Tooltip::new("Add workspace…").build(window, cx))
+                                .on_click(cx.listener(|this, _, window, cx| this.execute(Command::WorkspaceCreate, window, cx)))
+                                .child(Icon::new(IconName::FolderPlus).size(ICON_SM)),
+                        )
+                        .children(filter_button)
+                        .child(
+                            crate::ui::kit::icon_button(c, "sidebar-new-thread", true)
+                                .size(TOOL)
+                                .tooltip(move |window, cx| Tooltip::new(new_thread_tip.clone()).build(window, cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.execute(Command::NewThread { workspace_id: None }, window, cx);
+                                }))
+                                .child(Icon::new(IconName::SquarePen).size(ICON_SM)),
+                        ),
+                ),
             c,
             search_focused,
         );
-        let search_row = div()
-            .flex()
-            .items_center()
-            .gap(SP_1)
-            .mt(SP_3)
-            .mb(SP_1)
-            .child(search_field)
-            .child(
-                crate::ui::kit::icon_button(c, "new-workspace", false)
-                    .tooltip(|window, cx| Tooltip::new("Add workspace…").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.execute(Command::WorkspaceCreate, window, cx)))
-                    .child(Icon::new(IconName::FolderPlus).size(ICON_SM)),
-            )
-            .children(filter_button)
-            .child(
-                crate::ui::kit::icon_button(c, "sidebar-new-thread", false)
-                    .tooltip(move |window, cx| Tooltip::new(new_thread_tip.clone()).build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.execute(Command::NewThread { workspace_id: None }, window, cx);
-                    }))
-                    .child(Icon::new(IconName::SquarePen).size(ICON_SM)),
-            );
 
         let top = div()
             .flex()
