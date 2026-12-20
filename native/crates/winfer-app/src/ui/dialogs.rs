@@ -708,9 +708,9 @@ impl Root {
                                 .child(button("diff-files-toggle", IconName::PanelLeft).on_click(cx.listener(move |_, _, window, cx| view.update(cx, |v, cx| v.toggle_list(window, cx)))))
                                 .child(button("diff-refresh", IconName::RefreshCw).on_click(cx.listener(|this, _, _, cx| this.reload_diff(cx))))
                                 .when(!remote, |d| d.child(
-                                    div().id("diff-merge").flex().items_center().gap_1p5().rounded_md().bg(c.accent).text_color(c.on_accent).px_2p5().py_1().text_xs().cursor_pointer()
+                                    crate::ui::kit::btn(c, "diff-merge", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Sm, true)
                                         .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::MergeWorktree(PaneRef::Id(merge_target.clone())), window, cx)))
-                                        .child(Icon::new(IconName::GitMerge).size(px(13.0)))
+                                        .child(Icon::new(IconName::GitMerge).size(crate::theme::ICON_XS))
                                         .child(format!("Merge into {}", info.base)),
                                 ))
                                 .when(!remote, |d| d.child(button("diff-discard", IconName::Trash).on_click(cx.listener(move |this, _, window, cx| {

@@ -2,7 +2,7 @@
 //! a reset button for their entry, the menu dots pages that have changes, and "Reset page"
 //! resets them all. The Tauri app has the same list (`src/features/settings/resets.ts`).
 
-use crate::model::{AppState, BROWSER_SETTINGS_GROUP, DEFAULT_BROWSER_QUALITY, DEFAULT_TERMINAL_FONT_SIZE};
+use crate::model::{AppState, BROWSER_SETTINGS_GROUP, DEFAULT_ACCENT, DEFAULT_BROWSER_QUALITY, DEFAULT_TERMINAL_FONT_SIZE};
 use serde_json::{Value, json};
 
 pub struct Reset {
@@ -43,6 +43,8 @@ pub const RESETS: &[Reset] = &[
             s.theme_picks.clear();
         },
     },
+    Reset { id: "accent", page: "theme", label: "Accent colour", changed: |s| s.accent != DEFAULT_ACCENT, reset: |s| s.accent = DEFAULT_ACCENT.into() },
+    Reset { id: "themeAccent", page: "theme", label: "Keep each theme's own accent", changed: |s| !s.theme_accent, reset: |s| s.theme_accent = true },
     Reset { id: "agents.default", page: "agents", label: "Default agent", changed: |s| s.default_provider.as_deref().is_some_and(|p| p != "winfer"), reset: |s| s.default_provider = None },
     Reset { id: "agents.models", page: "agents", label: "Models", changed: |s| !s.agent_models.is_empty(), reset: |s| s.agent_models.clear() },
     Reset { id: "agents.autoApprove", page: "agents", label: "Auto-approve", changed: |s| !s.auto_approve.is_empty(), reset: |s| s.auto_approve.clear() },

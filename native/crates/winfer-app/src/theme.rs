@@ -76,6 +76,8 @@ mod tokens {
     /// Control heights.
     pub const H_BTN: Pixels = px(28.0);
     pub const H_BTN_SM: Pixels = px(24.0);
+    /// Large button (dialogs' main action, big forms).
+    pub const H_BTN_LG: Pixels = px(32.0);
     pub const H_CHIP: Pixels = px(26.0);
     /// Inputs, search fields, menu rows.
     pub const H_INPUT: Pixels = px(32.0);
@@ -211,6 +213,14 @@ pub struct Colors {
     /// Selected/running tint behind accent text or icons (`--accent-soft`).
     #[allow(dead_code)]
     pub accent_soft: Hsla,
+    /// Keyboard focus ring around controls: a spread shadow in the accent.
+    pub ring: Hsla,
+    /// Primary button face ("Ink"): the foreground colour, white on dark and near-black on light.
+    pub primary: Hsla,
+    /// Text and icons on [`Self::primary`].
+    pub on_primary: Hsla,
+    pub primary_hover: Hsla,
+    pub primary_press: Hsla,
     /// Opaque popover / menu / palette / toast surface (`--float`).
     #[allow(dead_code)]
     pub float: Hsla,
@@ -233,16 +243,90 @@ impl Colors {
     }
 }
 
+// ── Accent (Appearance → Accent) ─────────────────────────────────────────────────────────────────
+
+/// The accent presets: id, label, and the shade on dark and on light themes. `mono` has no hue:
+/// it takes the theme's foreground. `violet` is winfer's accent before the setting existed.
+pub const ACCENTS: [(&str, &str, &str, &str); 6] = [
+    ("blue", "Blue", "#4f8cff", "#2563eb"),
+    ("teal", "Teal", "#2ec4b0", "#0d9488"),
+    ("lime", "Lime", "#a3e635", "#65a30d"),
+    ("magenta", "Magenta", "#e070d8", "#c026d3"),
+    ("mono", "Mono", "", ""),
+    ("violet", "Violet", "#8b7cff", "#4f5ff0"),
+];
+
+/// The user's accent (`AppState::accent`, `AppState::theme_accent`), applied by [`colors`].
+static ACCENT: std::sync::RwLock<(String, bool)> = std::sync::RwLock::new((String::new(), true));
+
+/// Makes [`colors`] use this accent choice. Cheap when nothing changed; call it before painting.
+pub fn set_accent(accent: &str, theme_accent: bool) {
+    let same = ACCENT.read().is_ok_and(|a| a.0 == accent && a.1 == theme_accent);
+    if !same && let Ok(mut a) = ACCENT.write() {
+        *a = (accent.to_string(), theme_accent);
+    }
+}
+
+/// A custom accent written as `#rgb` or `#rrggbb`.
+pub fn is_hex_colour(s: &str) -> bool {
+    let h = s.strip_prefix('#').unwrap_or("");
+    matches!(h.len(), 3 | 6) && h.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The accent a theme paints with: its own, or the user's pick (always on winfer's own themes,
+/// on the others only when they don't keep their own).
+fn accent_for(def: &ThemeDef, fg: Hsla, id: &str, theme_accent: bool) -> Hsla {
+    let own = hex(&def.ui.accent);
+    let winfer_theme = def.id == "dark" || def.id == "light";
+    if id.is_empty() || (!winfer_theme && theme_accent) {
+        return own;
+    }
+    let light = def.mode == "light";
+    if is_hex_colour(id) {
+        let c = hex(id);
+        // A darker shade on light themes so text and icons on it stay readable.
+        return if light { blend(c, Hsla { h: 0.0, s: 0.0, l: 0.0, a: 1.0 }, 0.2) } else { c };
+    }
+    match ACCENTS.iter().find(|a| a.0 == id) {
+        Some(("mono", ..)) => fg,
+        Some((_, _, dark, light_shade)) => hex(if light { light_shade } else { dark }),
+        None => own,
+    }
+}
+
+/// Relative luminance (sRGB, 0..1).
+fn luminance(c: Hsla) -> f32 {
+    let r = Rgba::from(c);
+    let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(r.r) + 0.7152 * lin(r.g) + 0.0722 * lin(r.b)
+}
+
+/// A theme's colours, with the user's accent (see [`set_accent`]).
 pub fn colors(id: &str) -> Colors {
+    match ACCENT.read() {
+        Ok(a) => colors_with(id, &a.0, a.1),
+        Err(_) => colors_with(id, "", true),
+    }
+}
+
+/// A theme's colours with this accent choice (`""` keeps the theme's own).
+pub fn colors_with(id: &str, accent_pick: &str, theme_accent: bool) -> Colors {
     let def = theme_by_id(id);
     let u = &def.ui;
     let (border, border_strong) = (hex(&u.border), hex(&u.border_strong));
     let light = def.mode == "light";
-    let (panel, raised, accent, subtle) = (hex(&u.panel), hex(&u.panel_raised), hex(&u.accent), hex(&u.fg_subtle));
+    let fg = hex(&u.fg);
+    let (panel, raised, subtle) = (hex(&u.panel), hex(&u.panel_raised), hex(&u.fg_subtle));
+    let accent = accent_for(def, fg, accent_pick, theme_accent);
+    let own_accent = accent == hex(&u.accent);
     let black = Hsla { h: 0.0, s: 0.0, l: 0.0, a: 1.0 };
+    let white = Hsla { h: 0.0, s: 0.0, l: 1.0, a: 1.0 };
+    // Text on accent fills: the theme's own choice, else dark on bright accents and white on the rest.
+    let on_accent = if own_accent { hex(&u.on_accent) } else if luminance(accent) > 0.4 { Hsla { l: 0.07, ..black } } else { white };
+    let app = hex(&u.app);
     Colors {
         light,
-        app: hex(&u.app),
+        app,
         panel,
         raised,
         hover: hex(&u.hover),
@@ -250,16 +334,21 @@ pub fn colors(id: &str) -> Colors {
         border,
         border_strong,
         edge: blend(border, border_strong, 0.4),
-        fg: hex(&u.fg),
+        fg,
         muted: hex(&u.fg_muted),
         subtle,
         accent,
-        on_accent: hex(&u.on_accent),
+        on_accent,
         success: hex(&u.success),
         warning: hex(&u.warning),
         danger: hex(&u.danger),
         claude: hex(&u.claude),
         accent_soft: alpha(accent, if light { 0.12 } else { 0.13 }),
+        ring: alpha(accent, if light { 0.28 } else { 0.34 }),
+        primary: fg,
+        on_primary: app,
+        primary_hover: if light { blend(fg, white, 0.16) } else { white },
+        primary_press: if light { black } else { blend(fg, panel, 0.18) },
         float: if light { raised } else { blend(panel, raised, 0.75) },
         idle: blend(panel, subtle, 0.6),
         ink: Hsla { l: 0.07, ..black },
@@ -283,7 +372,22 @@ mod tests {
             assert_eq!(c.float.a, 1.0, "{}: popovers stay opaque", t.id);
             assert!(c.accent_soft.a > 0.0 && c.accent_soft.a < 0.2, "{}", t.id);
             assert!(c.ink.l < 0.1 && c.scrim.a < 1.0 && c.shadow.a < 1.0, "{}", t.id);
+            assert!(c.primary == c.fg && c.on_primary == c.app, "{}: primary is ink", t.id);
         }
         assert!(brand::tint("claude").is_some() && brand::tint("winfer").is_none());
+    }
+
+    #[test]
+    fn accent_setting_applies_to_winfer_themes_and_optionally_others() {
+        assert_eq!(colors_with("dark", "blue", true).accent, hex("#4f8cff"));
+        assert_eq!(colors_with("light", "blue", true).accent, hex("#2563eb"));
+        assert_eq!(colors_with("nord", "blue", true).accent, hex(&theme_by_id("nord").ui.accent), "keeps its own");
+        assert_eq!(colors_with("nord", "blue", false).accent, hex("#4f8cff"));
+        assert_eq!(colors_with("dark", "mono", true).accent, colors_with("dark", "mono", true).fg);
+        assert!(colors_with("dark", "mono", true).on_accent.l < 0.2, "dark text on a white accent");
+        assert_eq!(colors_with("dark", "#ff7a59", true).accent, hex("#ff7a59"));
+        assert!(colors_with("light", "#ff7a59", true).accent.l < hex("#ff7a59").l, "darker on light themes");
+        assert_eq!(colors_with("dark", "nonsense", true).accent, hex("#8b7cff"), "unknown ids fall back to the theme");
+        assert!(is_hex_colour("#abc") && is_hex_colour("#A0b1C2") && !is_hex_colour("abc") && !is_hex_colour("#12345"));
     }
 }

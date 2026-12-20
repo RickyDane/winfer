@@ -10,7 +10,7 @@
 //! - Footer: quiet Sessions / Review / History / Add workspace utility strip above the brand row.
 //! Collapsed, it is a 60 px icon rail.
 
-use crate::theme::{H_BTN, H_BTN_SM, H_INPUT, H_NAV, ICON, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, T_MD, T_SM, T_XS};
+use crate::theme::{H_BTN, H_BTN_SM, H_NAV, ICON, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, T_MD, T_SM, T_XS};
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Stage, TaskMode};
 use super::menu::{Badge, MenuChoice, MenuItem};
@@ -1816,7 +1816,7 @@ impl Root {
             .mt(half_pad)
             .rounded(R_SM)
             .text_size(T_XS)
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(c.subtle)
             .cursor_pointer()
             .hover(move |d| d.text_color(c.muted))
@@ -1830,10 +1830,11 @@ impl Root {
                     this.open_menu(e.position, Some("Sidebar".into()), items, cx);
                 }),
             )
-            .child(label)
+            // Small caps: the group names read as labels, not as rows.
+            .child(label.to_uppercase())
             .child(
-                div().flex().items_center().gap(SP_2).text_size(T_XS).font_weight(FontWeight::MEDIUM)
-                    .child(count.to_string())
+                div().flex().items_center().gap(SP_2)
+                    .child(super::settings_kit::count_pill(c, count, false))
                     .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(ICON_XS).opacity(0.7)),
             );
         div().flex().flex_col().mt(half_pad).when(!first, |d| d.child(section_separator(c))).child(header).into_any_element()
@@ -1963,7 +1964,7 @@ impl Root {
             let on = active_filter.is_some();
             div()
                 .id("sidebar-filter")
-                .size(H_BTN_SM)
+                .size(H_BTN)
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -1988,78 +1989,72 @@ impl Root {
                 .child(Icon::new(IconName::ListFilter).size(ICON_SM))
         });
 
-        // Top row 2: borderless "Search threads…" with the folder (add workspace), the project filter
-        // (Lifecycle only) and `+` (new thread).
+        // Top row 2: the search field, then the folder (add workspace), the project filter
+        // (Lifecycle only) and `+` (new thread) beside it.
         let clear_search_input = search_input.clone();
+        let search_focused = search_input.read(cx).focus_handle(cx).is_focused(window);
+        let search_field = crate::ui::kit::focused(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(SP_3)
+                .h(H_BTN)
+                .pl(SP_4)
+                .pr(SP_1)
+                .rounded(R_SM)
+                .bg(c.raised)
+                .border_1()
+                .border_color(c.border_strong)
+                .text_color(c.subtle)
+                .child(Icon::new(IconName::Search).size(ICON_SM).flex_shrink_0().text_color(c.subtle))
+                .child(div().flex_1().min_w_0().child(Input::new(&search_input).appearance(false).text_size(T_MD)))
+                .when(!query.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id("sidebar-search-clear")
+                            .size(px(20.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.0))
+                            .text_color(c.subtle)
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                            .tooltip(|window, cx| Tooltip::new("Clear search (Esc)").build(window, cx))
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                clear_search_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::X).size(px(11.0))),
+                    )
+                }),
+            c,
+            search_focused,
+        );
         let search_row = div()
             .flex()
             .items_center()
-            .gap(SP_4)
-            .h(H_INPUT)
-            .pl(SP_5)
-            .pr(SP_2)
+            .gap(SP_1)
             .mt(SP_3)
             .mb(SP_1)
-            .rounded(R_MD)
-            .border_1()
-            .border_color(c.border)
-            .text_color(c.subtle)
-            .child(Icon::new(IconName::Search).size(ICON_SM).flex_shrink_0().text_color(c.subtle))
-            .child(div().flex_1().min_w_0().child(Input::new(&search_input).appearance(false).text_size(T_SM)))
-            .when(!query.is_empty(), |d| {
-                d.child(
-                    div()
-                        .id("sidebar-search-clear")
-                        .size(px(20.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.0))
-                        .text_color(c.subtle)
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                        .tooltip(|window, cx| Tooltip::new("Clear search (Esc)").build(window, cx))
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            clear_search_input.update(cx, |i, cx| i.set_value("", window, cx));
-                            cx.notify();
-                        }))
-                        .child(Icon::new(IconName::X).size(px(11.0))),
-                )
-            })
+            .child(search_field)
             .child(
-                div()
-                    .id("new-workspace")
-                    .size(H_BTN_SM)
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(R_SM)
-                    .text_color(c.muted)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                crate::ui::kit::icon_button(c, "new-workspace", false)
                     .tooltip(|window, cx| Tooltip::new("Add workspace…").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.execute(Command::WorkspaceCreate, window, cx)))
-                    .child(Icon::new(IconName::Folder).size(ICON_SM)),
+                    .child(Icon::new(IconName::FolderPlus).size(ICON_SM)),
             )
             .children(filter_button)
             .child(
-                div()
-                    .id("sidebar-new-thread")
-                    .size(H_BTN_SM)
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(R_SM)
-                    .text_color(c.muted)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                crate::ui::kit::icon_button(c, "sidebar-new-thread", false)
                     .tooltip(move |window, cx| Tooltip::new(new_thread_tip.clone()).build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.execute(Command::NewThread { workspace_id: None }, window, cx);
                     }))
-                    .child(Icon::new(IconName::Plus).size(ICON_SM)),
+                    .child(Icon::new(IconName::SquarePen).size(ICON_SM)),
             );
 
         let top = div()

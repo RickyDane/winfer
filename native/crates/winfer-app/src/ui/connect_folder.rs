@@ -210,8 +210,7 @@ impl Root {
         let footer = div().flex().items_center().gap_2().px_3().py_2p5().border_t_1().border_color(c.border)
             .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(if d.error.is_some() { c.danger } else { c.subtle })
                 .child(d.error.clone().unwrap_or_else(|| if busy { "Working on it…".into() } else { format!("{} on {}", d.path, d.name) })))
-            .child(div().id("folder-open").px_2p5().h(px(26.0)).flex().items_center().rounded_md().text_size(T_SM).cursor_pointer()
-                .bg(c.accent).text_color(c.on_accent).when(busy, |s| s.opacity(0.5))
+            .child(crate::ui::kit::btn(c, "folder-open", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, !busy)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.connect.folder.as_ref().is_none_or(|d| d.busy.is_some()) {
                         return;

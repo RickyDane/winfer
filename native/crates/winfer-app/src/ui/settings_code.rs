@@ -218,14 +218,14 @@ impl Root {
             || st["local"]["enabled"] == true;
         let servers = st["mcpServers"].as_object().map_or(0, |m| m.len());
         let mut bar = super::settings_kit::utab_bar(c);
-        for (t, label, _) in TABS {
+        for (t, label, icon) in TABS {
             let extra: Option<AnyElement> = match t {
                 CodeTab::Permissions => Some(div().size(px(5.0)).rounded_full().bg(mode_dot).into_any_element()),
                 CodeTab::Local if local_on => Some(div().size(px(5.0)).rounded_full().bg(c.success).into_any_element()),
-                CodeTab::Mcp if servers > 0 => Some(div().text_size(crate::theme::T_XS).font_weight(FontWeight::NORMAL).text_color(c.subtle).child(servers.to_string()).into_any_element()),
+                CodeTab::Mcp if servers > 0 => Some(super::settings_kit::count_pill(c, servers, false).into_any_element()),
                 _ => None,
             };
-            bar = bar.child(super::settings_kit::utab(c, SharedString::from(format!("code-tab-{label}")), label, t == tab, extra).on_click(cx.listener(move |this, _, _, cx| this.open_code_tab(t, cx))));
+            bar = bar.child(super::settings_kit::utab(c, SharedString::from(format!("code-tab-{label}")), Some(icon), label, t == tab, extra).on_click(cx.listener(move |this, _, _, cx| this.open_code_tab(t, cx))));
         }
         bar
     }

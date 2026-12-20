@@ -125,7 +125,6 @@ pub(super) fn flash_level(elapsed: std::time::Duration) -> f32 {
 pub(super) struct PageTab {
     pub id: &'static str,
     pub label: &'static str,
-    #[allow(dead_code)]
     pub icon: IconName,
     pub extra: Option<AnyElement>,
 }
@@ -146,25 +145,35 @@ pub(super) fn tab_dot(color: Hsla) -> AnyElement {
     div().size(px(5.0)).rounded_full().bg(color).into_any_element()
 }
 
-/// A count after a tab's label (the mockup's `.utabs .c`).
+/// A count after a tab's label (the mockup's `.count`): a small pill.
 pub(super) fn tab_count(c: Colors, _mono: &SharedString, n: impl ToString) -> AnyElement {
-    div().text_size(T_XS).font_weight(FontWeight::NORMAL).text_color(c.subtle).child(n.to_string()).into_any_element()
+    count_pill(c, n, false).into_any_element()
+}
+
+/// A 16px count pill (`.count`): quiet, or filled with the accent when it wants attention (`hot`).
+pub(super) fn count_pill(c: Colors, n: impl ToString, hot: bool) -> Div {
+    div().min_w(px(16.0)).h(px(16.0)).px(px(5.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(8.0))
+        .text_size(T_XS).font_weight(FontWeight::MEDIUM)
+        .bg(if hot { c.accent } else { alpha(c.fg, 0.08) })
+        .text_color(if hot { c.on_accent } else { c.muted })
+        .child(n.to_string())
 }
 
 /// The underline tab bar inside a page (the mockup's `.utabs`); add [`utab`]s.
 pub(super) fn utab_bar(c: Colors) -> Div {
-    div().flex_shrink_0().flex().items_end().gap(px(20.0)).mt(SP_1).mb(SP_3).border_b_1().border_color(c.border)
+    div().flex_shrink_0().flex().items_end().gap(px(18.0)).mt(SP_1).mb(SP_3).border_b_1().border_color(c.border)
 }
 
-/// One tab of a [`utab_bar`]: 34px, foreground and an underline when `on`.
-pub(super) fn utab(c: Colors, id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, extra: Option<AnyElement>) -> Stateful<Div> {
-    div().id(id).relative().h(px(34.0)).flex().items_center().gap(SP_3).text_size(T_MD).cursor_pointer().whitespace_nowrap()
+/// One tab of a [`utab_bar`]: 32px, an icon before the label (accent when `on`), the label's
+/// weight constant so tabs don't shift, and an accent underline on the open one.
+pub(super) fn utab(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, on: bool, extra: Option<AnyElement>) -> Stateful<Div> {
+    div().id(id).relative().h(px(32.0)).flex().items_center().gap(SP_3).text_size(T_MD).font_weight(FontWeight::MEDIUM).cursor_pointer().whitespace_nowrap()
         .text_color(if on { c.fg } else { c.muted })
-        .when(on, |d| d.font_weight(FontWeight::MEDIUM))
         .hover(move |d| d.text_color(c.fg))
+        .when_some(icon, |d, i| d.child(Icon::new(i).size(ICON_SM).text_color(if on { c.accent } else { c.subtle })))
         .child(label.into())
         .children(extra)
-        .when(on, |d| d.child(div().absolute().left_0().right_0().bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.fg)))
+        .when(on, |d| d.child(div().absolute().left_0().right_0().bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.accent)))
 }
 
 impl Root {
@@ -188,7 +197,7 @@ impl Root {
         let mut bar = utab_bar(c);
         for t in tabs {
             let id = t.id;
-            bar = bar.child(utab(c, SharedString::from(format!("{page}-tab-{id}")), t.label, id == current, t.extra).on_click(cx.listener(move |this, _, _, cx| this.set_page_tab(page, id, cx))));
+            bar = bar.child(utab(c, SharedString::from(format!("{page}-tab-{id}")), Some(t.icon), t.label, id == current, t.extra).on_click(cx.listener(move |this, _, _, cx| this.set_page_tab(page, id, cx))));
         }
         bar
     }
@@ -328,52 +337,51 @@ pub(super) fn reset_chip(c: Colors, id: impl Into<ElementId>) -> Stateful<Div> {
         .child("Reset")
 }
 
-/// The track of a segmented control: dark themes sit it on the app colour with a hairline, light
-/// ones on a grey fill.
+/// The track of a segmented control: the app colour with a hairline, in every theme.
 pub(super) fn seg_track(c: Colors) -> Div {
-    div().flex_shrink_0().flex().items_center().p(SP_1).rounded(px(7.0))
-        .when(c.light, |d| d.bg(c.active))
-        .when(!c.light, |d| d.bg(c.app).border_1().border_color(c.border))
+    div().flex_shrink_0().flex().items_center().gap(SP_1).p(SP_1).rounded(R_MD).bg(c.app).border_1().border_color(c.border)
 }
 
-/// One 24px choice of a [`seg_track`].
+/// One 24px choice of a [`seg_track`]: the selected one is raised (face, hairline, small shadow).
 pub(super) fn seg_item(c: Colors, id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
-    div().id(id).h(H_BTN_SM).flex().items_center().gap(SP_3).px(SP_5).rounded(px(5.0)).text_size(T_SM).cursor_pointer().whitespace_nowrap()
-        .when(on && c.light, |d| d.bg(c.panel).text_color(c.fg).shadow_xs())
-        .when(on && !c.light, |d| d.bg(c.active).text_color(c.fg))
-        .when(!on, move |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
+    div().id(id).h(H_BTN_SM).flex().items_center().justify_center().gap(SP_3).px(SP_5).rounded(R_SM).text_size(T_SM).font_weight(FontWeight::MEDIUM).cursor_pointer().whitespace_nowrap()
+        .border_1()
+        .when(on, |d| d.bg(c.raised).border_color(c.border_strong).text_color(c.fg).shadow(crate::ui::kit::shadow_xs(c)))
+        .when(!on, move |d| d.border_color(gpui_kit::transparent_black()).text_color(c.muted).hover(move |d| d.text_color(c.fg)))
 }
 
 pub(super) fn alpha(color: Hsla, a: f32) -> Hsla {
     Hsla { a, ..color }
 }
 
-/// A switch (the mockup's `.toggle`): 30×18, accent when on.
+/// A switch (the mockup's `.switch`): 28×16, accent when on.
 pub(super) fn switch(c: Colors, on: bool) -> Div {
-    let knob = if on || c.light { c.on_accent } else { c.muted };
-    div().w(px(30.0)).h(px(18.0)).flex_shrink_0().flex().rounded_full().p(SP_1)
-        .bg(if on { c.accent } else if c.light { alpha(c.fg, 0.17) } else { c.active })
-        .when(on, |d| d.justify_end())
-        .child(div().size(px(14.0)).rounded_full().bg(knob).when(on || c.light, |d| d.shadow_xs()))
+    switch_sized(c, on, 28.0, 16.0)
 }
 
-/// The smaller switch inside lists and tables.
+/// The smaller switch inside lists and tables: 24×14.
 pub(super) fn mini_switch(c: Colors, on: bool) -> Div {
-    let knob = if on || c.light { c.on_accent } else { c.muted };
-    div().w(px(26.0)).h(px(16.0)).flex_shrink_0().flex().rounded_full().p(SP_1)
-        .bg(if on { c.accent } else if c.light { alpha(c.fg, 0.17) } else { c.active })
+    switch_sized(c, on, 24.0, 14.0)
+}
+
+fn switch_sized(c: Colors, on: bool, w: f32, h: f32) -> Div {
+    let knob = if on { c.on_accent } else if c.light { gpui_kit::white() } else { crate::theme::blend(c.fg, c.panel, 0.18) };
+    div().w(px(w)).h(px(h)).flex_shrink_0().flex().rounded_full().p(SP_1)
+        .bg(if on { c.accent } else { alpha(c.fg, 0.16) })
         .when(on, |d| d.justify_end())
-        .child(div().size(px(12.0)).rounded_full().bg(knob))
+        .child(div().size(px(h - 4.0)).rounded_full().bg(knob).shadow(crate::ui::kit::shadow_xs(c)))
 }
 
+/// A radio button (16px): a quiet edge, accent with a dot when chosen.
 pub(super) fn radio(c: Colors, on: bool) -> Div {
-    let d = div().size(px(14.0)).flex_shrink_0().rounded_full().flex().items_center().justify_center();
-    if on { d.bg(c.accent).child(div().size(px(5.0)).rounded_full().bg(c.on_accent)) } else { d.border_1().border_color(c.border_strong) }
+    let d = div().size(px(16.0)).flex_shrink_0().rounded_full().flex().items_center().justify_center().border_1();
+    if on { d.bg(c.accent).border_color(c.accent).child(div().size(px(6.0)).rounded_full().bg(c.on_accent)) } else { d.bg(c.raised).border_color(alpha(c.fg, 0.26)) }
 }
 
+/// A checkbox (16px): a quiet edge, accent with a tick when checked.
 pub(super) fn checkbox(c: Colors, on: bool) -> Div {
-    let d = div().size(px(14.0)).flex_shrink_0().rounded(px(4.0)).flex().items_center().justify_center();
-    if on { d.bg(c.accent).child(Icon::new(IconName::Check).size(px(10.0)).text_color(c.on_accent)) } else { d.border_1().border_color(c.border_strong) }
+    let d = div().size(px(16.0)).flex_shrink_0().rounded(px(4.0)).flex().items_center().justify_center().border_1();
+    if on { d.bg(c.accent).border_color(c.accent).child(Icon::new(IconName::Check).size(px(12.0)).text_color(c.on_accent)) } else { d.bg(c.raised).border_color(alpha(c.fg, 0.26)) }
 }
 
 /// Rows of a section (the mockup's `.rows`): a hairline above and between them, no box. Add rows
@@ -571,6 +579,7 @@ impl IntoElement for Sect {
 /// the right. Build with [`srow`].
 pub(super) struct SRow {
     c: Colors,
+    icon: Option<IconName>,
     label: SharedString,
     badges: Vec<AnyElement>,
     desc: Option<AnyElement>,
@@ -584,10 +593,103 @@ pub(super) struct SRow {
 
 /// A row for the setting `label`.
 pub(super) fn srow(c: Colors, label: impl Into<SharedString>) -> SRow {
-    SRow { c, label: label.into(), badges: Vec::new(), desc: None, hint: None, control: None, reset: None, why: None, disabled: false, full: None }
+    let label = label.into();
+    SRow { c, icon: row_icon(&label), label, badges: Vec::new(), desc: None, hint: None, control: None, reset: None, why: None, disabled: false, full: None }
+}
+
+/// The icon a settings row shows left of its name, picked by that name so every page's rows get
+/// one without each call naming it ([`SRow::icon`] overrides it). Unknown names get none.
+fn row_icon(label: &str) -> Option<IconName> {
+    use IconName as I;
+    Some(match label {
+        // General, Browser, Appearance
+        "Text size" => I::ALargeSmall,
+        "Open projects and worktrees in" => I::FolderOpen,
+        "Keyboard shortcuts" => I::Keyboard,
+        "Restart required" => I::RotateCw,
+        "Frame rate" => I::Gauge,
+        "Image quality" => I::Image,
+        "Resolution" => I::Monitor,
+        "Remote quality" => I::Wifi,
+        "Hardware acceleration" => I::Cpu,
+        "Light or dark" => I::SunMoon,
+        "Group threads by" => I::LayoutList,
+        "Thread rows" => I::Rows3,
+        "Open sub-agents as panes" => I::Columns2,
+        "Settle idle threads" => I::Moon,
+        "Settle after" | "Check every" => I::Timer,
+        // Agents
+        "When the default agent isn't installed" => I::Bot,
+        "Always open new agents in their own worktree" => I::GitBranch,
+        "Auto-clean merged worktrees" => I::Eraser,
+        "Prompt" => I::MessageSquare,
+        "Run tests when an agent finishes" => I::TestTube,
+        "Screenshot the dev server" => I::Camera,
+        "Estimate how far working agents are" => I::Activity,
+        // WinferCode
+        "View width" => I::MoveHorizontal,
+        "Plan sidebar" => I::PanelRight,
+        "Model" | "Home's model" => I::Sparkles,
+        "Reasoning effort" | "Send level to chat template" => I::Brain,
+        "Auto-approve in panes" => I::ShieldCheck,
+        "Always-allowed commands" => I::SquareTerminal,
+        "Resume after usage limits" => I::Repeat,
+        "Name" => I::Tag,
+        "Enabled" => I::Power,
+        "Endpoint URL" => I::Link,
+        "API key" => I::KeyRound,
+        "API format" => I::Braces,
+        "Context window" => I::Ruler,
+        "Web search" => I::Globe,
+        "Allow fallbacks" => I::Repeat,
+        "Data collection" => I::Database,
+        "Ignore providers" => I::EyeOff,
+        "Only providers" => I::ListChecks,
+        "Provider order" => I::ListOrdered,
+        "Quantizations" => I::Cpu,
+        "Require parameters" => I::SlidersHorizontal,
+        "Sort by" => I::ArrowDownUp,
+        "Zero Data Retention (ZDR)" => I::ShieldCheck,
+        // Connect, Mobile
+        "Notifications" => I::Bell,
+        "Sync Jarvis's memory" => I::Brain,
+        "Unpair" => I::Unlink,
+        "Connect" => I::Network,
+        "Discoverable on this network" => I::Radar,
+        "Relay URL" => I::RadioTower,
+        // Home, Jarvis
+        "Task orchestrators' model" => I::Workflow,
+        "Conversation" => I::MessageSquare,
+        "Memory files" => I::FileText,
+        "Brief when I'm back" => I::Inbox,
+        "Act without asking" => I::Zap,
+        "Agents with their own shell" => I::Terminal,
+        "Desktop helper" => I::MonitorCog,
+        "Home's own shell" => I::SquareTerminal,
+        "Pause when I use mouse or keyboard" => I::MousePointer,
+        "Remote desktops and VMs" => I::Monitor,
+        // Plugins, Backup, Diagnostics
+        "Plugins folder" | "Log folder" => I::Folder,
+        "Hide names on plugin tabs" => I::EyeOff,
+        "Include secrets" => I::KeyRound,
+        "Passphrase" | "Passphrase for the secrets" => I::Lock,
+        "Replace this machine's data" => I::HardDrive,
+        "Copy summary" => I::Copy,
+        "Export report…" => I::FileDown,
+        "Share anonymous usage data" => I::ChartBar,
+        "Verbose logging" => I::ScrollText,
+        "Clear logs" => I::Eraser,
+        _ => return None,
+    })
 }
 
 impl SRow {
+    /// An icon before the label (what the setting is about, at a glance).
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
     /// What the setting does, wrapping under the label.
     pub fn desc(mut self, desc: impl Into<SharedString>) -> Self {
         self.desc = Some(div().child(desc.into()).into_any_element());
@@ -644,7 +746,7 @@ impl IntoElement for SRow {
     type Element = Div;
 
     fn into_element(self) -> Div {
-        let SRow { c, label, badges, desc, hint, control, reset, why, disabled, full } = self;
+        let SRow { c, icon, label, badges, desc, hint, control, reset, why, disabled, full } = self;
         let anchor_label = label.clone();
         let changed = reset.is_some();
         let dim = |d: Div| if disabled { d.opacity(0.42) } else { d };
@@ -657,7 +759,11 @@ impl IntoElement for SRow {
             dim(div().flex_shrink_0().flex().items_center().justify_end().gap(SP_4).children(reset).children(control)).when(disabled, |d| d.occlude())
         });
         anchor(div().relative().flex().flex_col().justify_center().min_h(ROW_H).py(px(7.0)), &anchor_label)
-            .child(div().flex().items_center().gap(ROW_GAP).child(text).children(ctl))
+            .child(div().flex().items_center().gap(ROW_GAP)
+                .child(div().flex_1().min_w_0().flex().items_start().gap(SP_6)
+                    .children(icon.map(|i| dim(div().mt(px(1.0)).flex_shrink_0().text_color(c.subtle).child(Icon::new(i).size(px(16.0))))))
+                    .child(text))
+                .children(ctl))
             .children(full.map(|f| div().mt(SP_6).child(f)))
             .when(changed, |d| d.child(div().absolute().left(CHANGED_DOT_X).top(px(20.0)).size(px(6.0)).rounded_full().bg(c.accent)))
     }
@@ -733,9 +839,9 @@ impl IntoElement for ORow {
     }
 }
 
-/// The box of a text field in a row (28px, hairline): add an `Input` with `appearance(false)`.
+/// The box of a text field in a row (28px, raised, hairline): add an `Input` with `appearance(false)`.
 pub(super) fn field(c: Colors, width: f32) -> Div {
-    div().w(px(width)).h(H_BTN).flex_shrink_0().flex().items_center().px(SP_1).rounded(R_SM).border_1().border_color(c.border_strong).text_size(T_SM).text_color(c.fg).overflow_hidden()
+    div().w(px(width)).h(H_BTN).flex_shrink_0().flex().items_center().px(SP_1).rounded(R_SM).bg(c.raised).border_1().border_color(c.border_strong).text_size(T_MD).text_color(c.fg).overflow_hidden()
 }
 
 /// The last row of an object list that adds one: a plus, the label and what it needs.
@@ -799,9 +905,16 @@ pub(super) fn table(c: Colors, cols: &[Col], rows: Vec<Vec<AnyElement>>) -> Div 
     t
 }
 
-/// A small pill (the mockup's `.tag`) in a colour.
+/// A small tag (the mockup's `.badge`) in a colour: 18px, radius 5, 11px medium on a faint tint.
 pub(super) fn badge(color: Hsla, text: impl Into<SharedString>) -> Div {
-    div().h(px(18.0)).flex().flex_shrink_0().items_center().gap(SP_2).px(px(7.0)).rounded_full().bg(alpha(color, 0.12)).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(color).whitespace_nowrap().child(text.into())
+    div().h(px(18.0)).flex().flex_shrink_0().items_center().gap(SP_2).px(SP_3).rounded(px(5.0)).bg(alpha(color, 0.13)).text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(color).whitespace_nowrap().child(text.into())
+}
+
+/// A [`badge`] with an icon before its text.
+pub(super) fn badge_icon(color: Hsla, icon: IconName, text: impl Into<SharedString>) -> Div {
+    div().h(px(18.0)).flex().flex_shrink_0().items_center().gap(SP_2).pl(px(5.0)).pr(SP_3).rounded(px(5.0)).bg(alpha(color, 0.13)).text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(color).whitespace_nowrap()
+        .child(Icon::new(icon).size(px(11.0)))
+        .child(text.into())
 }
 
 pub(super) fn small_label(c: Colors, title: impl Into<SharedString>, sub: impl Into<SharedString>) -> Div {

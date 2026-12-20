@@ -905,21 +905,21 @@ impl Root {
         let installing = self.updates.is_installing();
         let footer = if upcoming {
             let install_btn = if installing {
-                div().id("notes-install").flex().items_center().gap_1p5().rounded_md().bg(c.accent).text_color(c.on_accent).px_2p5().py_1().text_size(T_SM).opacity(0.75)
+                crate::ui::kit::btn(c, "notes-install", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, false)
                     .child(spinning_icon(IconName::LoaderCircle, 12.0, None, "notes-install-spin"))
                     .child("Installing…")
             } else {
-                div().id("notes-install").flex().items_center().gap_1p5().rounded_md().bg(c.accent).text_color(c.on_accent).px_2p5().py_1().text_size(T_SM).cursor_pointer().hover(|d| d.opacity(0.9))
+                crate::ui::kit::btn(c, "notes-install", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, true)
                     .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
-                    .child(Icon::new(IconName::Download).size(px(12.0)))
+                    .child(Icon::new(IconName::Download).size(crate::theme::ICON_SM))
                     .child("Install and restart")
             };
             div().flex().items_center().justify_end().gap_2()
-                .child(div().id("notes-later").rounded_md().px_2p5().py_1().text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Later"))
+                .child(crate::ui::kit::btn(c, "notes-later", crate::ui::kit::Look::Ghost, crate::ui::kit::Size::Md, true).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Later"))
                 .child(install_btn)
         } else {
             div().flex().items_center().justify_end()
-                .child(div().id("notes-ok").rounded_md().bg(c.accent).text_color(c.on_accent).px_3().py_1().text_size(T_SM).cursor_pointer().hover(|d| d.opacity(0.9)).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Got it"))
+                .child(crate::ui::kit::btn(c, "notes-ok", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, true).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Got it"))
         };
         Some(
             div().id("whats-new-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
@@ -943,7 +943,7 @@ impl Root {
     /// Settings → Updates: the status with its action, the release channel and the release notes.
     pub(super) fn page_updates(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         use super::settings_kit::{SECTION_GAP, alpha, badge, card, card_grid, page_col, picked, plain_icon, radio, sect};
-        use crate::theme::{H_BTN, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7};
+        use crate::theme::{ICON_XS, R_MD, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7};
         let u = &self.updates;
         let (channel, checking, version, status_seq) = (u.channel, u.checking, u.version.clone(), u.status_seq);
         let available = u.available.clone();
@@ -953,11 +953,7 @@ impl Root {
         let checked_at = u.checked_at;
         let mono = crate::fonts::mono(cx);
         let button = |id: &'static str, icon_el: AnyElement, label: String, primary: bool, disabled: bool| {
-            div().id(id).h(H_BTN).flex().items_center().justify_center().gap(SP_3).rounded(R_SM).px(SP_5).text_size(T_SM).flex_shrink_0()
-                .when(!disabled, |d| d.cursor_pointer())
-                .when(disabled, |d| d.opacity(0.65))
-                .when(primary, |d| d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM).when(!disabled, |d| d.hover(|d| d.opacity(0.9))))
-                .when(!primary, |d| d.border_1().border_color(c.border_strong).text_color(c.fg).when(!disabled, |d| d.hover(move |d| d.bg(c.hover))))
+            crate::ui::kit::btn(c, id, if primary { crate::ui::kit::Look::Primary } else { crate::ui::kit::Look::Line }, crate::ui::kit::Size::Md, !disabled)
                 .child(icon_el)
                 .child(label)
         };

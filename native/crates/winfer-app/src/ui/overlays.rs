@@ -505,7 +505,7 @@ impl Root {
                                 )
                                 .when(can_submit, |d| {
                                     d.child(
-                                        div().id("question-submit").rounded_md().bg(c.accent).text_color(c.on_accent).px_3().py_1().text_xs().cursor_pointer()
+                                        crate::ui::kit::btn(c, "question-submit", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Sm, true)
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 let text = this.question_input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
                                                 this.submit_question(text, window, cx);
@@ -749,22 +749,8 @@ fn toast_deck(cards: Vec<AnyElement>, spread: bool, dim: Hsla) -> Div {
 }
 
 fn toast_button(id: ElementId, label: SharedString, primary: bool, c: &Colors) -> Stateful<Div> {
-    let (bg, fg) = if primary { (c.accent, c.on_accent) } else { (c.active, c.fg) };
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .h(px(24.0))
-        .px(px(9.0))
-        .flex()
-        .items_center()
-        .rounded(R_SM)
-        .bg(bg)
-        .text_size(T_SM)
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
-        .cursor_pointer()
-        .hover(|d| d.opacity(0.9))
+    use crate::ui::kit::{Look, Size, btn};
+    btn(*c, id, if primary { Look::Primary } else { Look::Line }, Size::Sm, true)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(label)
 }

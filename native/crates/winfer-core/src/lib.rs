@@ -1,5 +1,8 @@
 //! winfer's GPUI-free core, shared by the desktop app and the headless `winferd`.
 
+// The saved state is one big `serde_json::json!` map, deeper than the default limit.
+#![recursion_limit = "256"]
+
 pub mod accounts_sync;
 pub mod backend;
 pub mod browser_host;

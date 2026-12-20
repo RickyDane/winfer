@@ -224,12 +224,12 @@ impl Root {
     pub(super) fn render_wake_badge(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         if crate::voice::mic::muted() {
             return Some(
-                div().id("mute-badge").flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().text_size(T_XS).text_color(c.warning).cursor_pointer()
-                    .hover(move |d| d.bg(c.hover))
+                crate::ui::kit::btn(c, "mute-badge", crate::ui::kit::Look::Warn, crate::ui::kit::Size::Md, true)
+                    .bg(crate::theme::alpha(c.warning, 0.1))
                     .tooltip(crate::ui::code_view::tip("winfer doesn't open the microphone. Click to unmute."))
                     .on_click(cx.listener(|this, _, window, cx| this.set_mic_muted(false, window, cx)))
-                    .child(Icon::new(IconName::MicOff).size(px(12.0)))
-                    .child("Mic muted")
+                    .child(Icon::new(IconName::MicOff).size(crate::theme::ICON_SM))
+                    .child("Muted")
                     .into_any_element(),
             );
         }

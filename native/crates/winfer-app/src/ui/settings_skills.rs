@@ -4,7 +4,7 @@
 
 use crate::theme::{H_BTN, H_BTN_SM, ICON, ICON_SM, ICON_XS, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
 use super::plugins::matches_search;
-use super::settings_kit::{PageTab, Sect, alpha, badge, card, card_grid, checkbox, empty_full, field, grid_cols, orow, page_col, plain_icon, rows, sect, tab_count, tab_dot};
+use super::settings_kit::{PageTab, Sect, alpha, badge_icon, card, card_grid, checkbox, empty_full, field, grid_cols, orow, page_col, plain_icon, rows, sect, tab_count, tab_dot};
 use super::settings_plugins::{Btn, bare, busy_label, button, note, search_field};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -579,7 +579,7 @@ impl Root {
             let description = skill["description"].as_str().filter(|d| !d.is_empty()).map(|d| SharedString::from(d.to_string()));
             let mut row = orow(c, Some(plain_icon(c.muted, IconName::WandSparkles).into_any_element()), name.clone(), description);
             if is_old {
-                row = row.badge(badge(c.accent, "update available"));
+                row = row.badge(badge_icon(c.accent, IconName::CircleArrowUp, "update available"));
             }
             list = list.child(row.extra(pills).right(actions));
         }

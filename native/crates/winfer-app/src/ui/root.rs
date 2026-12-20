@@ -250,9 +250,26 @@ pub fn bind_keys(cx: &mut App) {
 
 /// `hidden`: desktop mode starts with only the bubble and the menu bar item.
 pub fn open_main_window(hidden: bool, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+    #[allow(unused_mut)]
+    let mut bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+    #[allow(unused_mut)]
+    let mut kind = WindowKind::Normal;
+    // Development aid: `WINFER_NATIVE_ON_TOP=1` keeps the window above the others, so it keeps
+    // drawing for screenshots while another app covers the screen (macOS stops drawing covered
+    // windows); `=park` also moves it off the screen's right edge but a sliver, out of the way.
+    #[cfg(debug_assertions)]
+    if let Ok(on_top) = std::env::var("WINFER_NATIVE_ON_TOP") {
+        kind = WindowKind::PopUp;
+        if on_top == "park"
+            && let Some(display) = cx.primary_display()
+        {
+            let screen = display.bounds();
+            bounds.origin = point(screen.origin.x + screen.size.width - px(8.0), screen.origin.y + px(60.0));
+        }
+    }
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        kind,
         titlebar: Some(TitlebarOptions {
             title: Some("winfer".into()),
             appears_transparent: true,
@@ -263,7 +280,8 @@ pub fn open_main_window(hidden: bool, cx: &mut App) {
         window_background: super::hole::window_background(),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
+    #[allow(unused_variables)]
+    let handle = cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| Root::new(window, cx));
         view.update(cx, |root, cx| {
             if !hidden {
@@ -277,6 +295,40 @@ pub fn open_main_window(hidden: bool, cx: &mut App) {
     if !hidden {
         cx.activate(true);
     }
+    #[cfg(all(debug_assertions, feature = "snapshot"))]
+    snapshot_loop(handle.into(), cx);
+}
+
+/// Development aid (a debug build with `--features snapshot`): `WINFER_NATIVE_SNAPSHOT=<file.png>`
+/// draws the main window off screen every 2s (`WINFER_NATIVE_SNAPSHOT_EVERY=<ms>`) and saves it,
+/// so the UI can be checked while the screen is locked or the window covered (macOS draws
+/// neither).
+#[cfg(all(debug_assertions, feature = "snapshot"))]
+fn snapshot_loop(window: AnyWindowHandle, cx: &mut App) {
+    let Ok(path) = std::env::var("WINFER_NATIVE_SNAPSHOT") else { return };
+    let every = std::env::var("WINFER_NATIVE_SNAPSHOT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(2000u64);
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_millis(every)).await;
+            let shot = cx.update(|cx| {
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.render_to_image()
+                })
+            });
+            match shot {
+                Ok(Ok(image)) => {
+                    let tmp = format!("{path}.tmp.png");
+                    if image.save(&tmp).is_ok() {
+                        let _ = std::fs::rename(&tmp, &path);
+                    }
+                }
+                Ok(Err(e)) => eprintln!("snapshot: {e}"),
+                _ => break,
+            }
+        }
+    })
+    .detach();
 }
 
 /// The browser panel as the content of its own window.
@@ -1939,7 +1991,7 @@ impl Root {
                             .into_any_element()
                     }))
                     .child(
-                        crate::ui::kit::button(c, "new-pane", crate::ui::kit::Look::Line)
+                        crate::ui::kit::button(c, "new-pane", crate::ui::kit::Look::Primary)
                             .tooltip(crate::ui::code_view::tip("New thread or terminal"))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_new_menu(cx)))
                             .child(Icon::new(IconName::Plus).size(ICON_SM))
@@ -2279,11 +2331,17 @@ impl Root {
                 });
             }
         }
-        let id = self.state.read(cx).theme.clone();
-        if self.applied_theme.as_ref() == Some(&id) {
+        let (id, accent, theme_accent) = {
+            let s = self.state.read(cx);
+            (s.theme.clone(), s.accent.clone(), s.theme_accent)
+        };
+        // The theme, the accent and whether themes keep their own: a change to any repaints.
+        let key = format!("{id}|{accent}|{theme_accent}");
+        if self.applied_theme.as_ref() == Some(&key) {
             return;
         }
-        self.applied_theme = Some(id.clone());
+        self.applied_theme = Some(key);
+        theme::set_accent(&accent, theme_accent);
         theme::set_palette(&id);
         let def = theme::theme_by_id(&id);
         let mode = if def.mode == "light" { ThemeMode::Light } else { ThemeMode::Dark };
@@ -2293,7 +2351,8 @@ impl Root {
         t.background = c.panel;
         t.foreground = c.fg;
         t.border = c.border;
-        t.input = c.border;
+        t.input = c.border_strong;
+        t.ring = c.accent;
         t.muted = c.hover;
         t.muted_foreground = c.muted;
         t.primary = c.accent;
@@ -2396,6 +2455,14 @@ impl Render for Root {
             // Development aid: start in this theme (`WINFER_NATIVE_THEME=light`).
             if let Ok(theme) = std::env::var("WINFER_NATIVE_THEME") {
                 self.update_state(cx, |s| s.theme = theme);
+            }
+            // Development aid: start with this accent (`WINFER_NATIVE_ACCENT=teal`, `#ff7a59`), and
+            // `WINFER_NATIVE_THEME_ACCENT=0` gives every theme it.
+            if let Ok(accent) = std::env::var("WINFER_NATIVE_ACCENT") {
+                self.update_state(cx, |s| s.accent = accent);
+            }
+            if let Ok(own) = std::env::var("WINFER_NATIVE_THEME_ACCENT") {
+                self.update_state(cx, |s| s.theme_accent = own != "0");
             }
             // Development aid: sidebar thread rows (`WINFER_NATIVE_SIDEBAR_DENSITY=compact`).
             if let Some(d) = std::env::var("WINFER_NATIVE_SIDEBAR_DENSITY").ok().and_then(|d| crate::model::ThreadDensity::parse(&d)) {

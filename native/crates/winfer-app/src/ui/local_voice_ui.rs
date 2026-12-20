@@ -2,7 +2,7 @@
 //! voices: download, size, licence, test and delete.
 
 use crate::theme::T_XS;
-use super::settings_kit::{badge, meter, panel};
+use super::settings_kit::{badge_icon, meter, panel};
 use super::settings_more::{Btn, btn, card_row, card_row_marked, result_badge};
 use super::*;
 use crate::local_voice::{self, voices};
@@ -66,7 +66,7 @@ impl Root {
             }
             _ if installed => {
                 control = control
-                    .child(badge(c.success, "Downloaded"))
+                    .child(badge_icon(c.success, IconName::CircleCheck, "Downloaded"))
                     .child(btn(c, id("test"), Some(IconName::Volume2), "Test", Btn::Plain, !testing).on_click(cx.listener(move |this, _, _, cx| {
                         if !testing {
                             this.test_local_voice(voice, cx);

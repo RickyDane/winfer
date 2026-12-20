@@ -1676,7 +1676,7 @@ impl ViewerPanel {
         let row = if editing {
             row.when(self.conflict, |d| d.child(div().text_xs().text_color(c.warning).child("Changed on disk")))
                 .child(
-                    div().id("viewer-save").rounded_md().bg(c.accent).text_color(c.on_accent).px_2().py_1().text_xs().cursor_pointer()
+                    crate::ui::kit::btn(c, "viewer-save", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Sm, true)
                         .on_click(cx.listener(|this, _, _, cx| { let overwrite = this.conflict; this.save_draft(overwrite, cx); }))
                         .child(if self.conflict { "Overwrite" } else { "Save" }),
                 )
@@ -1932,7 +1932,7 @@ impl ViewerPanel {
                         .child(
                             div().flex().justify_end().gap_1()
                                 .child(div().id("comment-cancel").px_2().py_1().text_xs().text_color(c.muted).cursor_pointer().on_click(cx.listener(|this, _, _, cx| { this.composing = None; cx.notify(); })).child("Cancel"))
-                                .child(div().id("comment-add").rounded_md().bg(c.accent).text_color(c.on_accent).px_2().py_1().text_xs().cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.submit_comment(cx))).child("Comment")),
+                                .child(crate::ui::kit::btn(c, "comment-add", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Sm, true).on_click(cx.listener(|this, _, _, cx| this.submit_comment(cx))).child("Comment")),
                         ),
                 )
             })

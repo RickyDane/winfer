@@ -186,6 +186,17 @@ impl Root {
         cx.notify();
     }
 
+    /// The Connect page header's action: open the pairing panel on the right.
+    pub(super) fn connect_header_action(&mut self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.connect_page.selected.as_deref() == Some(PAIR);
+        button(c, "connect-head-pair", Some(IconName::Plus), "Pair a machine", Look::Primary, !on)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.connect_page.selected = Some(PAIR.into());
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     pub(super) fn page_connect(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(connect) = crate::connect::get() else {
             return div().child(empty_state(c, IconName::Network, "Winfer Connect didn't start. See Diagnostics for the log."));

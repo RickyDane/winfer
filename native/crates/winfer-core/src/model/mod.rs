@@ -14,6 +14,8 @@ use winfer_backend::providers::Provider;
 pub const DEFAULT_BROWSER_WIDTH: f64 = 420.0;
 pub const DEFAULT_SIDEBAR_WIDTH: f64 = 256.0;
 pub const DEFAULT_TERMINAL_FONT_SIZE: f64 = 12.5;
+/// The accent colour new installs start with (see `AppState::accent`).
+pub const DEFAULT_ACCENT: &str = "blue";
 pub const MIN_TERMINAL_FONT_SIZE: f64 = 8.0;
 pub const MAX_TERMINAL_FONT_SIZE: f64 = 28.0;
 const MAX_RECENT_SESSIONS: usize = 200;
@@ -618,6 +620,10 @@ pub struct AppState {
     pub theme_mode: String,
     /// The theme picked for "dark" and "light".
     pub theme_picks: HashMap<String, String>,
+    /// The accent colour: a preset id (`blue`, `teal`, `lime`, `magenta`, `mono`, `violet`) or `#rrggbb`.
+    pub accent: String,
+    /// Themes with an accent of their own (Catppuccin, Nord…) keep it instead of [`Self::accent`].
+    pub theme_accent: bool,
     pub view: Option<View>,
     pub terminal_font_size: f64,
     pub overview: OverviewLayout,
@@ -757,6 +763,8 @@ impl AppState {
             side_panel: Some(SidePanel::Browser),
             theme: "dark".into(),
             theme_mode: "manual".into(),
+            accent: DEFAULT_ACCENT.into(),
+            theme_accent: true,
             view: Some(View::Start),
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             overview: OverviewLayout { preset_index: GRID, ..Default::default() },
@@ -884,6 +892,8 @@ impl AppState {
         self.theme = str_of("theme").unwrap_or_else(|| "dark".into());
         self.theme_mode = if str_of("themeMode").as_deref() == Some("system") { "system".into() } else { "manual".into() };
         self.theme_picks = map_of("themePicks");
+        self.accent = str_of("accent").filter(|a| !a.is_empty()).unwrap_or_else(|| DEFAULT_ACCENT.into());
+        self.theme_accent = bool_of("themeAccent", true);
         self.view = Some(View::parse(&str_of("view").unwrap_or_default()));
         self.terminal_font_size = num_of("terminalFontSize", DEFAULT_TERMINAL_FONT_SIZE);
         self.overview.layout = ui.get("overviewLayout").and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -975,7 +985,7 @@ impl AppState {
             "systemPrompt": self.system_prompt, "enabledTools": self.enabled_tools,
             "defaultProvider": self.default_provider, "editor": self.editor, "shortcuts": self.shortcuts,
             "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width, "diffTree": self.diff_tree, "autoSettle": self.auto_settle, "autoSettleHours": self.auto_settle_hours, "threadMarks": self.thread_marks,
-            "sidePanel": self.side_panel().name(), "viewer": self.viewer, "theme": self.theme, "themeMode": self.theme_mode, "themePicks": self.theme_picks, "view": self.view().name(),
+            "sidePanel": self.side_panel().name(), "viewer": self.viewer, "theme": self.theme, "themeMode": self.theme_mode, "themePicks": self.theme_picks, "accent": self.accent, "themeAccent": self.theme_accent, "view": self.view().name(),
             "terminalFontSize": self.terminal_font_size, "overviewLayout": self.overview.layout,
             "showPaneCost": self.show_pane_cost,
             "pageTabIconsOnly": self.page_tab_icons_only, "recentSessions": recent, "paneTasks": tasks,

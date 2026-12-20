@@ -1,7 +1,7 @@
 //! Settings → winfer code and Mobile (port of `HarnessSettings` and `MobileSettings`).
 
 use crate::theme::{ICON, ICON_XS, R_MD, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
-use super::settings_kit::{SECTION_GAP, badge, empty_full, field, orow, page_col, plain_icon, rows, sect, srow};
+use super::settings_kit::{SECTION_GAP, badge, badge_icon, empty_full, field, orow, page_col, plain_icon, rows, sect, srow};
 use super::settings_system::{Look, button, result_banner};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
@@ -763,7 +763,7 @@ impl Root {
         let save_from = relay.clone();
         let reset_input = relay.clone();
         let relay_state = if devices.iter().any(|d| d["connected"] == true) {
-            Some(badge(c.success, "Connected"))
+            Some(badge_icon(c.success, IconName::CircleCheck, "Connected"))
         } else if devices.iter().any(|d| d["error"].is_string()) {
             Some(badge(c.danger, "Can't reach it"))
         } else {

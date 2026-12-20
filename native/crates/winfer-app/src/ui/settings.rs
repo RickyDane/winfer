@@ -99,6 +99,8 @@ static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'stat
         ("browser", "Resolution", "scale retina hidpi dpi pixel density viewport browser"),
         ("browser", "Remote quality", "paired server connect relay lan stream quality adaptive browser"),
         ("browser", "Hardware acceleration", "gpu graphics disable-gpu software rendering chromium engine restart browser"),
+        ("theme", "Accent colour", "accent color colour highlight tint focus selection blue teal lime magenta mono violet custom hex"),
+        ("theme", "Keep each theme's own accent", "accent color colour theme catppuccin nord dracula override"),
         ("theme", "Open sub-agents as panes", "headless sub-agents subagents sub-threads task agents tiles layout sidebar"),
         ("theme", "Settle idle threads", "auto-settle automatic settled idle inactive stale old threads archive sidebar 24 hours"),
         ("theme", "Settle after", "auto-settle duration hours days idle inactive threads settled 1h 6h 24h 3d 7d"),
@@ -370,6 +372,8 @@ pub struct SettingsUi {
     pub(super) diagnostics_result: Option<Result<String, String>>,
     pub(super) diagnostics_polled: Option<std::time::Instant>,
     search: Entity<InputState>,
+    /// The custom accent's hex (Appearance → Accent).
+    accent_hex: Entity<InputState>,
     /// The open tab of each tabbed page (see `settings_kit`).
     pub(super) page_tabs: HashMap<&'static str, &'static str>,
     /// The highlighted search result (↑↓ move it, ↵ opens it).
@@ -414,10 +418,21 @@ pub(super) fn plain_button(c: Colors, id: impl Into<ElementId>, label: impl Into
     crate::ui::kit::button(c, id, crate::ui::kit::Look::Line).child(label.into())
 }
 
+/// The custom accent offered until one is typed.
+const CUSTOM_ACCENT: &str = "#ff7a59";
+
 /// The times auto-settle offers: hours, and what to call them.
 const AUTO_SETTLE_PRESETS: [(u32, &'static str); 5] = [(1, "1h"), (6, "6h"), (24, "24h"), (72, "3d"), (168, "7d")];
 
 impl Root {
+    /// A page's one obvious action, beside its title (most pages have none).
+    fn settings_page_action(&mut self, page: &str, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        match page {
+            "connect" => Some(self.connect_header_action(c, cx)),
+            _ => None,
+        }
+    }
+
     fn settings_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_some() {
             return;
@@ -430,6 +445,20 @@ impl Root {
         let confirm = password("Repeat", window, cx);
         let import_passphrase = password("Passphrase", window, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let custom = Some(self.state.read(cx).accent.clone()).filter(|a| crate::theme::is_hex_colour(a)).unwrap_or_else(|| CUSTOM_ACCENT.into());
+        let accent_hex = cx.new(|cx| InputState::new(window, cx).placeholder("#rrggbb").default_value(custom));
+        // A valid colour typed in becomes the accent at once.
+        cx.subscribe(&accent_hex, |this, input, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                let typed = input.read(cx).value().trim().to_lowercase();
+                let typed = if typed.starts_with('#') { typed } else { format!("#{typed}") };
+                if crate::theme::is_hex_colour(&typed) && this.state.read(cx).accent != typed {
+                    this.update_state(cx, |s| s.accent = typed);
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         for input in [&passphrase, &confirm, &import_passphrase] {
             cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         }
@@ -471,6 +500,7 @@ impl Root {
             diagnostics_result: None,
             diagnostics_polled: None,
             search,
+            accent_hex,
             page_tabs: HashMap::new(),
             search_sel: 0,
             search_open: false,
@@ -780,12 +810,12 @@ impl Root {
         let restart = restart_needed.then(|| {
             if native {
                 return srow(c, "Restart required")
-                    .badge(super::settings_kit::badge(c.warning, "Pending"))
+                    .badge(super::settings_kit::badge_icon(c.warning, IconName::Clock, "Pending"))
                     .desc("The browser is running with the previous GPU setting, until winfer restarts.")
                     .control(plain_button(c, "browser-restart", "Restart winfer").on_click(|_, _, cx| cx.restart()));
             }
             srow(c, "Restart required")
-                .badge(super::settings_kit::badge(c.warning, "Pending"))
+                .badge(super::settings_kit::badge_icon(c.warning, IconName::Clock, "Pending"))
                 .desc("Chromium is running with the previous GPU setting. Restarting saves cookies and closes open tabs.")
                 .control(plain_button(c, "browser-restart", "Restart browser").on_click(cx.listener(|_, _, _, cx| {
                     cx.spawn(async move |this, cx| {
@@ -882,7 +912,7 @@ impl Root {
                         .child(div().h(px(3.0)).rounded_full().bg(alpha(fg, 0.3)))
                         .child(div().h(px(3.0)).w(relative(0.7)).rounded_full().bg(alpha(fg, 0.3))))
                     .child(ansi)
-                    .child(div().absolute().left(relative(0.3)).ml(px(8.0)).bottom(px(14.0)).w(px(28.0)).h(px(5.0)).rounded(px(3.0)).bg(hex(&t.ui.accent)));
+                    .child(div().absolute().left(relative(0.3)).ml(px(8.0)).bottom(px(14.0)).w(px(28.0)).h(px(5.0)).rounded(px(3.0)).bg(crate::theme::colors(&id).accent));
                 grid = grid.child(
                     div().id(SharedString::from(format!("theme-{id}"))).min_w_0().flex().flex_col().gap(px(7.0)).cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| s.pick_theme(&id, system_dark))))
@@ -935,8 +965,10 @@ impl Root {
             this.update_state(cx, |s| s.auto_settle_hours = hours);
             this.auto_settle_sweep(cx);
         });
+        let accent = self.accent_section(c, cx);
         page_col()
             .child(sect(c, "Mode").child(rows(c).child(srow(c, "Light or dark").desc(mode_desc).hint("Also the sun/moon button in the sidebar.").reset(self.reset_button("theme", c, cx)).control(mode))))
+            .child(accent)
             // Only the themes of the selected mode; System shows both, one for each.
             .when(system || dark, |d| d.child(sect(c, if system { "Dark theme" } else { "Dark themes" }).hint(if system { "Used while your Mac is dark." } else { "The theme winfer uses." }).child(div().pt(SP_4).border_t_1().border_color(c.border).child(dark_grid))))
             .when(system || !dark, |d| d.child(sect(c, if system { "Light theme" } else { "Light themes" }).hint("Also from the command palette (⌘K, “Theme:”).").child(div().pt(SP_4).border_t_1().border_color(c.border).child(light_grid))))
@@ -948,6 +980,59 @@ impl Root {
                     .child(srow(c, "Settle idle threads").desc("A thread nobody touched for the time below (no message sent, no work by it or its sub-agents) moves to Settled, and its agents stop until it is used again. Anything working, asking, with a running sub-agent or background process, or open right now stays. Working in it again, or sending a message, brings it back.").reset(self.reset_button("sidebar.autoSettle", c, cx)).control(settle_toggle))
                     .child(srow(c, "Settle after").desc("How long a thread sits untouched first.").reset(self.reset_button("sidebar.autoSettleHours", c, cx)).control(settle_after).disabled(!settle_on, "Turn on “Settle idle threads” to change this")),
             ))
+    }
+
+    /// Appearance → Accent: the presets and a custom colour, and whether other themes keep theirs.
+    fn accent_section(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        let (accent, theme_accent) = {
+            let s = self.state.read(cx);
+            (s.accent.clone(), s.theme_accent)
+        };
+        let custom = crate::theme::is_hex_colour(&accent);
+        let hex = crate::theme::hex;
+        let input = self.settings.as_ref().map(|s| s.accent_hex.clone());
+        // A 22px circle in a ring that shows when it is the one picked.
+        let swatch = |id: &str, fill: Option<Hsla>, on: bool, tip: String| {
+            let inner = div().size(px(22.0)).rounded_full()
+                .when_some(fill, |d, f| d.bg(f))
+                .when(fill.is_none(), |d| d.bg(linear_gradient(135.0, linear_color_stop(hex("#fbbf24"), 0.0), linear_color_stop(hex("#e070d8"), 1.0))))
+                .border_1().border_color(alpha(if c.light { gpui_kit::black() } else { gpui_kit::white() }, if c.light { 0.12 } else { 0.1 }));
+            div().id(SharedString::from(format!("accent-{id}"))).size(px(30.0)).flex_shrink_0().p(px(2.0)).rounded_full().border_2().cursor_pointer()
+                .border_color(if on { c.accent } else { gpui_kit::transparent_black() })
+                .when(!on, move |d| d.hover(move |d| d.border_color(c.border_strong)))
+                .tooltip(crate::ui::code_view::tip(tip))
+                .child(inner)
+        };
+        let mut swatches = div().flex().items_center().gap(SP_2);
+        for (id, label, dark, light) in crate::theme::ACCENTS {
+            let fill = if id == "mono" { c.fg } else { hex(if c.light { light } else { dark }) };
+            let tip = if id == crate::model::DEFAULT_ACCENT { format!("{label} (default)") } else { label.to_string() };
+            swatches = swatches.child(swatch(id, Some(fill), accent == id, tip).on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| s.accent = id.into()))));
+        }
+        let typed = input.as_ref().map(|i| i.read(cx).value().trim().to_lowercase()).filter(|t| crate::theme::is_hex_colour(t)).unwrap_or_else(|| CUSTOM_ACCENT.into());
+        let custom_fill = custom.then(|| hex(&accent));
+        swatches = swatches.child(swatch("custom", custom_fill, custom, "Custom colour".into()).on_click(cx.listener(move |this, _, _, cx| {
+            let typed = typed.clone();
+            this.update_state(cx, |s| s.accent = typed);
+        })));
+        let name = match crate::theme::ACCENTS.iter().find(|a| a.0 == accent) {
+            Some((id, label, ..)) if *id == crate::model::DEFAULT_ACCENT => format!("{label} (default)"),
+            Some((_, label, ..)) => label.to_string(),
+            None if custom => format!("Custom · {accent}"),
+            None => "Blue (default)".into(),
+        };
+        let keep = self.toggle("accent-theme-own", theme_accent, c, cx, |this, cx| this.update_state(cx, |s| s.theme_accent = !s.theme_accent));
+        let mut list = rows(c)
+            .child(srow(c, "Accent colour").icon(IconName::Palette).desc(format!("{name}. Marks focus, selection, links and switches; buttons stay ink.")).reset(self.reset_button("accent", c, cx)).control(swatches));
+        if let (true, Some(input)) = (custom, input) {
+            list = list.child(srow(c, "Custom colour").icon(IconName::Pipette).desc("Light themes get a darker shade so text on it stays readable.").control(
+                super::settings_kit::field(c, 150.0).pl(SP_4).gap(SP_2)
+                    .child(div().size(px(10.0)).flex_shrink_0().rounded_full().bg(c.accent))
+                    .child(div().flex_1().min_w_0().font_family(crate::fonts::mono(cx)).child(Input::new(&input).appearance(false).text_size(T_SM))),
+            ));
+        }
+        list = list.child(srow(c, "Keep each theme's own accent").icon(IconName::Layers).desc("Catppuccin, Nord, Dracula… keep theirs. Off: your accent in every theme. winfer's own themes always use yours.").reset(self.reset_button("themeAccent", c, cx)).control(keep));
+        div().child(sect(c, "Accent").child(list))
     }
 
     pub(super) fn render_settings(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -964,7 +1049,7 @@ impl Root {
             self.harness_page.ui.tab = super::settings_code::CodeTab::Local;
             self.state.update(cx, |s, _| s.settings_page = page.clone());
         }
-        let (group, (id, label, _, description)) = page_info(&page);
+        let (group, (id, label, page_glyph, description)) = page_info(&page);
         let viewport = window.viewport_size();
         let (w, h) = {
             let ui = self.settings.as_mut().expect("settings ui");
@@ -1058,7 +1143,7 @@ impl Root {
                     list = list.child(if icons_only {
                         div().flex_shrink_0().h(px(9.0)).flex().items_center().child(div().w_full().h(px(1.0)).bg(c.border))
                     } else {
-                        div().flex_shrink_0().h(px(27.0)).flex().items_end().px(SP_5).pb(px(4.0)).text_size(T_XS).text_color(c.subtle).child(*g)
+                        div().flex_shrink_0().h(px(27.0)).flex().items_end().px(SP_5).pb(px(4.0)).text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child(g.to_uppercase())
                     });
                 }
                 let digit_page = page_for_group(gi, &last_page);
@@ -1073,16 +1158,16 @@ impl Root {
                     } else if count > 0 && icons_only {
                         Some(div().size(px(6.0)).rounded_full().bg(c.accent).into_any_element())
                     } else if count > 0 {
-                        Some(div().min_w(px(17.0)).h(px(16.0)).px(SP_2).flex().items_center().justify_center().rounded_full().bg(c.accent_soft).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.accent).child(count.to_string()).into_any_element())
+                        Some(super::settings_kit::count_pill(c, count, true).into_any_element())
                     } else if changed.get(pid).copied().unwrap_or(0) > 0 && !icons_only {
                         Some(div().size(px(5.0)).rounded_full().bg(c.subtle).into_any_element())
                     } else {
                         None
                     };
                     let icon = page_icon(c, pid, picon, on);
-                    // The thread sidebar's rows: the open one raised, with a thin border.
-                    let row = div().id(SharedString::from(format!("settings-nav-{pid}"))).relative().flex_shrink_0().h(H_BTN).flex().items_center().rounded(px(9.0)).border_1().text_size(T_MD).cursor_pointer()
-                        .map(|d| if on { d.bg(c.raised).border_color(c.edge).text_color(c.fg).font_weight(FontWeight::MEDIUM) } else { d.border_color(gpui_kit::transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)) })
+                    // The thread sidebar's rows: the open one raised, with a hairline and a soft shadow.
+                    let row = div().id(SharedString::from(format!("settings-nav-{pid}"))).relative().flex_shrink_0().h(H_BTN).flex().items_center().rounded(R_MD).border_1().text_size(T_MD).cursor_pointer()
+                        .map(|d| if on { d.bg(c.raised).border_color(c.border_strong).shadow(crate::ui::kit::shadow_xs(c)).text_color(c.fg).font_weight(FontWeight::MEDIUM) } else { d.border_color(gpui_kit::transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)) })
                         .on_click(cx.listener(move |this, _, window, cx| this.open_settings_page(pid, window, cx)));
                     list = list.child(if icons_only {
                         row.justify_center().tooltip(crate::ui::kit::tip(plabel)).child(icon).children(mark.map(|m| div().absolute().top(px(4.0)).right(px(5.0)).child(m)))
@@ -1134,11 +1219,17 @@ impl Root {
                 .child("Reset page")
                 .child(super::settings_kit::badge(c.accent, changed_here.to_string()))
         });
-        let phead = div().flex().items_end().gap(px(16.0)).pt(SP_3).pb(SP_3)
+        // The page's icon on a raised tile, as in the sidebar beside it.
+        let tile = div().size(px(38.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(10.0)).bg(c.raised).border_1().border_color(c.border_strong).shadow(crate::ui::kit::shadow_xs(c))
+            .child(if id == "winfer-code" { crate::ui::code_pickers::mark(c, "winfer", 18.0, 1.0).into_any_element() } else { Icon::new(page_glyph).size(px(19.0)).text_color(c.fg).into_any_element() });
+        let action = self.settings_page_action(id, c, cx);
+        let phead = div().flex().items_center().gap(px(14.0)).pt(SP_3).pb(SP_3)
+            .child(tile)
             .child(div().flex_1().min_w_0().flex().flex_col()
                 .child(div().text_size(T_XL).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(label))
                 .child(div().mt(px(3.0)).text_size(T_MD).text_color(c.muted).child(description)))
-            .children(reset_page);
+            .children(reset_page)
+            .children(action);
         let tabs = self.settings_page_tabs(id, c, cx);
         let content: AnyElement = match id {
             "general" => self.page_general(c, cx).into_any_element(),

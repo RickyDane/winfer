@@ -303,10 +303,7 @@ impl Orchestration {
 }
 
 pub(super) fn accent_button(c: Colors, id: impl Into<ElementId>, label: impl Into<SharedString>, enabled: bool) -> Stateful<Div> {
-    div().id(id).rounded_md().bg(c.accent).px_2p5().py_1().text_xs().text_color(c.on_accent)
-        .when(enabled, |d| d.cursor_pointer().hover(|d| d.opacity(0.9)))
-        .when(!enabled, |d| d.opacity(0.4))
-        .child(label.into())
+    crate::ui::kit::labeled(c, id, None, label, crate::ui::kit::Look::Primary, crate::ui::kit::Size::Sm, enabled)
 }
 
 fn race_panes(state: &AppState, only_active: bool) -> Vec<(String, Vec<Pane>)> {
@@ -746,7 +743,7 @@ impl Root {
             }));
 
         let send = div().id("bar-send").flex_shrink_0().size(px(24.0)).flex().items_center().justify_center().rounded_md()
-            .when(can_send, |d| d.bg(c.accent).text_color(c.on_accent).cursor_pointer().hover(|d| d.opacity(0.9)))
+            .when(can_send, |d| d.bg(c.primary).text_color(c.on_primary).cursor_pointer().hover(move |d| d.bg(c.primary_hover)))
             .when(!can_send, |d| d.bg(c.hover).text_color(c.subtle))
             .tooltip(crate::ui::code_view::tip(if type_only { format!("Type into {count} agent{}", plural(count)) } else { format!("Send to {count} agent{}", plural(count)) }))
             .child(Icon::new(if type_only { IconName::TextCursorInput } else { IconName::ArrowUp }).size(px(14.0)))

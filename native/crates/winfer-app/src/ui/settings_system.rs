@@ -1,7 +1,7 @@
 //! Settings → Backup & transfer and Diagnostics, in tabs (mockups/settings-overhaul/data.html and
 //! diagnostics.html): Export / Import, and Overview / Logs / Crashes.
 
-use crate::theme::{H_BTN, H_BTN_SM, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XL, T_XS};
+use crate::theme::{H_BTN_SM, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XL, T_XS};
 use super::settings_kit::{PageTab, SECTION_GAP, alpha, badge, banner, empty_full, field, orow, page_col, plain_icon, rows, sect, srow, tab_count, tab_dot};
 use super::*;
 use gpui_kit::component::input::{Input, InputState};
@@ -23,15 +23,15 @@ pub(super) enum Look {
 
 /// A 28px button with an optional icon; dimmed and inert-looking when not `enabled`.
 pub(super) fn button(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, look: Look, enabled: bool) -> Stateful<Div> {
-    let d = div().id(id).h(H_BTN).flex().flex_shrink_0().items_center().justify_center().gap(SP_3).rounded(R_SM).px(SP_5).text_size(T_SM).whitespace_nowrap();
-    let d = match look {
-        Look::Plain => d.border_1().border_color(c.border_strong).text_color(c.fg).when(enabled, |d| d.hover(move |d| d.bg(c.hover))),
-        Look::Primary => d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM).when(enabled, |d| d.hover(|d| d.opacity(0.9))),
-        Look::Ghost => d.text_color(c.muted).when(enabled, |d| d.hover(move |d| d.bg(c.hover).text_color(c.fg))),
-        Look::Danger => d.text_color(c.danger).when(enabled, |d| d.hover(move |d| d.bg(alpha(c.danger, 0.1)))),
-        Look::DangerFill => d.bg(c.danger).text_color(gpui_kit::white()).font_weight(FontWeight::MEDIUM).when(enabled, |d| d.hover(|d| d.opacity(0.9))),
+    use crate::ui::kit::{Look as K, Size, labeled};
+    let look = match look {
+        Look::Plain => K::Line,
+        Look::Primary => K::Primary,
+        Look::Ghost => K::Ghost,
+        Look::Danger => K::Danger,
+        Look::DangerFill => K::DangerSolid,
     };
-    d.when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.45)).children(icon.map(|i| Icon::new(i).size(ICON_XS))).child(label.into())
+    labeled(c, id, icon, label, look, Size::Md, enabled)
 }
 
 /// A success or error line with an icon and optional actions, inside the flow of a tab.
@@ -751,7 +751,7 @@ impl Root {
                 .child(div().text_size(T_SM).text_color(c.muted).child(USAGE_DATA_NEVER))));
         let footer = div().flex().items_center().gap_3().px_5().py_3().border_t_1().border_color(c.border)
             .child(div().flex_1().text_size(px(11.5)).text_color(c.subtle).child("Turn it off with the switch, or set DO_NOT_TRACK=1."))
-            .child(div().id("usage-info-ok").rounded_md().bg(c.accent).text_color(c.on_accent).px_3().py_1().text_size(T_SM).cursor_pointer().hover(|d| d.opacity(0.9))
+            .child(crate::ui::kit::btn(c, "usage-info-ok", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, true)
                 .on_click(cx.listener(move |this, _, _, cx| close(this, cx))).child("Got it"));
         Some(
             div().id("usage-info-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()

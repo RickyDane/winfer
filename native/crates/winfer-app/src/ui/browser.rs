@@ -4025,7 +4025,7 @@ impl Render for BrowserPanel {
                 ))
                 .when(!busy, |d| {
                     d.child(
-                        div().id("install-server-browser").rounded_md().bg(c.accent).text_color(c.on_accent).px_3().py_1().cursor_pointer()
+                        crate::ui::kit::btn(c, "install-server-browser", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, true)
                             .on_click(cx.listener(|this, _, _, cx| this.install(cx)))
                             .child(format!("Download on {name}")),
                     )
@@ -4035,7 +4035,7 @@ impl Render for BrowserPanel {
             div().size_full().flex().flex_col().items_center().justify_center().gap_2().text_xs().text_color(c.muted)
                 .child("The browser panel needs Chromium.")
                 .child(
-                    div().id("install-browser").rounded_md().bg(c.accent).text_color(c.on_accent).px_3().py_1().cursor_pointer()
+                    crate::ui::kit::btn(c, "install-browser", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, true)
                         .on_click(cx.listener(|this, _, _, cx| this.install(cx)))
                         .child("Download browser"),
                 )
@@ -4296,7 +4296,7 @@ impl Render for BrowserPanel {
                             .child(div().max_w(px(520.0)).text_center().child(text))
                             .when(failed, |d| {
                                 d.child(
-                                    div().id("retry-browser").rounded_md().bg(c.accent).text_color(c.on_accent).px_3().py_1().cursor_pointer()
+                                    crate::ui::kit::btn(c, "retry-browser", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, true)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(w) = this.workspace.clone() {
                                                 this.failed.remove(&w);

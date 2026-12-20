@@ -865,7 +865,7 @@ impl Root {
                                 )
                                 .when(mergeable.len() > 1, |d| {
                                     let ids = mergeable.clone();
-                                    d.child(div().id("merge-all").rounded_md().bg(c.accent).text_color(c.on_accent).px_2p5().py_1().text_xs().cursor_pointer()
+                                    d.child(crate::ui::kit::btn(c, "merge-all", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Sm, true)
                                         .on_click(cx.listener(move |this, _, _, cx| this.enqueue(ids.clone(), cx)))
                                         .child(format!("Merge all ({})", mergeable.len())))
                                 })
@@ -979,11 +979,9 @@ impl Root {
             .child(
                 div().flex().items_center().gap_2()
                     .when(has_worktree, |d| {
-                        d.child(div().id(SharedString::from(format!("merge-{}", r.id))).flex().items_center().gap_1p5().h(px(28.0)).px_3().rounded_md().text_size(px(12.5)).font_weight(FontWeight::MEDIUM)
-                            .when(!blocked, |d| d.bg(c.accent).text_color(c.on_accent).cursor_pointer().hover(|d| d.opacity(0.9))
-                                .on_click(cx.listener(move |this, _, window, cx| this.review_action(&merge_id, "merge", window, cx))))
-                            .when(blocked, |d| d.bg(c.hover).text_color(c.subtle).tooltip(crate::ui::code_view::tip("Resolve the conflict with its base first")))
-                            .child(Icon::new(IconName::GitMerge).size(px(13.0))).child("Merge"))
+                        d.child(crate::ui::kit::labeled(c, SharedString::from(format!("merge-{}", r.id)), Some(IconName::GitMerge), "Merge", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, !blocked)
+                            .when(!blocked, |d| d.on_click(cx.listener(move |this, _, window, cx| this.review_action(&merge_id, "merge", window, cx))))
+                            .when(blocked, |d| d.tooltip(crate::ui::code_view::tip("Resolve the conflict with its base first"))))
                             .child(small_button(c, SharedString::from(format!("enqueue-{}", r.id)), "Queue").on_click(cx.listener(move |this, _, _, cx| this.enqueue(vec![queue_id.clone()], cx))))
                             .child(small_button(c, SharedString::from(format!("changes-{}", r.id)), "Changes").on_click(cx.listener(move |this, _, window, cx| {
                                 this.update_state(cx, |s| s.overlay = Overlay::None);
@@ -1264,7 +1262,7 @@ fn remote_review_of(peer: &str, v: &Value) -> Option<Review> {
 }
 
 pub(super) fn small_button(c: Colors, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    div().id(id).rounded_md().border_1().border_color(c.edge).px_2().py_0p5().text_xs().text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)).child(label.into())
+    crate::ui::kit::btn(c, id, crate::ui::kit::Look::Line, crate::ui::kit::Size::Sm, true).child(label.into())
 }
 
 async fn run_tests_for(dir: String) -> Result<Option<TestRun>, String> {

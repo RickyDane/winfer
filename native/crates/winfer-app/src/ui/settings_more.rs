@@ -4,7 +4,7 @@
 
 use crate::theme::{T_MD, T_SM, T_XS};
 use crate::listen::{Mode, Sensitivity};
-use super::settings_kit::{badge, card, card_grid, field, grid_cols, page_col, panel, picked, radio, rows, sect, srow};
+use super::settings_kit::{badge, badge_icon, card, card_grid, field, grid_cols, page_col, panel, picked, radio, rows, sect, srow};
 use super::*;
 use crate::audio;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -46,15 +46,15 @@ pub(super) enum Btn {
     Ghost,
 }
 
-/// A button: bordered, filled with the accent, or quiet; with an optional icon.
+/// A button: raised, ink, or quiet; with an optional icon.
 pub(super) fn btn(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, kind: Btn, enabled: bool) -> Stateful<Div> {
-    let d = div().id(id).flex_shrink_0().h(crate::theme::H_BTN).flex().items_center().justify_center().gap(crate::theme::SP_3).px(crate::theme::SP_5).rounded(crate::theme::R_SM).text_size(T_SM);
-    let d = match kind {
-        Btn::Plain => d.border_1().border_color(c.border_strong).text_color(c.fg).when(enabled, |d| d.hover(move |d| d.bg(c.hover))),
-        Btn::Primary => d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM).when(enabled, |d| d.hover(|d| d.opacity(0.9))),
-        Btn::Ghost => d.text_color(c.muted).when(enabled, |d| d.hover(move |d| d.bg(c.hover).text_color(c.fg))),
+    use crate::ui::kit::{Look, Size, labeled};
+    let look = match kind {
+        Btn::Plain => Look::Line,
+        Btn::Primary => Look::Primary,
+        Btn::Ghost => Look::Ghost,
     };
-    d.when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.45)).when_some(icon, |d, i| d.child(Icon::new(i).size(crate::theme::ICON_XS))).child(label.into())
+    labeled(c, id, icon, label, look, Size::Md, enabled)
 }
 
 /// A result as a badge in place (green when it worked, red with the error otherwise).
@@ -575,7 +575,7 @@ impl Root {
             let key_input = api_key.clone();
             let key_control = div().flex().items_center().gap_2()
                 .when_some(self.more.voice_result.as_ref(), |d, r| d.child(result_badge(c, r)))
-                .when(has_key && self.more.voice_result.is_none(), |d| d.child(badge(c.success, "Saved in the keychain")))
+                .when(has_key && self.more.voice_result.is_none(), |d| d.child(badge_icon(c.success, IconName::KeyRound, "Saved in the keychain")))
                 .child(field(c, 170.0).child(Input::new(&api_key).appearance(false).text_size(T_SM)))
                 .child(btn(c, "key-save", None, if has_key { "Replace" } else { "Save" }, Btn::Plain, can_save).on_click(cx.listener(move |this, _, window, cx| {
                     let value = key_input.read(cx).value().trim().to_string();
@@ -621,7 +621,7 @@ impl Root {
         let save_input = fish_key.clone();
         let key_control = div().flex().items_center().gap_2()
             .when_some(self.more.fish_result.as_ref(), |d, r| d.child(result_badge(c, r)))
-            .when(has_fish && self.more.fish_result.is_none(), |d| d.child(badge(c.success, "Saved in the keychain")))
+            .when(has_fish && self.more.fish_result.is_none(), |d| d.child(badge_icon(c.success, IconName::KeyRound, "Saved in the keychain")))
             .child(field(c, 170.0).child(Input::new(&fish_key).appearance(false).text_size(T_SM)))
             .child(btn(c, "fish-key-save", None, if has_fish { "Replace" } else { "Save" }, Btn::Plain, typed).on_click(cx.listener(move |this, _, window, cx| {
                 let value = save_input.read(cx).value().trim().to_string();
@@ -656,7 +656,7 @@ impl Root {
         panel(c).overflow_hidden()
             .child(card_row_marked(c, "Spoken updates", self.reset_mark("voice.spokenUpdates", c, cx), Some("A short sentence when a task is done, needs you or failed, and for reminders, CI results and events. What counts and when it stays quiet is set below.".into()), toggle))
             .when(on && self.voiceless(), |d| d.child(div().flex().items_center().gap_2().pb(px(11.0))
-                .child(badge(c.warning, "No voice"))
+                .child(badge_icon(c.warning, IconName::MicOff, "No voice"))
                 .child(div().text_size(T_SM).text_color(c.subtle).child("Save a Fish Audio API key or download a local voice in Speak above to hear them."))))
     }
 
@@ -807,7 +807,7 @@ impl Root {
                 let account = if signed_in {
                     let test = btn(c, "ai-test", None, if busy == Some("test") { "Testing…" } else { "Test connection" }, Btn::Plain, busy.is_none()).on_click(cx.listener(move |this, _, _, cx| if busy.is_none() { this.ai_action("test", cx) }));
                     let out = btn(c, "ai-signout", None, "Sign out", Btn::Ghost, busy.is_none()).on_click(cx.listener(move |this, _, _, cx| if busy.is_none() { this.ai_action("signout", cx) }));
-                    srow(c, email.clone().unwrap_or_else(|| "ChatGPT account".into())).badge(badge(c.success, "signed in"))
+                    srow(c, email.clone().unwrap_or_else(|| "ChatGPT account".into())).badge(badge_icon(c.success, IconName::CircleCheck, "signed in"))
                         .desc_el(div().flex().flex_col().gap(px(2.0)).child("Set a weekly limit or disconnect winfer in ChatGPT's settings.").children(result.map(|r| r.text_size(T_XS))))
                         .control(div().flex().items_center().gap(crate::theme::SP_3).child(test).child(out))
                 } else {

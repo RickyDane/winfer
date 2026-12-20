@@ -3,7 +3,7 @@
 //! permissions with the System Settings pane for each, the known limits, and the action log.
 
 use crate::theme::T_SM;
-use super::settings_kit::{badge, banner, empty_full, field, orow, page_col, panel, plain_icon, sect, srow};
+use super::settings_kit::{badge, badge_icon, banner, empty_full, field, orow, page_col, panel, plain_icon, sect, srow};
 use super::settings_more::{Btn, btn};
 use super::*;
 use gpui_kit::component::input::{Input, InputState};
@@ -40,10 +40,10 @@ fn row(c: Colors, label: impl Into<SharedString>, hint: Option<String>, control:
 
 fn access_badge(c: Colors, a: Option<Access>) -> Div {
     match a {
-        Some(Access::Granted) => badge(c.success, "Allowed"),
-        Some(Access::Denied) => badge(c.danger, "Not allowed"),
-        Some(Access::NotDetermined) => badge(c.warning, "Not asked yet"),
-        Some(Access::Restricted) => badge(c.danger, "Restricted"),
+        Some(Access::Granted) => badge_icon(c.success, IconName::CircleCheck, "Allowed"),
+        Some(Access::Denied) => badge_icon(c.danger, IconName::CircleX, "Not allowed"),
+        Some(Access::NotDetermined) => badge_icon(c.warning, IconName::CircleDashed, "Not asked yet"),
+        Some(Access::Restricted) => badge_icon(c.danger, IconName::Lock, "Restricted"),
         Some(Access::Unknown) => badge(c.subtle, "Asked per app"),
         Some(Access::Unavailable) => badge(c.subtle, "Needs the app bundle"),
         None => badge(c.subtle, "Unknown"),

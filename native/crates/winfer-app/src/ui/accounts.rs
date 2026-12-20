@@ -537,7 +537,7 @@ impl Root {
     /// Settings → Accounts: each agent's sign-ins as a failover chain, used in order as each runs out
     /// (mockups/settings-overhaul/accounts.html).
     pub(super) fn page_accounts(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        use super::settings_kit::{alpha, badge, mini_switch, page_col, sect};
+        use super::settings_kit::{alpha, badge, badge_icon, mini_switch, page_col, sect};
         use crate::theme::{ICON_SM, ICON_XS, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6};
         use super::settings_kit::SECTION_GAP;
         use crate::ui::kit::{Look, button};
@@ -599,7 +599,7 @@ impl Root {
                 let usage = if !account.signed_in {
                     let (sid, slabel) = (account.id.clone(), account.label.clone());
                     div().flex().items_center().gap(SP_4)
-                        .child(badge(c.warning, "Not signed in"))
+                        .child(badge_icon(c.warning, IconName::CircleAlert, "Not signed in"))
                         .when(!is_default(&account.id), |d| d.child(small_btn(format!("signin-{}", account.id), Look::Line).child("Sign in")
                             .on_click(cx.listener(move |this, _, _, cx| this.sign_in(sid.clone(), slabel.clone(), cx)))))
                 } else if out {

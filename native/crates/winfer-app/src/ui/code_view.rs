@@ -3808,15 +3808,13 @@ impl CodeView {
     fn render_approval(&mut self, a: &Approval, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> AnyElement {
         let (id, model) = (a.id.clone(), self.model.clone());
         let decide = |label: &'static str, key_hint: &'static str, decision: Decision, primary: bool, key: String, model: Entity<CodeModel>, id: String| {
-            div().id(SharedString::from(key)).h(px(30.0)).flex().items_center().gap_1p5().px_3().rounded_lg().text_size(px(12.5)).cursor_pointer()
-                .when(primary, |d| d.bg(c.accent).text_color(c.on_accent).hover(|d| d.opacity(0.88)))
-                .when(!primary, |d| d.border_1().border_color(c.edge).text_color(c.fg).hover(move |d| d.bg(c.hover)))
+            crate::ui::kit::btn(c, SharedString::from(key), if primary { crate::ui::kit::Look::Primary } else { crate::ui::kit::Look::Line }, crate::ui::kit::Size::Lg, true)
                 .on_click(move |_, _, cx| {
                     let (id, decision) = (id.clone(), decision.clone());
                     model.update(cx, |m, cx| m.send(Cmd::Approve { id, decision }, cx));
                 })
                 .child(label)
-                .child(div().text_size(px(10.0)).opacity(0.55).child(key_hint))
+                .child(div().text_size(T_XS).font_weight(FontWeight::NORMAL).opacity(0.55).child(key_hint))
         };
         let head = div().flex().items_center().gap_2().text_size(px(12.5)).text_color(c.warning).child(Icon::new(IconName::ShieldQuestionMark).size(px(15.0))).child(if a.questions.is_empty() { format!("{} wants to run", a.tool) } else { "WinferCode is asking".to_string() });
         let mut body = div().flex().flex_col().gap_2();
@@ -3861,8 +3859,7 @@ impl CodeView {
             let ready = a.questions.iter().enumerate().all(|(i, _)| picks.get(i).is_some_and(|p| !p.is_empty()));
             let (aid, qs) = (a.id.clone(), a.questions.clone());
             actions = div().flex().items_center().gap_3()
-                .child(div().id(SharedString::from(format!("answer-{}", a.id))).debug_selector(|| "cw-answer".to_string()).h(px(30.0)).flex().items_center().px_3().rounded_lg().text_size(px(12.5)).bg(c.accent).text_color(c.on_accent)
-                    .when(ready, |d| d.cursor_pointer().hover(|d| d.opacity(0.88))).when(!ready, |d| d.opacity(0.4))
+                .child(crate::ui::kit::btn(c, SharedString::from(format!("answer-{}", a.id)), crate::ui::kit::Look::Primary, crate::ui::kit::Size::Lg, ready).debug_selector(|| "cw-answer".to_string())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !ready { return; }
                         let picks = this.picks.remove(&aid).unwrap_or_default();

@@ -3,7 +3,7 @@
 
 use crate::theme::{H_BTN, H_BTN_SM, ICON, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
 use super::plugins::matches_search;
-use super::settings_kit::{PageTab, SECTION_GAP, alpha, badge, card, card_grid, empty_full, field, grid_cols, orow, page_col, plain_icon, rows, sect, srow, tab_count, tab_dot};
+use super::settings_kit::{PageTab, SECTION_GAP, alpha, badge, badge_icon, card, card_grid, empty_full, field, grid_cols, orow, page_col, plain_icon, rows, sect, srow, tab_count, tab_dot};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use serde_json::Value;
@@ -92,22 +92,15 @@ pub(super) enum Btn {
     Ghost,
 }
 
-/// A button in the settings look (28px; 24px with `small`): accent, hairline or quiet.
+/// A button in the settings look (28px; 24px with `small`): ink, raised or quiet.
 pub(super) fn button(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, style: Btn, enabled: bool, small: bool) -> Stateful<Div> {
-    let d = div().id(id).flex_shrink_0().flex().items_center().justify_center().gap(SP_3).h(if small { H_BTN_SM } else { H_BTN }).px(if small { SP_4 } else { SP_5 }).rounded(R_SM).text_size(T_SM).whitespace_nowrap();
-    let d = match style {
-        Btn::Primary => d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM),
-        Btn::Plain => d.border_1().border_color(c.border_strong).text_color(c.fg),
-        Btn::Ghost => d.text_color(c.muted),
+    use crate::ui::kit::{Look, Size, labeled};
+    let look = match style {
+        Btn::Primary => Look::Primary,
+        Btn::Plain => Look::Line,
+        Btn::Ghost => Look::Ghost,
     };
-    d.when(enabled, |d| d.cursor_pointer().hover(move |d| match style {
-        Btn::Primary => d.opacity(0.9),
-        Btn::Plain => d.bg(c.hover),
-        Btn::Ghost => d.bg(c.hover).text_color(c.fg),
-    }))
-    .when(!enabled, |d| d.opacity(0.45))
-    .when_some(icon, |d, i| d.child(Icon::new(i).size(ICON_XS)))
-    .child(label.into())
+    labeled(c, id, icon, label, look, if small { Size::Sm } else { Size::Md }, enabled)
 }
 
 /// How wide a list's search field is (the mockup's `lbar`).
@@ -485,7 +478,7 @@ impl Root {
                 let update = latest.clone().map(|l| button(c, SharedString::from(format!("plugin-update-{id}")), None, "Update", Btn::Ghost, free, false).on_click(cx.listener(move |this, _, window, cx| if free { this.install_plugin(l.clone(), true, window, cx) })));
                 div().flex().items_center().gap(SP_3)
                     .children(update)
-                    .when(has_error, |d| d.child(badge(c.danger, "Error")))
+                    .when(has_error, |d| d.child(badge_icon(c.danger, IconName::CircleAlert, "Error")))
                     .child(self.plugin_menu(p, latest.clone(), local, free, c, cx))
                     .children(toggle)
                     .into_any_element()

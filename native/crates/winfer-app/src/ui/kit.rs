@@ -3,7 +3,9 @@
 //! `.child(..)` as usual. Tooltips: [`tip`].
 #![allow(dead_code)]
 
-use crate::theme::{Colors, H_BTN, H_BTN_SM, H_CHIP, R_MD, R_SM, SP_1, SP_3, SP_5, T_SM, alpha};
+use crate::theme::{Colors, H_BTN, H_BTN_LG, H_BTN_SM, H_CHIP, H_INPUT, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, alpha, blend};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -13,28 +15,104 @@ pub(in crate::ui) use super::code_view::tip;
 /// Square icon-only button, 28px (`small`: 24px): muted, hover fills and brightens. Add the icon as a child.
 pub fn icon_button(c: Colors, id: impl Into<ElementId>, small: bool) -> Stateful<Div> {
     let size = if small { H_BTN_SM } else { H_BTN };
-    div().id(id).size(size).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
+    div().id(id).size(size).flex_shrink_0().flex().items_center().justify_center().rounded(if small { px(5.0) } else { R_SM }).text_color(c.muted).cursor_pointer()
+        .hover(move |d| d.bg(c.hover).text_color(c.fg))
+        .active(move |d| d.bg(c.active).text_color(c.fg))
 }
 
-/// How a [`button`] looks.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// How a [`button`] looks (mockup "Quiet" + "Ink").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Look {
-    /// Text only, fills on hover.
+    /// Text only (muted), fills on hover: toolbars, Cancel, quiet actions.
     Ghost,
-    /// Hairline outline, foreground text.
+    /// The secondary button: a raised face with a hairline and a small shadow.
     Line,
-    /// Accent fill.
+    /// The one main action of a view: "ink" (the foreground colour) with the panel colour on it.
     Primary,
+    /// Danger-coloured text (clears, unpairs, deletes); a faint tint on hover.
+    Danger,
+    /// Filled with the danger colour: the step that destroys or replaces data.
+    DangerSolid,
+    /// Warning-coloured text (a state to undo, e.g. "Muted").
+    Warn,
 }
 
-/// A 28px text button (icon and label as children): `button(c, "merge", Look::Line).child("Merge")`.
-pub fn button(c: Colors, id: impl Into<ElementId>, look: Look) -> Stateful<Div> {
-    let d = div().id(id).h(H_BTN).flex_shrink_0().flex().items_center().justify_center().gap(SP_3).px(SP_5).rounded(R_SM).text_size(T_SM).cursor_pointer();
-    match look {
-        Look::Ghost => d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)),
-        Look::Line => d.text_color(c.fg).border_1().border_color(c.border_strong).hover(move |d| d.bg(c.hover)),
-        Look::Primary => d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM).hover(|d| d.opacity(0.9)),
+/// A button's height: 24, 28 (the default) or 32px (large forms, dialogs' main action).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Size {
+    Sm,
+    Md,
+    Lg,
+}
+
+impl Size {
+    /// The icon size that goes with this button size.
+    pub fn icon(self) -> Pixels {
+        if self == Size::Sm { ICON_XS } else { ICON_SM }
     }
+}
+
+/// The 3px accent ring around a focused control.
+pub fn ring(c: Colors) -> Vec<BoxShadow> {
+    vec![BoxShadow { color: c.ring, offset: point(px(0.0), px(0.0)), blur_radius: px(0.0), spread_radius: px(3.0), inset: false }]
+}
+
+/// The small drop shadow under raised controls (secondary buttons, the selected segment).
+pub fn shadow_xs(c: Colors) -> Vec<BoxShadow> {
+    let a = if c.light { 0.07 } else { 0.35 };
+    vec![BoxShadow { color: alpha(c.shadow, a / c.shadow.a.max(0.01)), offset: point(px(0.0), px(1.0)), blur_radius: px(1.0), spread_radius: px(0.0), inset: false }]
+}
+
+/// A button of any [`Look`] and [`Size`]; add the icon and label as children (or use [`labeled`]).
+/// A disabled one is dimmed and doesn't react to the pointer.
+pub fn btn(c: Colors, id: impl Into<ElementId>, look: Look, size: Size, enabled: bool) -> Stateful<Div> {
+    let (h, pad, gap, radius, text) = match size {
+        Size::Sm => (H_BTN_SM, SP_4, px(5.0), px(5.0), T_SM),
+        Size::Md => (H_BTN, SP_5, SP_3, R_SM, T_MD),
+        Size::Lg => (H_BTN_LG, SP_6, SP_3, R_SM, T_MD),
+    };
+    let d = div().id(id).h(h).flex_shrink_0().flex().items_center().justify_center().gap(gap).px(pad).rounded(radius)
+        .text_size(text).font_weight(FontWeight::MEDIUM).whitespace_nowrap();
+    let d = match look {
+        Look::Ghost => d.text_color(c.muted).when(enabled, |d| d.hover(move |d| d.bg(c.hover).text_color(c.fg)).active(move |d| d.bg(c.active).text_color(c.fg))),
+        Look::Line => d.bg(c.raised).text_color(c.fg).border_1().border_color(c.border_strong).shadow(shadow_xs(c))
+            .when(enabled, |d| d.hover(move |d| d.bg(c.active)).active(move |d| d.bg(blend(c.active, c.border_strong, 0.4)))),
+        Look::Primary => d.bg(c.primary).text_color(c.on_primary).shadow(primary_shadow(c))
+            .when(enabled, |d| d.hover(move |d| d.bg(c.primary_hover)).active(move |d| d.bg(c.primary_press))),
+        Look::Danger => d.text_color(c.danger).when(enabled, |d| d.hover(move |d| d.bg(alpha(c.danger, 0.12))).active(move |d| d.bg(alpha(c.danger, 0.18)))),
+        Look::DangerSolid => d.bg(c.danger).text_color(white())
+            .when(enabled, |d| d.hover(move |d| d.bg(blend(c.danger, white(), 0.12))).active(move |d| d.bg(blend(c.danger, black(), 0.12)))),
+        Look::Warn => d.text_color(c.warning).when(enabled, |d| d.hover(move |d| d.bg(alpha(c.warning, 0.12))).active(move |d| d.bg(alpha(c.warning, 0.18)))),
+    };
+    d.when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.4))
+}
+
+/// The ink button's shadow: a soft drop, plus a faint light edge on dark themes.
+fn primary_shadow(c: Colors) -> Vec<BoxShadow> {
+    let drop = BoxShadow { color: alpha(black(), if c.light { 0.25 } else { 0.5 }), offset: point(px(0.0), px(1.0)), blur_radius: px(2.0), spread_radius: px(0.0), inset: false };
+    if c.light { vec![drop] } else { vec![drop, BoxShadow { color: alpha(white(), 0.04), offset: point(px(0.0), px(0.0)), blur_radius: px(0.0), spread_radius: px(1.0), inset: false }] }
+}
+
+/// A [`btn`] with an optional leading icon and a label: the common case.
+pub fn labeled(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, look: Look, size: Size, enabled: bool) -> Stateful<Div> {
+    btn(c, id, look, size, enabled).when_some(icon, |d, i| d.child(Icon::new(i).size(size.icon()))).child(label.into())
+}
+
+/// A 28px button (icon and label as children): `button(c, "merge", Look::Line).child("Merge")`.
+pub fn button(c: Colors, id: impl Into<ElementId>, look: Look) -> Stateful<Div> {
+    btn(c, id, look, Size::Md, true)
+}
+
+/// The box of a text field (28px; `lg`: 32px): raised, hairline, 13px. Add an `Input` with
+/// `appearance(false)` and mark it [`focused`] while it has the keyboard.
+pub fn field_box(c: Colors, lg: bool) -> Div {
+    div().h(if lg { H_INPUT } else { H_BTN }).flex_shrink_0().flex().items_center().gap(px(7.0)).px(px(9.0)).rounded(R_SM)
+        .bg(c.raised).border_1().border_color(c.border_strong).text_size(T_MD).text_color(c.fg).overflow_hidden()
+}
+
+/// The focus look of a field: accent edge and ring.
+pub fn focused<E: Styled>(el: E, c: Colors, on: bool) -> E {
+    if on { el.border_color(c.accent).shadow(ring(c)) } else { el }
 }
 
 /// A 26px chip (composer mode/model/branch, filters): muted, `on` shows it open/selected.
@@ -50,12 +128,13 @@ pub fn segmented(c: Colors) -> Div {
     div().flex().flex_shrink_0().items_center().gap(SP_1).p(SP_1).rounded(R_MD).bg(c.app).border_1().border_color(c.border)
 }
 
-/// One 24px segment of a [`segmented`] track; `on` is the selected one. Icon-only tabs: give a tooltip.
+/// One 24px segment of a [`segmented`] track; `on` is the selected one, raised (face, hairline,
+/// small shadow). Icon-only tabs: give a tooltip.
 pub fn segment(c: Colors, id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
-    div().id(id).h(H_BTN_SM).flex().items_center().justify_center().gap(SP_3).px(SP_5).rounded(px(5.0)).text_size(T_SM).cursor_pointer()
+    div().id(id).h(H_BTN_SM).flex().items_center().justify_center().gap(SP_3).px(SP_5).rounded(R_SM).text_size(T_SM).font_weight(FontWeight::MEDIUM).cursor_pointer().border_1()
         .text_color(if on { c.fg } else { c.muted })
-        .when(on, |d| d.bg(c.active))
-        .when(!on, move |d| d.hover(move |d| d.text_color(c.fg)))
+        .when(on, |d| d.bg(c.raised).border_color(c.border_strong).shadow(shadow_xs(c)))
+        .when(!on, move |d| d.border_color(transparent_black()).hover(move |d| d.text_color(c.fg)))
 }
 
 /// Rising signal bars (effort levels): `filled` of `bars` lit in `on`, the rest in `c.border_strong`.

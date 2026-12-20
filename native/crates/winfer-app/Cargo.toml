@@ -65,6 +65,8 @@ local-tts = ["dep:sherpa-onnx"]
 # The browser panel's pages as native views (macOS). Only the app bundle has the Chromium it needs
 # (native/scripts), so it is off for a plain `cargo run`, which shows a headless one's stream.
 native-browser = ["dep:winfer-cef"]
+# Development aid: WINFER_NATIVE_SNAPSHOT draws the window off screen to a PNG (debug builds).
+snapshot = ["gpui-kit/test-support"]
 
 [target.'cfg(windows)'.dependencies]
 # GPUI Fast underneath on Windows: its window composition puts the browser panel's pages

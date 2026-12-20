@@ -131,6 +131,9 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_VIEWER_DIFF=inline|split`: the file viewer starts in its diff mode
 - `WINFER_NATIVE_FILE_TREE=1|0`: the Files panel starts with its file tree shown or hidden (else it hides in a narrow panel)
 - `WINFER_NATIVE_THEME=light`: starts in this theme (any theme id)
+- `WINFER_NATIVE_ACCENT=teal` (a preset or `#rrggbb`): starts with this accent; `WINFER_NATIVE_THEME_ACCENT=0`: every theme takes it
+- `WINFER_NATIVE_ON_TOP=1` (`park`: also off the screen's right edge but a sliver): the window stays above the others, so it keeps drawing while another app covers the screen
+- `WINFER_NATIVE_SNAPSHOT=<file.png>` (build with `--features snapshot`): draws the window off screen every 2s (`WINFER_NATIVE_SNAPSHOT_EVERY=<ms>`) and saves it there, for screenshots while the screen is locked
 - `WINFER_NATIVE_SIDEBAR_DENSITY=compact|comfortable`: starts with these sidebar thread rows
 - `WINFER_NATIVE_DEVICE_DEMO=1` (`menu`: with the start menu open): the Devices panel shows two made-up Android devices, one mirrored with a drawn screen; `WINFER_NATIVE_LAYER=devices` opens it
 - `WINFER_NATIVE_CONNECT_SELECT=first|<machine name>|@me|@pair` (with `WINFER_NATIVE_LAYER=settings:connect`): Settings → Connect opens on that machine; `WINFER_NATIVE_CONNECT_CARD=1` also draws its hover card there; `WINFER_NATIVE_MACHINE_FILTER=<machine name>`: the sidebar shows that machine's threads (and its strip)
