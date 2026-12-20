@@ -218,6 +218,7 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     add("Mod+Shift+O", Some("Ctrl+Shift+Alt+O"), "Overview of all threads".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Toggle)));
     add("Mod+Shift+P", Some("Ctrl+Shift+Alt+P"), "Panes of this project".into(), "Workspaces", false, None, fixed(C::WorkspaceTab));
     add("Mod+Shift+Y", Some("Ctrl+Shift+Alt+Y"), "Archived sessions".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Archive))));
+    add("Mod+Shift+G", Some("Ctrl+Shift+Alt+G"), "Branches, worktrees & pull requests".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Branches))));
     add("Mod+Shift+A", Some("Ctrl+Shift+Alt+A"), "Archive or restore pane".into(), "Threads and panes", false, None, fixed(C::ToggleArchiveFocused));
     let overlay = |overlay| C::Overlay { overlay, provider: None };
     add("Mod+O", None, "Session progress".into(), "Threads and panes", false, None, fixed(overlay(Overlay::Progress)));
@@ -931,7 +932,7 @@ impl Root {
                     }
                     if is_no_project {
                         s.set_view(View::Overview);
-                    } else if matches!(s.view(), View::Archive | View::Start) {
+                    } else if matches!(s.view(), View::Archive | View::Start | View::Branches) {
                         // The start page has no tiles: the pane shows among its project's.
                         s.set_view(View::Workspace);
                     }
@@ -1301,6 +1302,10 @@ impl Root {
                     ViewTarget::Toggle if cur == View::Overview && !in_group => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Start),
                     ViewTarget::Toggle => View::Overview,
                 };
+                if next == View::Branches && cur != View::Branches {
+                    // Opened: what's there is read again.
+                    self.branches_page.mark_stale();
+                }
                 if next == View::Overview && cur != View::Overview {
                     self.thread_ui.prev_non_overview = Some(cur);
                 }

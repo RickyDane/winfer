@@ -362,6 +362,16 @@ impl Root {
         cx.notify();
     }
 
+    /// The New thread dialog for `workspace_id`, in a worktree on `branch` (an existing one: it's
+    /// checked out, or its worktree used; see `BranchPlan`).
+    pub(super) fn open_new_thread_on_branch(&mut self, workspace_id: String, branch: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_thread(Some(workspace_id), window, cx);
+        if let Some(nt) = self.sidebar.new_thread.as_mut() {
+            nt.use_worktree = Some(true);
+        }
+        self.fill_branch(branch, window, cx);
+    }
+
     /// The "Where" rows the dialog shows for its current search.
     fn new_thread_where_items(&self, cx: &App) -> Vec<super::where_picker::WhereItem> {
         let query = self.sidebar.new_thread.as_ref().map(|nt| nt.where_list.query(cx)).unwrap_or_default();

@@ -471,6 +471,9 @@ pub enum View {
     Home,
     Overview,
     Archive,
+    /// The projects' branches, worktrees and pull requests, to look over and clean up
+    /// (`ui/branches_page.rs`).
+    Branches,
     Page(String),
 }
 
@@ -480,6 +483,7 @@ impl View {
             "home" => Self::Home,
             "overview" => Self::Overview,
             "archive" => Self::Archive,
+            "branches" => Self::Branches,
             "start" => Self::Start,
             s => s.strip_prefix("page:").map_or(Self::Workspace, |p| Self::Page(p.to_string())),
         }
@@ -492,6 +496,7 @@ impl View {
             Self::Home => "home".into(),
             Self::Overview => "overview".into(),
             Self::Archive => "archive".into(),
+            Self::Branches => "branches".into(),
             Self::Page(p) => format!("page:{p}"),
         }
     }

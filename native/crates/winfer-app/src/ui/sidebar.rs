@@ -647,7 +647,7 @@ impl Root {
 
 /// What a pull request link says about itself: its icon, the colour of its checks (muted when
 /// unknown, merged or closed) and its tooltip.
-fn pr_look(pr: &super::pull_requests::Pr, c: Colors) -> (AnyElement, Hsla, String) {
+pub(super) fn pr_look(pr: &super::pull_requests::Pr, c: Colors) -> (AnyElement, Hsla, String) {
     use super::pull_requests::{Checks, PrState};
     let size = px(11.0);
     let icon = match pr.state {

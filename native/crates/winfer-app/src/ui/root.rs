@@ -88,6 +88,8 @@ mod thread_groups;
 pub(super) mod pane_header;
 #[path = "worktrees.rs"]
 mod worktrees;
+#[path = "branches_page.rs"]
+mod branches_page;
 #[path = "cleanup.rs"]
 mod cleanup;
 #[path = "landing.rs"]
@@ -629,6 +631,7 @@ pub struct Root {
     meters: pane_header::PaneMeters,
     search: Option<pane_header::SearchBox>,
     worktrees: worktrees::WorktreesUi,
+    branches_page: branches_page::BranchesPage,
     failover: accounts::Failover,
     usage_page: usage_page::UsagePage,
     more: settings_more::MoreSettings,
@@ -783,10 +786,10 @@ impl Root {
                         s.add_pane(provider, AddPane { prompt: std::env::var("WINFER_NATIVE_PROMPT").ok(), model: std::env::var("WINFER_NATIVE_MODEL").ok(), ..AddPane::default() });
                     }
                 }
-                // Development aid: start on this view ("start", "workspace", "home", "overview").
+                // Development aid: start on this view ("start", "workspace", "home", "overview", "branches[:remote|prs]").
                 #[cfg(debug_assertions)]
                 if let Ok(view) = std::env::var("WINFER_NATIVE_VIEW") {
-                    s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, "workspace" => View::Workspace, "start" => View::Start, _ => View::Overview });
+                    s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, "workspace" => View::Workspace, "start" => View::Start, v if v.starts_with("branches") => View::Branches, _ => View::Overview });
                 }
                 // Development aid: give the spawned panes these statuses (working:64:Writing tests,
                 // needs::Run prisma migrate?, done:100, …) to check how the UI shows them.
@@ -848,7 +851,7 @@ impl Root {
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), branches_page: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -1569,13 +1572,18 @@ impl Root {
             return;
         }
         // The Archived view's list shows no pane: only one open full size there takes the keys.
-        let archive = self.state.read(cx).view() == View::Archive;
-        let focused = self.state.read(cx).focused_pane_id.clone().filter(|id| !archive || self.thread_ui.archive_open.as_ref() == Some(id));
+        // Nor the Branches page, which shows none.
+        let view = self.state.read(cx).view();
+        let focused = self.state.read(cx).focused_pane_id.clone().filter(|id| match view {
+            View::Archive => self.thread_ui.archive_open.as_ref() == Some(id),
+            View::Branches => false,
+            _ => true,
+        });
         if focused == self.focused_view {
             return;
         }
         self.focused_view = focused.clone();
-        if archive && focused.is_none() {
+        if matches!(view, View::Archive | View::Branches) && focused.is_none() {
             self.focus.focus(window, cx);
         }
         // Not a pane: Home's chats focus their own composer; thread tiles in Overview focus
@@ -1976,6 +1984,10 @@ impl Root {
                                 .child(count(archived))
                                 .on_click(set(View::Archive)),
                         )
+                    })
+                    // The Branches page shows its tab only while open (it is reached from the sidebar).
+                    .when(view == View::Branches, |d| {
+                        d.child(tab("tab-branches", IconName::GitBranch, "Branches".into(), workspace_tab::lit_tab(&view, in_group) == Some(workspace_tab::TitleTab::Branches)))
                     })
                     .children(self.render_page_tabs(c, cx)),
             )
@@ -2766,6 +2778,7 @@ impl Render for Root {
         let tiles = match view {
             View::Home => self.render_home(&threads, &c, window, cx),
             View::Archive => self.render_archive(&threads, &c, window, cx),
+            View::Branches => self.render_branches_page(&c, window, cx),
             View::Page(key) => self.render_plugin_page(&key, &c, cx),
             _ => self.render_tiles(tree, zoomed, &threads, &c, window, cx),
         };

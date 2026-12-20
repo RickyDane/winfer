@@ -192,7 +192,7 @@ impl Root {
     }
 
     /// Opens `provider` (or a shell) in an existing worktree, resuming the agent's last session there unless `fresh`.
-    fn open_in_worktree(&mut self, ws: &Workspace, wt: &Value, provider: &str, fresh: bool, cx: &mut Context<Self>) {
+    pub(super) fn open_in_worktree(&mut self, ws: &Workspace, wt: &Value, provider: &str, fresh: bool, cx: &mut Context<Self>) {
         let Some(info) = info_of(wt) else { return };
         let main = wt["isMain"] == true;
         let resume = if fresh { None } else { self.worktree_session(ws, wt, provider, cx) };
@@ -420,10 +420,14 @@ impl Root {
                         .child(Icon::new(IconName::X).size(px(12.0))))
             }
             None => {
-                let (w1, w2) = (ws.clone(), ws.id.clone());
+                let (w1, w2, w3) = (ws.clone(), ws.id.clone(), ws.id.clone());
                 let (st, mg, ms, fr) = (stale.clone(), merged.clone(), missing.clone(), free.clone());
                 div().flex().items_center().pt_1().pb_0p5().pr_1()
                     .child(div().flex_1().flex().items_center().gap_1p5().text_size(px(10.0)).text_color(c.subtle).child("BRANCHES").when(loading, |d| d.child("…")))
+                    .child(div().id(SharedString::from(format!("wt-page-{wsid}"))).rounded_sm().p_0p5().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
+                        .tooltip(|window, cx| Tooltip::new("Manage branches, worktrees & pull requests").build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_branches_page(Some(w3.clone()), window, cx)))
+                        .child(Icon::new(IconName::ArrowUpRight).size(px(12.0))))
                     .when(!free.is_empty(), |d| d.child(div().id(SharedString::from(format!("wt-clean-{wsid}"))).rounded_sm().p_0p5().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
                         .tooltip(|window, cx| Tooltip::new("Clean up worktrees…").build(window, cx))
                         .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {

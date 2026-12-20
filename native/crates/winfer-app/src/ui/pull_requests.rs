@@ -100,7 +100,7 @@ pub(super) struct Pr {
     /// Its checks, as GitHub sums them up; None when it has none or they couldn't be read
     /// (only open pull requests are asked).
     pub checks: Option<Checks>,
-    branch: String,
+    pub branch: String,
     /// Opened from a fork.
     fork: bool,
 }
@@ -237,7 +237,7 @@ fn parse_azure_prs(json: &str, at: &AzureRepo) -> Option<Vec<Pr>> {
 
 /// The one to show for `branch`: from this repository before a fork's, a running one before a
 /// finished one, then the newest.
-fn pick<'a>(prs: &'a [Pr], branch: &str) -> Option<&'a Pr> {
+pub(super) fn pick<'a>(prs: &'a [Pr], branch: &str) -> Option<&'a Pr> {
     if SHARED_BRANCHES.contains(&branch) {
         return None;
     }
@@ -317,6 +317,28 @@ pub(super) fn demo_pr(row: &str) -> Option<Pr> {
     Some(Pr { number: 400 + n % 100, url: "https://github.com/".into(), title: "Demo".into(), state, checks, branch: String::new(), fork: false })
 }
 
+/// `WINFER_NATIVE_PR_DEMO=1` (debug builds): made-up pull requests from `branches`, for the
+/// Branches page's look without GitHub: open, draft, merged and closed in turn.
+pub(super) fn demo_prs(branches: &[&str]) -> Option<Vec<Pr>> {
+    if !cfg!(debug_assertions) || std::env::var_os("WINFER_NATIVE_PR_DEMO").is_none() {
+        return None;
+    }
+    let states = [PrState::Open, PrState::Draft, PrState::Open, PrState::Merged, PrState::Closed];
+    let checks = [Some(Checks::Passed), None, Some(Checks::Failed), None, None];
+    Some(
+        branches
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let title = b.rsplit('/').next().unwrap_or(b).replace('-', " ");
+                let mut chars = title.chars();
+                let title: String = chars.next().map(|f| f.to_uppercase().chain(chars).collect()).unwrap_or_default();
+                Pr { number: 412 - i as u64 * 7, url: "https://github.com/".into(), title, state: states[i % 5], checks: checks[i % 5], branch: b.to_string(), fork: false }
+            })
+            .collect(),
+    )
+}
+
 /// Where a pane works and on which branches, when that is on this machine. In a worktree that is
 /// the branch checked out there now (agents rename theirs, or switch to another, before they open a
 /// pull request), then the one it was made with.
@@ -373,7 +395,7 @@ pub(super) fn pr_targets(s: &AppState, item: &ThreadItem, heads: &HashMap<String
 }
 
 /// The pull requests of the repository `root` is a checkout of, or why they can't be listed. Blocks.
-fn list(root: &str) -> Result<Vec<Pr>, String> {
+pub(super) fn list(root: &str) -> Result<Vec<Pr>, String> {
     match remote_url(root).as_deref().and_then(azure_repo) {
         Some(at) => list_azure(root, &at),
         None => list_github(root),

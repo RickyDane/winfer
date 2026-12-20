@@ -53,6 +53,7 @@ pub(super) enum TitleTab {
     Project,
     Overview,
     Archive,
+    Branches,
 }
 
 /// The title bar tab lit for `view`: none for Home's chat and a thread's full page (and for a
@@ -63,6 +64,7 @@ pub(super) fn lit_tab(view: &View, in_group: bool) -> Option<TitleTab> {
         View::Workspace => Some(TitleTab::Project),
         View::Overview if !in_group => Some(TitleTab::Overview),
         View::Archive => Some(TitleTab::Archive),
+        View::Branches => Some(TitleTab::Branches),
         _ => None,
     }
 }
