@@ -722,7 +722,11 @@ impl Host {
                 }
                 reply(answer);
             }
-            "account.sync" => winfer_core::accounts_sync::on_sync(peer, msg),
+            "account.sync" => {
+                if let Some(id) = winfer_core::accounts_sync::on_sync(peer, msg) {
+                    crate::limits::on_credentials_synced(&id);
+                }
+            }
             "account.state" => winfer_core::accounts_sync::on_state(peer, msg),
             "server.update" => {
                 // Takes a while (download): answered from its own thread, then the restart.

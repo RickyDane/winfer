@@ -114,11 +114,6 @@ fn claude_service(id: &str, dir: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn user() -> String {
-    std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "winfer".into())
-}
-
-#[cfg(target_os = "macos")]
 fn keychain_read(service: &str) -> Option<String> {
     let out = std::process::Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", service, "-w"])
@@ -129,21 +124,11 @@ fn keychain_read(service: &str) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// Writes the item as Claude Code does, through `security -i` so the secret isn't on a command line.
+/// Writes the item as Claude Code does, through `security -i` so the secret isn't on a command line,
+/// preserving the existing Keychain item's `acct` attribute when updating.
 #[cfg(target_os = "macos")]
 fn keychain_write(service: &str, secret: &str) -> Result<(), String> {
-    use std::io::Write;
-    let hex: String = secret.bytes().map(|b| format!("{b:02x}")).collect();
-    let mut child = std::process::Command::new("/usr/bin/security")
-        .arg("-i")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    writeln!(child.stdin.take().ok_or("no stdin")?, "add-generic-password -U -a \"{}\" -s \"{service}\" -X {hex}", user()).map_err(|e| e.to_string())?;
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() { Ok(()) } else { Err(format!("Keychain: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+    crate::usage_auth::keychain_write_secret(service, None, secret)
 }
 
 /// This machine's sign-in for an account.
@@ -342,22 +327,29 @@ pub fn pushed(peer: &str, local: &str, remote: &str, fp: &str) {
     });
 }
 
-/// `account.sync`: the other machine refreshed a linked sign-in.
-pub fn on_sync(peer: &str, msg: &Value) {
+/// `account.sync`: the other machine refreshed a linked sign-in. Returns the local account id
+/// when credentials were updated so callers can clear auth-expired state and refresh usage.
+pub fn on_sync(peer: &str, msg: &Value) -> Option<String> {
     let id = msg["accountId"].as_str().unwrap_or_default();
     let parts: Parts = serde_json::from_value(msg["parts"].clone()).unwrap_or_default();
-    let Some(link) = links().into_iter().find(|x| x.peer == peer && x.local == id) else { return };
+    let link = links().into_iter().find(|x| x.peer == peer && x.local == id)?;
     let fp = fingerprint(&parts);
     if fp == link.fp {
-        return;
+        return None;
     }
     match write(id, &parts) {
-        Ok(()) => with_links(|l| {
-            if let Some(x) = l.iter_mut().find(|x| x.peer == peer && x.local == id) {
-                x.fp = fp;
-            }
-        }),
-        Err(e) => eprintln!("account sync {id}: {e}"),
+        Ok(()) => {
+            with_links(|l| {
+                if let Some(x) = l.iter_mut().find(|x| x.peer == peer && x.local == id) {
+                    x.fp = fp;
+                }
+            });
+            Some(id.to_string())
+        }
+        Err(e) => {
+            eprintln!("account sync {id}: {e}");
+            None
+        }
     }
 }
 
