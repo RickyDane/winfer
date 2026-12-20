@@ -379,13 +379,17 @@ impl Root {
             columns = columns.child(column);
         }
         Some(
-            div().id("cheat-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            crate::ui::kit::modal_backdrop(c, "cheat-backdrop").p_4()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.cheat_sheet_open = false)))
                 .child(
-                    div().id("cheat").w(px(1040.0)).max_h(px(640.0)).overflow_y_scroll().rounded_xl().border_1().border_color(c.edge).bg(c.raised).p_5()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().text_sm().mb_3().child(if recording_hint { "Press the new shortcut (esc cancels)" } else { "Keyboard shortcuts · click one to change it" }))
-                        .child(columns),
+                    crate::ui::kit::modal_frame(c, "cheat").w(px(1058.0)).max_w_full().max_h(px(660.0))
+                        .child(
+                            crate::ui::kit::modal_head(c, Some(IconName::Keyboard), "Keyboard shortcuts")
+                                .child(div().flex_shrink_0().text_size(T_SM).text_color(if recording_hint { c.accent } else { c.subtle }).child(if recording_hint { "Press the new shortcut (esc cancels)" } else { "Click one to change it" }))
+                                .child(crate::ui::kit::kbd_key(c, "esc"))
+                                .child(crate::ui::kit::modal_close(c, "cheat-x").on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.cheat_sheet_open = false)))),
+                        )
+                        .child(crate::ui::kit::modal_inset(c).child(div().id("cheat-body").flex_1().min_h_0().overflow_y_scroll().p_5().child(columns))),
                 )
                 .into_any_element(),
         )
@@ -481,25 +485,20 @@ impl Root {
         let can_submit = if multi { !self.question_picked.is_empty() || !typed.is_empty() } else { !typed.is_empty() };
         let submit_label = if index + 1 < total { "Next" } else { "Answer" };
         Some(
-            div().id("question-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            crate::ui::kit::modal_backdrop(c, "question-backdrop").p_4()
                 .child(
-                    div().w(px(500.0)).max_h(px(620.0)).flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised)
+                    crate::ui::kit::modal_frame(c, "question").w(px(518.0)).max_w_full().max_h(px(640.0))
                         .child(
-                            div().flex().items_start().gap_3().px_5().py_3()
-                                .child(Icon::new(IconName::CircleQuestionMark).size(px(16.0)).text_color(c.accent))
-                                .child(
-                                    div().flex_1().min_w_0().flex().flex_col()
-                                        .child(div().text_sm().child(format!("{}{}", q.header.clone().unwrap_or_else(|| "Question".to_string()), if total > 1 { format!("  {}/{total}", index + 1) } else { String::new() })))
-                                        .child(div().text_xs().text_color(c.subtle).child(format!("{asker} asks"))),
-                                ),
+                            crate::ui::kit::modal_head(c, Some(IconName::CircleQuestionMark), format!("{}{}", q.header.clone().unwrap_or_else(|| "Question".to_string()), if total > 1 { format!("  {}/{total}", index + 1) } else { String::new() }))
+                                .child(div().flex_shrink_0().max_w(px(220.0)).truncate().pr_1().text_size(T_SM).text_color(c.subtle).child(format!("{asker} asks"))),
                         )
-                        .child(body)
+                        .child(crate::ui::kit::modal_inset(c).child(body))
                         .child(
-                            div().flex().items_center().gap_2().px_5().py_3()
+                            crate::ui::kit::modal_foot()
                                 .when(waiting > 0, |d| d.child(div().text_xs().text_color(c.subtle).child(format!("{waiting} more waiting"))))
                                 .child(div().flex_1())
                                 .child(
-                                    div().id("question-dismiss").rounded_md().px_2p5().py_1().text_xs().text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                    crate::ui::kit::btn(c, "question-dismiss", crate::ui::kit::Look::Ghost, crate::ui::kit::Size::Sm, true)
                                         .on_click(cx.listener(|this, _, window, cx| this.dismiss_question(window, cx)))
                                         .child("Dismiss"),
                                 )

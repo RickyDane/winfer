@@ -3,7 +3,7 @@
 //! they registered (palette tools, pages, agent tools, panel buttons), answers their API calls
 //! and runs the Command Bus commands they send.
 
-use crate::theme::T_MD;
+use crate::theme::{T_MD, T_SM};
 use super::commands::{Command, Direction, PaneRef, ViewTarget};
 use super::review::small_button;
 use super::*;
@@ -1146,13 +1146,13 @@ impl Root {
         let name = self.plugins.infos.iter().find(|p| p["id"] == approval.plugin.as_str()).and_then(|p| p["manifest"]["name"].as_str()).unwrap_or(&approval.plugin).to_string();
         let subtitle = format!("{name}{}", if approval.pane_id.is_some() { " · you can also answer from your phone" } else { "" });
         Some(
-            div().id("approval-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude().child(
-                div().w(px(460.0)).max_h(relative(0.7)).flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised)
-                    .child(div().flex().items_start().gap_3().px_5().py_3()
-                        .child(Icon::new(if approval.warning { IconName::TriangleAlert } else { IconName::Info }).size(px(16.0)).text_color(if approval.warning { c.warning } else { c.accent }))
-                        .child(div().min_w_0().flex_1().child(div().text_sm().text_color(c.fg).child(approval.title.clone())).child(div().text_xs().text_color(c.subtle).child(subtitle))))
-                    .child(div().id("approval-message").overflow_y_scroll().px_5().py_4().text_size(T_MD).text_color(c.fg).child(approval.message.clone()))
-                    .child(div().flex().items_center().gap_2().px_5().py_3()
+            crate::ui::kit::modal_backdrop(c, "approval-backdrop").child(
+                crate::ui::kit::modal_frame(c, "approval").w(px(478.0)).max_h(relative(0.72))
+                    .child(crate::ui::kit::modal_head_tinted(c, Some(if approval.warning { (IconName::TriangleAlert, c.warning) } else { (IconName::Info, c.accent) }), approval.title.clone())
+                        .child(div().flex_shrink_0().max_w(px(200.0)).truncate().pr_1().text_size(T_SM).text_color(c.subtle).child(subtitle)))
+                    .child(crate::ui::kit::modal_inset(c)
+                        .child(div().id("approval-message").flex_1().min_h_0().overflow_y_scroll().px_5().py_4().text_size(T_MD).text_color(c.fg).child(approval.message.clone())))
+                    .child(crate::ui::kit::modal_foot()
                         .when(waiting > 0, |d| d.child(div().text_xs().text_color(c.subtle).child(format!("{waiting} more waiting"))))
                         .child(div().flex_1())
                         .child(small_button(c, "approval-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| this.answer_approval(false, cx))))

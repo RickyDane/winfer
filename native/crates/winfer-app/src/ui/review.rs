@@ -1,6 +1,6 @@
 //! Review inbox, merge queue and history (port of `features/review` and `features/history`).
 
-use crate::theme::{R_MD, R_SM, T_LG, T_MD, T_SM, T_XS};
+use crate::theme::{R_MD, R_SM, T_MD, T_SM, T_XS};
 use super::commands::{Command, PaneRef, worktree_info};
 use super::*;
 use crate::model::{Overlay, WorktreeInfo};
@@ -845,16 +845,13 @@ impl Root {
         let finished = queue.iter().any(|i| !i.pending());
         let tests_first = self.review.queue_tests;
         Some(
-            div().id("review-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            crate::ui::kit::modal_backdrop(c, "review-backdrop")
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.overlay = Overlay::None)))
                 .child(
-                    div().id("review").w(px(1040.0)).max_w(relative(0.94)).h(px(700.0)).max_h(relative(0.9)).flex().flex_col().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.edge).bg(c.raised).shadow_2xl()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    crate::ui::kit::modal_frame(c, "review").w(px(1058.0)).max_w(relative(0.94)).h(px(718.0)).max_h(relative(0.9))
                         .child(
-                            div().flex().items_center().gap_3().px_5().py_3()
-                                .child(Icon::new(IconName::Inbox).size(px(15.0)).text_color(c.accent))
-                                .child(div().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Review"))
-                                .child(div().flex_1().text_size(T_SM).text_color(c.subtle).child(match open.len() { 0 => String::new(), 1 => "1 task finished".into(), n => format!("{n} tasks finished") }))
+                            crate::ui::kit::modal_head(c, Some(IconName::Inbox), "Review").gap_3()
+                                .child(div().flex_shrink_0().text_size(T_SM).text_color(c.subtle).child(match open.len() { 0 => String::new(), 1 => "1 task finished".into(), n => format!("{n} tasks finished") }))
                                 .child(
                                     div().id("queue-tests").flex().items_center().gap_1p5().text_xs().text_color(c.muted).cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| { this.review.queue_tests = !this.review.queue_tests; cx.notify(); }))
@@ -869,20 +866,20 @@ impl Root {
                                         .on_click(cx.listener(move |this, _, _, cx| this.enqueue(ids.clone(), cx)))
                                         .child(format!("Merge all ({})", mergeable.len())))
                                 })
-                                .child(
-                                    div().id("review-close").rounded_sm().p_1().cursor_pointer().hover(move |d| d.bg(c.hover))
-                                        .on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.overlay = Overlay::None)))
-                                        .child(Icon::new(IconName::X).size(px(14.0)).text_color(c.subtle)),
-                                ),
+                                .child(crate::ui::kit::kbd_key(c, "esc"))
+                                .child(crate::ui::kit::modal_close(c, "review-close").on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.overlay = Overlay::None)))),
                         )
-                        .when(!queue.is_empty(), |d| {
-                            d.child(
-                                div().px_5().py_2().flex().flex_col().gap_1()
-                                    .child(div().flex().items_center().text_xs().text_color(c.subtle).child(div().flex_1().child("Merge queue")).when(finished, |d| d.child(small_button(c, "queue-clear", "Clear finished").on_click(cx.listener(|this, _, _, cx| this.clear_queue(cx))))))
-                                    .child(queue_list),
-                            )
-                        })
-                        .child(div().flex_1().min_h_0().child(cards)),
+                        .child(
+                            crate::ui::kit::modal_inset(c)
+                                .when(!queue.is_empty(), |d| {
+                                    d.child(
+                                        div().flex_shrink_0().px_5().py_2().flex().flex_col().gap_1().border_b_1().border_color(c.border)
+                                            .child(div().flex().items_center().text_xs().text_color(c.subtle).child(div().flex_1().child("Merge queue")).when(finished, |d| d.child(small_button(c, "queue-clear", "Clear finished").on_click(cx.listener(|this, _, _, cx| this.clear_queue(cx))))))
+                                            .child(queue_list),
+                                    )
+                                })
+                                .child(div().flex_1().min_h_0().child(cards)),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -1155,15 +1152,11 @@ impl Root {
                 .child(label)
         };
         Some(
-            div().id("history-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            crate::ui::kit::modal_backdrop(c, "history-backdrop")
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.overlay = Overlay::None)))
                 .child(
-                    div().id("history").w(px(820.0)).max_w(relative(0.94)).h(px(640.0)).max_h(relative(0.9)).flex().flex_col().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.edge).bg(c.raised).shadow_2xl()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().flex().flex_col().gap_3().px_5().pt_4().pb_3()
-                            .child(div().flex().items_center().gap_2()
-                                .child(Icon::new(IconName::Clock).size(px(15.0)).text_color(c.accent))
-                                .child(div().flex_1().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("History"))
+                    crate::ui::kit::modal_frame(c, "history").w(px(838.0)).max_w(relative(0.94)).h(px(658.0)).max_h(relative(0.9))
+                        .child(crate::ui::kit::modal_head(c, Some(IconName::Clock), "History")
                                 .child(div().flex().gap_0p5().p(px(2.0)).rounded(R_MD).border_1().border_color(c.edge).bg(c.app)
                                     .child(scope("history-this", "This workspace", this_workspace, true, cx))
                                     .child(scope("history-all", "All workspaces", !this_workspace && machine.is_none(), false, cx))
@@ -1181,7 +1174,11 @@ impl Root {
                                             }))
                                             .child(Icon::new(IconName::Server).size(px(11.0)))
                                             .child(name)
-                                    }))))
+                                    })))
+                                .child(crate::ui::kit::kbd_key(c, "esc"))
+                                .child(crate::ui::kit::modal_close(c, "history-close").on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.overlay = Overlay::None)))))
+                        .child(crate::ui::kit::modal_inset(c)
+                          .child(div().flex().flex_col().gap_3().px_5().pt_4().pb_3()
                             .child(div().flex().gap_2()
                                 .child(stat("merged", totals.0.to_string(), c.fg))
                                 .child(stat("files changed", totals.1.to_string(), c.fg))
@@ -1190,7 +1187,7 @@ impl Root {
                             .child(div().flex().items_center().gap_2().h(px(34.0)).px_2p5().rounded_md().border_1().border_color(c.edge).bg(c.app)
                                 .child(Icon::new(IconName::Search).size(px(13.0)).text_color(c.subtle))
                                 .child(div().flex_1().child(Input::new(&input).appearance(false)))))
-                        .child(div().id("history-list").flex_1().min_h_0().overflow_y_scroll().p_2().child(list)),
+                          .child(div().id("history-list").flex_1().min_h_0().overflow_y_scroll().p_2().child(list))),
                 )
                 .into_any_element(),
         )

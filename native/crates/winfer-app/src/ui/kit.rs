@@ -47,6 +47,30 @@ pub fn modal_inset(c: Colors) -> Div {
     div().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(10.0)).border_1().border_color(c.edge).bg(c.panel).overflow_hidden()
 }
 
+/// A modal's title bar in its frame, above the inset: an icon and the title. End it with the `esc`
+/// key ([`kbd_key`]) and a [`modal_close`]; tabs or a meta line go between with `.child`.
+pub fn modal_head(c: Colors, icon: Option<IconName>, title: impl Into<SharedString>) -> Div {
+    modal_head_tinted(c, icon.map(|i| (i, c.accent)), title)
+}
+
+/// A [`modal_head`] whose icon takes its own color, such as a warning's.
+pub fn modal_head_tinted(c: Colors, icon: Option<(IconName, Hsla)>, title: impl Into<SharedString>) -> Div {
+    div().h(px(34.0)).mb(px(6.0)).flex_shrink_0().flex().items_center().gap(SP_4).pl(px(10.0)).pr(SP_1)
+        .when_some(icon, |d, (icon, color)| d.child(Icon::new(icon).size(ICON_SM).text_color(color)))
+        .child(div().flex_1().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.into()))
+}
+
+/// The `esc` key and the close button that end a [`modal_head`]. Wire the button's click.
+pub fn modal_close(c: Colors, id: impl Into<ElementId>) -> Stateful<Div> {
+    icon_button(c, id, true).tooltip(tip("Close")).child(Icon::new(IconName::X).size(ICON_SM))
+}
+
+/// A modal's actions in its frame, below the inset: a hint on the left (`.child(div().flex_1()..)`),
+/// then its buttons.
+pub fn modal_foot() -> Div {
+    div().flex_shrink_0().flex().items_center().justify_end().gap(SP_4).pt(px(MODAL_FRAME)).px(SP_1)
+}
+
 /// A tab in a modal's frame, as Settings' page list marks the open page.
 pub fn modal_tab(c: Colors, id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     let d = div().id(id).h(px(26.0)).px(px(10.0)).flex().items_center().rounded(R_MD).border_1().text_size(T_SM).cursor_pointer();

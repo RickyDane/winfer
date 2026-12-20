@@ -922,19 +922,17 @@ impl Root {
                 .child(crate::ui::kit::btn(c, "notes-ok", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, true).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Got it"))
         };
         Some(
-            div().id("whats-new-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            crate::ui::kit::modal_backdrop(c, "whats-new-backdrop")
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.close_release_notes(cx); }))
                 .child(
-                    div().id("whats-new").w(px(460.0)).max_h(relative(0.7)).flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_lg()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().flex().items_start().gap_3().px_5().py_3()
-                            .child(div().mt(px(2.0)).child(Icon::new(IconName::Sparkles).size(px(16.0)).text_color(c.accent)))
-                            .child(div().flex_1().min_w_0().flex().flex_col()
-                                .child(div().text_size(px(14.0)).text_color(c.fg).child(if upcoming { format!("winfer {version} is available") } else { format!("What's new in winfer {version}") }))
-                                .child(div().text_size(T_SM).text_color(c.subtle).child(subtitle)))
-                            .child(div().id("notes-x").rounded_sm().p_0p5().cursor_pointer().hover(move |d| d.bg(c.hover)).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child(Icon::new(IconName::X).size(px(14.0)).text_color(c.subtle))))
-                        .child(div().flex_1().min_h_0().flex().flex_col().child(body))
-                        .child(div().px_5().py_3().child(footer)),
+                    crate::ui::kit::modal_frame(c, "whats-new").w(px(478.0)).max_h(relative(0.72))
+                        .child(crate::ui::kit::modal_head(c, Some(IconName::Sparkles), if upcoming { format!("winfer {version} is available") } else { format!("What's new in winfer {version}") })
+                            .child(crate::ui::kit::kbd_key(c, "esc"))
+                            .child(crate::ui::kit::modal_close(c, "notes-x").on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); }))))
+                        .child(crate::ui::kit::modal_inset(c)
+                            .child(div().flex_shrink_0().px_5().pt_4().text_size(T_SM).text_color(c.muted).child(subtitle))
+                            .child(div().flex_1().min_h_0().flex().flex_col().child(body)))
+                        .child(crate::ui::kit::modal_foot().child(footer)),
                 )
                 .into_any_element(),
         )

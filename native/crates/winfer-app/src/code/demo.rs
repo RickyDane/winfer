@@ -176,6 +176,12 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             steps.truncate(2);
             steps.push((600, Type("Add a settings window")));
         }
+        // A `/btw` side question and its markdown answer, in the By the way sheet.
+        "btw" => {
+            steps.truncate(2);
+            steps.push((600, Type("/btw How far done is it?\r")));
+            steps.push((900, Ev(json!({ "type": "btw", "id": "btw-1", "answer": "The **Branches & worktrees page is nearly done**. It's in the final test run before committing.\n\n**Done:**\n- **Page module:** `branches_page.rs` has three views: local branches and worktrees, remote branches, and open PRs.\n- **Wiring:**\n  - Opens from the command palette (⌘⇧G).\n  - Has a sidebar \"Manage branches\" entry.\n- **Tests:** 993 passed.\n\n**Remaining:**\n- The last test run is still going.\n- Then commit, which hasn't happened yet.\n\nNothing is pushed. The earlier commits (`af50d7f5`, `3b5c5091`) are still local only." }))));
+        }
         "fast" => {
             steps.truncate(2);
             steps.push((300, Ev(json!({ "type": "ready", "session": "demo", "model": "codex/gpt-6-luna", "mode": "ask", "cwd": "/tmp/web-os-demo", "branch": "main", "effort": "high" }))));

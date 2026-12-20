@@ -733,7 +733,7 @@ impl Root {
             (_, Some(u)) => format!("Fetch {u} first and start from its newest commits"),
             (None, None) => "Fetch the remote first and start from its newest commits".into(),
         };
-        let footer = div().flex().flex_col().gap_2p5().px_5().py_3()
+        let options = div().flex_shrink_0().flex().flex_col().gap_2p5().px_5().py_3().border_t_1().border_color(c.border)
             .child(div().flex().items_center().gap_3().text_xs().text_color(c.muted)
                 .child(div().id("work-on").flex().items_center().gap_1p5().cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -774,33 +774,34 @@ impl Root {
                 .when_some(upstream.clone().filter(|_| pull), |d, u| d.child(div().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(u)))
                 .when(latest && self.worktrees.dialog.as_ref().is_some_and(|d| d.selected.is_some()) && !can_pull, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child("No remote branch: using the local one"))))
             .when_some(blocked, |d, folder| d.child(div().text_xs().text_color(c.warning).child(format!("Already checked out in {folder}: open that one from the sidebar, or start a new branch from it."))))
-            .when_some(self.worktrees.dialog.as_ref().and_then(|d| d.error.clone()), |d, e| d.child(div().text_xs().text_color(c.danger).child(e)))
-            .child(div().flex().items_center().justify_end().gap_2()
+            .when_some(self.worktrees.dialog.as_ref().and_then(|d| d.error.clone()), |d, e| d.child(div().text_xs().text_color(c.danger).child(e)));
+        let actions = crate::ui::kit::modal_foot()
                 .child(small_button(c, "branch-workspace", if self.worktrees.dialog.as_ref().and_then(|d| d.busy) == Some("workspace") { "Creating…" } else { "New workspace from it" })
                     .when(disabled, |d| d.opacity(0.4))
                     .tooltip(|window, cx| Tooltip::new("Create the worktree and make it a workspace of its own").build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| if !disabled { this.create_from_branch(true, cx) })))
                 .child(accent_button(c, "branch-agent", if self.worktrees.dialog.as_ref().and_then(|d| d.busy) == Some("agent") { "Creating…".to_string() } else { format!("Open {agent} in a worktree") }, !disabled)
-                    .on_click(cx.listener(move |this, _, _, cx| if !disabled { this.create_from_branch(false, cx) }))));
+                    .on_click(cx.listener(move |this, _, _, cx| if !disabled { this.create_from_branch(false, cx) })));
         let fetching = self.worktrees.dialog.as_ref().and_then(|d| d.busy) == Some("fetch");
         let search = self.worktrees.dialog.as_ref().unwrap().search.clone();
         Some(
-            div().id("branch-backdrop").absolute().size_full().flex().items_start().justify_center().pt(relative(0.1)).bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            crate::ui::kit::modal_backdrop(c, "branch-backdrop").items_start().pt(relative(0.1))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.overlay = Overlay::None)))
                 .child(
-                    div().w(px(620.0)).max_h(relative(0.78)).flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.panel)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().flex().items_center().gap_2().px_5().py_3()
-                            .child(Icon::new(IconName::GitBranch).size(px(14.0)).text_color(c.accent))
-                            .child(div().flex_1().text_sm().text_color(c.fg).child("New worktree from a branch"))
-                            .child(div().truncate().text_xs().text_color(c.subtle).child(ws_name)))
-                        .child(div().flex().items_center().gap_2().px_5().py_2p5()
-                            .child(div().flex_1().child(Input::new(&search)))
-                            .child(small_button(c, "branch-fetch", if fetching { "Fetching…" } else { "Fetch" })
-                                .tooltip(|window, cx| Tooltip::new("Get the latest branches from the remotes (git fetch --all --prune)").build(window, cx))
-                                .on_click(cx.listener(move |this, _, _, cx| if !fetching { this.fetch_branches(cx) }))))
-                        .child(list)
-                        .child(footer),
+                    crate::ui::kit::modal_frame(c, "branch-dialog").w(px(638.0)).max_h(relative(0.8))
+                        .child(crate::ui::kit::modal_head(c, Some(IconName::GitBranch), "New worktree from a branch")
+                            .child(div().flex_shrink_0().max_w(px(200.0)).truncate().text_size(T_SM).text_color(c.subtle).child(ws_name))
+                            .child(crate::ui::kit::kbd_key(c, "esc"))
+                            .child(crate::ui::kit::modal_close(c, "branch-x").on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.overlay = Overlay::None)))))
+                        .child(crate::ui::kit::modal_inset(c)
+                            .child(div().flex_shrink_0().flex().items_center().gap_2().px_5().py_2p5()
+                                .child(div().flex_1().child(Input::new(&search)))
+                                .child(small_button(c, "branch-fetch", if fetching { "Fetching…" } else { "Fetch" })
+                                    .tooltip(|window, cx| Tooltip::new("Get the latest branches from the remotes (git fetch --all --prune)").build(window, cx))
+                                    .on_click(cx.listener(move |this, _, _, cx| if !fetching { this.fetch_branches(cx) }))))
+                            .child(list)
+                            .child(options))
+                        .child(actions),
                 )
                 .into_any_element(),
         )

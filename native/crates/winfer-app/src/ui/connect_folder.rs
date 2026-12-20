@@ -207,7 +207,7 @@ impl Root {
         }
         let (here, typed) = (d.path.clone(), query.clone());
         let busy = d.busy.is_some();
-        let footer = div().flex().items_center().gap_2().px_3().py_2p5().border_t_1().border_color(c.border)
+        let footer = crate::ui::kit::modal_foot()
             .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(if d.error.is_some() { c.danger } else { c.subtle })
                 .child(d.error.clone().unwrap_or_else(|| if busy { "Working on it…".into() } else { format!("{} on {}", d.path, d.name) })))
             .child(crate::ui::kit::btn(c, "folder-open", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, !busy)
@@ -218,24 +218,27 @@ impl Root {
                     if url { this.folder_clone(&typed, &here, cx) } else { this.folder_open(&here, cx) }
                 }))
                 .child(if url { "Clone here" } else { "Open as workspace" }));
-        let content = div().flex().flex_col()
-            .child(div().px_4().pt_3().pb_1().flex().items_center().gap_2()
-                .child(Icon::new(IconName::Server).size(px(13.0)).text_color(c.accent))
-                .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(format!("New workspace on {}", d.name))))
+        let close = cx.listener(|this, _, _, cx| {
+            this.connect.folder = None;
+            cx.notify();
+        });
+        let head = crate::ui::kit::modal_head(c, Some(IconName::Server), format!("New workspace on {}", d.name))
+            .child(crate::ui::kit::kbd_key(c, "esc"))
+            .child(crate::ui::kit::modal_close(c, "folder-x").on_click(close));
+        let content = crate::ui::kit::modal_inset(c)
             // The field stands out from the list: a darker well with a search icon.
-            .child(div().mx_3().mt_2().mb_1().h(px(38.0)).px_2p5().flex().items_center().gap_2().rounded_lg()
+            .child(div().mx_3().mt_3().mb_1().h(px(38.0)).px_2p5().flex().items_center().gap_2().rounded_lg()
                 .bg(if c.light { hsla(0.0, 0.0, 0.0, 0.05) } else { hsla(0.0, 0.0, 0.0, 0.28) }).border_1().border_color(c.edge)
                 .child(Icon::new(IconName::Search).size(px(14.0)).text_color(c.subtle))
                 .child(div().flex_1().min_w_0().child(Input::new(&d.input).appearance(false))))
-            .child(list)
-            .child(footer);
+            .child(list);
         Some(
-            div().id("folder-backdrop").absolute().size_full().flex().items_start().justify_center().pt(px(110.0)).bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            crate::ui::kit::modal_backdrop(c, "folder-backdrop").items_start().pt(px(110.0))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.connect.folder = None;
                     cx.notify();
                 }))
-                .child(div().id("folder").w(px(520.0)).h_auto().overflow_hidden().rounded_xl().border_1().border_color(c.edge).bg(c.raised).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(content))
+                .child(crate::ui::kit::modal_frame(c, "folder").w(px(538.0)).child(head).child(content).child(footer))
                 .into_any_element(),
         )
     }

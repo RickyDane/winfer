@@ -754,14 +754,18 @@ impl CodeView {
         if btw.is_empty() {
             return dim(c, "Ask a side question with /btw <question>. It sees this session but doesn't interrupt the turn.").into_any_element();
         }
-        let mut out = div().flex().flex_col().gap_2();
-        for b in btw {
-            out = out.child(div().flex().flex_col().gap_1().child(div().text_size(px(12.5)).text_color(c.fg).child(b.question.clone()))
-                .child(div().text_size(px(12.5)).text_color(if b.error.is_some() { c.danger } else { c.muted }).whitespace_normal().child(match (&b.answer, &b.error) {
-                    (Some(a), _) => a.clone(),
-                    (_, Some(e)) => e.clone(),
-                    _ => "Thinking…".to_string(),
-                })));
+        let mut out = div().flex().flex_col().gap_4().px_1();
+        for (i, b) in btw.into_iter().enumerate() {
+            // The answer is markdown, as in the chat.
+            let answer = match (b.answer, b.error) {
+                (Some(a), _) => div().w_full().min_w_0().text_size(T_MD).line_height(relative(1.6)).text_color(crate::theme::alpha(c.fg, 0.92))
+                    .child(gpui_kit::component::text::TextView::markdown(SharedString::from(format!("btw-{}", b.id)), SharedString::from(a)).style(super::code_view::md_style(c)).selectable(true)),
+                (_, Some(e)) => div().text_size(T_MD).text_color(c.danger).whitespace_normal().child(e),
+                _ => div().text_size(T_MD).text_color(c.muted).child("Thinking…"),
+            };
+            out = out.child(div().flex().flex_col().gap_1p5().when(i > 0, |d| d.pt_4().border_t_1().border_color(c.border))
+                .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(b.question))
+                .child(answer));
         }
         out.into_any_element()
     }

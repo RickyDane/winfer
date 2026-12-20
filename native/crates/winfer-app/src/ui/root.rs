@@ -2302,7 +2302,7 @@ impl Root {
         if self.close_release_notes(cx) || self.close_bg_popover(cx) || self.close_welcome_picker(cx) || self.close_new_thread(cx) || self.close_pane_note(cx) || self.close_menu(cx) || self.cancel_rename(cx) || self.close_search(cx) || self.close_plugin_layer(cx) || self.close_orchestration_layer(cx) || self.clear_sidebar_search(window, cx) {
             return true;
         }
-        if self.usage.popover.take().is_some() {
+        if self.usage.popover.take().is_some() || self.connect.folder.take().is_some() {
             cx.notify();
             return true;
         }
@@ -2520,6 +2520,11 @@ impl Render for Root {
                 Ok("broadcast") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Broadcast),
                 Ok("recipes") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Recipes),
                 Ok("sessions") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Progress),
+                Ok("model") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Model),
+                Ok("usage-info") => {
+                    self.usage_info_open = true;
+                    cx.notify();
+                }
                 Ok("overview") => self.execute(Command::View(commands::ViewTarget::Set(View::Overview)), window, cx),
                 // Development aid: some settings changed from their defaults, to see the reset marks.
                 Ok("changed") => {

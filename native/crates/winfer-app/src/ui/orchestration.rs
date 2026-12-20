@@ -783,12 +783,19 @@ impl Root {
         Some(div().flex().flex_shrink_0().items_center().gap_1p5().pb_2().text_xs().child(field).child(approve_btn).child(interrupt_btn).into_any_element())
     }
 
-    fn dialog(&self, id: &'static str, width: f32, c: Colors, on_close: fn(&mut Self, &mut Context<Self>), cx: &mut Context<Self>) -> (Stateful<Div>, Stateful<Div>) {
-        let backdrop = div().id(SharedString::from(format!("{id}-backdrop"))).absolute().size_full().flex().items_start().justify_center().pt(relative(0.1)).bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+    /// A dialog in the app's modal frame: its title bar, with `extra` (tabs, a button) before the
+    /// close, and the scrolling panel its caller fills and hands to [`Framed::show`].
+    #[allow(clippy::too_many_arguments)]
+    fn dialog(&self, id: &'static str, width: f32, icon: IconName, title: impl Into<SharedString>, extra: Option<AnyElement>, c: Colors, on_close: fn(&mut Self, &mut Context<Self>), cx: &mut Context<Self>) -> (Framed, Stateful<Div>) {
+        let backdrop = crate::ui::kit::modal_backdrop(c, SharedString::from(format!("{id}-backdrop"))).items_start().pt(relative(0.1))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| on_close(this, cx)));
-        let panel = div().id(id).w(px(width)).max_h(relative(0.8)).flex().flex_col().gap_4().overflow_y_scroll().rounded_xl().border_1().border_color(c.edge).bg(c.raised).p_5()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        (backdrop, panel)
+        let head = crate::ui::kit::modal_head(c, Some(icon), title)
+            .children(extra)
+            .child(crate::ui::kit::kbd_key(c, "esc"))
+            .child(crate::ui::kit::modal_close(c, SharedString::from(format!("{id}-x"))).on_click(cx.listener(move |this, _, _, cx| on_close(this, cx))));
+        let frame = crate::ui::kit::modal_frame(c, id).w(px(width + 2.0 * (crate::ui::kit::MODAL_FRAME + 1.0))).max_h(relative(0.8)).child(head);
+        let panel = div().id(SharedString::from(format!("{id}-body"))).flex_1().min_h_0().flex().flex_col().gap_4().overflow_y_scroll().p_5();
+        (Framed { backdrop, frame, inset: crate::ui::kit::modal_inset(c) }, panel)
     }
 
     pub(super) fn render_broadcast(&mut self, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -798,7 +805,7 @@ impl Root {
         let agents = self.broadcast_agents(cx);
         let count = agents.iter().filter(|p| !excluded.contains(&p.id)).count();
         let can_send = !input.read(cx).value().trim().is_empty() && count > 0;
-        let (backdrop, panel) = self.dialog("broadcast", 600.0, c, Self::dismiss_overlay, cx);
+        let (dialog, panel) = self.dialog("broadcast", 600.0, IconName::Send, "Send to agents", None, c, Self::dismiss_overlay, cx);
         let mut chips = div().flex().flex_wrap().items_center().gap_1p5();
         if agents.is_empty() {
             chips = chips.child(div().text_xs().text_color(c.subtle).child("No agents in this workspace."));
@@ -824,11 +831,9 @@ impl Root {
         }
         chips = chips.child(div().ml_auto().child(accent_button(c, "broadcast-send", format!("Send to {count}"), can_send).on_click(cx.listener(|this, _, window, cx| this.send_broadcast(window, cx)))));
         Some(
-            backdrop.child(panel.gap_3()
-                .child(div().text_xs().text_color(c.subtle).child("SEND TO AGENTS"))
+            dialog.show(panel.gap_3()
                 .child(Textarea::new(&input))
-                .child(chips))
-                .into_any_element(),
+                .child(chips)),
         )
     }
 
@@ -837,7 +842,7 @@ impl Root {
         let c = *c;
         let saved = self.saved_recipes(cx);
         let recipes = self.recipes(cx);
-        let (backdrop, panel) = self.dialog("recipes", 560.0, c, Self::dismiss_overlay, cx);
+        let (dialog, panel) = self.dialog("recipes", 560.0, IconName::ScrollText, "Recipes", None, c, Self::dismiss_overlay, cx);
         let s = self.state.read(cx);
         let mut list = div().flex().flex_col().rounded_lg().border_1().border_color(c.edge);
         for (i, r) in recipes.iter().enumerate() {
@@ -864,8 +869,7 @@ impl Root {
         let can_save = !input.read(cx).value().trim().is_empty() && s.active().is_some_and(|w| w.layout.is_some());
         let save_from = input.clone();
         Some(
-            backdrop.child(panel
-                .child(div().text_sm().child("Recipes"))
+            dialog.show(panel
                 .child(list)
                 .when(saved.is_empty(), |d| d.child(div().text_size(T_XS).text_color(c.subtle).child("These are examples (2). Save your own and they replace them.")))
                 .child(div().flex().items_center().gap_2()
@@ -1081,7 +1085,6 @@ impl Root {
         let show_form = races.is_empty() || self.orchestration.race.as_ref().unwrap().show_form;
         let form = show_form.then(|| self.render_start_form(ab, c, cx)).flatten();
         let boards: Vec<Div> = races.into_iter().map(|(race, panes)| self.render_race_board(race, panes, c, cx)).collect();
-        let (backdrop, panel) = self.dialog("race", 760.0, c, Self::dismiss_overlay, cx);
         let tab = |label: &'static str, target: Overlay| {
             div().id(label).rounded_sm().px_1p5().py_0p5().text_size(T_XS).cursor_pointer()
                 .when(overlay == target, |d| d.bg(c.hover).text_color(c.fg))
@@ -1089,16 +1092,16 @@ impl Root {
                 .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| s.overlay = target)))
                 .child(label)
         };
-        let header = div().flex().items_center().gap_2()
-            .child(div().text_sm().child(if ab { "A/B test" } else { "Race mode" }))
-            .child(div().ml_2().flex_1().flex().gap_0p5().child(tab("Race", Overlay::Race)).child(tab("A/B test", Overlay::AbTest)))
+        let header = div().flex_shrink_0().flex().items_center().gap_2()
+            .child(div().flex().gap_0p5().child(tab("Race", Overlay::Race)).child(tab("A/B test", Overlay::AbTest)))
             .when(!show_form, |d| d.child(small_button(c, "race-new", if ab { "New A/B test" } else { "New race" }).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(f) = this.orchestration.race.as_mut() {
                     f.show_form = true;
                 }
                 cx.notify();
             }))));
-        Some(backdrop.child(panel.child(header).children(form).children(boards)).into_any_element())
+        let (dialog, panel) = self.dialog("race", 760.0, IconName::Flag, if ab { "A/B test" } else { "Race mode" }, Some(header.into_any_element()), c, Self::dismiss_overlay, cx);
+        Some(dialog.show(panel.children(form).children(boards)))
     }
 
     fn render_results_body(&self, race: &str, panes: Vec<Pane>, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -1250,9 +1253,22 @@ impl Root {
         let panes: Vec<Pane> = self.state.read(cx).all_panes().filter(|p| p.race_id.as_deref() == Some(race.as_str())).cloned().collect();
         let ab = race.starts_with("ab-");
         let body = if panes.is_empty() { div().text_xs().text_color(c.muted).child("These agents have been closed.") } else { self.render_results_body(&race, panes.clone(), c, cx) };
-        let (backdrop, panel) = self.dialog("race-results", 860.0, c, Self::close_race_results, cx);
         let refresh = small_button(c, "results-refresh", "Refresh").on_click(cx.listener(move |this, _, _, cx| this.load_race_numbers(panes.clone(), true, cx)));
-        Some(backdrop.child(panel.child(div().flex().items_center().gap_2().child(div().flex_1().text_sm().child(if ab { "A/B test results" } else { "Race results" })).child(refresh)).child(body)).into_any_element())
+        let (dialog, panel) = self.dialog("race-results", 860.0, IconName::ChartColumn, if ab { "A/B test results" } else { "Race results" }, Some(refresh.into_any_element()), c, Self::close_race_results, cx);
+        Some(dialog.show(panel.child(body)))
+    }
+}
+
+/// A dialog's frame round the panel it gets in [`Framed::show`].
+struct Framed {
+    backdrop: Stateful<Div>,
+    frame: Stateful<Div>,
+    inset: Div,
+}
+
+impl Framed {
+    fn show(self, panel: impl IntoElement) -> AnyElement {
+        self.backdrop.child(self.frame.child(self.inset.child(panel))).into_any_element()
     }
 }
 

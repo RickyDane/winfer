@@ -122,7 +122,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_CODE_WEB=1`: winfer code panes show the chat, whatever the setting
 - `WINFER_NATIVE_PROMPT=…`: the start prompt of those panes
 - `WINFER_NATIVE_MODEL=claude/haiku`: the model of those panes
-- `WINFER_NATIVE_CODE_DEMO=1` (`welcome`, `draft`, `fast`, `model`, `effort`, `mode`, `diff`, `phone`, `agents`, `setup`, `setup-failed`, `limit`, `rows`, `steps`, `compact`): chat panes play a scripted session instead of starting a process, to check the styling without a login
+- `WINFER_NATIVE_CODE_DEMO=1` (`welcome`, `draft`, `btw`, `fast`, `model`, `effort`, `mode`, `diff`, `phone`, `agents`, `setup`, `setup-failed`, `limit`, `rows`, `steps`, `compact`): chat panes play a scripted session instead of starting a process, to check the styling without a login
 - `WINFER_NATIVE_CODE_DEMO=swarm` (`swarm-stalled`, `swarm-done`; `swarm-timeline`, `swarm-messages`, `swarm-post`, `swarm-worker` also open the swarm view on that tab or pick): an Antigravity `/swarm` run with its board, for the dock line and the timeline
 - `WINFER_NATIVE_DEMO_MODELS="backend=codex/gpt-6.1-sol,…"` (with a code or Home demo): the chat of the pane with that title switches to that model after its script, so thread logos differ
 - `WINFER_NATIVE_HOME_DEMO=1` with `WINFER_NATIVE_CODE_DEMO=home`: Home with a light, a forked, a remote and a merged task whose chats play scripts (use a throwaway `WINFER_NATIVE_IDENTIFIER`); `WINFER_NATIVE_HOME_TASK=2` (or `2/backend`) opens that task's chat; `WINFER_NATIVE_HOME_DEMO=archived` starts with the forked and merged tasks and a shell archived
@@ -152,6 +152,6 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
   calls `spawn_agent`, as through winfer's MCP tools; the answer goes to stderr). E.g.
   `keys:new-pane-default-agent,enter,new-pane-default-agent,enter,move:2-1-bottom`
 - `WINFER_NATIVE_GROUP=2..4` (with `WINFER_NATIVE_SPAWN`): groups the active workspace's first panes side by side and shows the group; `WINFER_NATIVE_GROUP_DRAG=<n>` also shows pane n (0-based) dragged over the group's sidebar card, with its drop hint
-- `WINFER_NATIVE_LAYER=palette|new-pane|shortcuts|race|abtest|branch|page:<plugin>/<page>|broadcast|recipes|sessions|side-terminal|settings:<page>|file:<path>`: opens that layer at launch; `new-thread[+others][+shared][+branch][+branch=<name>][:query]` opens the New thread dialog (other harnesses open, no worktree, keyboard in Branch with its suggestions, name typed there, searching for query)
+- `WINFER_NATIVE_LAYER=palette|new-pane|shortcuts|race|abtest|branch|model|usage-info|page:<plugin>/<page>|broadcast|recipes|sessions|side-terminal|settings:<page>|file:<path>`: opens that layer at launch; `new-thread[+others][+shared][+branch][+branch=<name>][:query]` opens the New thread dialog (other harnesses open, no worktree, keyboard in Branch with its suggestions, name typed there, searching for query)
 - `WINFER_NATIVE_HOOK_FILE=<path>`: writes the hook server's address and token there, for test clients
 - `WINFER_CHROME=<path>`: uses this browser (a backend setting)

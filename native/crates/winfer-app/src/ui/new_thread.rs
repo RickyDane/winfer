@@ -4,7 +4,7 @@
 //! collapsed `"Other harnesses ▸"` list (WinferCode is shown by default). Starting opens the
 //! focused thread immediately with its composer (or terminal) focused and sends no initial turn.
 
-use crate::theme::{ICON_SM, ICON_XS, R_LG, R_MD, R_SM, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XS};
+use crate::theme::{ICON_SM, ICON_XS, R_MD, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
 use super::home::FirstMessage;
 use super::settings_kit::{seg_item, seg_track, switch};
 use super::sidebar::monogram_tile;
@@ -966,15 +966,7 @@ impl Root {
         let enter_hint = if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl↵" };
 
         Some(
-            div()
-                .id("new-thread-backdrop")
-                .absolute()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(c.scrim)
-                .occlude()
+            crate::ui::kit::modal_backdrop(c, "new-thread-backdrop")
                 .track_focus(&focus)
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                     // Enter picks the highlighted row; ⌘Enter (Ctrl+Enter) starts the thread.
@@ -1016,38 +1008,20 @@ impl Root {
                     this.close_new_thread(cx);
                 }))
                 .child(
-                    div()
-                        .id("new-thread-card")
-                        .w(px(560.0))
-                        .rounded(R_LG)
-                        .border_1()
-                        .border_color(c.border_strong)
-                        .bg(c.float)
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    crate::ui::kit::modal_frame(c, "new-thread-card")
+                        .w(px(578.0))
                         // Header: what this is, and the way out.
                         .child(
-                            div().flex().items_center().gap(SP_5).px(px(18.0)).pt(px(16.0)).pb(SP_6)
-                                .child(div().size(px(30.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).bg(c.raised).border_1().border_color(c.border_strong).shadow(crate::ui::kit::shadow_xs(c))
-                                    .child(Icon::new(IconName::SquarePen).size(ICON_SM).text_color(c.fg)))
-                                .child(div().flex_1().min_w_0().flex().flex_col()
-                                    .child(div().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("New thread"))
-                                    .child(div().text_size(T_SM).text_color(c.muted).child("Pick where it runs and who runs it.")))
-                                .child(
-                                    crate::ui::kit::icon_button(c, "nt-close", false)
-                                        .tooltip(tip("Close (Esc)"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.close_new_thread(cx);
-                                        }))
-                                        .child(Icon::new(IconName::X).size(ICON_SM)),
-                                ),
+                            crate::ui::kit::modal_head(c, Some(IconName::SquarePen), "New thread")
+                                .child(div().flex_shrink_0().text_size(T_SM).text_color(c.subtle).child("Pick where it runs and who runs it."))
+                                .child(crate::ui::kit::kbd_key(c, "esc"))
+                                .child(crate::ui::kit::modal_close(c, "nt-close").on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_new_thread(cx);
+                                }))),
                         )
                         // Body: where, then the options.
                         .child(
-                            div().flex().flex_col().px(px(18.0)).pb(SP_4)
+                            crate::ui::kit::modal_inset(c).px(px(18.0)).pt(px(16.0)).pb(SP_4)
                                 .child(div().pb(SP_5).child(where_block))
                                 .children(harness_row)
                                 .children(worktree_row)
@@ -1058,15 +1032,8 @@ impl Root {
                         )
                         // Footer: what starting does, Cancel and Start.
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(SP_5)
-                                .px(px(18.0))
-                                .py(SP_6)
-                                .border_t_1()
-                                .border_color(c.border)
-                                .bg(c.panel)
+                            crate::ui::kit::modal_foot()
+                                .pl(SP_3)
                                 .child(div().flex_1().min_w_0().truncate().text_size(T_SM).text_color(c.subtle).child(footer_hint))
                                 .child(
                                     crate::ui::kit::btn(c, "nt-cancel", Look::Ghost, Size::Md, true)

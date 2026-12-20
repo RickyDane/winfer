@@ -1,7 +1,7 @@
 //! Dialogs for starting and inspecting agents: new pane, model picker, worktree changes
 //! (port of `NewPaneDialog.tsx`, `ModelPicker.tsx` and `DiffView.tsx`).
 
-use crate::theme::{T_LG, T_MD, T_SM, T_XS};
+use crate::theme::{T_MD, T_SM, T_XS};
 use super::commands::{Command, PaneRef};
 use crate::ui::diff_view::{DiffView, DiffViewEvent};
 use super::*;
@@ -374,14 +374,16 @@ impl Root {
                     .when(on, |d| d.child(Icon::new(IconName::Check).size(px(12.0)).text_color(c.accent))),
             );
         }
-        let key = |k: &'static str| div().rounded_sm().border_1().border_color(c.edge).bg(c.panel).px_1().text_size(px(10.5)).text_color(c.muted).child(k);
-        let hint = |k: &'static str, label: &'static str| div().flex().items_center().gap_1().child(key(k)).child(label);
+        let hint = |k: &'static str, label: &'static str| div().flex().items_center().gap_1().child(crate::ui::kit::kbd_key(c, k)).child(label);
+        let head = crate::ui::kit::modal_head(c, Some(IconName::Plus), format!("New {agent}"))
+            .child(div().flex_shrink_0().max_w(px(200.0)).truncate().text_size(T_SM).text_color(c.subtle).child(ws_name))
+            .child(crate::ui::kit::kbd_key(c, "esc"))
+            .child(crate::ui::kit::modal_close(c, "new-pane-x").on_click(cx.listener(|this, _, _, cx| this.close_overlay(cx))));
         Some(
-            div().id("new-pane-backdrop").absolute().size_full().flex().items_start().justify_center().pt(px(90.0)).bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            crate::ui::kit::modal_backdrop(c, "new-pane-backdrop").items_start().pt(px(90.0))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_overlay(cx)))
                 .child(
-                    div().id("new-pane").w(px(600.0)).max_h(px(660.0)).flex().flex_col().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.edge).bg(c.raised).shadow_2xl()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    crate::ui::kit::modal_frame(c, "new-pane").w(px(618.0)).max_h(px(680.0))
                         .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
                             if let Some(d) = this.new_pane.as_mut() {
                                 d.index = (d.index + 1).min(count.saturating_sub(1));
@@ -396,23 +398,19 @@ impl Root {
                             cx.stop_propagation();
                             cx.notify();
                         }))
+                        .child(head)
                         .child(
-                            div().flex().flex_col().gap_3().px_5().pt_4().pb_3p5()
-                                .child(div().flex().items_center().gap_2()
-                                    .child(div().size(px(26.0)).flex().items_center().justify_center().rounded_lg().bg(Hsla { a: 0.14, ..c.accent }).text_color(c.accent).child(Icon::new(IconName::Plus).size(px(14.0))))
-                                    .child(div().flex_1().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("New {agent}")))
-                                    .child(div().rounded_md().bg(c.hover).px_2().py_0p5().text_size(px(11.5)).text_color(c.muted).truncate().child(ws_name)))
-                                .child(picker),
+                            crate::ui::kit::modal_inset(c)
+                                .child(div().px_4().pt_3p5().pb_3().child(picker))
+                                .child(div().flex().items_center().gap_2p5().px_4().h(px(44.0)).border_t_1().border_b_1().border_color(c.border)
+                                    .child(Icon::new(IconName::GitBranch).size(px(15.0)).text_color(c.subtle))
+                                    .child(div().flex_1().child(Input::new(&dialog.input).appearance(false))))
+                                .child(list),
                         )
-                        .child(div().flex().items_center().gap_2p5().px_5().h(px(46.0))
-                            .child(Icon::new(IconName::GitBranch).size(px(15.0)).text_color(c.subtle))
-                            .child(div().flex_1().child(Input::new(&dialog.input).appearance(false))))
-                        .child(list)
                         .child(
-                            div().flex().flex_col().gap_1p5().px_5().py_2p5()
-                                .when_some(dialog.error.clone(), |d, e| d.child(div().text_xs().text_color(c.danger).child(e)))
-                                .child(div().flex().items_center().gap_3().text_size(T_XS).text_color(c.subtle)
-                                    .child(hint("↑↓", "choose")).child(hint("↩", "open")).child(hint(if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+↩" }, "without worktree")).child(hint("esc", "cancel"))),
+                            crate::ui::kit::modal_foot().justify_start().gap_3().text_size(T_XS).text_color(c.subtle)
+                                .when_some(dialog.error.clone(), |d, e| d.child(div().flex_1().min_w_0().truncate().text_color(c.danger).child(e)))
+                                .child(hint("↑↓", "choose")).child(hint("↩", "open")).child(hint(if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+↩" }, "without worktree")),
                         ),
                 )
                 .into_any_element(),
@@ -514,9 +512,15 @@ impl Root {
             _ => content = content.child(div().p_5().text_xs().text_color(c.muted).child("Focus an agent pane first.")),
         }
         Some(
-            div().id("model-backdrop").absolute().size_full().flex().justify_center().pt(px(120.0)).bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            crate::ui::kit::modal_backdrop(c, "model-backdrop").items_start().pt(px(120.0))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_overlay(cx)))
-                .child(div().id("model").w(px(480.0)).h_auto().overflow_hidden().rounded_xl().border_1().border_color(c.edge).bg(c.raised).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(content))
+                .child(
+                    crate::ui::kit::modal_frame(c, "model").w(px(498.0))
+                        .child(crate::ui::kit::modal_head(c, Some(IconName::Cpu), "Model")
+                            .child(crate::ui::kit::kbd_key(c, "esc"))
+                            .child(crate::ui::kit::modal_close(c, "model-x").on_click(cx.listener(|this, _, _, cx| this.close_overlay(cx)))))
+                        .child(crate::ui::kit::modal_inset(c).child(content)),
+                )
                 .into_any_element(),
         )
     }
@@ -676,7 +680,7 @@ impl Root {
         let pane = dialog.pane.clone();
         let info = dialog.info.clone();
         let remote = dialog.remote.is_some();
-        let button = move |id: &'static str, icon: IconName| div().id(id).rounded_sm().p_1p5().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)).child(Icon::new(icon).size(px(14.0)));
+        let button = move |id: &'static str, icon: IconName| crate::ui::kit::icon_button(c, id, true).child(Icon::new(icon).size(px(14.0)));
         let view = dialog.view.clone();
         view.update(cx, |v, _| (v.colors, v.mono) = (c, mono.clone()));
         let summary = dialog.files.map(|_| {
@@ -691,35 +695,34 @@ impl Root {
         };
         let (merge_target, discard_target) = (pane.clone(), pane);
         Some(
-            div().id("diff-backdrop").absolute().size_full().flex().items_center().justify_center().p_6().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            crate::ui::kit::modal_backdrop(c, "diff-backdrop").p_6()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.diff_pane_id = None)))
                 .child(
-                    div().id("diff").w_full().max_w(px(1600.0)).h_full().flex().flex_col().overflow_hidden().rounded_xl().border_1().border_color(c.edge).bg(c.panel)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    crate::ui::kit::modal_frame(c, "diff").w_full().max_w(px(1618.0)).h_full()
                         .child(
-                            div().flex().items_center().gap_3().px_4().py_3()
-                                .child(Icon::new(IconName::GitBranch).size(px(15.0)).text_color(c.accent))
-                                .child(
-                                    div().flex_1().min_w_0().flex().flex_col().font_family(mono.clone())
-                                        .child(div().text_size(T_MD).child(format!("{} → {}", info.branch, info.base)))
-                                        .child(div().text_size(T_XS).text_color(c.subtle).truncate().child(info.path.clone())),
-                                )
-                                .when_some(summary, |d, t| d.child(div().text_xs().text_color(c.muted).child(t)))
-                                .child(button("diff-files-toggle", IconName::PanelLeft).on_click(cx.listener(move |_, _, window, cx| view.update(cx, |v, cx| v.toggle_list(window, cx)))))
-                                .child(button("diff-refresh", IconName::RefreshCw).on_click(cx.listener(|this, _, _, cx| this.reload_diff(cx))))
+                            div().h(px(34.0)).mb(px(6.0)).flex_shrink_0().flex().items_center().gap_2p5().pl(px(10.0)).pr_0p5()
+                                .child(Icon::new(IconName::GitBranch).size(px(14.0)).text_color(c.accent))
+                                .child(div().flex_shrink_0().max_w(relative(0.5)).truncate().font_family(mono.clone()).text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(format!("{} → {}", info.branch, info.base)))
+                                .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(info.path.clone()))
+                                .when_some(summary, |d, t| d.child(div().flex_shrink_0().text_xs().text_color(c.muted).child(t)))
+                                .child(button("diff-files-toggle", IconName::PanelLeft).tooltip(crate::ui::kit::tip("Files")).on_click(cx.listener(move |_, _, window, cx| view.update(cx, |v, cx| v.toggle_list(window, cx)))))
+                                .child(button("diff-refresh", IconName::RefreshCw).tooltip(crate::ui::kit::tip("Refresh")).on_click(cx.listener(|this, _, _, cx| this.reload_diff(cx))))
+                                .when(!remote, |d| d.child(button("diff-discard", IconName::Trash).tooltip(crate::ui::kit::tip("Discard the worktree")).on_click(cx.listener(move |this, _, window, cx| {
+                                    this.update_state(cx, |s| s.diff_pane_id = None);
+                                    this.execute(Command::DiscardWorktree(PaneRef::Id(discard_target.clone())), window, cx);
+                                }))))
                                 .when(!remote, |d| d.child(
                                     crate::ui::kit::btn(c, "diff-merge", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Sm, true)
+                                        .ml_1()
                                         .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::MergeWorktree(PaneRef::Id(merge_target.clone())), window, cx)))
                                         .child(Icon::new(IconName::GitMerge).size(crate::theme::ICON_XS))
                                         .child(format!("Merge into {}", info.base)),
                                 ))
-                                .when(!remote, |d| d.child(button("diff-discard", IconName::Trash).on_click(cx.listener(move |this, _, window, cx| {
-                                    this.update_state(cx, |s| s.diff_pane_id = None);
-                                    this.execute(Command::DiscardWorktree(PaneRef::Id(discard_target.clone())), window, cx);
-                                }))))
-                                .child(button("diff-close", IconName::X).on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.diff_pane_id = None)))),
+                                .child(div().w_1())
+                                .child(crate::ui::kit::kbd_key(c, "esc"))
+                                .child(crate::ui::kit::modal_close(c, "diff-close").on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.diff_pane_id = None)))),
                         )
-                        .child(div().flex_1().min_h_0().font_family(mono.clone()).text_size(T_SM).child(body)),
+                        .child(crate::ui::kit::modal_inset(c).font_family(mono.clone()).text_size(T_SM).child(body)),
                 )
                 .into_any_element(),
         )

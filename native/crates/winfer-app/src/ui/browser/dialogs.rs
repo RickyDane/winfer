@@ -1,10 +1,11 @@
 //! The panel's sheet for a page's JavaScript dialog (`alert`/`confirm`/`prompt`/`beforeunload`).
 
-use crate::theme::{T_MD, T_SM};
+use crate::theme::T_SM;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use serde_json::Value;
@@ -68,20 +69,11 @@ pub fn render_js_dialog<V: 'static>(
     };
 
     let escape = dlg.escape_accepts();
-    let card = div()
-        .id("browser-js-dialog")
-        .w(px(360.0))
+    use crate::ui::kit::{self, Look, Size};
+    let card = kit::modal_frame(c, "browser-js-dialog")
+        .w(px(378.0))
         .max_w(gpui_kit::relative(0.92))
-        .p_4()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .rounded_lg()
-        .border_1()
-        .border_color(c.border_strong)
-        .bg(c.raised)
         .text_color(c.fg)
-        .shadow_lg()
         .occlude()
         .capture_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
             if e.keystroke.key == "escape" {
@@ -92,62 +84,24 @@ pub fn render_js_dialog<V: 'static>(
                 cx.stop_propagation();
             }
         }))
-        .child(div().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).child(title))
-        .child(div().id("js-dialog-message").max_h(px(180.0)).overflow_y_scroll().text_size(T_SM).text_color(c.muted).whitespace_normal().child(body))
-        .when_some(dlg.prompt_input.clone(), |d, input| {
-            d.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(c.border_strong)
-                    .bg(c.panel)
-                    .child(Input::new(&input).appearance(false)),
-            )
-        })
+        .child(kit::modal_head(c, Some(IconName::Globe), title))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_2()
+            kit::modal_inset(c)
+                .p_4()
+                .gap_3()
+                .child(div().id("js-dialog-message").max_h(px(180.0)).overflow_y_scroll().text_size(T_SM).text_color(c.muted).whitespace_normal().child(body))
+                .when_some(dlg.prompt_input.clone(), |d, input| d.child(kit::field_box(c, false).child(div().flex_1().min_w_0().child(Input::new(&input).appearance(false))))),
+        )
+        .child(
+            kit::modal_foot()
                 .when(!is_alert, |d| {
-                    d.child(
-                        div()
-                            .id("js-dialog-cancel")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(c.border_strong)
-                            .text_size(T_SM)
-                            .text_color(c.fg)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(c.hover))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_respond(this, false, window, cx);
-                            }))
-                            .child(cancel_label),
-                    )
+                    d.child(kit::btn(c, "js-dialog-cancel", Look::Line, Size::Sm, true).on_click(cx.listener(move |this, _, window, cx| {
+                        on_respond(this, false, window, cx);
+                    })).child(cancel_label))
                 })
-                .child(
-                    div()
-                        .id("js-dialog-ok")
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(c.accent)
-                        .text_size(T_SM)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c.on_accent)
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_respond(this, true, window, cx);
-                        }))
-                        .child(ok_label),
-                ),
+                .child(kit::btn(c, "js-dialog-ok", Look::Primary, Size::Sm, true).on_click(cx.listener(move |this, _, window, cx| {
+                    on_respond(this, true, window, cx);
+                })).child(ok_label)),
         );
 
     let backdrop = div()
@@ -158,7 +112,7 @@ pub fn render_js_dialog<V: 'static>(
         .flex()
         .items_center()
         .justify_center()
-        .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.35))
+        .bg(c.scrim)
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
