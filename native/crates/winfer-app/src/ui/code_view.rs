@@ -132,6 +132,10 @@ pub struct CodeView {
     input: Entity<TextareaState>,
     seen_rev: u64,
     flipped: HashSet<String>,
+    /// The swarm view's opened folds and long messages.
+    pub(super) swarm_folds: HashSet<String>,
+    /// The finished swarm (board id) whose receipt the user dismissed.
+    pub(super) swarm_dismissed: Option<String>,
     toggled: HashMap<String, (u64, bool)>,
     toggle_seq: u64,
     /// A card was opened at the bottom: scroll to the end once it is laid out so the whole body shows.
@@ -1151,7 +1155,7 @@ impl CodeView {
         list.set_follow_mode(FollowMode::Tail);
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None, steps: Vec::new(), step_jump: None, step_pin: None, md: Default::default() }
+        Self { dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, swarm_folds: HashSet::new(), swarm_dismissed: None, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None, steps: Vec::new(), step_jump: None, step_pin: None, md: Default::default() }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -1933,7 +1937,7 @@ impl CodeView {
     fn live(&self, cx: &App) -> bool {
         let st = &self.model.read(cx).state;
         let tree = if st.swarm_board().is_some() { st.tree_agents(now_ms()) } else { Vec::new() };
-        let tree_needs_tick = !tree.is_empty() && !tree.iter().all(|t| t.waiting());
+        let tree_needs_tick = (!tree.is_empty() && !tree.iter().all(|t| t.waiting())) || st.swarm_board().is_some_and(|b| b.active());
         st.busy || st.tasks.iter().any(|t| t.ev.agent.is_some() && t.running()) || st.live_log_task().is_some() || self.dictation.is_some() || tree_needs_tick
     }
 
@@ -2251,7 +2255,7 @@ fn col_inset(el: impl IntoElement, tight: bool) -> Div {
 }
 
 /// Edge-aligned dock wrapper so the composer (and its attached strips) matches left/right/bottom pane margins.
-fn dock_inset(el: impl IntoElement, tight: bool) -> Div {
+pub(super) fn dock_inset(el: impl IntoElement, tight: bool) -> Div {
     let edge = if tight { px(6.0) } else { px(8.0) };
     div().w_full().min_w_0().px(edge).child(el)
 }
@@ -3651,160 +3655,6 @@ impl CodeView {
         Some(dock_inset(div().mb_2().px(SP_2).flex().flex_col().gap(SP_3).child(line).child(links), false).into_any_element())
     }
 
-    /// The live subagents (or swarm workers) above the composer, in the sub-threads row's calm
-    /// style: a borderless header (provider discs, "N subagents", the colored state, time), and
-    /// when open a clean row per agent: status dot, name and description, tool count and time, stop
-    /// while it runs, a chevron into its output. The step it is on shows under its name.
-    fn render_agent_tree(&self, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::ui::root::thread_view::{agent_state_line, card_head, render_model_stack, sub_state_color};
-        let st = &self.model.read(cx).state;
-        let now = now_ms();
-        // Subagents have their rows in the transcript; only a swarm keeps its tree up here.
-        let board = st.swarm_board();
-        board?;
-        let agents = st.tree_agents(now);
-        if agents.is_empty() {
-            return None;
-        }
-        let scale = if self.pane_size.width / px(1.0) < 440.0 { 0.92 } else { 1.0 };
-        let running = agents.iter().filter(|t| t.running()).count();
-        let waiting = agents.iter().filter(|t| t.waiting()).count();
-        let failed = agents.iter().filter(|t| t.ev.status.as_deref() == Some("failed")).count();
-        let stopped = agents.iter().filter(|t| t.ev.status.as_deref() == Some("stopped")).count();
-        let finished = agents.len().saturating_sub(running + waiting + failed + stopped);
-        // Collapsed until the user opens it (`flipped` holds the opened ones); a subagent's own
-        // permission request or question is in the approval area above the composer either way.
-        let open = self.flipped.contains("agent-tree");
-        let (state_text, tone) = agent_state_line(running, waiting, finished, stopped, failed, true);
-        let n = agents.len();
-        let title = match board.and_then(|b| b.ev.title.as_deref()).filter(|t| !t.is_empty() && *t != "Swarm") {
-            Some(title) => format!("Swarm · {title}"),
-            None => format!("{n} worker{}", if n == 1 { "" } else { "s" }),
-        };
-        let marks: Vec<String> = agents.iter().map(|t| crate::ui::root::thread_view::subagent_mark(st, t.ev.model.as_deref())).collect();
-        let marks: Vec<&str> = marks.iter().map(String::as_str).collect();
-        let first = agents.iter().map(|t| t.started_at).min().unwrap_or(now);
-        let end = if agents.iter().any(|t| t.active()) { now } else { agents.iter().filter_map(|t| t.ended_at).max().unwrap_or(now) };
-        let board_btn = board.map(|b| {
-            let bid = b.ev.id.clone();
-            let posts = b.ev.tools.unwrap_or(0);
-            let label = if posts > 0 { format!("Board · {posts}") } else { "Board".to_string() };
-            div()
-                .id("cw-swarm-board-btn")
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap_1()
-                .h(px(20.0))
-                .px_1p5()
-                .rounded_md()
-                .border_1()
-                .border_color(c.edge)
-                .bg(c.hover)
-                .text_size(T_XS)
-                .text_color(c.fg)
-                .cursor_pointer()
-                .hover(move |d| d.border_color(c.accent).text_color(c.accent))
-                .tooltip(tip("Open live swarm message board"))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    let id = bid.clone();
-                    this.model.update(cx, |m, cx| { m.state.open_task_log(&id); m.flush(cx); cx.notify(); });
-                }))
-                .child(Icon::new(IconName::MessageSquareText).size(px(11.0)).text_color(c.accent))
-                .child(label)
-                .into_any_element()
-        });
-        let head = card_head("cw-agents-head".into(), c, scale, render_model_stack(&marks, 22.0, c.raised, c), title, state_text, sub_state_color(tone, c), &elapsed(end.saturating_sub(first)), open, board_btn)
-            .debug_selector(|| "cw-agents-head".to_string())
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle("agent-tree", open, cx)));
-        let mut wrap = div().mb_2().w_full().flex().flex_col().gap_0p5().child(head);
-        if !open {
-            return Some(dock_inset(wrap, false).into_any_element());
-        }
-        let mut list = div().w_full().pl(px(30.0)).pr_1().flex().flex_col();
-        if let Some(b) = board {
-            if let Some(last_post) = b.ev.last.clone().filter(|s| !s.is_empty()) {
-                let bid = b.ev.id.clone();
-                list = list.child(
-                    div()
-                        .id("cw-swarm-last-post")
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .h(px(22.0))
-                        .mb_1()
-                        .px_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(c.hover))
-                        .tooltip(tip("Open live swarm message board"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = bid.clone();
-                            this.model.update(cx, |m, cx| { m.state.open_task_log(&id); m.flush(cx); cx.notify(); });
-                        }))
-                        .child(Icon::new(IconName::MessageSquareText).size(px(11.0)).text_color(c.accent))
-                        .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.muted).child(last_post)),
-                );
-            }
-        }
-        for (i, t) in agents.iter().enumerate() {
-            let id = t.ev.id.clone();
-            let live = t.running();
-            // Only a task that really runs spins in its disc's place; the dot says the rest.
-            let dot = match t.ev.status.as_deref() {
-                _ if live => c.accent,
-                Some("waiting") => c.warning,
-                Some("failed") => c.danger,
-                Some("stopped") => c.subtle,
-                _ => c.success,
-            };
-            let kind = t.ev.agent.clone().unwrap_or_default();
-            let description = t.ev.description.clone().or(t.ev.title.clone()).filter(|d| *d != kind).unwrap_or_default();
-            let mut meta = Vec::new();
-            if t.waiting() { meta.push("waiting".to_string()); }
-            if let Some(n) = t.ev.tools { meta.push(format!("{n} tool{}", if n == 1 { "" } else { "s" })); }
-            meta.push(elapsed(t.elapsed_ms(now)));
-            // The step it is on (or the last it took), also nested tool calls.
-            let step = t.recent_lines.last().cloned();
-            let id_log = id.clone();
-            let mark = crate::ui::root::thread_view::subagent_mark(st, t.ev.model.as_deref());
-            list = list.child(
-                div().id(SharedString::from(format!("agt-row-{id}"))).debug_selector({ let id = id.clone(); move || format!("agt-row-{id}") }).group(SharedString::from(format!("grp-agt-{id}"))).w_full().flex().items_center().justify_between().gap_2().py_1p5()
-                    .when(i + 1 < n, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
-                    .cursor_pointer().text_color(c.muted).hover(move |d| d.text_color(c.fg))
-                    .tooltip(tip("Open its output"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let id = id_log.clone();
-                        this.model.update(cx, |m, cx| { m.state.open_task_log(&id); m.flush(cx); cx.notify(); });
-                    }))
-                    .child(
-                        div().flex_1().min_w_0().flex().items_center().gap_2()
-                            .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(dot))
-                            .child(crate::ui::root::model_badge::calm_disc(c, &mark, c.raised, 16.0))
-                            .child(
-                                div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
-                                    .child(
-                                        div().flex().items_center().gap_1p5().min_w_0()
-                                            .child(div().flex_shrink_0().max_w(relative(0.5)).truncate().text_size(px(12.5 * scale)).font_weight(FontWeight::MEDIUM).when(live, |d| d.text_color(c.fg)).child(kind))
-                                            .child(div().flex_1().min_w_0().truncate().text_size(px(11.5 * scale)).text_color(c.subtle).child(description)),
-                                    )
-                                    .children(step.map(|line| div().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.0 * scale)).text_color(if live { c.muted } else { c.subtle }).child(line))),
-                            ),
-                    )
-                    .child(
-                        div().flex().items_center().gap_1p5().flex_shrink_0()
-                            .child(div().font_family(mono.clone()).text_size(px(10.5 * scale)).text_color(c.subtle).child(meta.join(" · ")))
-                            .child(div().flex().opacity(0.55).group_hover(SharedString::from(format!("grp-agt-{id}")), |d| d.opacity(1.0)).child(Icon::new(IconName::ChevronRight).size(px(13.0)).text_color(c.fg))),
-                    ),
-            );
-        }
-        let cap = (self.pane_size.height / px(1.0) * 0.35).clamp(96.0, 280.0);
-        wrap = wrap.child(div().id("cw-agents-body").max_h(px(cap)).overflow_y_scroll().child(list));
-        Some(dock_inset(rise(wrap, "cw-agents", 0, 6.0), false).into_any_element())
-    }
-
     fn render_approval(&mut self, a: &Approval, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> AnyElement {
         let (id, model) = (a.id.clone(), self.model.clone());
         let decide = |label: &'static str, key_hint: &'static str, decision: Decision, primary: bool, key: String, model: Entity<CodeModel>, id: String| {
@@ -4731,7 +4581,7 @@ impl Render for CodeView {
         let text = self.draft(cx);
         let popup = self.render_popup(&text, c, cx);
         let plan = if show_plan { self.render_plan(c, cx) } else { None };
-        let agent_tree = self.render_agent_tree(c, mono.clone(), cx);
+        let agent_tree = self.render_swarm_dock(c, mono.clone(), cx);
         let limit_wait = self.render_limit_wait(c, cx);
         let shown = self.model.read(cx).state.shown_approval(shown_sub.as_deref()).cloned();
         // A question in the main chat moves into the composer; the thread keeps one waiting line.
@@ -4752,6 +4602,11 @@ impl Render for CodeView {
         let this = cx.entity();
         let sub_header = self.sub_crumb(c, cx).filter(|_| !self.host_header).map(|crumb| Self::render_sub_header(&this, crumb, c));
         let in_main = shown_sub.is_none();
+        let swarm_view = if in_main { self.render_swarm_view(c, mono.clone(), cx) } else { None };
+        let (transcript, steps_rail, jump) = match swarm_view {
+            Some(view) => (view, None, None),
+            None => (transcript, steps_rail, jump),
+        };
         let preview = self.preview.clone().map(|image| {
             div()
                 .id("cw-lightbox")
@@ -5753,6 +5608,87 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn swarm_dock_opens_its_timeline_in_the_transcripts_place(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::protocol::parse_line;
+        use crate::code::session::CodeModel;
+        use crate::code::state::{SwarmPick, now_ms};
+        use crate::model::AppState;
+        use gpui_kit::{AppContext, Modifiers};
+        use serde_json::json;
+
+        cx.update(gpui_kit::init);
+        let t0 = now_ms() as i64 - 10 * 60_000;
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| {
+                let mut m = CodeModel::for_test(app.clone());
+                for line in [
+                    json!({"type":"user","text":"/swarm build it"}),
+                    json!({"type":"task","id":"swarm-board:s1","agent":"swarm-board","title":"Web OS","description":"Build it, then verify.","tools":4,"status":"running"}),
+                    json!({"type":"task","id":"w1","agent":"shell","title":"shell","status":"running","last":"Edit Desktop.tsx"}),
+                    json!({"type":"task","id":"w2","agent":"verifier","title":"verifier","status":"waiting"}),
+                    json!({"type":"task_log","id":"swarm-board:s1","posts":[
+                        {"seq":1,"agent":"coordinator","kind":"brief","text":"@shell You own the shell.","time":"12:30:00","at":t0},
+                        {"seq":2,"agent":"coordinator","kind":"brief","text":"@verifier You are QA. WAIT for `[ready-for-verify]` from @shell.","time":"12:30:01","at":t0 + 1000},
+                        {"seq":3,"agent":"shell","text":"@verifier [ready-for-verify] Scaffold builds.","time":"12:34:00","at":t0 + 4 * 60_000},
+                        {"seq":4,"agent":"verifier","text":"@shell Is the taskbar meant to wrap?","time":"12:36:00","at":t0 + 6 * 60_000},
+                    ]}),
+                ] {
+                    m.state.apply(parse_line(&line.to_string()).expect("an event"));
+                }
+                m
+            });
+            CodeView::new(model, app, window, cx)
+        });
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..2 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        draw(vcx);
+        let dock = vcx.debug_bounds("sw-dock").expect("the swarm's line above the composer");
+        assert!(vcx.debug_bounds("sw-view").is_none());
+        vcx.simulate_click(dock.center(), Modifiers::default());
+        draw(vcx);
+        assert!(vcx.debug_bounds("sw-view").is_some(), "the timeline takes the transcript's place");
+        assert!(vcx.debug_bounds("sw-dock").is_none(), "no second line while it's open");
+        assert!(vcx.debug_bounds("cw-composer-card").is_some(), "the composer stays");
+        for lane in ["sw-lane-coordinator", "sw-lane-shell", "sw-lane-verifier"] {
+            assert!(vcx.debug_bounds(lane).is_some(), "{lane}");
+        }
+        let dot = vcx.debug_bounds("sw-dot-3").expect("the handoff's dot");
+        vcx.simulate_click(dot.center(), Modifiers::default());
+        draw(vcx);
+        let pick = view.update(vcx, |v, cx| v.model.read(cx).state.swarm_view.clone().and_then(|v| v.pick));
+        assert_eq!(pick, Some(SwarmPick::Post(3)));
+        let lane = vcx.debug_bounds("sw-lane-verifier").unwrap();
+        vcx.simulate_click(lane.center(), Modifiers::default());
+        draw(vcx);
+        let pick = view.update(vcx, |v, cx| v.model.read(cx).state.swarm_view.clone().and_then(|v| v.pick));
+        assert_eq!(pick, Some(SwarmPick::Member("verifier".into())));
+        let close = vcx.debug_bounds("sw-close").unwrap();
+        vcx.simulate_click(close.center(), Modifiers::default());
+        draw(vcx);
+        assert!(vcx.debug_bounds("sw-view").is_none() && vcx.debug_bounds("sw-dock").is_some(), "back to the conversation");
+
+        // Finished, the line is a receipt until dismissed.
+        view.update(vcx, |v, cx| v.model.update(cx, |m, _| {
+            for line in [json!({"type":"task","id":"w1","status":"completed"}), json!({"type":"task","id":"w2","status":"completed"}), json!({"type":"task","id":"swarm-board:s1","status":"completed"})] {
+                m.state.apply(parse_line(&line.to_string()).expect("an event"));
+            }
+        }));
+        draw(vcx);
+        let x = vcx.debug_bounds("sw-dock-x").expect("a finished swarm's receipt can be dismissed");
+        vcx.simulate_click(x.center(), Modifiers::default());
+        draw(vcx);
+        assert!(vcx.debug_bounds("sw-dock").is_none());
+    }
+
+    #[gpui_kit::test]
     fn subagents_are_one_row_per_turn_that_opens_a_read_only_chat(cx: &mut gpui_kit::TestAppContext) {
         use super::CodeView;
         use crate::code::protocol::parse_line;
@@ -6634,7 +6570,7 @@ mod tests {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.model.update(cx, |m, cx| {
-                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(120)), file: None });
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(120)), file: None, posts: None });
                     cx.notify();
                 });
             });
@@ -6650,7 +6586,7 @@ mod tests {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.model.update(cx, |m, cx| {
-                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(160)), file: None });
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(160)), file: None, posts: None });
                     cx.notify();
                 });
             });
@@ -6680,7 +6616,7 @@ mod tests {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.model.update(cx, |m, cx| {
-                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(200)), file: None });
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(200)), file: None, posts: None });
                     cx.notify();
                 });
             });
@@ -6704,7 +6640,7 @@ mod tests {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.model.update(cx, |m, cx| {
-                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(230)), file: None });
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(230)), file: None, posts: None });
                     cx.notify();
                 });
             });
@@ -6733,7 +6669,7 @@ mod tests {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.model.update(cx, |m, cx| {
-                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(230)), file: Some("/tmp/bg-1.log".into()) });
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(230)), file: Some("/tmp/bg-1.log".into()), posts: None });
                     cx.notify();
                 });
             });

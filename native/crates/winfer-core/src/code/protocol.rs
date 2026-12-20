@@ -330,7 +330,8 @@ pub enum Ev {
     Sessions { sessions: Vec<SessionInfo> },
     ContextBreakdown { tokens: u64, #[serde(default)] parts: Option<Vec<ContextPart>> },
     Btw { id: String, #[serde(default)] answer: Option<String>, #[serde(default)] error: Option<String> },
-    TaskLog { id: String, #[serde(default)] text: Option<String>, #[serde(default)] file: Option<String> },
+    /// `posts`: a swarm board's posts, read (its board task only).
+    TaskLog { id: String, #[serde(default)] text: Option<String>, #[serde(default)] file: Option<String>, #[serde(default)] posts: Option<Vec<super::swarm::BoardPost>> },
     Models { models: Vec<ModelInfo> },
     Files { files: Vec<String> },
     /// `quiet`: only shown, not resumed (a settled thread's agent stands by).

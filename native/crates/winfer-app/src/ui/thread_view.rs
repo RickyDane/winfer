@@ -655,38 +655,6 @@ pub(in crate::ui) fn card_head(id: SharedString, c: Colors, scale: f32, discs: D
         .children(extra)
 }
 
-/// The calm state line of the subagents card, with its tone: running (accent) first, else
-/// failed (danger), else waiting/stopped (muted), else all done (green). Every state present is
-/// named, in the order running · waiting · done · stopped · failed.
-pub fn agent_state_line(running: usize, waiting: usize, done: usize, stopped: usize, failed: usize, swarm: bool) -> (String, SubStateTone) {
-    let mut parts = Vec::new();
-    if running > 0 {
-        parts.push(format!("{running} {}", if swarm { "working" } else { "running" }));
-    }
-    if waiting > 0 {
-        parts.push(format!("{waiting} waiting"));
-    }
-    if done > 0 {
-        parts.push(format!("{done} done"));
-    }
-    if stopped > 0 {
-        parts.push(format!("{stopped} stopped"));
-    }
-    if failed > 0 {
-        parts.push(format!("{failed} failed"));
-    }
-    let tone = if running > 0 {
-        SubStateTone::Working
-    } else if failed > 0 {
-        SubStateTone::Failed
-    } else if waiting > 0 || stopped > 0 {
-        SubStateTone::Idle
-    } else {
-        SubStateTone::Done
-    };
-    (parts.join(" · "), tone)
-}
-
 /// Renders the calm "T3 Code" style inline collapsible sub-threads header + indented list
 /// aligned to the chat column inside a `CodeView` conversation row.
 pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThreadsCard) -> AnyElement {
@@ -1724,16 +1692,6 @@ mod tests {
             waiting_status_line(&[r_work.clone(), r_done.clone()], true).as_deref(),
             Some("Coordinating 2 sub-agents · 1 working")
         );
-    }
-
-    #[::core::prelude::v1::test]
-    fn agent_state_line_names_every_state_and_picks_the_tone() {
-        use super::{SubStateTone::*, agent_state_line};
-        assert_eq!(agent_state_line(3, 0, 1, 0, 0, false), ("3 running · 1 done".to_string(), Working));
-        assert_eq!(agent_state_line(2, 0, 0, 0, 0, true), ("2 working".to_string(), Working));
-        assert_eq!(agent_state_line(0, 0, 2, 0, 1, false), ("2 done · 1 failed".to_string(), Failed));
-        assert_eq!(agent_state_line(0, 2, 0, 1, 0, true), ("2 waiting · 1 stopped".to_string(), Idle));
-        assert_eq!(agent_state_line(0, 0, 4, 0, 0, false), ("4 done".to_string(), Done));
     }
 
     #[::core::prelude::v1::test]

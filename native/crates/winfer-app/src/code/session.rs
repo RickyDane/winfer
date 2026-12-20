@@ -158,6 +158,20 @@ impl CodeModel {
                         }
                         continue;
                     }
+                    if let super::demo::Step::OpenSwarm(what) = &step {
+                        use crate::code::state::{SwarmPick, SwarmView};
+                        let what = *what;
+                        let _ = this.update(cx, |m, cx| {
+                            let pick = match what.split_once(':') {
+                                Some(("post", seq)) => seq.parse().ok().map(SwarmPick::Post),
+                                Some(("member", name)) => Some(SwarmPick::Member(name.to_string())),
+                                _ => None,
+                            };
+                            m.state.swarm_view = Some(SwarmView { messages: what == "messages", pick });
+                            cx.notify();
+                        });
+                        continue;
+                    }
                     if let super::demo::Step::OpenTaskLog(id) = &step {
                         let id = (*id).to_string();
                         let _ = this.update(cx, |m, cx| {
@@ -168,7 +182,7 @@ impl CodeModel {
                     }
                     let _ = match step {
                         super::demo::Step::Type(text) => tx.try_send(Msg::Input(text.to_string())),
-                        super::demo::Step::Gate(_) | super::demo::Step::OpenTaskLog(_) => Ok(()),
+                        super::demo::Step::Gate(_) | super::demo::Step::OpenTaskLog(_) | super::demo::Step::OpenSwarm(_) => Ok(()),
                         super::demo::Step::Ev(v) => tx.try_send(Msg::Bytes(format!("{v}\n").into_bytes())),
                     };
                 }

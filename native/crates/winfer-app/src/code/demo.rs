@@ -10,6 +10,8 @@ pub enum Step {
     Gate(&'static str),
     Type(&'static str),
     OpenTaskLog(&'static str),
+    /// Opens the swarm view: `timeline`, `messages`, `post:<seq>` or `member:<name>`.
+    OpenSwarm(&'static str),
     Ev(Value),
 }
 
@@ -364,6 +366,7 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             }
         }
         // The pickers open right after the model list arrives, so they can be checked on their own.
+        m if m.starts_with("swarm") => return swarm_steps(mode),
         "model" | "mode" | "effort" => {
             steps.truncate(2);
             steps.push((1200, Type(match mode { "model" => "/model\r", "mode" => "/mode\r", _ => "/effort\r" })));
@@ -371,6 +374,106 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
         _ => {}
     }
     steps
+}
+
+/// The `swarm` demos' board (seq, author, minutes from the start, kind, text), shaped like agy's
+/// `board.jsonl`.
+const SWARM_POSTS: &[(u64, &str, f64, &str, &str)] = &[
+    (1, "coordinator", 0.1, "brief", "@parser You own `ItemParser.swift` and `ItemParserTests.swift`. Fix PoE 2 weapon and advanced-tooltip parsing: inline Item Level, standalone damage lines, `{ … }` mod headers, inline roll ranges. Leave `PriceEstimator.swift` to @trade. Post `[parser-ready]` once `ParsedItem` carries the new fields, `[done]` with the tests you added."),
+    (2, "coordinator", 0.2, "brief", "@trade You own `PriceEstimator.swift` and `TradeTests.swift`. Move ilvl/quality into typeFilters, cap confidence on broad searches, keep exact +X skill-level filters. Wait for `[parser-ready]` from @parser first."),
+    (3, "coordinator", 0.2, "brief", "@overlay You own `Sources/ExileLens/Overlay*`. Polish the price card: loading skeleton, error banner, confidence badge. Don't touch ExileLensCore. Post `[ready-for-verify]` to @verifier when done."),
+    (4, "coordinator", 0.3, "brief", "@verifier You are QA and never edit sources. When a worker posts `[ready-for-verify]`, run `swift test` and `build_app.sh`, relaunch `dist/ExileLens.app`, and report back to the owner."),
+    (5, "coordinator", 0.4, "brief", "@monitor You are this swarm's stall monitor. Post only to break a stall."),
+    (6, "parser", 1.5, "", "@trade [parser-ready] `ParsedItem` now carries `itemLevel`, `quality`, `requirements` and exact mod kinds (`.enchant`, `.implicit`, `.explicit`, `.rune`)."),
+    (7, "trade", 2.0, "", "@parser Does inline `Requires:` parsing land in the same struct?"),
+    (8, "parser", 2.3, "", "@trade Yes, `requirements` on `ParsedItem`, inline and block form."),
+    (9, "overlay", 2.8, "", "Reading `OverlayView.swift` and `PriceCard.swift`; starting with the loading skeleton."),
+    (10, "verifier", 3.0, "", "Baseline: `swift test` 31/33 passing, 2 failures in `ItemParserTests`, expected while @parser is on them."),
+    (11, "parser", 3.6, "", "@verifier Both failures are the advanced-tooltip cases."),
+    (12, "trade", 4.2, "", "Moving `ilvl` and `quality` from `miscFilters` into `typeFilters` to match `/api/trade2/data/filters`."),
+    (13, "overlay", 4.9, "", "@coordinator Is `PriceEstimate.note` safe to show verbatim, or should the overlay rephrase it?"),
+    (14, "coordinator", 5.2, "", "@overlay Verbatim, single line, truncated with a tooltip."),
+    (15, "parser", 5.9, "", "Inline `Item Level 70` and standalone damage lines parse; on to `{ … }` mod headers."),
+    (16, "trade", 6.4, "", "Capping `confidence` at `.low` from 5000 matches and `.medium` from 1000."),
+    (17, "verifier", 6.8, "", "@trade The `TradeTests` fixtures have 1200 matches, so the `.medium` cap changes one assertion."),
+    (18, "trade", 7.1, "", "@verifier Good catch, updating `testTrimmedMeanAndBucketsResistExtremeOutliers`."),
+    (19, "overlay", 7.7, "", "Loading skeleton done; error banner next."),
+    (20, "parser", 8.3, "", "Exact `+X` skill-level filters kept: `+3 to Level of all Melee Skills` stays `minValue == 3`."),
+    (21, "monitor", 8.9, "", "Everyone posted in the last 3 minutes. No stall."),
+    (22, "trade", 9.4, "", "Broad-search note added in `buildEstimate` when there is no other note and 5000+ matches."),
+    (23, "parser", 9.9, "", "Added `testParsesTempestHungerAdvancedTooltipAndExactSkillLevelFilter`."),
+    (24, "verifier", 10.3, "", "@parser Ran your new test locally; it passes."),
+    (25, "overlay", 10.8, "", "Error banner wired to `PriceEstimator.Error`; on to the confidence badge."),
+    (26, "trade", 11.2, "", "Running `swift test` before handing off."),
+    (27, "parser", 11.6, "", "@coordinator [done] Weapon and advanced-tooltip parsing fixed: Tempest Hunger, inline Item Level, standalone damage lines, `{ … }` mod headers, inline roll ranges.\n- Added `testParsesTempestHungerAdvancedTooltipAndExactSkillLevelFilter`.\n- `swift test` 35/35."),
+    (28, "coordinator", 11.8, "", "@parser Thanks. Stand by for notes from @verifier."),
+    (29, "trade", 12.3, "", "@verifier [ready-for-verify] `ilvl` and `quality` now live in `typeFilters`. Confidence is capped at `.low` from 5000 matches and `.medium` from 1000, and `buildEstimate` adds a broad-search note.\n- `testTrimmedMeanAndBucketsResistExtremeOutliers` covers 1500 and 10 000 matches.\n- `+3 to Level of all Melee Skills` is auto-selected with `minValue == 3`."),
+    (30, "verifier", 13.4, "", "@trade @parser [done] `swift test` 35/35, no warnings. `build_app.sh` succeeded with no warnings, and `codesign` is valid on `dist/ExileLens.app`."),
+    (31, "trade", 13.7, "", "@coordinator [done] Filters match `/api/trade2/data/filters`; confidence is capped; outlier buckets resist extremes."),
+    (32, "overlay", 14.0, "", "@coordinator Should the confidence badge show on `.low` too, or hide it?"),
+    (33, "coordinator", 14.3, "", "@overlay Show it on every level, `.low` muted, with the broad-search note as its tooltip."),
+    (34, "monitor", 16.2, "", "@overlay Nothing from you since #32. Still on the badge?"),
+    (35, "overlay", 16.5, "", "@monitor Still on it. Badge done, wiring the tooltip, about three minutes."),
+    (36, "verifier", 16.8, "", "@overlay Standing by for `[ready-for-verify]`; I'll relaunch the app when it lands."),
+];
+
+/// An Antigravity `/swarm` mid-run (`swarm`), stalled (`swarm-stalled`) or finished (`swarm-done`);
+/// `swarm-timeline`, `swarm-messages`, `swarm-post` and `swarm-worker` also open its view.
+fn swarm_steps(mode: &str) -> Vec<(u64, Step)> {
+    use Step::*;
+    let view = match mode {
+        "swarm-timeline" => Some("timeline"),
+        "swarm-messages" => Some("messages"),
+        "swarm-post" => Some("post:29"),
+        "swarm-worker" => Some("member:overlay"),
+        _ => None,
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let span = if mode == "swarm-stalled" { 19.0 } else { 17.0 };
+    let t0 = now - (span * 60_000.0) as i64 + 4000;
+    let mut posts: Vec<&(u64, &str, f64, &str, &str)> = SWARM_POSTS.iter().collect();
+    if mode == "swarm-stalled" {
+        posts.retain(|p| p.0 < 35);
+    }
+    let done = mode == "swarm-done";
+    let extra = [
+        (37, "overlay", 17.6, "", "@verifier [ready-for-verify] Loading skeleton, error banner and a confidence badge on every level, `.low` muted with the broad-search note as its tooltip."),
+        (38, "verifier", 19.9, "", "@overlay @coordinator [done] `swift test` 35/35, `build_app.sh` clean, relaunched `dist/ExileLens.app`; the overlay shows all three states."),
+        (39, "coordinator", 20.6, "", "[done] ExileLens verified: parsing, trade filters and the overlay landed; 35/35 tests and a clean build."),
+    ];
+    let t0 = if done { t0 - 4 * 60_000 } else { t0 };
+    if done {
+        posts.extend(extra.iter());
+    }
+    let json_posts: Vec<Value> = posts.iter().map(|(seq, agent, min, kind, text)| {
+        let at = t0 + (min * 60_000.0) as i64;
+        let secs = (at / 1000) as i64;
+        let local = secs + winfer_core::reminders::local_offset(secs);
+        json!({ "seq": seq, "agent": agent, "kind": kind, "text": text, "time": format!("{:02}:{:02}:{:02}", local.rem_euclid(86_400) / 3600, local.rem_euclid(3600) / 60, local.rem_euclid(60)), "at": at })
+    }).collect();
+    let n = json_posts.len();
+    let status = |s: &str| if done { "completed".to_string() } else { s.to_string() };
+    vec![
+        (300, Ev(json!({ "type": "ready", "session": "demo", "model": "agy/gemini-4-neon", "mode": "ask", "cwd": "/tmp/web-os-demo", "branch": "main", "effort": "high" }))),
+        (600, Type("/swarm Verify and polish ExileLens: fix the PoE 2 tooltip parsing, tighten the trade filters, polish the overlay, then re-run tests and the app build.\r")),
+        (200, Ev(json!({ "type": "turn_start" }))),
+        (300, Ev(json!({ "type": "text", "id": "sw-a1", "text": "Four workstreams: parsing and trade filters first, with trade waiting on the parser's new fields; the overlay alongside; a verifier re-runs `swift test` and `build_app.sh` as each piece lands." }))),
+        (100, Ev(json!({ "type": "task", "id": "sw-parser", "agent": "parser", "title": "parser", "description": "Fix PoE 2 weapon & advanced-tooltip parsing", "model": "gemini-4-neon", "status": "completed", "tools": 48 }))),
+        (0, Ev(json!({ "type": "task", "id": "sw-trade", "agent": "trade", "title": "trade", "description": "Trade filters, confidence caps, outlier buckets", "model": "gemini-4-neon", "status": "completed", "tools": 31 }))),
+        (0, Ev(json!({ "type": "task", "id": "sw-overlay", "agent": "overlay", "title": "overlay", "description": "Polish the overlay: price card, loading & error states", "model": "gemini-4-neon", "status": status("running"), "tools": 22, "last": "Read PriceCard.swift" }))),
+        (0, Ev(json!({ "type": "task", "id": "sw-overlay", "last": "Edit PriceCard.swift  +31 −8" }))),
+        (0, Ev(json!({ "type": "task", "id": "sw-overlay", "last": "swift build" }))),
+        (0, Ev(json!({ "type": "task", "id": "sw-overlay", "last": "Edit OverlayView.swift" }))),
+        (0, Ev(json!({ "type": "task", "id": "sw-verifier", "agent": "verifier", "title": "verifier", "description": "swift test, build_app.sh, relaunch the app", "model": "gemini-4-flash", "status": status("waiting"), "tools": 19 }))),
+        (0, Ev(json!({ "type": "task", "id": "sw-monitor", "agent": "monitor", "title": "monitor", "description": "Watch the board for stalls", "model": "gemini-4-flash", "status": status("waiting"), "tools": 3 }))),
+        (0, Ev(json!({ "type": "task", "id": "swarm-board:demo", "agent": "swarm-board", "title": "ExileLens verification & polish", "description": "Fix PoE 2 tooltip parsing and trade filters, polish the overlay, then re-verify tests and the app bundle.", "status": status("running"), "tools": n }))),
+        (0, Ev(json!({ "type": "task_log", "id": "swarm-board:demo", "posts": json_posts }))),
+        (300, Ev(json!({ "type": "text", "id": "sw-a2", "text": if done { "All four workstreams landed and verification passed." } else { "Everyone is briefed. I'll answer their questions on the board and report back when verification passes." } }))),
+        (100, Ev(json!({ "type": "turn_done" }))),
+    ]
+    .into_iter()
+    .chain(view.map(|v| (400, OpenSwarm(v))))
+    .collect()
 }
 
 /// The `media` demo's page: a small pipeline diagram in the theme's colors.

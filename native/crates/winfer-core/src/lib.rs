@@ -51,6 +51,7 @@ pub mod code {
     pub mod names;
     pub mod protocol;
     pub mod state;
+    pub mod swarm;
     pub mod tool_summary;
     pub mod compaction;
 }

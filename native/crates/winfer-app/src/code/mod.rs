@@ -18,5 +18,6 @@ pub use winfer_core::code::names;
 pub use winfer_core::code::protocol;
 pub mod session;
 pub use winfer_core::code::state;
+pub use winfer_core::code::swarm;
 pub use winfer_core::code::tool_summary;
 pub use winfer_core::code::compaction;
