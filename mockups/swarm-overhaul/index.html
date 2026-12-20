@@ -1,0 +1,709 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>winfer code · Swarm overhaul mockups</title>
+<style>
+:root {
+  --app: #0f0f11; --panel: #161618; --raised: #1e1e21; --hover: #1f1f21; --active: #262628;
+  --border: #242426; --border2: #2d2d2f; --edge: #29292b; --float: #1b1b1e;
+  --fg: #ececee; --muted: #9d9da6; --subtle: #66666e;
+  --accent: #8b7cff; --ok: #5fd38d; --warn: #f2b84b; --bad: #f07171;
+  --stage: #0a0a0c; --shadow: #000a;
+  --sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+  color-scheme: dark;
+}
+:root.light {
+  --app: #ececf0; --panel: #f5f5f8; --raised: #ffffff; --hover: #eaeaf0; --active: #e0e0e7;
+  --border: #e6e6ea; --border2: #d7d7dd; --edge: #dcdce2; --float: #ffffff;
+  --fg: #18181b; --muted: #52525b; --subtle: #8a8a93;
+  --accent: #4f5ff0; --ok: #16a34a; --warn: #c27c0e; --bad: #dc2626;
+  --stage: #d4d5df; --shadow: #0003;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { font: 13px/1.45 var(--sans); color: var(--fg); background: var(--stage); display: flex; flex-direction: column; align-items: center; padding: 14px 18px 48px; gap: 10px; -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+code { font: 11.5px var(--mono); padding: 0 4px; border-radius: 4px; background: var(--active); color: var(--fg); }
+code.path { text-decoration: underline dotted color-mix(in srgb, var(--muted) 60%, transparent); text-underline-offset: 3px; }
+.i { flex-shrink: 0; display: block; }
+.grow { flex: 1; }
+.mono { font-family: var(--mono); font-size: 11.5px; }
+
+/* ---------- review chrome ---------- */
+.bar { display: flex; gap: 3px; padding: 4px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); }
+.bar button { height: 28px; padding: 0 12px; border-radius: 7px; color: var(--muted); font-size: 12.5px; }
+.bar button.on { background: var(--active); color: var(--fg); }
+.bar .sep { width: 1px; margin: 5px 4px; background: var(--border2); }
+.pitch { width: 1180px; margin: 2px 0 0; color: var(--muted); font-size: 13px; line-height: 1.55; }
+.pitch b { color: var(--fg); font-weight: 600; }
+.subbar { width: 1180px; display: flex; gap: 6px; align-items: center; }
+.subbar button { height: 24px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--border2); color: var(--muted); font-size: 12px; }
+.subbar button.on { border-color: var(--accent); color: var(--fg); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.subbar .note { margin-left: auto; color: var(--subtle); font-size: 12px; }
+
+/* ---------- window ---------- */
+.win { width: 1180px; height: 760px; border-radius: 12px; border: 1px solid var(--border2); background: var(--panel); overflow: hidden; box-shadow: 0 30px 80px var(--shadow); display: flex; flex-direction: column; }
+.tb { height: 34px; flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: var(--app); border-bottom: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+.tl { display: flex; gap: 7px; margin-right: 10px; }
+.tl i { width: 11px; height: 11px; border-radius: 50%; background: var(--active); }
+.wb { flex: 1; display: flex; min-height: 0; }
+.pane { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+.phd { height: 42px; flex-shrink: 0; display: flex; align-items: center; gap: 9px; padding: 0 14px 0 16px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.phd .t { font-weight: 600; }
+.phd .m { color: var(--subtle); font-size: 12px; }
+.ib { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; color: var(--subtle); }
+.ib:hover { background: var(--hover); color: var(--fg); }
+.tx { flex: 1; overflow: auto; padding: 22px 0 10px; }
+.col { max-width: 720px; margin: 0 auto; padding: 0 24px; }
+.msg-u { margin-left: auto; width: fit-content; max-width: 560px; padding: 8px 12px; border-radius: 12px; background: var(--raised); border: 1px solid var(--edge); margin-bottom: 18px; }
+.msg-a p { margin: 0 0 10px; }
+.toolrow { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12.5px; margin: 0 0 12px; }
+.toolrow .k { color: var(--fg); }
+.cz { flex-shrink: 0; padding: 0 0 14px; }
+.cz .col { padding: 0 18px; }
+.composer { border: 1px solid var(--edge); border-radius: 12px; background: var(--raised); padding: 10px 12px 8px; position: relative; }
+.composer .ph { color: var(--subtle); min-height: 38px; display: flex; align-items: flex-start; gap: 6px; flex-wrap: wrap; }
+.composer .cr { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.cchip { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border-radius: 7px; color: var(--muted); }
+.cchip:hover { background: var(--hover); }
+.send { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: var(--active); color: var(--subtle); }
+.to-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 4px 0 7px; border-radius: 6px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--fg); font-size: 12px; }
+
+/* ---------- identity + status ---------- */
+.av { display: inline-grid; place-items: center; border-radius: 6px; background: color-mix(in srgb, var(--c) 20%, transparent); color: var(--c); font-weight: 650; position: relative; flex-shrink: 0; line-height: 1; }
+.av.co { background: var(--active); }
+:root.light .av, :root.light .mn { color: color-mix(in srgb, var(--c) 72%, #000); }
+.av .st { position: absolute; right: -3px; bottom: -3px; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--bgc, var(--panel)); }
+.st.working { background: var(--accent); } .st.waiting, .st.parked { background: var(--subtle); } .st.done { background: var(--ok); }
+.st.failed { background: var(--bad); } .st.stalled { background: var(--warn); } .st.stopped { background: var(--subtle); }
+.stack { display: inline-flex; align-items: center; }
+.stack .av { margin-left: -4px; box-shadow: 0 0 0 2px var(--bgc, var(--panel)); }
+.stack .av:first-child { margin-left: 0; }
+.stack.sp { gap: 5px; }
+.stack.sp .av { margin-left: 0; box-shadow: none; }
+.mn { display: inline-flex; align-items: center; height: 18px; padding: 0 5px; border-radius: 5px; background: color-mix(in srgb, var(--c) 15%, transparent); color: var(--c); font-size: 11.5px; font-weight: 550; white-space: nowrap; margin-right: 3px; vertical-align: 1px; }
+.tg { display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 6px; border-radius: 999px; font: 500 10.5px var(--mono); white-space: nowrap; background: var(--active); color: var(--muted); }
+.tg.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+.tg.acc { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.tg.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.tg.bad { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
+.spin { width: 11px; height: 11px; border-radius: 50%; border: 1.7px solid color-mix(in srgb, var(--accent) 28%, transparent); border-top-color: var(--accent); animation: sp .9s linear infinite; flex-shrink: 0; }
+@keyframes sp { to { transform: rotate(360deg); } }
+.seg { display: inline-flex; gap: 2px; }
+.seg i { width: 16px; height: 4px; border-radius: 2px; background: var(--active); }
+.seg i.done { background: var(--ok); } .seg i.working { background: var(--accent); } .seg i.waiting { background: color-mix(in srgb, var(--muted) 45%, transparent); }
+.seg i.failed { background: var(--bad); } .seg i.stalled { background: var(--warn); }
+.seg.big i { height: 6px; border-radius: 3px; flex: 1; }
+.sl { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--muted); }
+.sl .acc { color: var(--accent); } .sl .ok { color: var(--ok); } .sl .warn { color: var(--warn); } .sl .bad { color: var(--bad); }
+.sl .trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+/* ---------- dock (above composer) ---------- */
+.dock { margin: 0 8px; border: 1px solid var(--edge); border-bottom: 0; border-radius: 12px 12px 0 0; background: var(--panel); --bgc: var(--panel); }
+.dock + .composer { border-top-left-radius: 12px; border-top-right-radius: 12px; }
+.dh { display: flex; align-items: center; gap: 9px; height: 38px; padding: 0 10px 0 10px; cursor: pointer; }
+.dh .ttl { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.dh .cnt { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.dh .tm { color: var(--subtle); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tick { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+.tick .who { color: var(--fg); font-weight: 550; }
+.tick .txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tick .ago { color: var(--subtle); white-space: nowrap; }
+.pill { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--edge); background: var(--hover); font-size: 12px; color: var(--fg); white-space: nowrap; }
+.pill.on { border-color: color-mix(in srgb, var(--accent) 55%, transparent); color: var(--accent); }
+.pill .n { color: var(--muted); }
+.pill .dotnew { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.dtabs { display: flex; align-items: center; gap: 2px; padding: 0 8px; height: 32px; border-top: 1px solid var(--border); }
+.dtab { height: 24px; padding: 0 9px; border-radius: 6px; color: var(--muted); font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+.dtab.on { background: var(--active); color: var(--fg); }
+.dtab .n { color: var(--subtle); }
+.dbody { max-height: 330px; overflow: auto; padding: 2px 6px 6px; }
+.thr { display: flex; align-items: center; gap: 7px; padding: 9px 6px 3px; font-size: 11px; color: var(--subtle); letter-spacing: .02em; }
+.thr b { font-weight: 600; color: var(--muted); }
+.wrow { display: flex; align-items: center; gap: 10px; padding: 6px 6px; border-radius: 8px; cursor: pointer; --bgc: var(--panel); }
+.wrow:hover { background: var(--hover); --bgc: var(--hover); }
+.wrow.sel { background: var(--active); --bgc: var(--active); }
+.wrow .wm { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.wrow .l1 { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.wrow .l1 b { font-weight: 600; }
+.wrow .task { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.wrow .meta { color: var(--subtle); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.wrow .acts { display: flex; gap: 2px; opacity: .0; }
+.wrow:hover .acts, .wrow.sel .acts { opacity: 1; }
+
+/* ---------- board feed ---------- */
+.feed { display: flex; flex-direction: column; gap: 2px; }
+.post { display: flex; gap: 10px; padding: 8px 10px; border-radius: 9px; position: relative; --bgc: var(--panel); }
+.post:hover { background: var(--hover); --bgc: var(--hover); }
+.post.sel { background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
+.post.tagged::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 2px; border-radius: 2px; background: var(--edge); }
+.post.t-ok::before { background: var(--ok); } .post.t-acc::before { background: var(--accent); } .post.t-warn::before { background: var(--warn); }
+.post .pb { flex: 1; min-width: 0; }
+.post .ph2 { display: flex; align-items: center; gap: 6px; min-height: 20px; flex-wrap: wrap; }
+.post .an { font-weight: 600; }
+.post .to { display: inline-flex; align-items: center; gap: 3px; color: var(--subtle); }
+.post .pm { color: var(--subtle); font-size: 11px; font-variant-numeric: tabular-nums; margin-left: auto; white-space: nowrap; }
+.ptx { color: color-mix(in srgb, var(--fg) 88%, var(--muted)); font-size: 12.5px; line-height: 1.55; margin-top: 2px; }
+.ptx p { margin: 0 0 4px; } .ptx p:last-child { margin: 0; }
+.ptx ul { margin: 2px 0 4px; padding-left: 16px; } .ptx li { margin: 1px 0; }
+.ptx.clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.more { color: var(--subtle); font-size: 11.5px; margin-top: 2px; }
+.more:hover { color: var(--fg); }
+.post .pacts { position: absolute; right: 8px; top: 6px; display: none; gap: 2px; padding: 2px; border-radius: 7px; background: var(--float); border: 1px solid var(--edge); }
+.post:hover .pacts { display: flex; }
+.post:hover .pm { visibility: hidden; }
+.post .pacts .ib { width: 22px; height: 22px; }
+.fold { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 10px; border-radius: 8px; color: var(--muted); font-size: 12px; text-align: left; --bgc: var(--panel); }
+.fold:hover { background: var(--hover); --bgc: var(--hover); color: var(--fg); }
+.fold .pm { margin-left: auto; color: var(--subtle); font-size: 11px; }
+.fold b { color: var(--fg); font-weight: 600; }
+.blist { margin: 0 0 4px 42px; display: flex; flex-direction: column; gap: 4px; }
+.brow { display: flex; gap: 8px; font-size: 12px; color: var(--muted); align-items: baseline; }
+.brow .bt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.daysep { display: flex; align-items: center; gap: 10px; color: var(--subtle); font-size: 11px; margin: 6px 10px; }
+.daysep::before, .daysep::after { content: ""; height: 1px; flex: 1; background: var(--border); }
+
+/* ---------- side panel ---------- */
+.side { width: 410px; flex-shrink: 0; border-left: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; --bgc: var(--panel); }
+.shd { height: 42px; flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 14px; border-bottom: 1px solid var(--border); }
+.shd .t { font-weight: 600; }
+.ssub { padding: 10px 14px 8px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.filters { display: flex; gap: 4px; flex-wrap: wrap; }
+.fchip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 7px 0 4px; border-radius: 6px; border: 1px solid var(--border2); color: var(--muted); font-size: 11.5px; --bgc: var(--panel); }
+.fchip.txt { padding: 0 8px; }
+.fchip.on { border-color: color-mix(in srgb, var(--accent) 60%, transparent); color: var(--fg); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.sbody { flex: 1; overflow: auto; padding: 6px 4px; }
+.sfoot { flex-shrink: 0; border-top: 1px solid var(--border); padding: 9px 14px; display: flex; align-items: center; gap: 8px; color: var(--subtle); font-size: 12px; }
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border2); color: var(--fg); font-size: 12px; white-space: nowrap; background: var(--raised); }
+.btn:hover { background: var(--hover); }
+.btn.ghost { border-color: transparent; background: none; color: var(--muted); }
+.btn.danger { color: var(--bad); }
+.btn.pri { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+/* ---------- worker detail ---------- */
+.wd { padding: 14px 14px 4px; display: flex; flex-direction: column; gap: 14px; }
+.wd .hd { display: flex; gap: 12px; align-items: flex-start; }
+.wd .hd .nm { font-size: 15px; font-weight: 650; }
+.wd .facts { display: flex; gap: 14px; color: var(--subtle); font-size: 12px; flex-wrap: wrap; }
+.wd .facts b { color: var(--muted); font-weight: 500; }
+.sect { display: flex; flex-direction: column; gap: 6px; }
+.sect > .lb { font-size: 11px; color: var(--subtle); font-weight: 600; letter-spacing: .03em; text-transform: uppercase; display: flex; align-items: center; gap: 6px; }
+.card { border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; background: var(--raised); font-size: 12.5px; color: var(--muted); }
+.steps { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+.steps .s { display: flex; align-items: center; gap: 8px; }
+.steps .s.cur { color: var(--fg); }
+
+/* ---------- B: mission control ---------- */
+.segctl { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--app); border: 1px solid var(--border); }
+.segctl button { height: 24px; padding: 0 10px; border-radius: 6px; font-size: 12px; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
+.segctl button.on { background: var(--active); color: var(--fg); }
+.mc { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.goal { padding: 14px 20px 12px; display: flex; flex-direction: column; gap: 10px; border-bottom: 1px solid var(--border); }
+.goal .r1 { display: flex; align-items: center; gap: 10px; }
+.goal .gt { font-size: 15px; font-weight: 650; }
+.goal .gl { color: var(--muted); font-size: 12.5px; margin-top: 1px; }
+.goal .stats { display: flex; gap: 12px; color: var(--subtle); font-size: 12px; align-items: center; white-space: nowrap; }
+.pipe { display: flex; align-items: stretch; gap: 6px; }
+.stage { flex: 1; min-width: 0; border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px; display: flex; flex-direction: column; gap: 4px; background: var(--panel); --bgc: var(--panel); }
+.stage.working { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.stage .s1 { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; min-width: 0; }
+.stage .s1 span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage .s2 { display: flex; align-items: center; gap: 6px; color: var(--subtle); font-size: 11.5px; min-width: 0; }
+.stage .s2 span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pipe .arr { display: grid; place-items: center; color: var(--subtle); }
+.mcb { flex: 1; display: flex; min-height: 0; }
+.roster { width: 290px; flex-shrink: 0; border-right: 1px solid var(--border); overflow: auto; padding: 8px 8px; }
+.boardcol { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.bch { height: 40px; flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 0 14px; border-bottom: 1px solid var(--border); }
+.bch .t { font-weight: 600; }
+.bcb { flex: 1; overflow: auto; padding: 6px 10px; }
+.bcb .inner { max-width: 760px; }
+.wcard { margin: 6px 6px 10px; border: 1px solid var(--border); border-radius: 11px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; background: var(--raised); --bgc: var(--raised); }
+.mc-cz { border-top: 1px solid var(--border); padding: 10px 16px 14px; }
+.mc-cz .composer { max-width: 880px; margin: 0 auto; }
+.slimdock { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; margin: 0 8px; border: 1px solid var(--edge); border-bottom: 0; border-radius: 12px 12px 0 0; background: var(--panel); font-size: 12px; color: var(--muted); --bgc: var(--panel); }
+
+/* ---------- C: timeline sheet ---------- */
+.scrim { position: absolute; inset: 0; z-index: 4; background: color-mix(in srgb, #000 45%, transparent); }
+:root.light .scrim { background: color-mix(in srgb, #000 18%, transparent); }
+.sheet { position: absolute; z-index: 5; left: 22px; right: 22px; top: 18px; bottom: 18px; border-radius: 14px; border: 1px solid var(--border2); background: var(--float); box-shadow: 0 30px 80px var(--shadow); display: flex; flex-direction: column; overflow: hidden; --bgc: var(--float); }
+.sheet .shd { --bgc: var(--float); }
+.tlw { display: flex; padding: 10px 14px 0; }
+.lanes { width: 170px; flex-shrink: 0; padding-top: 26px; }
+.lane { height: 46px; display: flex; align-items: center; gap: 8px; font-size: 12.5px; --bgc: var(--float); }
+.lane .ls { color: var(--subtle); font-size: 11px; }
+.tl-svg { flex: 1; min-width: 0; }
+.tl-svg svg { display: block; overflow: visible; }
+.dot { cursor: pointer; }
+.legend { display: flex; gap: 14px; color: var(--subtle); font-size: 11.5px; padding: 6px 14px 0 184px; align-items: center; }
+.legend i { display: inline-block; vertical-align: -1px; margin-right: 5px; }
+.detail { margin: 10px 14px 14px; border: 1px solid var(--border); border-radius: 11px; background: var(--panel); --bgc: var(--panel); padding: 4px; min-height: 96px; }
+.detail .empty { color: var(--subtle); font-size: 12.5px; padding: 30px; text-align: center; }
+
+/* ---------- states gallery ---------- */
+.gal { width: 1180px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.gc { min-width: 0; border-radius: 12px; border: 1px solid var(--border2); background: var(--panel); padding: 14px 14px 16px; display: flex; flex-direction: column; gap: 10px; --bgc: var(--panel); }
+.gc.wide { grid-column: span 2; }
+.gc .cap { font-size: 12px; color: var(--muted); }
+.gc .cap b { color: var(--fg); font-weight: 600; margin-right: 6px; }
+.gc .ctx { background: var(--panel); border-radius: 10px; padding: 12px 6px 0; }
+.report { border: 1px solid var(--edge); border-radius: 12px; background: var(--raised); --bgc: var(--raised); overflow: hidden; }
+.report .rh { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+.report .rh .t { font-weight: 650; }
+.report .rs { padding: 10px 14px; color: color-mix(in srgb, var(--fg) 88%, var(--muted)); font-size: 12.5px; border-bottom: 1px solid var(--border); }
+.report .rw { display: flex; align-items: center; gap: 10px; padding: 7px 14px; font-size: 12.5px; }
+.report .rw + .rw { border-top: 1px solid var(--border); }
+.report .rw .o { flex: 1; min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.report .rf { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border-top: 1px solid var(--border); }
+.evrow { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); padding: 6px 0; }
+.evrow b { color: var(--fg); font-weight: 600; }
+.ghostav { width: 20px; height: 20px; border-radius: 6px; border: 1.5px dashed var(--border2); display: inline-block; }
+.shimmer { background: linear-gradient(90deg, var(--muted) 0%, var(--fg) 50%, var(--muted) 100%); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: sh 1.6s linear infinite; }
+@keyframes sh { to { background-position: -200% 0; } }
+</style>
+</head>
+<body>
+<div class="bar" id="bar">
+  <button data-v="a" class="on">A · Dock + board panel</button>
+  <button data-v="b">B · Mission control</button>
+  <button data-v="c">C · Handoff timeline</button>
+  <span class="sep"></span>
+  <button data-v="s">States (any direction)</button>
+  <span class="sep"></span>
+  <button id="theme">Light</button>
+</div>
+<p class="pitch" id="pitch"></p>
+<div class="subbar" id="subbar"></div>
+<div id="stage"></div>
+
+<script>
+// ---------- icons (Lucide) ----------
+const P = {
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  chevr: '<path d="m9 18 6-6-6-6"/>',
+  chevl: '<path d="m15 18-6-6 6-6"/>',
+  chevd: '<path d="m6 9 6 6 6-6"/>',
+  chevu: '<path d="m18 15-6-6-6 6"/>',
+  msg: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M13 8H7M17 12H7"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  ext: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+  alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4M12 17h.01"/>',
+  at: '<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/>',
+  term: '<path d="m4 17 6-6-6-6M12 19h8"/>',
+  arrow: '<path d="M5 12h14M12 5l7 7-7 7"/>',
+  pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+  up: '<path d="m5 12 7-7 7 7M12 19V5"/>',
+  panel: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>',
+  gantt: '<path d="M8 6h10M6 12h9M11 18h7"/>',
+  list: '<path d="M3 12h.01M3 18h.01M3 6h.01M8 12h13M8 18h13M8 6h13"/>',
+  eye: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+  file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
+  reply: '<path d="m9 17-5-5 5-5"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  branch: '<path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+  edit: '<path d="M12 20h9"/><path d="M16.4 3.6a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4Z"/>',
+  read: '<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>',
+};
+const I = (n, s = 14, st = '') => `<svg class="i" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="${st}">${P[n]}</svg>`;
+const AGY_PATH = 'M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z';
+const agy = (s = 16) => `<svg class="i" width="${s}" height="${s}" viewBox="0 0 24 24"><defs><linearGradient id="agyg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3186FF"/><stop offset=".4" stop-color="#00B95C"/><stop offset=".7" stop-color="#FFC400"/><stop offset="1" stop-color="#FC413D"/></linearGradient></defs><path fill="url(#agyg)" d="${AGY_PATH}"/></svg>`;
+
+// ---------- data: shaped like agy's members.json / plan.json / board.jsonl ----------
+const SW = { title: 'ExileLens verification & polish', goal: 'Fix PoE 2 tooltip parsing and trade filters, polish the overlay, then re-verify tests and the app bundle.' };
+const COL = { coordinator: 'var(--accent)', parser: '#5aa9ff', trade: '#c38bff', overlay: '#f09a5a', verifier: '#3fc9b9', monitor: '#9d9da6' };
+const WK = {
+  parser:   { task: 'Fix PoE 2 weapon & advanced-tooltip parsing', thread: 'parse', status: 'done', tools: 48, time: '11m 36s', model: 'Gemini 4 Neon', doneSeq: 27, doneLine: 'Fixed weapon/advanced-tooltip parsing; 35/35 tests pass' },
+  trade:  { task: 'Trade filters, confidence caps, outlier buckets', thread: 'price', status: 'done', tools: 31, time: '11m 54s', model: 'Gemini 4 Neon', doneSeq: 31, doneLine: 'Filters match /api/trade2; confidence capped' },
+  overlay:  { task: 'Polish the overlay: price card, loading & error states', thread: 'ui', status: 'working', tools: 22, time: '16m 21s', model: 'Gemini 4 Neon', step: 'Editing Sources/ExileLens/OverlayView.swift' },
+  verifier: { task: 'swift test, build_app.sh, relaunch dist/ExileLens.app', thread: 'verify', status: 'waiting', tools: 19, time: '16m 40s', model: 'Gemini 4 Flash', waitFor: 'overlay', waitTag: 'ready-for-verify' },
+  monitor:  { task: 'Watch the board for stalls', thread: 'verify', status: 'parked', tools: 3, time: '16m 48s', model: 'Gemini 4 Flash', role: 'monitor' },
+};
+const ORDER = ['parser', 'trade', 'overlay', 'verifier', 'monitor'];
+const DELIV = ['parser', 'trade', 'overlay', 'verifier'];
+const THREADS = [
+  { id: 'parse', title: 'Item parsing', goal: 'Weapon & advanced tooltips parse exactly', workers: ['parser'] },
+  { id: 'price', title: 'Trade pricing', goal: 'Filters match trade2; honest confidence', workers: ['trade'] },
+  { id: 'ui', title: 'Overlay polish', goal: 'Price card, loading and error states', workers: ['overlay'] },
+  { id: 'verify', title: 'Verification', goal: 'Tests, 0-warning build, relaunched app', workers: ['verifier', 'monitor'] },
+];
+// t = minutes after 12:30:00
+const POSTS = [
+  [1, 'coordinator', 0.1, 'brief', '@parser You own `Sources/ExileLensCore/ItemParser.swift` and `ItemParserTests.swift`. Fix PoE 2 weapon and advanced-tooltip parsing: inline Item Level, standalone damage lines, `{ … }` mod headers, inline roll ranges. Do NOT edit `PriceEstimator.swift` (owned by @trade). Post `[parser-ready]` once `ParsedItem` carries the new fields, `[done]` with the tests you added.'],
+  [2, 'coordinator', 0.2, 'brief', '@trade You own `PriceEstimator.swift` and `TradeTests.swift`. Move ilvl/quality into typeFilters, cap confidence on broad searches, keep exact +X skill-level filters. WAIT FIRST for `[parser-ready]` from @parser.'],
+  [3, 'coordinator', 0.2, 'brief', '@overlay You own `Sources/ExileLens/Overlay*`. Polish the price card: loading skeleton, error banner, confidence badge. Do NOT touch ExileLensCore. Post `[ready-for-verify]` to @verifier when done.'],
+  [4, 'coordinator', 0.3, 'brief', '@verifier You are QA. NEVER edit sources. When a worker posts `[ready-for-verify]`, run `swift test` and `./scripts/build_app.sh`, relaunch `dist/ExileLens.app`, and report back to the owner.'],
+  [5, 'coordinator', 0.4, 'brief', '@monitor You are this swarm\'s stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall.'],
+  [6, 'parser', 1.5, '', '@trade [parser-ready] `ParsedItem` now carries `itemLevel`, `quality`, `requirements` and exact mod kinds (`.enchant`/`.implicit`/`.explicit`/`.rune`).'],
+  [7, 'trade', 2.0, '', '@parser Thanks. Does inline `Requires:` parsing land in the same struct?'],
+  [8, 'parser', 2.3, '', '@trade Yes, `requirements` on `ParsedItem`, inline and block form.'],
+  [9, 'overlay', 2.8, '', 'Reading `OverlayView.swift` and `PriceCard.swift`; starting with the loading skeleton.'],
+  [10, 'verifier', 3.0, '', 'Baseline: `swift test` 31/33 passing, 2 failures in `ItemParserTests` (expected, @parser is on them).'],
+  [11, 'parser', 3.6, '', '@verifier Ack, both failures are the advanced-tooltip cases.'],
+  [12, 'trade', 4.2, '', 'Moving `ilvl`/`quality` from `miscFilters` into `typeFilters` to match `/api/trade2/data/filters`.'],
+  [13, 'overlay', 4.9, '', '@coordinator Is `PriceEstimate.note` safe to show verbatim, or should the overlay rephrase it?'],
+  [14, 'coordinator', 5.2, '', '@overlay Verbatim, single line, truncated with a tooltip.'],
+  [15, 'parser', 5.9, '', 'Inline `Item Level 70` and standalone `Fire/Cold/Lightning Damage` lines parse; on to `{ … }` mod headers.'],
+  [16, 'trade', 6.4, '', 'Capping `confidence` at `.low` when `totalMatches >= 5000` and `.medium` at `>= 1000`.'],
+  [17, 'verifier', 6.8, '', '@trade Heads-up: `TradeTests` fixtures have 1200 matches, so the `.medium` cap changes one assertion.'],
+  [18, 'trade', 7.1, '', '@verifier Good catch, updating `testTrimmedMeanAndBucketsResistExtremeOutliers`.'],
+  [19, 'overlay', 7.7, '', 'Loading skeleton done; error banner next.'],
+  [20, 'parser', 8.3, '', 'Preserving exact `+X` skill-level filters (`+3 to Level of all Melee Skills` keeps `minValue == 3`).'],
+  [21, 'monitor', 8.9, '', 'All workers posted in the last 3m. No stall.'],
+  [22, 'trade', 9.4, '', 'Broad-search refinement note added in `buildEstimate` when `note == nil && totalMatches >= 5000`.'],
+  [23, 'parser', 9.9, '', 'Added `testParsesTempestHungerAdvancedTooltipAndExactSkillLevelFilter`.'],
+  [24, 'verifier', 10.3, '', '@parser Ran your new test locally, passes.'],
+  [25, 'overlay', 10.8, '', 'Error banner wired to `PriceEstimator.Error`; working on the confidence badge.'],
+  [26, 'trade', 11.2, '', 'Running `swift test` before handing off.'],
+  [27, 'parser', 11.6, '', '@coordinator [done] Fixed PoE 2 weapon/advanced-tooltip parsing (Tempest Hunger Two Hand Sword, inline Item Level, standalone damage lines, `{ … }` brace mod headers, inline roll ranges).\n- Added `testParsesTempestHungerAdvancedTooltipAndExactSkillLevelFilter` covering `Item Level 70`, `quality 20`, `phys 259–458`, `crit 5.0`, `aps 1.25`, inline `Requires:`.\n- `swift test` 35/35 pass.'],
+  [28, 'coordinator', 11.8, '', '@parser Thanks. Stand by for review notes from @verifier.'],
+  [29, 'trade', 12.3, '', '@verifier [ready-for-verify] Moved `ilvl`/`quality` into `typeFilters`; capped confidence at `.low` (≥ 5000 matches) and `.medium` (≥ 1000); added the broad-search note in `buildEstimate`.\n- `TradeTests.testTrimmedMeanAndBucketsResistExtremeOutliers` covers `.medium` at 1500 and `.low` at 10 000 matches.\n- `+3 to Level of all Melee Skills` auto-selected with `minValue == 3`.'],
+  [30, 'verifier', 13.4, '', '@trade @parser [done] **swift test** 35/35 passed, 0 failures, 0 warnings · `./scripts/build_app.sh` succeeded with 0 warnings · `codesign` valid on `dist/ExileLens.app`.'],
+  [31, 'trade', 13.7, '', '@coordinator [done] Trade filters match `/api/trade2/data/filters`; confidence capped; outlier buckets resist extremes.'],
+  [32, 'overlay', 14.0, '', '@coordinator Should the confidence badge show on `.low` too, or hide it?'],
+  [33, 'coordinator', 14.3, '', '@overlay Show it on every level; `.low` in muted amber with the broad-search note as its tooltip.'],
+  [34, 'monitor', 16.2, '', '@overlay No post from you since #32. Still on the badge?'],
+  [35, 'overlay', 16.5, '', '@monitor Still on it. Badge colors done, wiring the tooltip, ~3 min.'],
+  [36, 'verifier', 16.8, '', '@overlay Standing by for `[ready-for-verify]`; I\'ll relaunch the app when it lands.'],
+].map(([seq, agent, t, kind, text]) => ({ seq, agent, t, kind, text }));
+const DONE_POSTS = [
+  [37, 'overlay', 18.9, '', '@verifier [ready-for-verify] Overlay polish: loading skeleton, error banner, confidence badge on every level (`.low` muted amber with the note as tooltip).'],
+  [38, 'verifier', 20.1, '', '@overlay @coordinator [done] 35/35 tests, 0-warning build, relaunched `dist/ExileLens.app`; overlay screenshots in `verify/overlay-*.png`.'],
+  [39, 'coordinator', 20.6, '', '[done] Fixed PoE 2 weapon/advanced-tooltip parsing, moved ilvl/quality to type_filters, capped broad-match confidence, polished the overlay, verified 35/35 tests and a 0-warning build, and relaunched dist/ExileLens.app.'],
+].map(([seq, agent, t, kind, text]) => ({ seq, agent, t, kind, text }));
+const NOW = 17.0;
+const STEPS = { overlay: [['read', 'Read Sources/ExileLens/PriceCard.swift', 0], ['edit', 'Edit PriceCard.swift  +31 −8', 0], ['term', 'swift build  ·  0 warnings', 0], ['edit', 'Editing Sources/ExileLens/OverlayView.swift', 1]] };
+
+// ---------- helpers ----------
+const S = { v: 'a', sub: 0, open: new Set(), filter: 'all', selPost: 29, selW: 'overlay', light: false };
+const esc = x => x.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const col = n => COL[n] || 'var(--muted)';
+const clock = t => `12:${String(30 + Math.floor(t)).padStart(2, '0')}`;
+const ago = t => { const d = Math.max(0, NOW - t); return d < 1 ? `${Math.round(d * 60)}s` : `${Math.round(d)}m`; };
+function av(n, s = 20, status = false) {
+  const st = status && WK[n] ? `<i class="st ${WK[n].status}"></i>` : '';
+  if (n === 'coordinator') return `<span class="av co" style="width:${s}px;height:${s}px">${agy(Math.round(s * .62))}${st}</span>`;
+  return `<span class="av" style="--c:${col(n)};width:${s}px;height:${s}px;font-size:${Math.round(s * .5)}px;border-radius:${s > 24 ? 8 : 6}px">${n[0].toUpperCase()}${st}</span>`;
+}
+const mn = n => `<span class="mn" style="--c:${col(n)}">@${n}</span>`;
+function tagKind(t) { if (t === 'done') return 'ok'; if (/ready/.test(t)) return 'acc'; if (/block|fail|stall/.test(t)) return 'bad'; return ''; }
+const tg = t => `<span class="tg ${tagKind(t)}">${t === 'done' ? I('check', 10) : ''}${t}</span>`;
+function parse(p) {
+  let t = p.text.trim(); const to = []; let m;
+  while ((m = t.match(/^@(\w+)\s+/))) { to.push(m[1]); t = t.slice(m[0].length); }
+  let tag = null; if ((m = t.match(/^\[([\w-]+)\]\s*/))) { tag = m[1]; t = t.slice(m[0].length); }
+  return { to, tag, body: t };
+}
+function inl(x) {
+  return esc(x).replace(/`([^`]+)`/g, (m, c) => `<code${/\/|\.(swift|sh|app|png)\b/.test(c) ? ' class="path"' : ''}>${c}</code>`)
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/(^|[\s(])@(\w+)/g, (m, a, n) => `${a}${mn(n)}`);
+}
+function md(s) {
+  let out = '', list = false;
+  for (const l of s.split('\n')) {
+    if (/^\s*- /.test(l)) { if (!list) { out += '<ul>'; list = true; } out += `<li>${inl(l.replace(/^\s*- /, ''))}</li>`; }
+    else { if (list) { out += '</ul>'; list = false; } if (l.trim()) out += `<p>${inl(l)}</p>`; }
+  }
+  return out + (list ? '</ul>' : '');
+}
+const firstLine = s => s.split('\n')[0];
+const briefOf = n => POSTS.find(p => p.kind === 'brief' && parse(p).to[0] === n);
+const boardCount = n => POSTS.filter(p => p.kind !== 'brief' && (p.agent === n || parse(p).to.includes(n))).length;
+function postHTML(p, o = {}) {
+  const { to, tag, body } = parse(p);
+  const id = 'p' + p.seq, open = o.full || S.open.has(id);
+  const long = body.length > (o.compact ? 150 : 240) || body.includes('\n');
+  const k = tag ? tagKind(tag) : (p.agent === 'monitor' && to.length ? 'warn' : '');
+  return `<div class="post ${k || tag ? 'tagged t-' + k : ''} ${o.sel ? 'sel' : ''}" data-post="${p.seq}">
+    ${av(p.agent, o.compact ? 18 : 22)}
+    <div class="pb"><div class="ph2"><span class="an">${p.agent}</span>${to.length ? `<span class="to">${I('arrow', 10)}${to.map(mn).join('')}</span>` : ''}${tag ? tg(tag) : ''}<span class="pm">#${p.seq} · ${clock(p.t)}</span></div>
+    <div class="ptx ${long && !open ? 'clamp' : ''}">${md(body)}</div>${long && !o.full ? `<button class="more" data-tog="${id}">${open ? 'Show less' : 'Show more'}</button>` : ''}</div>
+    <div class="pacts"><button class="ib" title="Reply via coordinator">${I('reply', 12)}</button><button class="ib" title="Open ${p.agent}'s transcript">${I('ext', 12)}</button><button class="ib" title="Copy">${I('copy', 12)}</button></div>
+  </div>`;
+}
+function briefsHTML(only) {
+  const bs = POSTS.filter(p => p.kind === 'brief' && (!only || parse(p).to[0] === only));
+  if (only) { const q = parse(bs[0]); return `<div class="card" style="color:var(--muted)">${md(q.body)}</div>`; }
+  const open = S.open.has('briefs');
+  return `<button class="fold" data-tog="briefs">${av('coordinator', 22)}<span><b>coordinator</b> briefed ${bs.length} workers</span><span class="stack">${bs.map(b => av(parse(b).to[0], 16)).join('')}</span><span class="pm">#1–#5 · 12:30</span>${I(open ? 'chevu' : 'chevd', 13)}</button>
+  ${open ? `<div class="blist">${bs.map(b => { const q = parse(b); return `<div class="brow">${mn(q.to[0])}<span class="bt">${inl(firstLine(q.body))}</span></div>`; }).join('')}</div>` : ''}`;
+}
+function feedHTML(o = {}) {
+  const posts = o.posts || POSTS;
+  const f = o.filter || 'all';
+  let h = '';
+  if (f === 'all') {
+    h += briefsHTML();
+    const early = posts.filter(p => p.kind !== 'brief' && p.seq < (o.from || 29));
+    const shownEarly = S.open.has('early');
+    if (early.length) {
+      h += shownEarly ? early.map(p => postHTML(p, o)).join('') + `<button class="fold" data-tog="early">${I('chevu', 13)} Fold earlier posts</button>`
+        : `<button class="fold" data-tog="early">${I('chevd', 13)}<span>${early.length} earlier posts</span><span class="stack">${[...new Set(early.map(p => p.agent))].map(n => av(n, 16)).join('')}</span><span class="pm">#${early[0].seq}–#${early.at(-1).seq}</span></button>`;
+    }
+    h += `<div class="daysep">last 5 minutes</div>`;
+    h += posts.filter(p => p.kind !== 'brief' && p.seq >= (o.from || 29)).map(p => postHTML(p, { ...o, sel: o.sel === p.seq })).join('');
+  } else {
+    h += posts.filter(p => p.kind !== 'brief' && (p.agent === f || parse(p).to.includes(f))).map(p => postHTML(p, { ...o, sel: o.sel === p.seq })).join('');
+  }
+  return `<div class="feed">${h}</div>`;
+}
+function statusLine(n, o = {}) {
+  const w = WK[n];
+  switch (w.status) {
+    case 'working': return `<div class="sl"><span class="spin"></span><span class="acc">Working</span><span class="trunc mono">${o.short ? w.step.split('/').pop() : w.step}</span></div>`;
+    case 'waiting': return `<div class="sl">${I('clock', 12)}<span>Waiting for</span>${mn(w.waitFor)}${o.short ? '' : tg(w.waitTag)}</div>`;
+    case 'parked': return `<div class="sl">${I('eye', 12)}<span class="trunc">Watching for stalls${o.short ? '' : ` · nudged ${mn('overlay')}${ago(16.2)} ago`}</span></div>`;
+    case 'done': return `<div class="sl"><span class="ok">${I('check', 12)}</span><span class="ok">Done</span><span class="trunc">#${w.doneSeq}${o.short ? '' : ` · ${w.doneLine}`}</span></div>`;
+  }
+  return '';
+}
+function workerRow(n, o = {}) {
+  const w = WK[n];
+  if (o.compact) return `<div class="wrow ${o.sel ? 'sel' : ''}" data-w="${n}">${av(n, 26, true)}
+    <div class="wm"><div class="l1"><b>${n}</b><span class="grow"></span><span class="meta">${w.tools} tools · ${w.time.replace(/ \d+s/, '')}</span></div>${statusLine(n, { short: true })}</div></div>`;
+  return `<div class="wrow ${o.sel ? 'sel' : ''}" data-w="${n}">${av(n, 26, true)}
+    <div class="wm"><div class="l1"><b>${n}</b>${o.noTask ? '' : `<span class="task">${w.task}</span>`}</div>${statusLine(n, o)}</div>
+    <span class="meta">${w.tools} tools · ${w.time.replace(/ \d+s/, '')}</span>
+    <span class="acts">${w.status === 'working' ? `<button class="ib" title="Stop ${n}">${I('stop', 12)}</button>` : ''}<button class="ib" title="Open transcript">${I('chevr', 13)}</button></span></div>`;
+}
+const segBar = (cls = '', ws = DELIV) => `<span class="seg ${cls}">${ws.map(n => `<i class="${WK[n].status}" title="${n}: ${WK[n].status}"></i>`).join('')}</span>`;
+const doneCount = () => DELIV.filter(n => WK[n].status === 'done').length;
+const rosterStack = (s = 18, over = {}, ws = ORDER) => `<span class="stack sp">${ws.map(n => over[n] ? av(n, s, true).replace(`st ${WK[n].status}`, `st ${over[n]}`) : av(n, s, true)).join('')}</span>`;
+
+// ---------- shared pane chrome ----------
+function win(inner, title = 'ExileLens — winfer code') {
+  return `<div class="win"><div class="tb"><span class="tl"><i></i><i></i><i></i></span>${title}</div><div class="wb">${inner}</div></div>`;
+}
+function paneHead(extra = '') {
+  return `<div class="phd">${agy(16)}<span class="t">Verify and polish ExileLens</span><span class="m">Gemini 4 Neon · ~/code/ExileLens</span><span class="grow"></span>${extra}<button class="ib">${I('more', 14)}</button></div>`;
+}
+function transcript() {
+  return `<div class="tx"><div class="col">
+    <div class="msg-u"><span style="color:var(--accent)">/swarm</span> Verify and polish ExileLens: fix the PoE 2 tooltip parsing, tighten the trade filters, polish the overlay, then re-run tests and the app build.</div>
+    <div class="msg-a"><p>I'll split this into four workstreams. Parsing and trade filters go first (trade waits on the parser's new fields), the overlay runs alongside, and a verifier re-runs <code>swift test</code> and <code>build_app.sh</code> as each piece lands.</p></div>
+    <div class="toolrow">${I('check', 13, 'color:var(--ok)')}<span class="k">start_swarm</span><span>4 workstreams · 5 workers</span></div>
+    <div class="msg-a"><p>Briefed all five on the board. I'll answer their questions there and report back when verification passes.</p></div>
+    ${S.v === 'c' || S.v === 'a' ? `<div class="evrow">${av('coordinator', 20)}<b>Swarm started</b><span>· ExileLens verification &amp; polish</span><span class="stack" style="margin-left:4px">${ORDER.map(n => av(n, 16)).join('')}</span><span class="grow"></span><button class="btn ghost" data-act="board">${I('msg', 12)} Board</button></div>` : ''}
+  </div></div>`;
+}
+function composer(o = {}) {
+  return `<div class="composer"><div class="ph">${o.to ? `<span class="to-chip">To ${mn(o.to)}via coordinator <button class="ib" style="width:16px;height:16px">${I('x', 11)}</button></span>` : ''}<span>${o.to ? 'Ask overlay something…' : 'Message the coordinator…  <span style="opacity:.7">@ addresses a worker</span>'}</span></div>
+    <div class="cr"><span class="cchip">${agy(13)} Gemini 4 Neon</span><span class="cchip">Swarm</span><span class="grow"></span><span class="cchip">${I('at', 13)}</span><span class="send">${I('up', 14)}</span></div></div>`;
+}
+
+// ---------- A: dock + board panel ----------
+function dockHeader(open) {
+  return `<div class="dh" data-act="dock">${agy(16)}<span class="ttl">${SW.title}</span>${segBar()}<span class="cnt">${doneCount()}/${DELIV.length} done</span><span class="grow"></span>${rosterStack(18)}<span class="tm">16m</span>${I(open ? 'chevd' : 'chevu', 14, 'color:var(--subtle)')}</div>`;
+}
+function ticker(boardOn) {
+  const p = POSTS.at(-1); const { to, body } = parse(p);
+  return `<div class="tick">${av(p.agent, 16)}<span class="who">${p.agent}</span>${to.length ? `${I('arrow', 10)}${to.map(mn).join('')}` : ''}<span class="txt">${inl(body)}</span><span class="ago">${ago(p.t)}</span><button class="pill ${boardOn ? 'on' : ''}" data-act="board">${I('msg', 12)} Board <span class="n">36</span>${boardOn ? '' : '<span class="dotnew"></span>'}</button></div>`;
+}
+function dockA(open, boardOn) {
+  if (!open) return `<div class="dock">${dockHeader(false)}${ticker(boardOn)}</div>`;
+  const tab = S.dtab || 'workers';
+  const body = tab === 'workers'
+    ? THREADS.map(t => `<div class="thr">${t.workers.every(n => WK[n].status === 'done') ? I('check', 11, 'color:var(--ok)') : t.workers.some(n => WK[n].status === 'working') ? '<span class="spin" style="width:9px;height:9px"></span>' : I('clock', 11)}<b>${t.title}</b><span>· ${t.goal}</span></div>${t.workers.map(n => workerRow(n)).join('')}`).join('')
+    : feedHTML({ compact: true });
+  return `<div class="dock">${dockHeader(true)}
+    <div class="dtabs"><button class="dtab ${tab === 'workers' ? 'on' : ''}" data-dtab="workers">${I('list', 12)} Workers <span class="n">5</span></button><button class="dtab ${tab === 'board' ? 'on' : ''}" data-dtab="board">${I('msg', 12)} Board <span class="n">36</span></button>
+    <span class="grow"></span><button class="btn ghost" data-act="board">${I('panel', 12)} Open in panel</button><button class="btn ghost danger">${I('stop', 11)} Stop swarm</button></div>
+    <div class="dbody">${body}</div></div>`;
+}
+function boardPanel() {
+  const f = S.filter;
+  return `<div class="side"><div class="shd">${I('msg', 14, 'color:var(--accent)')}<span class="t">Board</span><span style="color:var(--subtle);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${SW.title}</span><span class="grow"></span><button class="ib" title="Pop out">${I('ext', 13)}</button><button class="ib" data-act="closeboard">${I('x', 14)}</button></div>
+    <div class="ssub"><div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)">${segBar('big')}<span style="white-space:nowrap">${doneCount()}/${DELIV.length} done · 36 posts · 16m</span></div>
+      <div class="filters"><button class="fchip txt ${f === 'all' ? 'on' : ''}" data-f="all">Everyone</button>${['coordinator', ...ORDER].map(n => `<button class="fchip ${f === n ? 'on' : ''}" data-f="${n}">${av(n, 16, n !== 'coordinator')}${n}</button>`).join('')}</div></div>
+    <div class="sbody">${f !== 'all' && f !== 'coordinator' ? `<div style="padding:4px 10px 8px" class="sect"><div class="lb">Brief</div>${briefsHTML(f)}</div>` : ''}${feedHTML({ filter: f })}</div>
+    <div class="sfoot">${I('reply', 12)}<span>Replies go to the coordinator, which posts them on the board.</span></div></div>`;
+}
+function workerPanel(n) {
+  const w = WK[n];
+  const steps = (STEPS[n] || []).map(([ic, s, cur]) => `<div class="s ${cur ? 'cur' : ''}">${cur ? '<span class="spin"></span>' : I(ic, 12)}<span class="mono">${s}</span></div>`).join('');
+  return `<div class="side"><div class="shd"><button class="ib" data-sub="2">${I('chevl', 14)}</button><span class="t">Board</span><span style="color:var(--subtle)">/</span><span class="t">${n}</span><span class="grow"></span><button class="ib">${I('x', 14)}</button></div>
+    <div class="sbody"><div class="wd">
+      <div class="hd">${av(n, 38, true)}<div style="flex:1;min-width:0"><div class="nm">${n}</div><div style="color:var(--muted);font-size:12.5px">${w.task}</div></div></div>
+      ${statusLine(n)}
+      <div class="facts"><span><b>${w.model}</b></span><span>${w.tools} tools</span><span>${w.time}</span><span>workstream <b>${THREADS.find(t => t.id === w.thread).title}</b></span></div>
+      <div style="display:flex;gap:6px"><button class="btn">${I('term', 12)} Open transcript</button><button class="btn">${I('at', 12)} Message</button><button class="btn danger">${I('stop', 11)} Stop</button></div>
+      ${steps ? `<div class="sect"><div class="lb">Now</div><div class="steps">${steps}</div></div>` : ''}
+      <div class="sect"><div class="lb">Brief · #${briefOf(n).seq} from coordinator</div>${briefsHTML(n)}</div>
+      <div class="sect"><div class="lb">On the board · ${boardCount(n)} posts</div></div>
+    </div>${feedHTML({ filter: n, compact: true })}</div></div>`;
+}
+function viewA() {
+  const sub = S.sub;
+  const dockOpen = sub === 1;
+  const side = sub === 2 ? boardPanel() : sub === 3 ? workerPanel(S.selW) : '';
+  return win(`<div class="pane">${paneHead()}${transcript()}<div class="cz"><div class="col">${dockA(dockOpen, sub >= 2)}${composer()}</div></div></div>${side}`);
+}
+
+// ---------- B: mission control ----------
+function pipeline() {
+  return `<div class="pipe">${THREADS.map((t, i) => {
+    const st = t.workers.every(n => WK[n].status === 'done') ? 'done' : t.workers.some(n => WK[n].status === 'working') ? 'working' : 'waiting';
+    const icon = st === 'done' ? I('check', 13, 'color:var(--ok)') : st === 'working' ? '<span class="spin"></span>' : I('clock', 13, 'color:var(--subtle)');
+    const line = st === 'done' ? `done · #${WK[t.workers[0]].doneSeq}` : st === 'working' ? 'editing ' + WK[t.workers[0]].step.split('/').pop() : `waiting for ${t.workers[0] === 'verifier' ? '@overlay' : ''}`;
+    return `${i ? `<span class="arr">${I('chevr', 14)}</span>` : ''}<div class="stage ${st}"><div class="s1">${icon}<span>${t.title}</span></div><div class="s2"><span class="stack">${t.workers.map(n => av(n, 16, true)).join('')}</span><span>${line}</span></div></div>`;
+  }).join('')}</div>`;
+}
+function viewB() {
+  const sub = S.sub;
+  if (sub === 2) {
+    const slim = `<div class="slimdock">${agy(14)}<b style="color:var(--fg);font-weight:600">Swarm</b>${segBar()}<span>${doneCount()}/${DELIV.length} done</span><span>·</span><span class="spin"></span><span>overlay editing <span class="mono">OverlayView.swift</span></span><span class="grow"></span><button class="btn ghost" data-sub="0">Open swarm ${I('arrow', 12)}</button></div>`;
+    return win(`<div class="pane">${paneHead(`<span class="segctl"><button class="on">Chat</button><button data-sub="0">Swarm <span style="color:var(--subtle)">${doneCount()}/${DELIV.length}</span></button></span>`)}${transcript()}<div class="cz"><div class="col">${slim}${composer()}</div></div></div>`);
+  }
+  const sel = sub === 1 ? S.selW : null;
+  const roster = `<div class="wrow ${sel ? '' : 'sel'}" data-sub="0"><span class="av co" style="width:26px;height:26px">${I('msg', 13, 'color:var(--muted)')}</span><div class="wm"><div class="l1"><b>Everyone</b></div><div class="sl">36 posts · 5 briefs</div></div></div>
+    <div class="thr"><b>Workers</b></div>${ORDER.map(n => workerRow(n, { sel: sel === n, compact: true })).join('')}
+    <div class="thr"><b>Coordinator</b></div><div class="wrow">${av('coordinator', 26)}<div class="wm"><div class="l1"><b>coordinator</b></div><div class="sl">${I('pause', 11)} Idle · wakes on @mention</div></div></div>`;
+  let main;
+  if (sel) {
+    const w = WK[sel];
+    const steps = (STEPS[sel] || []).map(([ic, s, cur]) => `<div class="s ${cur ? 'cur' : ''}">${cur ? '<span class="spin"></span>' : I(ic, 12)}<span class="mono">${s}</span></div>`).join('');
+    main = `<div class="bch">${av(sel, 20, true)}<span class="t">${sel}</span><span style="color:var(--subtle);font-size:12px">${w.task}</span><span class="grow"></span><button class="btn">${I('term', 12)} Transcript</button><button class="btn danger">${I('stop', 11)} Stop</button></div>
+      <div class="bcb"><div class="inner"><div class="wcard"><div style="display:flex;gap:24px">
+        <div class="sect" style="flex:1"><div class="lb">Now</div>${statusLine(sel)}<div class="steps" style="margin-top:4px">${steps}</div></div>
+        <div class="sect" style="flex:1"><div class="lb">Brief · #${briefOf(sel).seq}</div><div style="font-size:12.5px;color:var(--muted)">${md(parse(briefOf(sel)).body)}</div></div></div>
+        <div class="facts" style="display:flex;gap:14px;color:var(--subtle);font-size:12px"><span>${w.model}</span><span>${w.tools} tools</span><span>${w.time}</span><span>${boardCount(sel)} posts on the board</span></div></div>
+        ${feedHTML({ filter: sel })}</div></div>`;
+  } else {
+    main = `<div class="bch">${I('msg', 14, 'color:var(--accent)')}<span class="t">Board</span><span style="color:var(--subtle);font-size:12px">everyone · newest at the bottom</span><span class="grow"></span><button class="fchip txt">Handoffs</button><button class="fchip txt">Questions</button><button class="fchip txt">Hide monitor</button></div>
+      <div class="bcb"><div class="inner">${feedHTML({})}</div></div>`;
+  }
+  return win(`<div class="pane">${paneHead(`<span class="segctl"><button data-sub="2">Chat</button><button class="on">Swarm <span style="color:var(--subtle)">${doneCount()}/${DELIV.length}</span></button></span>`)}
+    <div class="mc"><div class="goal"><div class="r1"><div style="flex:1;min-width:0"><div class="gt">${SW.title}</div><div class="gl">${SW.goal}</div></div>
+      <div class="stats">${segBar()}<span>${doneCount()}/${DELIV.length} done</span><span>·</span><span>16m 48s</span><span>·</span><span>36 posts</span><button class="btn danger">${I('stop', 11)} Stop swarm</button></div></div>${pipeline()}</div>
+      <div class="mcb"><div class="roster">${roster}</div><div class="boardcol">${main}</div></div>
+      <div class="mc-cz">${composer({ to: sel })}</div></div></div>`);
+}
+
+// ---------- C: handoff timeline ----------
+const LANES = ['coordinator', ...ORDER];
+const WORK = { coordinator: [[0, .6], [4.9, 5.3], [11.7, 11.9], [14.1, 14.4]], parser: [[.3, 11.7]], trade: [[1.7, 13.8]], overlay: [[.5, NOW]], verifier: [[.4, 3.2], [6.6, 7.0], [10.1, 10.4], [12.4, 13.5]], monitor: [[8.7, 9.0], [16.0, 16.3]] };
+function timelineSVG(sel) {
+  const W = 920, LH = 46, top = 26, T = 18, x = t => 6 + t / T * (W - 30), y = n => top + LANES.indexOf(n) * LH + LH / 2;
+  let g = '';
+  for (let m = 0; m <= T; m += 2) g += `<line x1="${x(m)}" x2="${x(m)}" y1="${top - 4}" y2="${top + LANES.length * LH}" stroke="var(--border)" stroke-width="1"/><text x="${x(m)}" y="${top - 10}" fill="var(--subtle)" font-size="10.5" text-anchor="middle" font-family="var(--mono)">${clock(m)}</text>`;
+  LANES.forEach((n, i) => { g += `<line x1="0" x2="${W}" y1="${top + (i + 1) * LH}" y2="${top + (i + 1) * LH}" stroke="var(--border)" stroke-width="1" opacity=".6"/>`; });
+  for (const n of LANES) for (const [a, b] of WORK[n] || []) g += `<rect x="${x(a)}" y="${y(n) - 7}" width="${Math.max(3, x(b) - x(a))}" height="14" rx="4" fill="${col(n)}" opacity=".22"/>`;
+  // verifier waiting since 13.5
+  g += `<line x1="${x(13.6)}" x2="${x(NOW)}" y1="${y('verifier')}" y2="${y('verifier')}" stroke="var(--muted)" stroke-dasharray="3 4" stroke-width="1.4"/><text x="${x(13.9)}" y="${y('verifier') - 10}" fill="var(--muted)" font-size="10.5">waiting for @overlay [ready-for-verify]</text>`;
+  g += `<line x1="${x(NOW)}" x2="${x(NOW)}" y1="${top - 4}" y2="${top + LANES.length * LH}" stroke="var(--accent)" stroke-dasharray="2 3"/><text x="${x(NOW) + 4}" y="${top - 10}" fill="var(--accent)" font-size="10.5" font-weight="600">now</text>`;
+  // arrows
+  let arrows = '', dots = '';
+  for (const p of POSTS) {
+    const q = parse(p);
+    const k = q.tag ? tagKind(q.tag) : p.agent === 'monitor' && q.to.length ? 'warn' : '';
+    const colr = k === 'ok' ? 'var(--ok)' : k === 'acc' ? 'var(--accent)' : k === 'warn' ? 'var(--warn)' : 'var(--subtle)';
+    const strong = !!k || p.kind === 'brief';
+    const isSel = sel === p.seq;
+    for (const tgt of q.to) {
+      if (!LANES.includes(tgt)) continue;
+      if (p.kind === 'brief') { const bx = x(p.t) + 4 + LANES.indexOf(tgt) * 1.5, by = y(tgt); arrows += `<path d="M${bx} ${by - 4.5} L${bx + 4.5} ${by} L${bx} ${by + 4.5} L${bx - 4.5} ${by} Z" fill="var(--float)" stroke="var(--accent)" stroke-width="1.3"><title>briefed by coordinator #${p.seq}</title></path>`; continue; }
+      const x1 = x(p.t), y1 = y(p.agent), y2 = y(tgt), x2 = x1 + (p.kind === 'brief' ? 10 : 16);
+      arrows += `<path d="M${x1} ${y1} C ${x1 + 10} ${y1}, ${x2 - 6} ${y2}, ${x2} ${y2}" fill="none" stroke="${colr}" stroke-width="${isSel ? 2.2 : strong ? 1.4 : 1}" opacity="${isSel ? 1 : strong ? .8 : .22}" ${strong || isSel ? `marker-end="url(#ah-${k || 'n'})"` : ''}/>`;
+    }
+    const r = q.tag ? 6 : p.kind === 'brief' ? 3.5 : 4.5;
+    dots += `<circle class="dot" data-sel="${p.seq}" cx="${x(p.t)}" cy="${y(p.agent)}" r="${isSel ? r + 2 : r}" fill="${q.tag ? colr : col(p.agent)}" stroke="var(--float)" stroke-width="2"><title>#${p.seq} ${p.agent}</title></circle>`;
+    if (isSel) dots += `<circle cx="${x(p.t)}" cy="${y(p.agent)}" r="${r + 6}" fill="none" stroke="var(--accent)" stroke-width="1.4"/>`;
+  }
+  const mk = (id, c) => `<marker id="ah-${id}" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="${c}"/></marker>`;
+  return `<svg width="${W}" height="${top + LANES.length * LH + 4}"><defs>${mk('ok', 'var(--ok)')}${mk('acc', 'var(--accent)')}${mk('warn', 'var(--warn)')}${mk('n', 'var(--subtle)')}</defs>${g}${arrows}${dots}</svg>`;
+}
+function viewC() {
+  const sel = S.sub === 1 ? S.selPost : null;
+  const lanes = LANES.map(n => `<div class="lane">${av(n, 22, n !== 'coordinator')}<div style="display:flex;flex-direction:column;line-height:1.25;min-width:0"><span style="font-weight:600">${n}</span><span class="ls">${n === 'coordinator' ? 'idle' : WK[n].status === 'parked' ? 'watching' : WK[n].status === 'waiting' ? 'waiting' : WK[n].status}</span></div></div>`).join('');
+  const p = sel && POSTS.find(x => x.seq === sel);
+  const detail = p ? `<div style="display:flex;align-items:center;gap:8px;padding:6px 10px 0;color:var(--subtle);font-size:11.5px">${I('arrow', 11)} handoff ${mn(p.agent)}→ ${parse(p).to.map(mn).join('')}<span class="grow"></span><button class="btn ghost">${I('list', 12)} Show in feed</button><button class="btn ghost">${I('ext', 12)} ${p.agent}'s transcript</button></div>${postHTML(p, { full: true })}`
+    : `<div class="empty">Click a dot to read its post. Bars are when a worker was working; arrows are @mentions, colored by their tag.</div>`;
+  const sheet = `<div class="scrim"></div><div class="sheet"><div class="shd">${agy(15)}<span class="t">${SW.title}</span><span style="color:var(--subtle);font-size:12px">${doneCount()}/${DELIV.length} done · 36 posts · 16m 48s</span><span class="grow"></span>
+    <span class="segctl"><button class="on">${I('gantt', 12)} Timeline</button><button>${I('list', 12)} Feed</button></span><button class="btn ghost danger" style="margin-left:6px">${I('stop', 11)} Stop swarm</button><button class="ib" data-act="closeboard">${I('x', 14)}</button></div>
+    <div class="tlw"><div class="lanes">${lanes}</div><div class="tl-svg">${timelineSVG(sel)}</div></div>
+    <div class="legend"><span><i style="width:16px;height:8px;border-radius:3px;background:var(--active)"></i>working</span><span><i style="width:16px;border-top:1.5px dashed var(--muted)"></i>waiting on someone</span><span><i style="width:9px;height:9px;border-radius:50%;background:var(--accent)"></i>[ready-…] handoff</span><span><i style="width:9px;height:9px;border-radius:50%;background:var(--ok)"></i>[done]</span><span><i style="width:9px;height:9px;border-radius:50%;background:var(--warn)"></i>monitor nudge</span><span><i style="width:7px;height:7px;border-radius:50%;background:var(--subtle)"></i>post (faint line = plain @mention)</span><span><i style="width:7px;height:7px;transform:rotate(45deg);border:1.3px solid var(--accent)"></i>briefed</span></div>
+    <div class="detail">${detail}</div></div>`;
+  return win(`<div class="pane">${paneHead()}${transcript()}<div class="cz"><div class="col">${dockA(false, true)}${composer()}</div></div>${sheet}</div>`);
+}
+
+// ---------- States gallery ----------
+function ctx(dock, w) { return `<div class="ctx" style="${w ? `width:${w}px` : ''}">${dock}${composer()}<div style="height:12px"></div></div>`; }
+function viewS() {
+  const planning = `<div class="dock"><div class="dh">${agy(16)}<span class="ttl">${SW.title}</span><span class="cnt shimmer">Coordinator is planning · briefed 3 of 5</span><span class="grow"></span><span class="stack">${['parser', 'trade', 'overlay'].map(n => av(n, 18)).join('')}</span><span class="ghostav" style="margin-left:-2px"></span><span class="ghostav" style="margin-left:2px"></span><span class="tm">24s</span>${I('chevu', 14, 'color:var(--subtle)')}</div>
+    <div class="tick">${av('coordinator', 16)}<span class="who">coordinator</span>${I('arrow', 10)}${mn('overlay')}<span class="txt">You own <code>Sources/ExileLens/Overlay*</code>. Polish the price card: loading skeleton, error banner…</span><span class="ago">2s</span></div></div>`;
+  const stall = `<div class="dock" style="border-color:color-mix(in srgb,var(--warn) 45%,var(--edge))"><div class="dh">${agy(16)}<span class="ttl">${SW.title}</span><span class="seg"><i class="done"></i><i class="done"></i><i class="stalled"></i><i class="waiting"></i></span><span class="cnt">2/4 done</span><span class="grow"></span>${rosterStack(18, { overlay: 'stalled' })}<span class="tm">23m</span>${I('chevu', 14, 'color:var(--subtle)')}</div>
+    <div class="tick" style="color:var(--fg)">${I('alert', 13, 'color:var(--warn)')}<span><b>overlay</b> has been quiet for 6m</span><span class="txt" style="color:var(--muted)">monitor nudged it at 12:52 · no reply</span><button class="btn" style="height:22px">Open transcript</button><button class="btn ghost" style="height:22px">Nudge</button></div></div>`;
+  const failed = `<div class="dock" style="border-color:color-mix(in srgb,var(--bad) 45%,var(--edge))"><div class="dh">${agy(16)}<span class="ttl">${SW.title}</span><span class="seg"><i class="done"></i><i class="failed"></i><i class="working"></i><i class="waiting"></i></span><span class="cnt">1/4 done · 1 failed</span><span class="grow"></span>${rosterStack(18, { trade: 'failed' })}<span class="tm">14m</span>${I('chevu', 14, 'color:var(--subtle)')}</div>
+    <div class="tick" style="color:var(--fg)">${I('x', 13, 'color:var(--bad)')}<span><b>trade</b> stopped with an error</span><span class="txt" style="color:var(--muted)"><code>swift test</code> · 2 failures in <code>TradeTests</code></span><button class="btn" style="height:22px">See error</button><button class="btn ghost" style="height:22px">Ask coordinator</button></div></div>`;
+  const done = `<div class="dock"><div class="dh">${I('check', 15, 'color:var(--ok)')}<span class="ttl">${SW.title}</span><span class="seg"><i class="done"></i><i class="done"></i><i class="done"></i><i class="done"></i></span><span class="cnt" style="color:var(--ok)">Done</span><span class="cnt">· 4/4 · 20m 36s · 39 posts</span><span class="grow"></span><button class="pill">${I('msg', 12)} Board</button>${I('x', 14, 'color:var(--subtle)')}</div></div>`;
+  const narrow = `<div class="dock"><div class="dh" style="gap:7px">${agy(15)}<span class="ttl">${SW.title}</span><span class="cnt">2/4</span><span class="grow"></span>${rosterStack(14, {}, DELIV)}${I('chevu', 13, 'color:var(--subtle)')}</div>
+    <div class="tick">${av('verifier', 14)}<span class="txt"><b style="color:var(--fg)">verifier</b> → ${mn('overlay')}Standing by for…</span><span class="ago">12s</span><button class="pill on" style="padding:0 6px">${I('msg', 12)} 36</button></div></div>`;
+  const allDone = DELIV.map(n => ({ n, line: n === 'overlay' ? 'Loading skeleton, error banner, confidence badge on every level' : n === 'verifier' ? '35/35 tests, 0-warning build, relaunched dist/ExileLens.app' : WK[n].doneLine, seq: { parser: 27, trade: 31, overlay: 37, verifier: 38 }[n] }));
+  const report = `<div class="report"><div class="rh">${I('check', 16, 'color:var(--ok)')}<span class="t">Swarm finished · ${SW.title}</span><span class="grow"></span><span style="color:var(--subtle);font-size:12px">4 workers · 20m 36s · 39 posts</span></div>
+    <div class="rs">${md(parse(DONE_POSTS[2]).body)}</div>
+    ${allDone.map(r => `<div class="rw">${av(r.n, 22)}<b style="width:70px">${r.n}</b><span class="o">${esc(r.line)}</span>${tg('done')}<span style="color:var(--subtle);font-size:11.5px;width:30px;text-align:right">#${r.seq}</span></div>`).join('')}
+    <div class="rf"><button class="btn">${I('msg', 12)} Open board</button><button class="btn">${I('gantt', 12)} Timeline</button><button class="btn ghost">${I('term', 12)} Worker transcripts</button></div></div>`;
+  return `<div class="gal">
+    <div class="gc"><div class="cap"><b>Planning</b>Coordinator briefs workers one by one; placeholders fill in as members.json grows.</div>${ctx(planning)}</div>
+    <div class="gc"><div class="cap"><b>Running</b>Default collapsed dock: goal, per-worker progress, roster with status dots, newest post.</div>${ctx(dockA(false, false))}</div>
+    <div class="gc"><div class="cap"><b>Stalled</b>Amber only when it needs you: monitor nudged and got no reply.</div>${ctx(stall)}</div>
+    <div class="gc"><div class="cap"><b>Failed</b>A worker errored: say who, what, and offer the two next moves.</div>${ctx(failed)}</div>
+    <div class="gc"><div class="cap"><b>Finished</b>Dock collapses to a one-line receipt; dismiss or reopen the board.</div>${ctx(done)}</div>
+    <div class="gc"><div class="cap"><b>Narrow pane</b> (&lt; 440px) Counts shrink, roster drops monitor, board count rides the pill.</div><div style="display:flex;justify-content:center">${ctx(narrow, 400)}</div></div>
+    <div class="gc wide"><div class="cap"><b>Report card</b>Stays in the transcript after the turn: coordinator's [done] post rendered, one outcome row per worker from its own [done] post, links back to board, timeline and transcripts.</div><div class="ctx" style="padding:12px 40px 16px"><div class="msg-a"><p style="color:var(--muted)">All four workstreams landed and verification passed.</p></div>${report}</div></div>
+  </div>`;
+}
+
+// ---------- render ----------
+const SUBS = {
+  a: ['Dock · collapsed', 'Dock · open', 'Board panel', 'Worker'],
+  b: ['Swarm tab', 'Worker selected', 'Chat tab'],
+  c: ['Timeline', 'Post selected'],
+  s: [],
+};
+const PITCH = {
+  a: '<b>Evolve what\'s there.</b> The dock above the composer becomes the swarm\'s home: one line carries the goal, a progress segment per worker, the roster with status dots and the newest post. Opened, it lists workers by plan workstream with what each is doing or <i>who it waits on</i>. The board leaves the raw Task-output text dump for a side panel that reads like a team channel: authors, @handoffs, [tags], rendered markdown, long posts and briefs folded, filter by worker.',
+  b: '<b>Give the swarm its own surface.</b> The code pane gets a Chat | Swarm switch. Swarm is mission control: goal line and the plan\'s workstreams as a pipeline on top, the roster on the left, the board on the right, narrowed to whoever you select (their brief, live steps and posts). The composer stays and addresses a worker through the coordinator.',
+  c: '<b>Show the orchestration, not just messages.</b> A lane per worker: bars while it works, dots for its posts, arrows for @mentions colored by their [tag]. Who waits on whom, where the time went and which handoffs unblocked what are visible at a glance; click a dot to read the post. The dock from A stays as the entry point; the timeline replaces the Task-output sheet.',
+  s: '<b>One vocabulary for every direction.</b> An identity color per worker (same on dock, board, timeline, report). One status set: working (accent spinner), waiting for @x (neutral, names the blocker), watching (monitor), done (green), stalled (amber), failed (red). Amber and red appear only when something needs you. Below: start, attention and finish states, the report card the transcript keeps, the narrow pane.',
+};
+function render() {
+  document.querySelectorAll('#bar button[data-v]').forEach(b => b.classList.toggle('on', b.dataset.v === S.v));
+  document.getElementById('pitch').innerHTML = PITCH[S.v];
+  const subs = SUBS[S.v];
+  document.getElementById('subbar').innerHTML = subs.map((s, i) => `<button data-sub="${i}" class="${S.sub === i ? 'on' : ''}">${s}</button>`).join('') + (subs.length ? `<span class="note">Everything clicks: dock, Board pill, filters, Show more, dots, folds.</span>` : '');
+  document.getElementById('subbar').style.display = subs.length ? 'flex' : 'none';
+  const v = { a: viewA, b: viewB, c: viewC, s: viewS }[S.v];
+  document.getElementById('stage').innerHTML = v();
+}
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-v],[data-sub],[data-tog],[data-act],[data-f],[data-dtab],[data-sel],[data-w],#theme');
+  if (!t) return;
+  if (t.id === 'theme') { S.light = !S.light; document.documentElement.classList.toggle('light', S.light); t.textContent = S.light ? 'Dark' : 'Light'; return; }
+  if (t.dataset.v) { S.v = t.dataset.v; S.sub = 0; S.filter = 'all'; }
+  else if (t.dataset.sub !== undefined) { S.sub = +t.dataset.sub; }
+  else if (t.dataset.tog) { S.open.has(t.dataset.tog) ? S.open.delete(t.dataset.tog) : S.open.add(t.dataset.tog); }
+  else if (t.dataset.f) { S.filter = t.dataset.f; }
+  else if (t.dataset.dtab) { S.dtab = t.dataset.dtab; }
+  else if (t.dataset.sel) { S.selPost = +t.dataset.sel; S.sub = 1; }
+  else if (t.dataset.w) {
+    S.selW = t.dataset.w;
+    if (S.v === 'a') S.sub = 3;
+    else if (S.v === 'b') S.sub = 1;
+  }
+  else if (t.dataset.act === 'dock') { if (S.v === 'a') S.sub = S.sub === 1 ? 0 : 1; }
+  else if (t.dataset.act === 'board') { if (S.v === 'a') S.sub = 2; else if (S.v === 'c') S.sub = 0; }
+  else if (t.dataset.act === 'closeboard') { if (S.v === 'a') S.sub = 0; }
+  else return;
+  render();
+});
+render();
+</script>
+</body>
+</html>
