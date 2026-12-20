@@ -1178,8 +1178,8 @@ impl CodeView {
 
     /// True when a full-pane modal sheet or image lightbox is covering the chat.
     fn has_blocking_modal(&self, cx: &App) -> bool {
-        self.preview.is_some()
-            || self.model.read(cx).state.sheet.is_some_and(|s| !matches!(s, Sheet::Model | Sheet::Effort | Sheet::Mode))
+        let st = &self.model.read(cx).state;
+        self.preview.is_some() || (st.swarm_view.is_some() && self.sub.is_none()) || st.sheet.is_some_and(|s| !matches!(s, Sheet::Model | Sheet::Effort | Sheet::Mode))
     }
 
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
@@ -4602,11 +4602,7 @@ impl Render for CodeView {
         let this = cx.entity();
         let sub_header = self.sub_crumb(c, cx).filter(|_| !self.host_header).map(|crumb| Self::render_sub_header(&this, crumb, c));
         let in_main = shown_sub.is_none();
-        let swarm_view = if in_main { self.render_swarm_view(c, mono.clone(), cx) } else { None };
-        let (transcript, steps_rail, jump) = match swarm_view {
-            Some(view) => (view, None, None),
-            None => (transcript, steps_rail, jump),
-        };
+        let swarm_view = if in_main { self.render_swarm_view(c, mono.clone(), window, cx) } else { None };
         let preview = self.preview.clone().map(|image| {
             div()
                 .id("cw-lightbox")
@@ -4743,6 +4739,13 @@ impl Render for CodeView {
                     }
                 } else if k == "escape" && this.preview.take().is_some() {
                     cx.notify();
+                } else if k == "escape" && this.sub.is_none() && this.model.read(cx).state.sheet.is_none() && this.model.read(cx).state.swarm_view.is_some() {
+                    this.model.update(cx, |m, cx| {
+                        m.state.swarm_view = None;
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
                 } else if let (Some(preview), "+" | "=" | "-" | "0") = (this.preview.clone(), k) {
                     cx.stop_propagation();
                     preview.update(cx, |p, cx| match k {
@@ -4829,6 +4832,7 @@ impl Render for CodeView {
                     .children(popup.filter(|_| in_main))
                     .children(composer),
             ))
+            .children(swarm_view)
             .children(sheet_el)
             .children(preview)
     }
@@ -5608,7 +5612,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn swarm_dock_opens_its_timeline_in_the_transcripts_place(cx: &mut gpui_kit::TestAppContext) {
+    fn swarm_dock_opens_its_timeline_over_the_conversation(cx: &mut gpui_kit::TestAppContext) {
         use super::CodeView;
         use crate::code::protocol::parse_line;
         use crate::code::session::CodeModel;
@@ -5654,9 +5658,10 @@ mod tests {
         assert!(vcx.debug_bounds("sw-view").is_none());
         vcx.simulate_click(dock.center(), Modifiers::default());
         draw(vcx);
-        assert!(vcx.debug_bounds("sw-view").is_some(), "the timeline takes the transcript's place");
-        assert!(vcx.debug_bounds("sw-dock").is_none(), "no second line while it's open");
-        assert!(vcx.debug_bounds("cw-composer-card").is_some(), "the composer stays");
+        let card = vcx.debug_bounds("sw-view").expect("the timeline opens as a window over the conversation");
+        let scrim = vcx.debug_bounds("sw-scrim").unwrap();
+        assert!(scrim.size.width > card.size.width && scrim.size.height > card.size.height, "the conversation shows around it");
+        assert!(vcx.debug_bounds("cw-transcript").is_some() && vcx.debug_bounds("sw-dock").is_some(), "the conversation stays behind it");
         for lane in ["sw-lane-coordinator", "sw-lane-shell", "sw-lane-verifier"] {
             assert!(vcx.debug_bounds(lane).is_some(), "{lane}");
         }
@@ -5674,6 +5679,18 @@ mod tests {
         vcx.simulate_click(close.center(), Modifiers::default());
         draw(vcx);
         assert!(vcx.debug_bounds("sw-view").is_none() && vcx.debug_bounds("sw-dock").is_some(), "back to the conversation");
+        // Esc and a click beside the window close it too.
+        vcx.simulate_click(dock.center(), Modifiers::default());
+        draw(vcx);
+        vcx.simulate_keystrokes("escape");
+        draw(vcx);
+        assert!(vcx.debug_bounds("sw-view").is_none(), "Esc closes it");
+        vcx.simulate_click(dock.center(), Modifiers::default());
+        draw(vcx);
+        let scrim = vcx.debug_bounds("sw-scrim").unwrap();
+        vcx.simulate_click(scrim.origin + gpui_kit::point(gpui_kit::px(4.0), gpui_kit::px(4.0)), Modifiers::default());
+        draw(vcx);
+        assert!(vcx.debug_bounds("sw-view").is_none(), "a click beside it closes it");
 
         // Finished, the line is a receipt until dismissed.
         view.update(vcx, |v, cx| v.model.update(cx, |m, _| {

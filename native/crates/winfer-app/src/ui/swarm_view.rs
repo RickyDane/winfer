@@ -1,6 +1,6 @@
 //! An Antigravity `/swarm` in winfer code. While it runs, one quiet line above the composer: its
 //! goal, how many workers are done, a micro timeline of who works, and a sentence for what happens
-//! now (or, in color, what needs the user). Clicked, its timeline takes the transcript's place: a
+//! now (or, in color, what needs the user). Clicked, its timeline opens in a window over the chat: a
 //! lane per member, its messages as dots and handoffs, an inspector beside it, and all messages as
 //! plain reading. Color only for what needs the user or is final; the rest is type and hairlines.
 
@@ -19,8 +19,12 @@ use std::time::Duration;
 /// Height of a timeline lane, and the room above the first for the time axis.
 const LANE_H: f32 = 62.0;
 const AXIS_H: f32 = 30.0;
-/// Below this pane width the inspector moves under the chart.
+/// Below this window width the inspector moves under the chart.
 const STACK_W: f32 = 700.0;
+/// The swarm window's largest size, and the pane's margin around it.
+const MODAL_W: f32 = 1180.0;
+const MODAL_H: f32 = 780.0;
+const MODAL_PAD: f32 = 24.0;
 /// Messages older than this before the end fold away when there are many.
 const RECENT_MS: u64 = 5 * 60_000;
 
@@ -198,6 +202,11 @@ impl CodeView {
         cx.notify();
     }
 
+    /// Opens the swarm's window over the conversation (render takes the keyboard from the composer).
+    fn swarm_open(&mut self, cx: &mut Context<Self>) {
+        self.swarm_set(cx, |v| *v = Some(SwarmView::default()));
+    }
+
     fn swarm_pick(&mut self, pick: SwarmPick, cx: &mut Context<Self>) {
         self.swarm_set(cx, |v| {
             let v = v.get_or_insert_with(SwarmView::default);
@@ -214,9 +223,6 @@ impl CodeView {
     /// The quiet line above the composer while a swarm runs, and its receipt once it's done.
     pub(super) fn render_swarm_dock(&self, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> Option<AnyElement> {
         let st = &self.model.read(cx).state;
-        if st.swarm_view.is_some() {
-            return None;
-        }
         let now = now_ms();
         let s = st.swarm(now)?;
         if !s.active && self.swarm_dismissed.as_deref() == Some(s.board.ev.id.as_str()) {
@@ -227,7 +233,7 @@ impl CodeView {
             crate::ui::root::model_badge::calm_disc(c, &crate::ui::root::thread_view::subagent_mark(st, model), c.raised, 16.0)
         };
         let title = div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(s.title.clone());
-        let open = cx.listener(|this, _, _, cx| this.swarm_set(cx, |v| *v = Some(SwarmView::default())));
+        let open = cx.listener(|this, _, _, cx| this.swarm_open(cx));
         let card = div()
             .id("sw-dock")
             .debug_selector(|| "sw-dock".to_string())
@@ -255,7 +261,7 @@ impl CodeView {
                 .child(div().flex_shrink_0().text_size(T_SM).text_color(c.subtle).child(format!("done in {}", run_len(s.end - s.start))))
                 .child(div().flex_1())
                 .child(micro(&s, 132.0, 20.0, c))
-                .child(link("sw-dock-timeline", c, false).ml(px(6.0)).on_click(cx.listener(|this, _, _, cx| this.swarm_set(cx, |v| *v = Some(SwarmView::default())))).child("Timeline"))
+                .child(link("sw-dock-timeline", c, false).ml(px(6.0)).on_click(cx.listener(|this, _, _, cx| this.swarm_open(cx))).child("Timeline"))
                 .child(
                     div()
                         .id("sw-dock-x")
@@ -332,13 +338,20 @@ impl CodeView {
         Some(super::code_view::dock_inset(card.child(row1).child(row2), false).into_any_element())
     }
 
-    /// The swarm's timeline (or its messages), in the transcript's place while it's open.
-    pub(super) fn render_swarm_view(&self, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The swarm's timeline (or its messages): a window over the conversation while it's open.
+    pub(super) fn render_swarm_view(&self, c: Colors, mono: SharedString, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let st = &self.model.read(cx).state;
         let view = st.swarm_view.clone()?;
         let now = now_ms();
         let s = st.swarm(now)?;
-        let wide = self.pane_size.width / px(1.0) >= STACK_W || self.pane_size.width <= px(1.0);
+        let pane = if self.pane_size.width > px(1.0) { self.pane_size } else { window.viewport_size() };
+        let card_w = (pane.width / px(1.0) - 2.0 * MODAL_PAD).clamp(280.0, MODAL_W);
+        let wide = card_w >= STACK_W;
+        // Side by side, the window fits the chart (and keeps that height across tabs and picks);
+        // stacked, it takes the pane's height and scrolls.
+        let room = (pane.height / px(1.0) - 2.0 * MODAL_PAD).max(240.0);
+        let fit = 172.0 + s.members.len() as f32 * LANE_H;
+        let card_h = if wide { fit.clamp(440.0, MODAL_H).min(room) } else { room.min(MODAL_H) };
         let toggle = |id: &'static str, text: &'static str, on: bool, messages: bool| {
             div()
                 .id(id)
@@ -366,7 +379,7 @@ impl CodeView {
             .border_b_1()
             .border_color(c.border)
             .child(div().min_w_0().truncate().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(s.title.clone()))
-            .child(div().flex_shrink_0().text_size(T_SM).text_color(c.subtle).child(format!("{} of {} done · {} · {} message{}", s.done(), s.total(), run_len(s.end - s.start), shown, if shown == 1 { "" } else { "s" })))
+            .when(wide, |d| d.child(div().flex_shrink_0().text_size(T_SM).text_color(c.subtle).child(format!("{} of {} done · {} · {} message{}", s.done(), s.total(), run_len(s.end - s.start), shown, if shown == 1 { "" } else { "s" }))))
             .child(div().flex_1())
             .child(div().flex().gap(px(2.0)).child(toggle("sw-tab-timeline", "Timeline", !view.messages, false)).child(toggle("sw-tab-messages", "Messages", view.messages, true)))
             .child(
@@ -381,7 +394,7 @@ impl CodeView {
                     .text_color(c.subtle)
                     .cursor_pointer()
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                    .tooltip(tip("Back to the conversation"))
+                    .tooltip(tip("Close"))
                     .on_click(cx.listener(|this, _, _, cx| this.swarm_set(cx, |v| *v = None)))
                     .child(Icon::new(IconName::X).size(px(15.0))),
             );
@@ -402,7 +415,39 @@ impl CodeView {
                 div().id("sw-stack").flex_1().min_h_0().overflow_y_scroll().child(chart).child(div().border_t_1().border_color(c.border).child(insp)).into_any_element()
             }
         };
-        Some(div().debug_selector(|| "sw-view".to_string()).size_full().flex().flex_col().bg(c.panel).child(head).child(body).into_any_element())
+        let card = div()
+            .id("sw-card")
+            .debug_selector(|| "sw-view".to_string())
+            .w(px(card_w))
+            .h(px(card_h))
+            .max_w_full()
+            .max_h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded_xl()
+            .border_1()
+            .border_color(c.edge)
+            .bg(c.raised)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(head)
+            .child(body);
+        let scrim = div()
+            .id("sw-scrim")
+            .debug_selector(|| "sw-scrim".to_string())
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(Hsla { a: 0.5, ..black() })
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.swarm_set(cx, |v| *v = None)))
+            .child(super::code_view::rise(card, "sw-card-in", 0, 12.0));
+        Some(scrim.with_animation("sw-scrim-in", Animation::new(Duration::from_millis(180)), |d, t| d.opacity(t)).into_any_element())
     }
 
     /// Lane labels, the time axis and the chart, and the key under them.
@@ -543,11 +588,11 @@ impl CodeView {
                 1.0
             };
             let visual: AnyElement = if p.brief {
-                div().size(px(5.0)).rounded_full().border_1().border_color(c.muted).bg(c.panel).into_any_element()
+                div().size(px(5.0)).rounded_full().border_1().border_color(c.muted).bg(c.raised).into_any_element()
             } else if p.is_done() {
-                div().size(px(11.0)).rounded_full().border(px(1.4)).border_color(c.success).bg(c.panel).flex().items_center().justify_center().child(Icon::new(IconName::Check).size(px(7.0)).text_color(c.success)).into_any_element()
+                div().size(px(11.0)).rounded_full().border(px(1.4)).border_color(c.success).bg(c.raised).flex().items_center().justify_center().child(Icon::new(IconName::Check).size(px(7.0)).text_color(c.success)).into_any_element()
             } else if p.tag.is_some() {
-                div().size(px(9.0)).rounded_full().border(px(1.4)).border_color(c.fg).bg(c.panel).into_any_element()
+                div().size(px(9.0)).rounded_full().border(px(1.4)).border_color(c.fg).bg(c.raised).into_any_element()
             } else {
                 let monitor = s.member(&p.agent).is_some_and(|m| m.monitor) && !p.to.is_empty();
                 div().size(px(5.2)).rounded_full().bg(if monitor { c.warning } else { c.muted }).into_any_element()
@@ -801,7 +846,7 @@ impl CodeView {
                                 .when(long && !open, |d| d.max_h(px(64.0)).overflow_hidden())
                                 .child(prose(format!("sw-mdm-{}", p.seq), &p.body, c, false))
                                 // Fades the cut line out instead of slicing it.
-                                .when(long && !open, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(24.0)).bg(linear_gradient(180.0, linear_color_stop(Hsla { a: 0.0, ..c.panel }, 0.0), linear_color_stop(c.panel, 1.0))))),
+                                .when(long && !open, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(24.0)).bg(linear_gradient(180.0, linear_color_stop(Hsla { a: 0.0, ..c.raised }, 0.0), linear_color_stop(c.raised, 1.0))))),
                         )
                         .when(long, |d| d.child(div().id(SharedString::from(format!("sw-more-{}", p.seq))).mt(px(3.0)).text_size(T_SM).text_color(c.subtle).cursor_pointer().hover(move |d| d.text_color(c.fg)).on_click(toggle(key.clone())).child(if open { "Less" } else { "More" }))),
                 )

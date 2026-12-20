@@ -302,7 +302,7 @@ pub struct CodeState {
     /// The swarm board's posts, read, and the board (id, post count) they were last asked for.
     pub swarm_posts: Vec<super::swarm::Post>,
     pub swarm_asked: Option<(String, u64)>,
-    /// The swarm's timeline, open in the transcript's place.
+    /// The swarm's timeline, open in a window over the chat.
     pub swarm_view: Option<SwarmView>,
     pub mode: Mode,
     pub effort: String,
