@@ -959,7 +959,7 @@ impl Root {
             let rows = super::where_picker::where_rows(c, "wt-where", &where_items, list, Some(&target), on_pick, cx);
             let panel = div().w(WHERE_MENU_W).flex().flex_col().gap(crate::theme::SP_3).p(crate::theme::SP_3).rounded(crate::theme::R_LG).border_1().border_color(c.border).bg(c.raised).shadow_lg().occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(super::where_picker::where_search(c, list))
+                .child(super::where_picker::where_search(c, list, window, cx))
                 .child(rows);
             deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1p5().child(panel))).with_priority(10)
         })).flatten();

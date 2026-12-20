@@ -4,9 +4,11 @@
 //! collapsed `"Other harnesses ▸"` list (WinferCode is shown by default). Starting opens the
 //! focused thread immediately with its composer (or terminal) focused and sends no initial turn.
 
-use crate::theme::{T_SM, T_XS};
+use crate::theme::{ICON_SM, ICON_XS, R_LG, R_SM, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XS};
 use super::home::FirstMessage;
+use super::settings_kit::{seg_item, seg_track, switch};
 use super::sidebar::monogram_tile;
+use crate::ui::kit::{Look, Size, chip};
 use super::where_picker::{OnPick, WhereList, WherePick, where_items, where_rows, where_search};
 use super::*;
 use crate::code::protocol::Mode;
@@ -308,6 +310,20 @@ impl Root {
         cx.notify();
     }
 
+    /// Development aid (`WINFER_NATIVE_LAYER=new-thread+others+shared+branch`): the other
+    /// harnesses open, no worktree, the keyboard in the Branch field.
+    #[cfg(debug_assertions)]
+    pub(super) fn new_thread_dev_flags(&mut self, flags: &[&str], window: &mut Window, cx: &mut Context<Self>) {
+        let Some(nt) = self.sidebar.new_thread.as_mut() else { return };
+        nt.show_other_harnesses |= flags.contains(&"others");
+        if flags.contains(&"shared") {
+            nt.use_worktree = Some(false);
+        }
+        if flags.contains(&"branch") {
+            nt.branch.read(cx).focus_handle(cx).focus(window, cx);
+        }
+    }
+
     /// Closes the New Thread modal.
     pub(super) fn close_new_thread(&mut self, cx: &mut Context<Self>) -> bool {
         if self.sidebar.new_thread.take().is_none() {
@@ -477,7 +493,7 @@ impl Root {
         });
     }
 
-    pub(super) fn render_new_thread(&mut self, c: &Colors, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_new_thread(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (focus, target, show_other_harnesses, use_worktree, branch, error) = {
             let nt = self.sidebar.new_thread.as_ref()?;
             (nt.focus.clone(), nt.target.clone(), nt.show_other_harnesses, nt.use_worktree, nt.branch.clone(), nt.error.clone())
@@ -522,147 +538,97 @@ impl Root {
         let on_pick: OnPick = std::rc::Rc::new(|this: &mut Self, i, clicks, window, cx| this.pick_new_thread_row(i, clicks, window, cx));
         let where_block = {
             let nt = self.sidebar.new_thread.as_ref()?;
-            let search = where_search(c, &nt.where_list);
+            let search = where_search(c, &nt.where_list, window, cx);
             let rows = where_rows(c, "nt-where", &where_items, &nt.where_list, Some(&target), on_pick, cx);
             div()
                 .flex()
                 .flex_col()
-                .gap(crate::theme::SP_3)
+                .gap(SP_4)
                 .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_new_thread_row(false, cx)))
                 .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.step_new_thread_row(true, cx)))
                 .child(search)
                 .child(rows)
         };
 
-        // ---- Local options: Worktree toggle (git workspaces) + Harness (WinferCode + collapsed Other harnesses) ----
-        let harness_chip = |id: (&'static str, usize), pid: &str, pname: &str, on: bool, cx: &mut Context<Self>| {
-            let pick = pid.to_string();
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .h(px(26.0))
-                .px_2()
-                .rounded_md()
-                .border_1()
-                .cursor_pointer()
-                .text_size(px(11.5))
-                .when(on, |d| d.bg(c.active).border_color(c.border_strong).text_color(c.fg).font_weight(FontWeight::MEDIUM))
-                .when(!on, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(nt) = this.sidebar.new_thread.as_mut() {
-                        nt.provider = Some(pick.clone());
-                        nt.error = None;
-                    }
-                    cx.notify();
-                }))
-                .child(mark(c, pid, 13.0, 1.0))
-                .child(pname.to_string())
+        // ---- Options, as settings rows: Harness (local projects), Worktree, Branch (with a worktree) ----
+        let opt_row = |icon: IconName, label: &str, desc: String, control: AnyElement| {
+            div().flex().items_center().gap(SP_6).min_h(px(48.0)).py(SP_3).border_t_1().border_color(c.border)
+                .child(div().flex_1().min_w_0().flex().items_start().gap(SP_5)
+                    .child(div().mt(px(1.0)).flex_shrink_0().text_color(c.subtle).child(Icon::new(icon).size(ICON_SM)))
+                    .child(div().min_w_0().flex().flex_col()
+                        .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.to_string()))
+                        .child(div().text_size(T_SM).text_color(c.muted).child(desc))))
+                .child(div().flex_shrink_0().flex().items_center().child(control))
         };
-
-        let mut primary_row = div().flex().flex_wrap().items_center().gap_1p5();
-        if let Some((pid, pname)) = &winfer_harness {
-            primary_row = primary_row.child(harness_chip(("nt-agent-primary", 0), pid, pname, *pid == selected_provider, cx));
+        fn pick_provider(pid: &str, cx: &mut Context<Root>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+            let pick = pid.to_string();
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(nt) = this.sidebar.new_thread.as_mut() {
+                    nt.provider = Some(pick.clone());
+                    nt.error = None;
+                }
+                cx.notify();
+            })
         }
-        if !other_harnesses.is_empty() {
-            let other_selected = !is_winfer && !show_other_harnesses;
-            let toggle_label = other_harnesses_label(show_other_harnesses, (!is_winfer).then_some(selected_provider_name.as_str()));
-            primary_row = primary_row.child(
-                div()
-                    .id("nt-other-harnesses")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .h(px(26.0))
-                    .px_2()
-                    .rounded_md()
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .when(other_selected, |d| d.bg(c.active).border_color(c.border_strong).text_color(c.fg).font_weight(FontWeight::MEDIUM))
-                    .when(!other_selected, |d| d.border_color(gpui_kit::transparent_black()).text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(nt) = this.sidebar.new_thread.as_mut() {
-                            nt.show_other_harnesses = !nt.show_other_harnesses;
-                        }
-                        cx.notify();
-                    }))
-                    .child(toggle_label)
-                    .child(Icon::new(if show_other_harnesses { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.0))),
-            );
-        }
-        let worktree_toggle = has_git_target.then(|| {
-            div()
-                .id("nt-worktree-btn")
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .h(px(26.0))
-                .px_2()
-                .rounded_md()
-                .border_1()
-                .cursor_pointer()
-                .text_size(px(11.5))
-                .when(effective_worktree, |d| d.border_color(Hsla { a: 0.35, ..c.accent }).bg(Hsla { a: 0.1, ..c.accent }).text_color(c.accent))
-                .when(!effective_worktree, |d| d.border_color(c.edge).text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                .tooltip(tip(if effective_worktree { "Isolated git worktree (click to run in shared checkout)" } else { "Shared checkout (click to isolate in a git worktree)" }))
+        let harness_row = show_local_options.then(|| {
+            let mut track = seg_track(c);
+            if let Some((pid, pname)) = &winfer_harness {
+                track = track.child(seg_item(c, "nt-agent-primary", *pid == selected_provider).on_click(pick_provider(pid, cx)).child(mark(c, pid, 13.0, 1.0)).child(pname.clone()));
+            }
+            if !other_harnesses.is_empty() {
+                // Raised when one of them is the pick; open or closed shows in its chevron.
+                let other_on = !is_winfer;
+                let label = other_harnesses_label(show_other_harnesses, (!is_winfer).then_some(selected_provider_name.as_str()));
+                track = track.child(
+                    seg_item(c, "nt-other-harnesses", other_on)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(nt) = this.sidebar.new_thread.as_mut() {
+                                nt.show_other_harnesses = !nt.show_other_harnesses;
+                            }
+                            cx.notify();
+                        }))
+                        .when(!is_winfer, |d| d.child(mark(c, &selected_provider, 13.0, 1.0)))
+                        .child(label)
+                        .child(Icon::new(if show_other_harnesses { IconName::ChevronUp } else { IconName::ChevronDown }).size(ICON_XS)),
+                );
+            }
+            let row = opt_row(IconName::Bot, "Harness", if is_winfer { "winfer's own agent.".to_string() } else { format!("{selected_provider_name} in a terminal.") }, track.into_any_element());
+            // The other harnesses, open under the row: chips, the picked one raised.
+            let others = (show_other_harnesses && !other_harnesses.is_empty()).then(|| {
+                let mut chips = div().flex().flex_wrap().gap(SP_3).pb(SP_4).pl(px(26.0));
+                for (i, (pid, pname)) in other_harnesses.iter().enumerate() {
+                    chips = chips.child(chip(c, ("nt-agent-other", i), *pid == selected_provider).on_click(pick_provider(pid, cx)).child(mark(c, pid, 13.0, 1.0)).child(pname.clone()));
+                }
+                chips
+            });
+            div().flex().flex_col().child(row).children(others)
+        });
+        let worktree_row = has_git_target.then(|| {
+            let toggle = div().id("nt-worktree-btn").cursor_pointer()
+                .tooltip(tip(if effective_worktree { "Its own git worktree: a branch and folder of its own" } else { "The project's checkout, shared with other threads" }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(nt) = this.sidebar.new_thread.as_mut() {
                         nt.use_worktree = Some(!effective_worktree);
                     }
                     cx.notify();
                 }))
-                .child(Icon::new(IconName::GitBranch).size(px(11.5)))
-                .child(if effective_worktree { "Worktree" } else { "Shared" })
+                .child(switch(c, effective_worktree));
+            opt_row(IconName::GitBranch, "Own worktree", if effective_worktree { "A branch and folder of its own.".into() } else { "Works in the shared checkout.".into() }, toggle.into_any_element())
         });
-        // Next to the harnesses for a local project; on a row of its own for one on another machine,
-        // whose harnesses aren't offered here.
-        let remote_toggle = if show_local_options {
-            primary_row = primary_row.child(div().flex_1()).children(worktree_toggle);
-            None
-        } else {
-            worktree_toggle
-        };
-
-        // ---- Branch: the worktree's branch name (only when the thread gets a worktree) ----
+        // The worktree's branch: only asked for when the thread gets one.
         let branch_row = (has_git_target && effective_worktree).then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Branch"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .h(px(30.0))
-                        .px_2p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(c.edge)
-                        .text_size(T_SM)
-                        .child(Icon::new(IconName::GitBranch).size(px(12.0)).text_color(c.subtle))
-                        .child(div().flex_1().min_w_0().child(Input::new(&branch).appearance(false))),
-                )
-                .child(div().text_size(px(11.0)).text_color(c.subtle).child("Leave empty to have winfer name it."))
-        });
-
-        let other_row = (show_other_harnesses && !other_harnesses.is_empty()).then(|| {
-            let mut row = div().flex().flex_wrap().items_center().gap_1p5().pt_1();
-            for (i, (pid, pname)) in other_harnesses.iter().enumerate() {
-                row = row.child(harness_chip(("nt-agent-other", i), pid, pname, *pid == selected_provider, cx));
-            }
-            row
+            let focused = branch.read(cx).focus_handle(cx).is_focused(window);
+            let field = crate::ui::kit::focused(crate::ui::kit::field_box(c, false).w(px(210.0)).child(div().flex_1().min_w_0().child(Input::new(&branch).appearance(false).text_size(T_MD))), c, focused);
+            opt_row(IconName::Tag, "Branch", "Empty: winfer names it.".into(), field.into_any_element())
         });
 
         let footer_hint = match (&selected_ws_info, &selected_remote) {
-            (Some((_, name, _)), _) if is_winfer => format!("Opens an empty WinferCode thread in {name}"),
-            (Some((_, name, _)), _) => format!("Opens an empty {selected_provider_name} session in {name}"),
-            (_, Some(remote)) => format!("Opens an empty remote thread on {}/{}", remote.machine, remote.workspace_name),
-            (None, None) => "Runs in ~ without a worktree · Ask mode".to_string(),
+            (Some((_, name, _)), _) if is_winfer => format!("An empty WinferCode thread in {name}"),
+            (Some((_, name, _)), _) => format!("An empty {selected_provider_name} session in {name}"),
+            (_, Some(remote)) => format!("An empty thread on {} in {}", remote.machine, remote.workspace_name),
+            (None, None) => "Runs in ~ without a worktree, in Ask mode".to_string(),
         };
+        let enter_hint = if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl↵" };
 
         Some(
             div()
@@ -672,7 +638,7 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                .bg(c.scrim)
                 .occlude()
                 .track_focus(&focus)
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
@@ -708,125 +674,68 @@ impl Root {
                 .child(
                     div()
                         .id("new-thread-card")
-                        .w(px(520.0))
-                        .max_w(px(580.0))
-                        .rounded_2xl()
+                        .w(px(560.0))
+                        .rounded(R_LG)
                         .border_1()
                         .border_color(c.border_strong)
-                        .bg(c.raised)
+                        .bg(c.float)
                         .shadow_lg()
-                        .p_4()
                         .flex()
                         .flex_col()
-                        .gap_3()
+                        .overflow_hidden()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // Header: what this is, and the way out.
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("New thread"))
+                            div().flex().items_center().gap(SP_5).px(px(18.0)).pt(px(16.0)).pb(SP_6)
+                                .child(div().size(px(30.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).bg(c.raised).border_1().border_color(c.border_strong).shadow(crate::ui::kit::shadow_xs(c))
+                                    .child(Icon::new(IconName::SquarePen).size(ICON_SM).text_color(c.fg)))
+                                .child(div().flex_1().min_w_0().flex().flex_col()
+                                    .child(div().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("New thread"))
+                                    .child(div().text_size(T_SM).text_color(c.muted).child("Pick where it runs and who runs it.")))
                                 .child(
-                                    div()
-                                        .id("nt-close")
-                                        .size(px(24.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_md()
-                                        .text_color(c.subtle)
-                                        .cursor_pointer()
-                                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                    crate::ui::kit::icon_button(c, "nt-close", false)
+                                        .tooltip(tip("Close (Esc)"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.close_new_thread(cx);
                                         }))
-                                        .child(Icon::new(IconName::X).size(px(14.0))),
+                                        .child(Icon::new(IconName::X).size(ICON_SM)),
                                 ),
                         )
+                        // Body: where, then the options.
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .child(div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Where"))
-                                .child(where_block),
+                            div().flex().flex_col().px(px(18.0)).pb(SP_4)
+                                .child(div().pb(SP_5).child(where_block))
+                                .children(harness_row)
+                                .children(worktree_row)
+                                .children(branch_row)
+                                .when_some(error, |d, err| {
+                                    d.child(div().flex().items_center().gap(SP_3).pt(SP_3).text_size(T_SM).text_color(c.danger).child(Icon::new(IconName::CircleAlert).size(ICON_SM)).child(err))
+                                }),
                         )
-                        .when(show_local_options, |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Harness"))
-                                    .child(primary_row)
-                                    .children(other_row),
-                            )
-                        })
-                        .when_some(remote_toggle, |d, toggle| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_start()
-                                    .gap_1()
-                                    .child(div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Checkout"))
-                                    .child(toggle),
-                            )
-                        })
-                        .children(branch_row)
-                        .when_some(error, |d, err| {
-                            d.child(div().text_size(px(11.5)).text_color(c.danger).child(err))
-                        })
+                        // Footer: what starting does, Cancel and Start.
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .pt_2()
+                                .gap(SP_5)
+                                .px(px(18.0))
+                                .py(SP_6)
                                 .border_t_1()
-                                .border_color(c.edge)
-                                .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(c.subtle).child(footer_hint))
+                                .border_color(c.border)
+                                .bg(c.panel)
+                                .child(div().flex_1().min_w_0().truncate().text_size(T_SM).text_color(c.subtle).child(footer_hint))
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .flex_shrink_0()
-                                        .child(
-                                            div()
-                                                .id("nt-cancel")
-                                                .h(px(30.0))
-                                                .px_3()
-                                                .flex()
-                                                .items_center()
-                                                .rounded_lg()
-                                                .text_size(T_SM)
-                                                .text_color(c.muted)
-                                                .cursor_pointer()
-                                                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.close_new_thread(cx);
-                                                }))
-                                                .child("Cancel"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("nt-submit")
-                                                .h(px(30.0))
-                                                .px_3p5()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .rounded_lg()
-                                                .bg(c.accent)
-                                                .text_size(T_SM)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(c.on_accent)
-                                                .cursor_pointer()
-                                                .hover(|d| d.opacity(0.92))
-                                                .on_click(cx.listener(|this, _, window, cx| this.submit_new_thread(window, cx)))
-                                                .child("Start thread"),
-                                        ),
+                                    crate::ui::kit::btn(c, "nt-cancel", Look::Ghost, Size::Md, true)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_new_thread(cx);
+                                        }))
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    crate::ui::kit::btn(c, "nt-submit", Look::Primary, Size::Md, true)
+                                        .on_click(cx.listener(|this, _, window, cx| this.submit_new_thread(window, cx)))
+                                        .child("Start thread")
+                                        .child(div().text_size(T_XS).font_weight(FontWeight::NORMAL).opacity(0.6).child(enter_hint)),
                                 ),
                         ),
                 )

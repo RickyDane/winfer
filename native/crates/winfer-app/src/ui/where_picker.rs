@@ -3,20 +3,20 @@
 //! "No project" and "Open folder…". Typing filters by name and path; arrows move, Enter picks.
 
 use super::new_thread::{RemoteTarget, TargetChoice};
-use super::sidebar::monogram_tile;
+use super::sidebar::monogram;
 use super::*;
 use crate::model::{AppState, NO_PROJECT_LABEL, remote_where_key};
-use crate::theme::{H_INPUT, ICON_SM, R_MD, SP_1, SP_2, SP_3, SP_4, SP_5, T_SM, T_XS};
+use crate::theme::{ICON_SM, R_SM, SP_4, SP_5, T_MD, T_SM, alpha};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use std::rc::Rc;
 
 pub(super) const OPEN_FOLDER_LABEL: &str = "Open folder…";
 /// The list scrolls past this height (about seven rows), so many projects don't grow the dialog.
 const LIST_MAX_H: Pixels = px(272.0);
-/// A row: name over its path or machine.
-const ROW_H: Pixels = px(38.0);
+/// A row: one line, the name with its folder or machine after it.
+const ROW_H: Pixels = px(32.0);
 /// The leading monogram / icon slot.
-const MARK: Pixels = px(22.0);
+const MARK: Pixels = px(20.0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WherePick {
@@ -111,49 +111,64 @@ impl WhereList {
     }
 }
 
-/// Mockup `.msearch`: a hairline field with a search icon.
-pub(super) fn where_search(c: Colors, list: &WhereList) -> Div {
-    div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap(SP_3)
-        .h(H_INPUT)
-        .pl(SP_5)
-        .pr(SP_4)
-        .rounded(R_MD)
-        .border_1()
-        .border_color(c.border_strong)
-        .text_size(T_SM)
-        .child(Icon::new(IconName::Search).size(ICON_SM).text_color(c.subtle))
-        .child(div().flex_1().min_w_0().child(Input::new(&list.search).appearance(false)))
+/// The search field (kit field, 32px): raised, a hairline, the focus ring while it has the keyboard.
+pub(super) fn where_search(c: Colors, list: &WhereList, window: &Window, cx: &App) -> Div {
+    let focused = list.search.read(cx).focus_handle(cx).is_focused(window);
+    crate::ui::kit::focused(
+        crate::ui::kit::field_box(c, true)
+            .gap(SP_4)
+            .child(Icon::new(IconName::Search).size(ICON_SM).text_color(c.subtle))
+            .child(div().flex_1().min_w_0().child(Input::new(&list.search).appearance(false).text_size(T_MD))),
+        c,
+        focused,
+    )
 }
 
 /// What a click on row `index` does (`clicks`: 2 for a double click).
 pub(super) type OnPick = Rc<dyn Fn(&mut Root, usize, usize, &mut Window, &mut Context<Root>)>;
 
-/// The rows (mockup `.cpop .pi`): monogram, name over a dim path or machine, a check on the
-/// picked one; the keyboard cursor is highlighted. Scrolls past [`LIST_MAX_H`].
+/// A project's letter on a quiet tile: every project alike, so the names carry the list.
+fn letter_tile(c: Colors, name: &str) -> Div {
+    div().size(MARK).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(alpha(c.fg, 0.07))
+        .text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(monogram(name))
+}
+
+/// A project's folder as its row shows it: the folder it sits in when the project is named after
+/// its own folder (the name says the rest), and long paths cut in the middle (`/Volumes/…/Coding`).
+pub(super) fn short_folder(name: &str, folder: &str) -> String {
+    let trimmed = folder.trim_end_matches('/');
+    let (parent, last) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+    let shown = if last.eq_ignore_ascii_case(name.trim()) && !parent.is_empty() { parent } else { trimmed };
+    let parts: Vec<&str> = shown.split('/').collect();
+    if parts.len() > 4 { format!("{}/{}/…/{}", parts[0], parts[1], parts[parts.len() - 1]) } else { shown.to_string() }
+}
+
+/// The rows: a letter tile, the name, its folder or machine dimmed after it, a check on the picked
+/// one; the keyboard cursor is highlighted. "No project" and "Open folder…" follow a hairline.
+/// Scrolls past [`LIST_MAX_H`].
 pub(super) fn where_rows(c: Colors, id: &'static str, items: &[WhereItem], list: &WhereList, picked: Option<&TargetChoice>, on_pick: OnPick, cx: &mut Context<Root>) -> Stateful<Div> {
     let slot = |icon: IconName| div().size(MARK).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(icon).size(ICON_SM).text_color(c.muted));
-    let mut rows = div().id(id).flex().flex_col().gap(SP_1).max_h(LIST_MAX_H).overflow_y_scroll().track_scroll(&list.scroll);
+    let mut rows = div().id(id).flex().flex_col().gap(px(1.0)).max_h(LIST_MAX_H).overflow_y_scroll().track_scroll(&list.scroll);
+    let mut projects = 0;
     for (i, item) in items.iter().enumerate() {
         let on = matches!((&item.pick, picked), (WherePick::Target(t), Some(p)) if t == p);
+        let project = matches!(item.pick, WherePick::Target(TargetChoice::Workspace(_) | TargetChoice::Remote(_)));
+        if project {
+            projects += 1;
+        } else if projects > 0 && matches!(item.pick, WherePick::Target(TargetChoice::NoProject)) {
+            rows = rows.child(div().flex_shrink_0().h(px(9.0)).flex().items_center().px(SP_4).child(div().w_full().h(px(1.0)).bg(c.border)));
+        }
         let mark = match &item.pick {
-            WherePick::Target(TargetChoice::Workspace(_) | TargetChoice::Remote(_)) => monogram_tile(&item.name).size(MARK).into_any_element(),
-            WherePick::Target(TargetChoice::NoProject) => slot(IconName::Sparkles).into_any_element(),
+            WherePick::Target(TargetChoice::Workspace(_) | TargetChoice::Remote(_)) => letter_tile(c, &item.name).into_any_element(),
+            WherePick::Target(TargetChoice::NoProject) => slot(IconName::House).into_any_element(),
             WherePick::OpenFolder => slot(IconName::FolderOpen).into_any_element(),
         };
-        let remote = matches!(item.pick, WherePick::Target(TargetChoice::Remote(_)));
-        let detail = div()
-            .flex()
-            .items_center()
-            .gap(SP_2)
-            .min_w_0()
-            .text_size(T_XS)
-            .text_color(c.subtle)
-            .when(remote, |d| d.child(super::machines::machine_line(c, &item.detail, 11.0)))
-            .when(!remote, |d| d.child(div().min_w_0().truncate().child(item.detail.clone())));
+        let detail = div().flex_shrink_1().min_w_0().max_w(px(240.0)).flex().justify_end().text_size(T_SM).text_color(c.subtle).overflow_hidden()
+            .map(|d| match &item.pick {
+                WherePick::Target(TargetChoice::Remote(_)) => d.child(super::machines::machine_line(c, &item.detail, 12.0)),
+                WherePick::Target(TargetChoice::Workspace(_)) => d.child(div().min_w_0().truncate().child(short_folder(&item.name, &item.detail))),
+                _ => d.child(div().min_w_0().truncate().child(item.detail.clone())),
+            });
         let pick = on_pick.clone();
         rows = rows.child(
             div()
@@ -163,23 +178,18 @@ pub(super) fn where_rows(c: Colors, id: &'static str, items: &[WhereItem], list:
                 .items_center()
                 .gap(SP_5)
                 .h(ROW_H)
-                .px(SP_4)
-                .rounded(R_MD)
+                .pl(SP_4)
+                .pr(SP_5)
+                .rounded(R_SM)
                 .cursor_pointer()
                 .when(i == list.cursor, |d| d.bg(c.hover))
                 .hover(move |d| d.bg(c.hover))
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| pick(this, i, e.click_count(), window, cx)))
                 .child(mark)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().text_size(T_SM).text_color(c.fg).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(item.name.clone()))
-                        .child(detail),
-                )
-                .when(on, |d| d.child(Icon::new(IconName::Check).size(ICON_SM).text_color(c.fg))),
+                .child(div().flex_shrink_0().max_w(px(220.0)).truncate().text_size(T_MD).text_color(c.fg).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(item.name.clone()))
+                .child(div().flex_1().min_w(SP_4))
+                .child(detail)
+                .child(div().size(ICON_SM).flex_shrink_0().when(on, |d| d.child(Icon::new(IconName::Check).size(ICON_SM).text_color(c.accent)))),
         );
     }
     rows
@@ -189,6 +199,16 @@ pub(super) fn where_rows(c: Colors, id: &'static str, items: &[WhereItem], list:
 mod tests {
     use super::{OPEN_FOLDER_LABEL, RemoteTarget, TargetChoice, WhereItem, WherePick, where_items};
     use crate::model::{AppState, NO_PROJECT_LABEL, RECENT_WHERE_KEY, remote_where_key};
+
+    #[test]
+    fn short_folder_drops_the_projects_own_folder_and_cuts_long_paths() {
+        use super::short_folder;
+        assert_eq!(short_folder("poe2-overlay", "~/Coding/poe2-overlay"), "~/Coding");
+        assert_eq!(short_folder("winfer", "/Volumes/(DGD) Dane Game Drive/Coding/winfer"), "/Volumes/(DGD) Dane Game Drive/Coding");
+        assert_eq!(short_folder("app", "/Volumes/Disk/a/b/Coding/app/"), "/Volumes/…/Coding");
+        assert_eq!(short_folder("Docs", "~/Work/notes"), "~/Work/notes");
+        assert_eq!(short_folder("home", "~"), "~");
+    }
 
     fn names(items: &[WhereItem]) -> Vec<&str> {
         items.iter().map(|i| i.name.as_str()).collect()

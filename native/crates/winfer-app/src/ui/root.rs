@@ -2493,6 +2493,10 @@ impl Render for Root {
                             nt.where_list.cursor = 0;
                         }
                     }
+                    // `new-thread+others+shared+branch`: the other harnesses open, no worktree, the
+                    // keyboard in the Branch field.
+                    let flags: Vec<&str> = v.split(':').next().unwrap_or("").split('+').skip(1).collect();
+                    self.new_thread_dev_flags(&flags, window, cx);
                 }
                 Ok("welcome-where") => self.open_welcome_targets(window, cx),
                 Ok("toasts") => self.toast_demo(cx),
