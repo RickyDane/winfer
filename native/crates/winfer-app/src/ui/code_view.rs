@@ -5693,11 +5693,16 @@ mod tests {
         assert!(vcx.debug_bounds("sw-view").is_none(), "a click beside it closes it");
 
         // Finished, the line is a receipt until dismissed.
-        view.update(vcx, |v, cx| v.model.update(cx, |m, _| {
-            for line in [json!({"type":"task","id":"w1","status":"completed"}), json!({"type":"task","id":"w2","status":"completed"}), json!({"type":"task","id":"swarm-board:s1","status":"completed"})] {
-                m.state.apply(parse_line(&line.to_string()).expect("an event"));
-            }
-        }));
+        // Notified, as the session's events are: GPUI Fast (Windows) redraws only views that changed.
+        view.update(vcx, |v, cx| {
+            v.model.update(cx, |m, cx| {
+                for line in [json!({"type":"task","id":"w1","status":"completed"}), json!({"type":"task","id":"w2","status":"completed"}), json!({"type":"task","id":"swarm-board:s1","status":"completed"})] {
+                    m.state.apply(parse_line(&line.to_string()).expect("an event"));
+                }
+                cx.notify();
+            });
+            cx.notify();
+        });
         draw(vcx);
         let x = vcx.debug_bounds("sw-dock-x").expect("a finished swarm's receipt can be dismissed");
         vcx.simulate_click(x.center(), Modifiers::default());
