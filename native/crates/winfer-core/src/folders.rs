@@ -137,7 +137,7 @@ pub fn clone(url: &str, branch: Option<&str>, parent: &str) -> Result<PathBuf, S
         return Err(format!("{} already exists.", display(&dest)));
     }
     let mut cmd = Command::new("git");
-    cmd.arg("clone");
+    winfer_backend::env::no_window(&mut cmd).arg("clone");
     if let Some(b) = branch.filter(|b| !b.trim().is_empty()) {
         cmd.args(["--branch", b.trim()]);
     }
@@ -147,7 +147,7 @@ pub fn clone(url: &str, branch: Option<&str>, parent: &str) -> Result<PathBuf, S
         // Later fetches and pulls there (by agents too) offer the deploy key as the clone did.
         let ssh = url.trim().starts_with("git@") || url.trim().starts_with("ssh://");
         if ssh && key_path().exists() {
-            let _ = std::process::Command::new("git").arg("-C").arg(&dest).args(["config", "core.sshCommand", &ssh_command()]).output();
+            let _ = winfer_backend::env::no_window(std::process::Command::new("git").arg("-C").arg(&dest).args(["config", "core.sshCommand", &ssh_command()])).output();
         }
         Ok(dest)
     } else {
@@ -180,7 +180,7 @@ pub fn deploy_key(name: &str) -> Result<String, String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
-        let out = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", &format!("winferd@{name}"), "-f"]).arg(&key).output().map_err(|e| format!("ssh-keygen: {e} (is openssh-client installed?)"))?;
+        let out = winfer_backend::env::no_window(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", &format!("winferd@{name}"), "-f"]).arg(&key)).output().map_err(|e| format!("ssh-keygen: {e} (is openssh-client installed?)"))?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }

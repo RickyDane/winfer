@@ -143,7 +143,7 @@ fn block(s: &Style, id: &str, b: &Block, width: f32) -> AnyElement {
         Kind::Bar { labels, series, horizontal: false, stacked, unit } => vbars(s, labels, series, *stacked, unit.as_deref()).into_any_element(),
         Kind::Line { labels, series, area, unit } => lines(s, labels, series, *area, unit.as_deref(), width).into_any_element(),
         Kind::Pie { slices, center, unit, .. } => pie(s, slices, center.as_ref(), unit.as_deref()).into_any_element(),
-        Kind::Table { columns, rows } => table(s, columns, rows).into_any_element(),
+        Kind::Table { columns, rows } => table(s, columns, rows, width).into_any_element(),
         Kind::Progress(items) => progress(s, items).into_any_element(),
         Kind::Text(_) => unreachable!(),
     };
@@ -229,22 +229,24 @@ fn progress(s: &Style, items: &[Meter]) -> Div {
     }))
 }
 
-fn table(s: &Style, columns: &[Column], rows: &[Vec<String>]) -> Div {
+fn table(s: &Style, columns: &[Column], rows: &[Vec<String>], width: f32) -> Div {
     const SHOWN: usize = 15;
     let c = s.c;
-    let cell = |text: String, align: Align| {
-        let d = div().flex_1().min_w_0().px_2().py_1().flex();
-        let d = match align {
+    // Columns are as wide as what they hold, and long text wraps: nothing is cut off.
+    let widths = calc::column_widths(columns, &rows[..rows.len().min(SHOWN)], width, 6.5 * s.scale, 20.0);
+    let cell = |text: String, i: usize| {
+        let d = div().w(relative(widths[i] / width.max(1.0))).min_w_0().px_2().py_1().flex();
+        let d = match columns[i].align {
             Align::Left => d,
-            Align::Right => d.justify_end(),
-            Align::Center => d.justify_center(),
+            Align::Right => d.justify_end().text_right(),
+            Align::Center => d.justify_center().text_center(),
         };
-        d.child(div().min_w_0().truncate().child(text))
+        d.child(div().min_w_0().child(text))
     };
     div().flex().flex_col().text_size(s.small())
-        .child(div().flex().border_b_1().border_color(c.fg).text_color(c.subtle).font_weight(FontWeight::MEDIUM).children(columns.iter().map(|col| cell(col.label.clone(), col.align))))
+        .child(div().flex().border_b_1().border_color(c.fg).text_color(c.subtle).font_weight(FontWeight::MEDIUM).children(columns.iter().enumerate().map(|(i, col)| cell(col.label.clone(), i))))
         .children(rows.iter().take(SHOWN).map(|row| {
-            div().flex().border_b_1().border_color(c.border).text_color(c.fg).children(row.iter().zip(columns).map(|(t, col)| cell(t.clone(), col.align)))
+            div().flex().border_b_1().border_color(c.border).text_color(c.fg).children(row.iter().take(columns.len()).enumerate().map(|(i, t)| cell(t.clone(), i)))
         }))
         .when(rows.len() > SHOWN, |d| d.child(div().px_2().pt_1p5().text_color(c.subtle).child(format!("+{} more rows. Copy data for all of them.", rows.len() - SHOWN))))
 }
