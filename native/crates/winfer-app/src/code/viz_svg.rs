@@ -100,14 +100,14 @@ fn wrap(s: &str, width: f32, size: f32) -> Vec<String> {
     let mut out = Vec::new();
     for para in s.lines() {
         let mut line = String::new();
-        for word in para.split_whitespace() {
+        for word in para.split_whitespace().flat_map(|w| w.chars().collect::<Vec<_>>().chunks(max).map(String::from_iter).collect::<Vec<_>>()) {
             if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > max {
                 out.push(std::mem::take(&mut line));
             }
             if !line.is_empty() {
                 line.push(' ');
             }
-            line.push_str(word);
+            line.push_str(&word);
         }
         out.push(line);
     }
@@ -200,7 +200,7 @@ fn body_height(b: &Block, w: f32) -> f32 {
             let rows = calc::arcs(slices, 8).len().div_ceil(per_row) as f32;
             (if center.is_some() { 28.0 } else { 0.0 }) + 18.0 + 14.0 + rows * 46.0 - 8.0
         }
-        Kind::Table { rows, .. } => 28.0 + rows.len() as f32 * 26.0,
+        Kind::Table { columns, rows } => table_lines(columns, rows, w).1.iter().map(|r| row_height(r)).sum(),
         Kind::Progress(items) => items.len() as f32 * 44.0 - 12.0,
         Kind::Text(md) => wrap(&plain(md), w, 13.0).len() as f32 * 19.0,
     }
@@ -489,28 +489,43 @@ fn draw_pie(svg: &mut Svg, slices: &[winfer_backend::viz::Slice], center: Option
     }
 }
 
+/// The table's column widths and each row's cells as wrapped lines, the header row first.
+fn table_lines(columns: &[Column], rows: &[Vec<String>], w: f32) -> (Vec<f32>, Vec<Vec<Vec<String>>>) {
+    let widths = calc::column_widths(columns, rows, w, 11.5 * 0.56, 16.0);
+    let row = |cells: Vec<&str>| cells.iter().zip(&widths).map(|(s, cw)| wrap(s, cw - 16.0, 11.5)).collect::<Vec<_>>();
+    let header = row(columns.iter().map(|c| c.label.as_str()).collect());
+    let lines = std::iter::once(header).chain(rows.iter().map(|r| row(r.iter().map(String::as_str).collect()))).collect();
+    (widths, lines)
+}
+
+/// A table row's height: 26 px for one line of text, 15 more for each further one.
+fn row_height(cells: &[Vec<String>]) -> f32 {
+    26.0 + cells.iter().map(Vec::len).max().unwrap_or(1).saturating_sub(1) as f32 * 15.0
+}
+
 fn draw_table(svg: &mut Svg, columns: &[Column], rows: &[Vec<String>], x: f32, y: f32, w: f32) {
     let t = svg.t.clone();
-    let cw = w / columns.len().max(1) as f32;
-    let cell = |svg: &mut Svg, i: usize, cy: f32, s: &str, color: &str, weight: u16| {
-        let (tx, anchor) = match columns[i].align {
-            Align::Left => (x + i as f32 * cw + 8.0, Anchor::Start),
-            Align::Right => (x + (i + 1) as f32 * cw - 8.0, Anchor::End),
-            Align::Center => (x + (i as f32 + 0.5) * cw, Anchor::Middle),
-        };
-        svg.text(tx, cy, &fit(s, cw - 16.0, 11.5), 11.5, color, weight, anchor, false);
-    };
-    for (i, c) in columns.iter().enumerate() {
-        cell(svg, i, y + 13.0, &c.label, &t.subtle, 500);
-    }
-    svg.line(x, y + 27.5, x + w, y + 27.5, &t.fg, 1.0);
-    for (r, row) in rows.iter().enumerate() {
-        let ry = y + 28.0 + r as f32 * 26.0;
-        for (i, s) in row.iter().enumerate().take(columns.len()) {
-            cell(svg, i, ry + 13.0, s, &t.fg, 400);
+    let (widths, lines) = table_lines(columns, rows, w);
+    let mut ry = y;
+    for (r, row) in lines.iter().enumerate() {
+        let (color, weight) = if r == 0 { (&t.subtle, 500) } else { (&t.fg, 400) };
+        let mut left = x;
+        for ((cell, column), cw) in row.iter().zip(columns).zip(&widths) {
+            let (tx, anchor) = match column.align {
+                Align::Left => (left + 8.0, Anchor::Start),
+                Align::Right => (left + cw - 8.0, Anchor::End),
+                Align::Center => (left + cw / 2.0, Anchor::Middle),
+            };
+            for (n, line) in cell.iter().enumerate() {
+                svg.text(tx, ry + 13.0 + n as f32 * 15.0, line, 11.5, color, weight, anchor, false);
+            }
+            left += cw;
         }
-        if r + 1 < rows.len() {
-            svg.line(x, ry + 25.5, x + w, ry + 25.5, &t.border, 1.0);
+        ry += row_height(row);
+        if r == 0 {
+            svg.line(x, ry - 0.5, x + w, ry - 0.5, &t.fg, 1.0);
+        } else if r + 1 < lines.len() {
+            svg.line(x, ry - 0.5, x + w, ry - 0.5, &t.border, 1.0);
         }
     }
 }
