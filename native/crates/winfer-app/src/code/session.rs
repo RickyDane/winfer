@@ -45,7 +45,8 @@ pub struct CodeModel {
     pub attachments: Vec<Attachment>,
     pub plan_sidebar: bool,
     screen_at: u64,
-    /// Workspaces the user can @mention here (Home's chat); empty: `@` mentions files.
+    /// Workspaces and models the user can @mention here (Home's chat); empty: `@` mentions files.
+    /// Paired machines are offered in every chat (see `known_mentions`).
     pub mentions: Vec<super::mentions::Mention>,
     /// A note for the model with the next message, not shown (Home: its memory excerpt).
     pub context_note: Option<String>,
@@ -487,9 +488,20 @@ impl CodeModel {
         self.submit_with(text, None, attachments, cx);
     }
 
+    /// What `@` can name here besides files: `mentions` and the paired machines. Not in a chat
+    /// that runs on another machine: its agent's paired machines aren't this one's.
+    pub fn known_mentions(&self) -> Vec<super::mentions::Mention> {
+        let mut known = self.mentions.clone();
+        if self.remote_peer.is_none() {
+            let machines = super::mentions::machine_mentions(&paired_machines(), &known);
+            known.extend(machines);
+        }
+        known
+    }
+
     fn submit_with(&mut self, text: &str, skill: Option<&str>, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
         let items = self.state.items.len();
-        let mut note = super::mentions::note_for(text, &self.mentions);
+        let mut note = super::mentions::note_for(text, &self.known_mentions());
         // Slash commands take no notes.
         if !text.trim_start().starts_with('/') && let Some(context) = self.context_note.take() {
             note = Some(match note {
@@ -626,6 +638,16 @@ pub fn screen_text(state: &CodeState) -> String {
         out.push_str("(working…)\n");
     }
     out
+}
+
+/// The machines paired with this one; none while Connect is off (its tools aren't offered then).
+fn paired_machines() -> Vec<super::mentions::MachinePeer> {
+    let Some(connect) = crate::connect::get() else { return Vec::new() };
+    let peers = connect.peers();
+    if peers.is_empty() || !connect.status().enabled {
+        return Vec::new();
+    }
+    peers.into_iter().map(|p| super::mentions::MachinePeer { server: p.kind == winfer_connect::pairing::Kind::Server, up: connect.is_up(&p.peer_id), name: p.name }).collect()
 }
 
 fn chrono_stamp() -> String {

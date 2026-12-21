@@ -2086,6 +2086,7 @@ impl Root {
                 alt: Vec::new(),
                 token: slug(&w.name),
                 detail: format!("this machine · {count}"),
+                machine: None,
                 note: format!("workspace \"{}\" on this machine, folder {} ({count}{tasks}). Pass workspace: \"{}\"; its panes are \"{}/N\".", w.name, w.root_dir, w.name, w.name),
             });
         }
@@ -2100,6 +2101,7 @@ impl Root {
                         kind: MentionKind::Workspace,
                         alt: Vec::new(),
                         token: format!("{}/{}", slug(&p.name), slug(name)),
+                        machine: None,
                         detail: format!("{} ({up}) · {count}", p.name),
                         note: format!("workspace \"{name}\" on the paired machine \"{}\" ({up}{root}; {count}). Pass workspace: \"{}/{name}\"; coding work there is a remote task (start_task forks it there).", p.name, p.name),
                     });

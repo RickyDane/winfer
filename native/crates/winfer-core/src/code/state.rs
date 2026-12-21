@@ -508,6 +508,9 @@ pub const MENTION_NOTE: &str = "\n\n[winfer] The user mentioned these workspaces
 /// The same for the models the user mentioned.
 pub const MODEL_NOTE: &str = "\n\n[winfer] The user mentioned these models";
 
+/// The same for the paired machines the user mentioned.
+pub const MACHINE_NOTE: &str = "\n\n[winfer] The user mentioned these machines";
+
 /// How the note carrying Jarvis's memory excerpt starts (see `memory::tools::prompt_note`).
 pub const MEMORY_NOTE: &str = "\n\n[winfer] Memory";
 
@@ -516,7 +519,7 @@ pub const LISTEN_NOTE: &str = "\n\n[winfer] Overheard";
 
 /// A user message as the transcript shows it: without the notes added for the model.
 pub fn without_note(text: String) -> String {
-    match [MENTION_NOTE, MODEL_NOTE, MEMORY_NOTE, LISTEN_NOTE].iter().filter_map(|n| text.find(n)).min() {
+    match [MENTION_NOTE, MODEL_NOTE, MACHINE_NOTE, MEMORY_NOTE, LISTEN_NOTE].iter().filter_map(|n| text.find(n)).min() {
         Some(i) => text[..i].to_string(),
         None => text,
     }
@@ -1580,6 +1583,7 @@ mod tests {
         assert_eq!(without_note("fix @api\n\n[winfer] The user mentioned these workspaces (…):\n- @api = x".into()), "fix @api");
         assert_eq!(without_note("use @opus\n\n[winfer] The user mentioned these models (…):\n- @opus = x".into()), "use @opus");
         assert_eq!(without_note("@opus @api\n\n[winfer] The user mentioned these workspaces (…):\n- @api = x\n\n[winfer] The user mentioned these models (…):\n- @opus = y".into()), "@opus @api");
+        assert_eq!(without_note("on @mini\n\n[winfer] The user mentioned these machines (…):\n- @mini = x".into()), "on @mini");
         assert_eq!(without_note("plain".into()), "plain");
     }
 
