@@ -598,6 +598,8 @@ pub struct Root {
     panels_restored: bool,
     /// The main window, whose root view this is.
     main_window: Option<AnyWindowHandle>,
+    /// Modules whose window is about to open (`pop_out_panel` opens it deferred).
+    panels_opening: std::collections::HashSet<SidePanel>,
     updates: updates_ui::UpdatesUi,
     /// Settings → Diagnostics: the list of usage data sent (telemetry.rs).
     pub(super) usage_info_open: bool,
@@ -892,7 +894,7 @@ impl Root {
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), branches_page: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), panel_windows: HashMap::new(), panels_restored: false, main_window: Some(window.window_handle()), updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), branches_page: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), panel_windows: HashMap::new(), panels_restored: false, main_window: Some(window.window_handle()), panels_opening: Default::default(), updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -1263,6 +1265,9 @@ impl Root {
 
     /// Opens a module's own window; `main` is the main window. The side panel stays as it is.
     fn pop_out_panel(&mut self, panel: SidePanel, main: AnyWindowHandle, cx: &mut Context<Self>) {
+        if !self.panels_opening.insert(panel) {
+            return;
+        }
         let root = cx.entity().downgrade();
         let state = self.state.clone();
         let bounds = panel_bounds::load(panel, cx).unwrap_or_else(|| {
@@ -1280,39 +1285,50 @@ impl Root {
             window_background: super::hole::window_background(),
             ..Default::default()
         };
-        let opened = cx.open_window(options, move |window, cx| {
-            window.on_window_should_close(cx, {
-                let root = root.clone();
-                move |window, cx| {
-                    // Closed by its own close button: the module goes back into the side panel (shown or not, as it was).
-                    panel_bounds::save(panel, window);
-                    let _ = root.update(cx, |this, cx| {
-                        if this.panel_windows.remove(&panel).is_some() {
-                            this.panel_docked(panel, cx);
-                            this.update_state(cx, |s| s.popped_panels.retain(|p| *p != panel));
-                        }
-                        cx.notify();
-                    });
-                    true
-                }
+        // Deferred: the window draws its first frame as it opens, and that reads this root view,
+        // which is busy until this returns.
+        let this = root.clone();
+        cx.defer(move |cx| {
+            let opened = cx.open_window(options, move |window, cx| {
+                window.on_window_should_close(cx, {
+                    let root = root.clone();
+                    move |window, cx| {
+                        // Closed by its own close button: the module goes back into the side panel (shown or not, as it was).
+                        panel_bounds::save(panel, window);
+                        let _ = root.update(cx, |this, cx| {
+                            if this.panel_windows.remove(&panel).is_some() {
+                                this.panel_docked(panel, cx);
+                                this.update_state(cx, |s| s.popped_panels.retain(|p| *p != panel));
+                            }
+                            cx.notify();
+                        });
+                        true
+                    }
+                });
+                let view = cx.new(|cx| {
+                    // The browser redraws itself and only takes the theme from the state; the others'
+                    // windows also show what the root view keeps (the side terminal's tabs, plugins' buttons).
+                    let changed = match (panel, root.upgrade()) {
+                        (SidePanel::Browser, _) | (_, None) => cx.observe(&state, |_, _, cx| cx.notify()),
+                        (_, Some(root)) => cx.observe(&root, |_, _, cx| cx.notify()),
+                    };
+                    PoppedPanel { panel, root: root.clone(), main, _root_changed: Some(changed) }
+                });
+                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx).bg(transparent_black()))
             });
-            let view = cx.new(|cx| {
-                // The browser redraws itself and only takes the theme from the state; the others'
-                // windows also show what the root view keeps (the side terminal's tabs, plugins' buttons).
-                let changed = match (panel, root.upgrade()) {
-                    (SidePanel::Browser, _) | (_, None) => cx.observe(&state, |_, _, cx| cx.notify()),
-                    (_, Some(root)) => cx.observe(&root, |_, _, cx| cx.notify()),
-                };
-                PoppedPanel { panel, root: root.clone(), main, _root_changed: Some(changed) }
-            });
-            cx.new(|cx| gpui_kit::component::Root::new(view, window, cx).bg(transparent_black()))
+            let _ = this.update(cx, |this, cx| this.panel_window_opened(panel, opened.ok().map(Into::into), cx));
         });
-        let Ok(handle) = opened else {
+    }
+
+    /// Records a module's window once it's open (`None`: it couldn't be).
+    fn panel_window_opened(&mut self, panel: SidePanel, handle: Option<AnyWindowHandle>, cx: &mut Context<Self>) {
+        self.panels_opening.remove(&panel);
+        let Some(handle) = handle else {
             // It stays in the side panel (also when it was to open again after a launch).
             self.update_state(cx, |s| s.popped_panels.retain(|p| *p != panel));
             return;
         };
-        self.panel_windows.insert(panel, handle.into());
+        self.panel_windows.insert(panel, handle);
         if panel == SidePanel::Browser {
             self.browser.update(cx, |b, cx| {
                 b.undocked = true;
