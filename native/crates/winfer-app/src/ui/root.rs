@@ -677,6 +677,7 @@ impl Root {
         })
         .detach();
         cx.on_release(|this, cx| this.flush_save(cx)).detach();
+        machines::set_root(cx.entity().downgrade(), cx);
         // The system switching between light and dark re-renders, which re-checks the theme.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
         let (tx, rx) = async_channel::unbounded::<SessionEvent>();

@@ -610,15 +610,6 @@ pub(super) fn project_badge(item: &ThreadItem, c: Colors) -> Div {
     tile.text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).child(monogram(&item.workspace))
 }
 
-/// A paired machine the connection no longer knows (unpaired since): its name in the chip's
-/// shape, without a state.
-fn remote_machine_tag(name: &str, c: Colors) -> Div {
-    div().flex_shrink_0().flex().items_center().gap(px(4.0)).h(px(17.0)).px(px(5.0)).rounded(px(5.0)).border_1().border_color(c.border_strong)
-        .text_size(px(10.5)).text_color(c.muted).whitespace_nowrap()
-        .child(super::machines::machine_icon(None, name, false).size(px(10.0)).text_color(c.subtle))
-        .child(name.to_string())
-}
-
 /// What the remote icon of a row says.
 fn remote_tip(machine: &str) -> String {
     let machine = machine.trim();
@@ -2196,7 +2187,7 @@ impl Root {
                     // The machine's chip: its card on hover, its menu on click.
                     let machine_chip = sec.remote_machine.as_deref().map(|rm| match self.machine_view_named(rm) {
                         Some(m) => self.machine_chip(&m, super::machines::ChipSize::Xs, false, SharedString::from(format!("ws-machine-{}", sec.key)), c, cx).into_any_element(),
-                        None => remote_machine_tag(rm, c).into_any_element(),
+                        None => super::machines::named_pill(SharedString::from(format!("ws-machine-{}", sec.key)), rm, c).into_any_element(),
                     });
                     let sec_count = self.entry_count(&sec.threads, cx);
                     let is_active_ws = sec.workspace_id.as_deref() == Some(active_ws.as_str());

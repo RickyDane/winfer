@@ -8,7 +8,6 @@ use super::answer::Via;
 use super::commands::{Command, PaneRef};
 use super::home::{HomeTask, TaskMode};
 use super::home_nav::{self, Who};
-use super::home_view::machine_chip;
 use super::model_badge;
 use super::sidebar::monogram_tile;
 use super::threads::{SubThread, ThreadItem};
@@ -867,7 +866,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
             let line1 = div().flex().items_center().gap_2().min_w_0()
                 .child(div().min_w_0().truncate().text_size(px(12.0 * env.scale)).font_weight(FontWeight::MEDIUM).child(row.name.clone()))
                 .child(div().flex_1())
-                .children(row.machine.as_deref().map(|m| super::home_view::machine_chip(m, c)))
+                .children(row.machine.as_deref().map(|m| super::machines::named_pill(SharedString::from(format!("{key}-row-machine-{i}")), m, c)))
                 .children(model);
             let line2 = div().flex().items_center().gap(px(6.0)).min_h(px(20.0)).min_w_0().text_size(px(11.0 * env.scale)).text_color(c.subtle)
                 .when(!row.detail.is_empty(), |d| {
@@ -1274,6 +1273,7 @@ impl Root {
         };
 
         let (t_more, shown_more) = (t.clone(), shown.clone());
+        let machine_pill = machine_label.as_deref().map(|m| self.header_machine_pill(m, c, cx));
         let mono = crate::fonts::mono(cx);
         div()
             .flex()
@@ -1288,7 +1288,7 @@ impl Root {
             .child(div().flex_1())
             .children(step.map(|s| div().max_w(px(200.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))
             .children(bg_chip)
-            .children(machine_label.as_deref().map(|m| machine_chip(m, c)))
+            .children(machine_pill)
             // Remote worktrees report no line counts here: a plain text button opens their changes.
             .when_some(remote_diff_btn, |d, target| {
                 d.child(
