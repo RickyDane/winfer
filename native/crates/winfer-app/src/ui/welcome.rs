@@ -90,7 +90,7 @@ fn welcome_target_of(state: &AppState, picked: Option<&(String, TargetChoice)>, 
     let shown = state.active_workspace_id.as_str();
     if let Some((on, choice)) = picked
         && on == shown
-        && !matches!(choice, TargetChoice::Workspace(id) if !state.workspaces.iter().any(|w| w.id == *id))
+        && !matches!(choice, TargetChoice::Workspace(id) if !state.workspaces.iter().any(|w| w.id == *id && (w.remote.is_some() || super::where_picker::folder_available(&w.root_dir))))
     {
         return choice.clone();
     }
@@ -563,14 +563,15 @@ impl Root {
 
     /// The project menu's rows for its current search.
     fn welcome_where_items(&self, cx: &App) -> Vec<super::where_picker::WhereItem> {
-        let query = self.welcome.target_list.as_ref().map(|l| l.query(cx)).unwrap_or_default();
-        super::where_picker::where_items(self.state.read(cx), &self.online_remote_targets(), &query)
+        let list = self.welcome.target_list.as_ref();
+        let query = list.map(|l| l.query(cx)).unwrap_or_default();
+        super::where_picker::where_items(self.state.read(cx), &self.online_remote_targets(), &query, list.is_some_and(|l| l.show_unavailable))
     }
 
     pub(super) fn open_welcome_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = WherePick::Target(self.welcome_target(cx));
         let mut list = WhereList::new(window, cx, |this| this.welcome.target_list.as_mut());
-        let items = super::where_picker::where_items(self.state.read(cx), &self.online_remote_targets(), "");
+        let items = super::where_picker::where_items(self.state.read(cx), &self.online_remote_targets(), "", false);
         list.set_cursor(items.iter().position(|i| i.pick == current).unwrap_or(0), items.len());
         list.focus(window, cx);
         self.welcome.target_list = Some(list);
@@ -590,6 +591,13 @@ impl Root {
     /// Row `index` of the project menu: a target, or "Open folder…".
     fn pick_welcome_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let pick = self.welcome_where_items(cx).into_iter().nth(index).map(|i| i.pick);
+        if pick == Some(WherePick::ToggleUnavailable) {
+            if let Some(list) = self.welcome.target_list.as_mut() {
+                list.show_unavailable = !list.show_unavailable;
+                list.cursor = index;
+            }
+            return cx.notify();
+        }
         self.close_welcome_targets(window, cx);
         match pick {
             Some(WherePick::Target(target)) => self.set_welcome_target(target, cx),
@@ -600,7 +608,8 @@ impl Root {
                     this.set_welcome_target(TargetChoice::Workspace(id), cx);
                 }
             }),
-            None => {}
+            Some(WherePick::Unavailable(id)) => self.execute(Command::WorkspaceRemove(id), window, cx),
+            Some(WherePick::ToggleUnavailable) | None => {}
         }
     }
 
@@ -1202,6 +1211,9 @@ mod tests {
 
     fn two_workspaces() -> (AppState, String, String) {
         let mut s = AppState::default();
+        for dir in ["/tmp/winfer-welcome-api", "/tmp/winfer-welcome-web"] {
+            std::fs::create_dir_all(winfer_core::folders::expand(dir)).unwrap();
+        }
         let a = s.create_workspace("api", "/tmp/winfer-welcome-api");
         let b = s.create_workspace("web", "/tmp/winfer-welcome-web");
         s.active_workspace_id = a.clone();
