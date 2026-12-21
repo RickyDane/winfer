@@ -1020,7 +1020,8 @@ impl Root {
                 let stops = self.updates.available.is_some();
                 let foot = modal_foot()
                     .child(div().flex_1().min_w_0().truncate().pl(px(10.0)).text_size(T_XS).text_color(c.subtle).when(stops, |d| d.child("Restarting stops the agents in your panes.")))
-                    .child(close(if stops { "Later" } else { "Done" }, Look::Ghost, cx));
+                    .child(close(if stops { "Later" } else { "Done" }, Look::Ghost, cx))
+                    .children(self.update_all_button(c, cx));
                 let channels = self.seg_control("updates-channel", vec![(Channel::Stable, "Stable"), (Channel::Nebula, "Nebula")], self.updates.channel, c, cx, |this, channel, cx| {
                     if this.updates.channel != channel && !this.updates.is_installing() {
                         this.set_update_channel(channel, cx);

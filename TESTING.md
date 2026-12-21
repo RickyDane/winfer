@@ -166,7 +166,7 @@ Settings → Connect → Relay URL to `http://127.0.0.1:8799` on both. `WINFER_C
   paired desktops and winferd offer and install the newest of that channel (`winferd update --channel nebula` on a server).
 - [ ] An agent CLI that no longer starts (delete a file of Cursor's install) is offered as outdated; "Update" reinstalls it.
 - [ ] The updates dialog lists each paired machine's winfer (or winferd) and agent CLIs with what's newer; "Update"
-  on one, a click on an agent's chip, or "Update all" updates them: agents one after the other, winfer last. The machine
+  on one, a click on an agent's chip, or "Update all" (footer, next to "Later") updates them: agents one after the other, winfer last. The machine
   restarts and comes back with the new version; a failure shows on its row with "Try again". With agents working or waiting
   there it asks first. Settings → Connect and the machine's menu offer the same for one machine. A winferd from before
   `updates.get` only offers winferd; an older desktop says it has to be updated there once. Development builds refuse

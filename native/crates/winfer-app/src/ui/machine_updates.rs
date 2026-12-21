@@ -556,25 +556,32 @@ impl Root {
         Some(sect(c, "Winfer Connect").hint("winfer and the coding agents on your paired machines.").child(rows(c).child(row)).into_any_element())
     }
 
-    /// The updates dialog's paired machines: what each can update, and "Update all".
+    /// The updates dialog's paired machines: what each can update.
     pub(super) fn machines_updates_list(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         let views = self.shown_machines(cx);
         if views.is_empty() {
             return None;
         }
-        let waiting = self.machines_to_update();
-        let n = waiting.len();
-        // (This machine's own update is the dialog's main action when there is one.)
-        let look = if self.updates.available.is_some() { Look::Plain } else { Look::Primary };
-        let all = (n > 1).then(|| button(c, "mu-all", Some(IconName::Download), format!("Update all {n}"), look, true).h(H_BTN_SM)
-            .on_click(cx.listener(move |this, _, window, cx| this.update_machines(waiting.clone(), window, cx))).into_any_element());
         let mut list = rows(c);
         for m in &views {
             list = list.child(self.machine_updates_row(m, c, cx));
         }
         Some(div().flex().flex_col().gap(SP_3)
-            .child(section_head(c, "Winfer Connect", Some("Updating winfer restarts it there."), Vec::new(), all))
+            .child(section_head(c, "Winfer Connect", Some("Updating winfer restarts it there."), Vec::new(), None))
             .child(list).into_any_element())
+    }
+
+    /// The updates dialog's "Update all" for its footer, when several paired machines have something newer.
+    pub(super) fn update_all_button(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::ui::kit::{Look, Size, btn};
+        let waiting = self.machines_to_update();
+        let n = waiting.len();
+        // (This machine's own update is the dialog's main action when there is one.)
+        let look = if self.updates.available.is_some() { Look::Line } else { Look::Primary };
+        (n > 1).then(|| btn(c, "mu-all", look, Size::Md, true)
+            .on_click(cx.listener(move |this, _, window, cx| this.update_machines(waiting.clone(), window, cx)))
+            .child(Icon::new(IconName::Download).size(crate::theme::ICON_XS))
+            .child(format!("Update all {n}")).into_any_element())
     }
 
     /// The paired machines, for something that shows their updates now: keeps those fresh.
