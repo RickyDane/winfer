@@ -36,7 +36,7 @@ jobs:
       - name: cargo test
         if: runner.os != 'macOS'
         working-directory: native
-        run: cargo test -p winfer-app
+        run: cargo test -p winfer-app -p winfer-connect
       # As shipped: with the browser panel's Chromium (scripts/cef.sh).
       - uses: actions/cache@v4
         if: runner.os == 'macOS'
@@ -51,4 +51,41 @@ jobs:
         run: |
           for tool in cmake ninja; do command -v $tool >/dev/null || brew install $tool; done
           . scripts/cef.sh "$(rustc -vV | sed -n 's/^host: //p')"
-          cargo test -p winfer-app -p winfer-cef --features winfer-app/native-browser
+          cargo test -p winfer-app -p winfer-cef -p winfer-connect --features winfer-app/native-browser
+
+  # winferd as release.yml builds it, on each of its platforms: its TLS and handshake compile C and
+  # assembly (aws-lc). Without the Linux libraries above, which servers don't have.
+  winferd:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          # Built only: the runner is Apple silicon.
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            build_only: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: native/target
+          key: winferd-${{ matrix.target }}-${{ hashFiles('native/Cargo.lock') }}
+      - name: Build
+        working-directory: native
+        run: cargo build --locked -p winferd --target ${{ matrix.target }}
+      - name: Starts, and cargo test
+        if: ${{ !matrix.build_only }}
+        working-directory: native
+        run: |
+          target/${{ matrix.target }}/debug/winferd --version
+          cargo test --locked -p winfer-connect --target ${{ matrix.target }}

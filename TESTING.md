@@ -191,6 +191,8 @@ Settings → Connect → Relay URL to `http://127.0.0.1:8799` on both. `WINFER_C
   doesn't flicker or change scale, and neither watching panel jumps between sizes.
   Dev aid: `WINFER_NATIVE_CONNECT_BROWSER=1`, and `WINFER_NATIVE_LAYER=browser` on the other.
 - [ ] Unpair on one side: the other side drops the pairing too.
+- [ ] Encryption: `winferd`'s `control/status.json` says `"postQuantum": true` for a machine on this version, `false`
+  for one from before it, and both work. `cargo test -p winfer-connect -- --ignored relay_tls` checks the relay's TLS.
 
 ## 6d. winferd (servers)
 Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it links only libc). A throwaway copy:
