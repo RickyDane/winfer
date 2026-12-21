@@ -530,7 +530,7 @@ impl Root {
         let mono = crate::fonts::mono(cx);
         let n = items.len();
         let shown = if spread { n.min(TOAST_SPREAD_MAX) } else { n.min(3) };
-        let cards: Vec<AnyElement> = items[n - shown..].iter().map(|t| self.render_toast(t, spread, shadow, &mono, c, cx).into_any_element()).collect();
+        let cards: Vec<AnyElement> = items[n - shown..].iter().map(|t| self.render_toast(t, spread, shadow, &mono, c, cx)).collect();
         let deck = toast_deck(cards, spread, c.app)
             .id("toast-deck")
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -571,7 +571,7 @@ impl Root {
         Some(toast_stack([deck.into_any_element()].into_iter().chain(place), pill).into_any_element())
     }
 
-    fn render_toast(&self, t: &commands::Toast, spread: bool, shadow: bool, mono: &SharedString, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn render_toast(&self, t: &commands::Toast, spread: bool, shadow: bool, mono: &SharedString, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         use commands::{ToastChip, ToastKind};
         let color = toast_color(t.kind, c);
         let id = t.id;
@@ -683,7 +683,16 @@ impl Root {
             _ => None,
         };
         let card = toast_card(icon, body, close, left.map(|f| (f, color)), &c);
-        if shadow { card } else { card.shadow(Vec::new()) }
+        let card = if shadow { card } else { card.shadow(Vec::new()) };
+        match t.open.clone() {
+            Some(open) => toast_opens(card, id, &c)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.execute(open.clone(), window, cx);
+                    this.dismiss_toast(id, cx);
+                }))
+                .into_any_element(),
+            None => card.into_any_element(),
+        }
     }
 }
 
@@ -754,6 +763,12 @@ fn toast_button(id: ElementId, label: SharedString, primary: bool, c: &Colors) -
         .child(label)
 }
 
+/// A card a click on which opens what it is about (its buttons and × keep their own clicks).
+fn toast_opens(card: Div, id: u64, c: &Colors) -> Stateful<Div> {
+    let hover = c.accent;
+    card.id(("toast-open", id as usize)).cursor_pointer().hover(move |d| d.border_color(hover))
+}
+
 /// A card: kind icon, body (title, detail, chips, buttons), × when spread, and a countdown line
 /// (`left`: the fraction of its time left, in the kind's colour).
 fn toast_card(icon: AnyElement, body: Div, close: Option<AnyElement>, left: Option<(f32, Hsla)>, c: &Colors) -> Div {
@@ -795,7 +810,7 @@ fn toast_card(icon: AnyElement, body: Div, close: Option<AnyElement>, left: Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{TOAST_MAX_W, score, toast_button, toast_card, toast_deck, toast_stack};
+    use super::{TOAST_MAX_W, score, toast_button, toast_card, toast_deck, toast_opens, toast_stack};
 
     #[test]
     fn scoring_prefers_word_starts() {
@@ -853,6 +868,51 @@ mod tests {
                 vcx.run_until_parked();
                 assert_eq!(*clicked.borrow(), Vec::from_iter(what), "spread {spread}, {up} px from the bottom");
             }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_a_toast_opens_it_but_not_from_its_button(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::text::TextView;
+        use gpui_kit::{Context, IntoElement, Modifiers, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, point, px};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Harness {
+            clicked: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let c = crate::theme::colors("dark");
+                let (open, action) = (self.clicked.clone(), self.clicked.clone());
+                let button = toast_button("action".into(), "Undo".into(), true, &c).w_full().h(px(50.0)).on_click(move |_, _, _| action.borrow_mut().push("action"));
+                // The title is markdown, as in a real toast: its text must not eat the click.
+                let body = div().flex_1().child(div().h(px(50.0)).child(TextView::markdown("title", "A thread finished on the other machine"))).child(button);
+                let card = toast_card(div().size(px(15.0)).into_any_element(), body, None, None, &c);
+                let card = toast_opens(card, 1, &c).on_click(move |_, _, _| open.borrow_mut().push("open")).into_any_element();
+                div().relative().size_full().child(toast_stack([toast_deck(vec![card], false, c.app).into_any_element()], None))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let (_, vcx) = cx.add_window_view({
+            let clicked = clicked.clone();
+            move |_, _| Harness { clicked }
+        });
+        vcx.run_until_parked();
+        let size = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.viewport_size()
+        });
+        let x = size.width - px(16.0 + TOAST_MAX_W / 2.0);
+        // Up from the bottom (16 px margin, 12 px padding): the button, then the title above it.
+        for (up, what) in [(50.0, "action"), (115.0, "open")] {
+            clicked.borrow_mut().clear();
+            vcx.simulate_click(point(x, size.height - px(up)), Modifiers::default());
+            vcx.run_until_parked();
+            assert_eq!(*clicked.borrow(), vec![what], "{up} px from the bottom");
         }
     }
 

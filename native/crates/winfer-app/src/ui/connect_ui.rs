@@ -1067,7 +1067,8 @@ impl Root {
         };
         let body: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
         if status::window_focused() {
-            self.toast(title, cx);
+            let open = Command::OpenRemotePane { peer: peer.to_string(), pane: pane.id.clone() };
+            self.push_toast(super::commands::Toast::from_text(&title).opens(open), cx);
             return;
         }
         let kind = if pane.status == AgentStatus::NeedsInput && pane.request_kind.as_deref() == Some("approval") { "approval" } else if pane.status == AgentStatus::NeedsInput { "question" } else { "info" };
