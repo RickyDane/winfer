@@ -2125,13 +2125,15 @@ impl Root {
         if lines.is_empty() {
             lines = item.recent_lines.iter().rev().take(BG_OUTPUT_LINES).rev().cloned().collect();
         }
-        let mut out = div().id(SharedString::from(format!("bg-out-{}", item.id))).max_h(px(140.0)).overflow_y_scroll().flex().flex_col().rounded_lg().bg(c.app).border_1().border_color(c.border).px_2p5().py_2()
-            .font_family(mono).text_size(px(11.0)).text_color(c.muted);
+        // No height cap: the tail is already short, and in a capped flex column the clipped lines
+        // shrink below their text height. The popover's list scrolls instead.
+        let mut out = div().flex().flex_col().rounded_lg().bg(c.app).border_1().border_color(c.border).px_2p5().py_2()
+            .font_family(mono).text_size(px(11.0)).line_height(px(16.0)).text_color(c.muted);
         if lines.is_empty() {
             out = out.child(div().text_color(c.subtle).child("No output yet"));
         }
         for line in lines {
-            out = out.child(div().whitespace_nowrap().overflow_hidden().child(line));
+            out = out.child(div().flex_shrink_0().whitespace_nowrap().overflow_hidden().child(line));
         }
         let mut actions = div().flex().items_center().gap_1p5().pt_2();
         if let Some(path) = item.log_file.clone() {
