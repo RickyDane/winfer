@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import catalog from "./bench/harnesses.json";
-import { variantOf, clock, TRADEOFFS, tradeoffMode, scoreRows, PRESETS, isLimitError, planOf, quoteArg, runLabel, trackUsage, usageRows, runOverview, suiteMatrix, suiteOf, suitesIn, summarize, taskName, withEstimatedCost } from "./index.js";
+import {
+  variantOf, clock, TRADEOFFS, tradeoffMode, scoreRows, PRESETS, isLimitError, planOf, quoteArg, trackUsage, usageRows, suiteMatrix,
+  suiteOf, suitesIn, summarize, taskName, withEstimatedCost, secs, timeStep, tickTime, withOneWinfer, laneOf, partsOf, findModels,
+  keyOf, sortKeys, colorSlots, contenderName, runTitle, verdict, estimateRun, quickTasks, runDate, dayGroup, runStamp,
+} from "./index.js";
 
 const run = (patch = {}) => ({
   harness: "codex", model: "gpt-6.1-sol", task: "01-bugfix", pass: true,
@@ -45,30 +49,6 @@ describe("API cost estimates", () => {
   });
 });
 
-describe("runs overview", () => {
-  it("labels result files by date and kind", () => {
-    expect(runLabel("20261017-120500.jsonl")).toBe("17.10. 12:05");
-    expect(runLabel("20261015-171500-selftest.jsonl")).toBe("15.10. 17:15 · self-test");
-    expect(runLabel("odd.jsonl")).toBe("odd");
-  });
-
-  it("summarizes a run without counting harness errors", () => {
-    const results = [
-      run({ started: 100, seconds: 10, cost: 1 }),
-      run({ harness: "pi", task: "02-feature", pass: false, started: 105, seconds: 20, cost: 2 }),
-      run({ harness: "pi", error: "rate limited", started: 130, seconds: 1 }),
-    ];
-    expect(runOverview(results, catalog._prices)).toMatchObject({
-      runs: 2, passed: 1, errors: 1, harnesses: ["codex", "pi"], models: ["gpt-6.1-sol"], tasks: 2, wall: 31, cost: 3, costEstimated: false, costPartial: false,
-    });
-  });
-
-  it("handles an empty or unpriced run", () => {
-    expect(runOverview([])).toMatchObject({ runs: 0, passed: 0, wall: 0, cost: null });
-    expect(runOverview([run({ model: "unknown" })], catalog._prices).cost).toBeNull();
-  });
-});
-
 describe("suites", () => {
   const catalog = {
     suites: [{ id: "coding" }, { id: "understanding" }, { id: "research" }, { id: "discipline" }],
@@ -105,19 +85,16 @@ describe("suites", () => {
     expect(codex.cells).toEqual({ coding: { passed: 1, runs: 2 }, understanding: { passed: 1, runs: 1 } });
     expect(m.rows.find((r) => r.harness === "pi").cells).toEqual({ research: { passed: 0, runs: 1 } });
   });
-
-  it("lists a run's suites in its overview", () => {
-    expect(runOverview([run(), run({ task: "04-question" })], {}, catalog.tasks).suites).toEqual(["coding", "understanding"]);
-  });
 });
 
 describe("plan usage over a run", () => {
   const snap = (at, used, resetsAt = 10_000) => [{ provider: "codex", at, windows: [{ kind: "session", label: "5-hour", usedPercent: used, resetsAt }] }];
 
   it("maps harnesses to the plans whose limits they use", () => {
-    expect(["codex", "winfer-codex", "winfer-chatgpt"].map(planOf)).toEqual(["codex", "codex", "codex"]);
-    expect(["claude", "winfer-claude"].map(planOf)).toEqual(["claude", "claude"]);
-    expect(planOf("pi")).toBeNull();
+    const plan = (harness, model = "") => planOf({ harness, model });
+    expect([plan("codex"), plan("winfer", "codex/gpt-6.1-sol"), plan("winfer", "chatgpt/gpt-6.1-sol")]).toEqual(["codex", "codex", "codex"]);
+    expect([plan("claude"), plan("winfer", "claude/sonnet")]).toEqual(["claude", "claude"]);
+    expect([plan("pi"), plan("winfer", "local/qwen"), plan("winfer")]).toEqual([null, null, null]);
   });
 
   it("keeps the first and latest reading and when the limit ran out", () => {
@@ -139,7 +116,7 @@ describe("plan usage over a run", () => {
     const rec = trackUsage(null, snap(1000, 50));
     const results = [
       run({ harness: "codex", started: 20, seconds: 5, error: "You've hit your usage limit." }),
-      run({ harness: "winfer-chatgpt", started: 10, seconds: 2, error: "429 Too Many Requests" }),
+      run({ harness: "winfer", model: "chatgpt/gpt-6.1-sol", started: 10, seconds: 2, error: "429 Too Many Requests" }),
       run({ harness: "claude", started: 5, seconds: 1, error: "The harness exited within seconds without doing anything (likely a rate limit or crash)." }),
     ];
     expect(isLimitError(results[2].error)).toBe(false);
@@ -150,7 +127,7 @@ describe("plan usage over a run", () => {
   it("formats times with the date only when not today", () => {
     const now = new Date(2026, 9, 17, 18, 0).getTime();
     expect(clock(new Date(2026, 9, 17, 9, 5).getTime(), now)).toBe("09:05");
-    expect(clock(new Date(2026, 9, 16, 23, 59).getTime(), now)).toBe("16.10. 23:59");
+    expect(clock(new Date(2026, 9, 16, 23, 59).getTime(), now)).toBe("16 Oct, 23:59");
   });
 });
 
@@ -198,10 +175,9 @@ describe("reasoning effort", () => {
     expect(summarize([run({ effort: "xhigh" })], catalog._prices)[0].cost).toBeCloseTo(2.05);
   });
 
-  it("splits the suite matrix and overview by effort", () => {
+  it("splits the suite matrix by effort", () => {
     const results = [run({ effort: "high" }), run({ effort: "low" })];
     expect(suiteMatrix(results).rows.map((r) => r.model)).toEqual(["gpt-6.1-sol · high", "gpt-6.1-sol · low"]);
-    expect(runOverview(results).models).toEqual(["gpt-6.1-sol · high", "gpt-6.1-sol · low"]);
   });
 });
 
@@ -223,5 +199,165 @@ describe("trade-off charts", () => {
     const noTokens = summarize([run({ input: 0, cached: 0, output: 0 })]);
     expect(tradeoffMode(noTokens, "input").id).toBe("tools");
     expect(tradeoffMode(summarize([run({ cost: 0.2 })]), "cost").id).toBe("cost");
+  });
+});
+
+describe("WinferCode as one harness", () => {
+  it("reads the old harness per provider as WinferCode on that provider's model", () => {
+    expect(withOneWinfer(run({ harness: "winfer-claude", model: "opus", effort: "high" }))).toMatchObject({ harness: "winfer", model: "claude/opus", effort: "high" });
+    expect(withOneWinfer({ harness: "winfer-chatgpt", model: "" }).model).toBe("chatgpt/gpt-6.1-sol");
+    for (const r of [run(), { harness: "winfer", model: "claude/opus" }, { harness: "winfer-other", model: "x" }, { task: "01" }]) expect(withOneWinfer(r)).toBe(r);
+  });
+
+  it("keeps each provider in its own lane", () => {
+    expect(laneOf({ harness: "winfer", model: "claude/opus" })).toBe("winfer/claude");
+    expect(laneOf({ harness: "pi", model: "openai/gpt-6.1-sol" })).toBe("pi");
+  });
+
+  const winfer = { models: ["claude/sonnet", "agy/claude-opus", "claude/opus", "local/@local/openai/gpt-x", "new/thing"], labels: { "claude/opus": "Claude Opus" }, providers: { claude: { label: "Claude Code" }, agy: { label: "Antigravity" }, local: { label: "Custom API" } } };
+
+  it("groups the models by provider, unknown providers last", () => {
+    expect(findModels(winfer).map((g) => [g.label, g.models.map((m) => m.label)])).toEqual([
+      ["Claude Code", ["sonnet", "Claude Opus"]],
+      ["Antigravity", ["claude-opus"]],
+      ["Custom API", ["@local/openai/gpt-x"]],
+      ["new", ["thing"]],
+    ]);
+  });
+
+  it("finds models by every word in the id, name or provider", () => {
+    const ids = (query) => findModels(winfer, query).flatMap((g) => g.models.map((m) => m.id));
+    expect(ids("opus")).toEqual(["claude/opus", "agy/claude-opus"]);
+    expect(ids("opus antigravity")).toEqual(["agy/claude-opus"]);
+    expect(ids("GPT custom")).toEqual(["local/@local/openai/gpt-x"]);
+    expect(ids("nothing")).toEqual([]);
+  });
+
+  it("counts what it leaves out of a long list", () => {
+    const models = Array.from({ length: 50 }, (_, i) => `m${i}`);
+    expect(findModels({ models }, "", 40)).toEqual([{ label: "", models: expect.any(Array), more: 10 }]);
+  });
+
+  it("shows a custom API's models without its address", () => {
+    expect(partsOf("winfer|local/@local/openai/gpt-x · high")).toEqual(["winfer", "openai/gpt-x · high"]);
+    expect(partsOf("winfer|claude/sonnet")).toEqual(["winfer", "claude/sonnet"]);
+    expect(partsOf("codex")).toEqual(["codex", ""]);
+  });
+});
+
+describe("contenders", () => {
+  const order = ["winfer", "codex", "claude"];
+  const label = (id) => ({ winfer: "WinferCode", codex: "Codex" })[id] ?? id;
+
+  it("keeps a harness's color across runs and gives its further models their own", () => {
+    const alone = colorSlots(["codex|a"], order);
+    const many = colorSlots(["codex|a", "codex|b", "winfer|x"], order);
+    expect(many["codex|a"]).toBe(alone["codex|a"]);
+    expect(new Set(Object.values(many)).size).toBe(3);
+    expect(colorSlots(["gone|a"], order)["gone|a"]).toBe(-1);
+  });
+
+  it("turns gray past the last color instead of repeating one", () => {
+    const slots = Object.values(colorSlots(Array.from({ length: 10 }, (_, i) => `codex|m${i}`), order));
+    expect(new Set(slots.filter((s) => s >= 0)).size).toBe(8);
+    expect(slots.filter((s) => s === -1)).toHaveLength(2);
+  });
+
+  it("names a contender by what tells it apart", () => {
+    const keys = ["winfer|claude/sonnet", "codex|a", "codex|b"];
+    expect(keys.map((k) => contenderName(k, keys, label))).toEqual(["WinferCode", "Codex a", "Codex b"]);
+    expect(contenderName("codex|a", ["codex|a", "codex|b"], label)).toBe("a");
+  });
+
+  it("titles a run by who took part", () => {
+    expect(runTitle(["codex|a"], label)).toBe("Codex · a");
+    expect(runTitle(["winfer|x", "codex|a"], label)).toBe("WinferCode vs Codex");
+    expect(runTitle(["codex|a", "codex|b", "codex|c"], label)).toBe("Codex on 3 models");
+    expect(runTitle(["winfer|x", "codex|a", "codex|b", "claude|c"], label)).toBe("WinferCode, Codex + 2 more");
+    expect(runTitle([])).toBe("Empty run");
+  });
+
+  it("orders them by harness, then model", () => {
+    expect(sortKeys(["other|z", "codex|b", "codex|a", "winfer|x", "codex|a"], order)).toEqual(["winfer|x", "codex|a", "codex|b", "other|z"]);
+  });
+});
+
+describe("verdict", () => {
+  const judge = (rows) => verdict(scoreRows(summarize(rows, {}), PRESETS.balanced.weights));
+
+  it("says who leads and why", () => {
+    const v = judge([run({ seconds: 10 }), run({ harness: "pi", seconds: 20, pass: false })]);
+    expect(v).toMatchObject({ leaders: ["codex|gpt-6.1-sol"], tie: false, alone: false });
+    expect(v.why).toBe("codex passed 1 of 1 task, pi 0 of 1. codex took 50% less time.");
+  });
+
+  it("names both when they are level", () => {
+    const v = judge([run(), run({ harness: "pi" })]);
+    expect(v.tie).toBe(true);
+    expect(v.leaders).toHaveLength(2);
+    expect(v.why).toBe("codex and pi both passed 1 of 1 task.");
+  });
+
+  it("describes a lone contender, and nothing when nothing ran", () => {
+    expect(judge([run()])).toMatchObject({ alone: true, why: "It took a median of 10s and 500.0k full-price tokens per run." });
+    expect(judge([])).toBeNull();
+  });
+});
+
+describe("run estimate", () => {
+  const past = [
+    run({ task: "a", seconds: 10, cost: 1 }), run({ task: "b", seconds: 30, cost: 3 }),
+    run({ harness: "winfer", model: "claude/x", task: "a", seconds: 50, cost: 5 }), run({ harness: "winfer", model: "chatgpt/y", task: "a", seconds: 5, cost: 1 }),
+    run({ task: "a", seconds: 900, error: "crash" }),
+  ];
+  const codex = run();
+  const winfer = (model) => ({ harness: "winfer", model });
+
+  it("adds up a harness's tasks and takes the longest lane", () => {
+    expect(estimateRun(past, [codex], ["a", "b"])).toEqual({ seconds: 40, cost: 4 });
+    expect(estimateRun(past, [codex], ["a", "b"], { runs: 2 })).toEqual({ seconds: 80, cost: 8 });
+    expect(estimateRun(past, [codex, winfer("claude/x")], ["a"])).toEqual({ seconds: 50, cost: 6 });
+    expect(estimateRun(past, [codex, winfer("claude/x")], ["a"], { parallel: "none" }).seconds).toBe(60);
+  });
+
+  it("counts WinferCode's providers side by side", () => {
+    expect(estimateRun(past, [winfer("claude/x"), winfer("chatgpt/y")], ["a"]).seconds).toBe(50);
+  });
+
+  it("falls back to a contender's usual time, and gives up without past results", () => {
+    expect(estimateRun(past, [codex], ["new"]).seconds).toBe(20);
+    expect(estimateRun(past, [codex, { harness: "pi", model: "m" }], ["a"])).toBeNull();
+    expect(estimateRun(past, [], ["a"])).toBeNull();
+  });
+});
+
+describe("times and dates", () => {
+  it("writes durations", () => {
+    expect([9.6, 59.7, 119.8, 3600, 8040].map(secs)).toEqual(["10s", "1m 00s", "2m 00s", "1h 00m", "2h 14m"]);
+  });
+
+  it("puts time ticks on whole minutes and hours", () => {
+    expect([12, 150, 2448, 20_000].map((s) => timeStep(s))).toEqual([2, 30, 600, 3600]);
+    expect([0, 45, 600, 5400].map(tickTime)).toEqual(["0", "45s", "10m", "1h 30m"]);
+    for (const span of [1, 77, 4000, 500_000]) expect(span / timeStep(span, 5)).toBeLessThanOrEqual(5);
+  });
+
+  it("names and reads run files in local time", () => {
+    const at = new Date(2026, 9, 17, 9, 5, 3);
+    expect(runStamp(at)).toBe("20261017-090503");
+    expect(runDate("20261017-090503-selftest.jsonl").getTime()).toBe(at.getTime());
+    expect(runDate("20261017-090503.jsonl", [run({ started: 50 }), run({ started: 40 })]).getTime()).toBe(40_000);
+    expect(runDate("odd.jsonl")).toBeNull();
+  });
+
+  it("groups runs by day", () => {
+    const now = new Date(2026, 9, 17, 12);
+    const on = (m, d, h = 12, y = 2026) => dayGroup(new Date(y, m, d, h), now);
+    expect([on(9, 17, 1), on(9, 16, 23), on(9, 12), on(8, 3), on(8, 3, 12, 2025)]).toEqual(["Today", "Yesterday", "This week", "September", "September 2025"]);
+  });
+
+  it("picks a few tasks of every suite", () => {
+    const tasks = ["a", "b", "c"].map((id) => ({ id, suite: "coding" })).concat({ id: "r", suite: "research" });
+    expect(quickTasks(tasks)).toEqual(["a", "b", "r"]);
   });
 });

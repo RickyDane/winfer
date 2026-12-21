@@ -1,5 +1,5 @@
 {
-  "_comment": "argv: {prompt}, {model} and {winfer} are replaced. model: default; models: suggestions shown in the UI. parser reads the JSON output: winfer, claude, codex, pi or none. effort (optional): how to pass a reasoning/thinking effort, either argv (inserted before {prompt}, with {effort} replaced) or model (a template for {model}, e.g. {model}#{effort}), and levels: the choices shown in the UI. requires (optional): other CLIs the harness runs (winfer code drives the claude and codex CLIs); without them it counts as not installed and the app hides it. Compare harnesses on the same model.",
+  "_comment": "argv: {prompt}, {model} and {winfer} are replaced. model: default; models: suggestions shown in the UI. parser reads the JSON output: winfer, claude, codex, pi or none. effort (optional): how to pass a reasoning/thinking effort, either argv (inserted before {prompt}, with {effort} replaced) or model (a template for {model}, e.g. {model}#{effort}), and levels: the choices shown in the UI. list_models (optional): a command that prints the models it can use right now, one per line as id<TAB>label; they replace the suggestions, best known first. providers (optional): for models written provider/model, each provider's name and, where they differ, its effort levels; runs on different providers go side by side. Compare harnesses on the same model.",
   "_pricing": {
     "checked": "2026-10-17",
     "units": "USD per 1M tokens, standard short-context API rates",
@@ -20,153 +20,31 @@
     "claude-sonnet-5-5": { "input": 2, "cached": 0.1, "output": 10 },
     "claude-haiku-5-5": { "input": 0.1, "cached": 0.01, "output": 0.5 }
   },
-  "winfer-chatgpt": {
-    "label": "winfer code · ChatGPT",
-    "argv": [
-      "{winfer}",
-      "code",
-      "-p",
-      "--json",
-      "--mode",
-      "yolo",
-      "-m",
-      "chatgpt/{model}",
-      "{prompt}"
-    ],
-    "model": "gpt-6.1-sol",
-    "models": [
-      "gpt-6.1-sol",
-      "gpt-6-astra",
-      "gpt-6-sol",
-      "gpt-6-luna"
-    ],
-    "effort": {
-      "argv": [
-        "--effort",
-        "{effort}"
-      ],
-      "levels": [
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh"
-      ]
+  "winfer": {
+    "label": "WinferCode",
+    "argv": ["{winfer}", "code", "-p", "--json", "--mode", "yolo", "-m", "{model}", "{prompt}"],
+    "list_models": ["{winfer}", "code", "--list-models"],
+    "providers": {
+      "chatgpt": { "label": "ChatGPT", "efforts": ["minimal", "low", "medium", "high", "xhigh"] },
+      "claude": { "label": "Claude Code", "efforts": ["low", "medium", "high", "xhigh", "max"] },
+      "codex": { "label": "Codex", "efforts": ["minimal", "low", "medium", "high", "xhigh"] },
+      "agy": { "label": "Antigravity", "efforts": ["low", "medium", "high", "xhigh"] },
+      "cursor": { "label": "Cursor" },
+      "opencode": { "label": "OpenCode" },
+      "pi": { "label": "pi" },
+      "muse": { "label": "Muse Code" },
+      "local": { "label": "Custom / local API" }
     },
+    "model": "chatgpt/gpt-6.1-sol",
+    "models": [
+      "chatgpt/gpt-6.1-sol", "claude/sonnet", "codex/gpt-6.1-sol", "agy/gemini-4-neon",
+      "chatgpt/gpt-6-astra", "chatgpt/gpt-6-sol", "chatgpt/gpt-6-luna",
+      "claude/opus", "claude/fable", "claude/haiku",
+      "codex/gpt-6.1-sol-fast", "codex/gpt-6-astra", "codex/gpt-6-sol", "codex/gpt-6-luna",
+      "agy/gemini-4-argon", "agy/gemini-4-hydrogen"
+    ],
+    "effort": { "argv": ["--effort", "{effort}"], "levels": ["minimal", "low", "medium", "high", "xhigh", "max"] },
     "parser": "winfer"
-  },
-  "winfer-claude": {
-    "label": "winfer code · Claude",
-    "argv": [
-      "{winfer}",
-      "code",
-      "-p",
-      "--json",
-      "--mode",
-      "yolo",
-      "-m",
-      "claude/{model}",
-      "{prompt}"
-    ],
-    "model": "sonnet",
-    "models": [
-      "fable",
-      "opus",
-      "sonnet",
-      "haiku"
-    ],
-    "effort": {
-      "argv": [
-        "--effort",
-        "{effort}"
-      ],
-      "levels": [
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max"
-      ]
-    },
-    "parser": "winfer",
-    "requires": [
-      "claude"
-    ]
-  },
-  "winfer-codex": {
-    "label": "winfer code · Codex",
-    "argv": [
-      "{winfer}",
-      "code",
-      "-p",
-      "--json",
-      "--mode",
-      "yolo",
-      "-m",
-      "codex/{model}",
-      "{prompt}"
-    ],
-    "model": "gpt-6.1-sol",
-    "models": [
-      "gpt-6.1-sol",
-      "gpt-6.1-sol-fast",
-      "gpt-6-astra",
-      "gpt-6-sol",
-      "gpt-6-luna"
-    ],
-    "effort": {
-      "argv": [
-        "--effort",
-        "{effort}"
-      ],
-      "levels": [
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh"
-      ]
-    },
-    "parser": "winfer",
-    "requires": [
-      "codex"
-    ]
-  },
-  "winfer-agy": {
-    "label": "winfer code · Antigravity",
-    "argv": [
-      "{winfer}",
-      "code",
-      "-p",
-      "--json",
-      "--mode",
-      "yolo",
-      "-m",
-      "agy/{model}",
-      "{prompt}"
-    ],
-    "model": "gemini-4-neon",
-    "models": [
-      "gemini-4-neon",
-      "gemini-4-argon",
-      "gemini-4-hydrogen"
-    ],
-    "effort": {
-      "argv": [
-        "--effort",
-        "{effort}"
-      ],
-      "levels": [
-        "low",
-        "medium",
-        "high",
-        "xhigh"
-      ]
-    },
-    "parser": "winfer",
-    "requires": [
-      "agy"
-    ]
   },
   "codex": {
     "label": "Codex",

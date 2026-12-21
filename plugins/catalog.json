@@ -118,8 +118,8 @@
     {
       "id": "harness-bench",
       "name": "winfer bench",
-      "version": "0.9.3",
-      "description": "Benchmark coding-agent harnesses (winfer code, Codex, Claude Code, pi, OpenCode) on the same tasks in four suites (coding, understanding, research, discipline): pass rate, time, tokens and tool calls, with the models you pick.",
+      "version": "0.11.0",
+      "description": "Benchmark coding-agent harnesses (WinferCode, Codex, Claude Code, pi, OpenCode) on the same tasks in four suites (coding, understanding, research, discipline): pass rate, time, tokens and tool calls, with the models you pick.",
       "author": "winfer",
       "tags": [
         "benchmark",
@@ -130,15 +130,15 @@
       "files": [
         {
           "path": "bench/README.md",
-          "sha256": "3aeaaab2578376e1b233a7b7948d71418a720f6f3f0e6052acf3ce9a50123d9e"
+          "sha256": "c878a077d52c41e0e69602e0d5450de7bf32eca29154fcdeb2a018cc5d185ac7"
         },
         {
           "path": "bench/harnesses.json",
-          "sha256": "33058f1f20218899e46867191bf60e0ad2e9b99225a4b17cb369c13d3a25307d"
+          "sha256": "526c153c44bff0d1cb782672030068d791a6187cc5663c268eda6e1e184a20e8"
         },
         {
           "path": "bench/run.py",
-          "sha256": "0b6b538e5bad45b31d07c621af24535dc0782d23eb4853f1db151b47247cf445"
+          "sha256": "ae74d75e84fbce085907f5eab02d67b4301f6082ba508cf21bf541562faa5471"
         },
         {
           "path": "bench/suites.tar.gz",
@@ -146,19 +146,19 @@
         },
         {
           "path": "bench/test_run.py",
-          "sha256": "13d5c8010281f3819b04d684e981377c702ee77afb6ca10cb51637a67faaf8e9"
+          "sha256": "b3ed76bc8bed5848ea574efdc6c6eae30a1187211b075c3147836b88e3e8681e"
         },
         {
           "path": "index.js",
-          "sha256": "4c7f3e83ded5d33395c9580de093e83c266e456bdd514e659e198e74cb423389"
+          "sha256": "de7f729d14116c18cdcef561a79b50a7c4e13c243669b2979df7b17fd6398e49"
         },
         {
           "path": "index.test.js",
-          "sha256": "c237cad0309ec189e73dceb5774d7e15f2b952bf1efb0f7fd824fd756faa0a91"
+          "sha256": "f48439166d637b210bac28160934730469b872d9cb69f3e3355a5844a14d2382"
         },
         {
           "path": "plugin.json",
-          "sha256": "a4d710994b5868e39223c45114a3a1294b4e2001c3fd5fe25173366463e79d6e"
+          "sha256": "1865fb3385448b236b0f89c9f5cea44b04e6ecce8daf6bc8cfb9a0368c11c27e"
         }
       ]
     },

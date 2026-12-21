@@ -1,20 +1,26 @@
 # Harness bench
 
-Compares coding-agent harnesses (`winfer code`, Codex, Claude Code, pi, OpenCode) on the same small tasks, grouped in four suites (coding, understanding, research, discipline): did it work, how long, how many tokens, how many tool calls. Each run gets a fresh git copy of the task project; the harness runs headless with permissions off; a hidden check decides pass/fail.
+Compares coding-agent harnesses (WinferCode, Codex, Claude Code, pi, OpenCode) on the same small tasks, grouped in four suites (coding, understanding, research, discipline): did it work, how long, how many tokens, how many tool calls. Each run gets a fresh git copy of the task project; the harness runs headless with permissions off; a hidden check decides pass/fail.
 
 ```sh
-python3 plugins/harness-bench/bench/run.py                                   # winfer-chatgpt vs codex, all tasks
+python3 plugins/harness-bench/bench/run.py                                   # WinferCode vs Codex, all tasks
 python3 plugins/harness-bench/bench/run.py -s understanding,research          # only these suites
-python3 plugins/harness-bench/bench/run.py -H winfer-chatgpt,codex,pi -n 3   # 3 runs each (medians in the summary)
-python3 plugins/harness-bench/bench/run.py -H winfer-claude,claude -t 03,04  # same model through both harnesses
+python3 plugins/harness-bench/bench/run.py -H winfer,codex,pi -n 3           # 3 runs each (medians in the summary)
+python3 plugins/harness-bench/bench/run.py -H winfer,claude -m winfer=claude/sonnet -t 03,04  # same model through both harnesses
+python3 plugins/harness-bench/bench/run.py -H winfer -m winfer=chatgpt/gpt-6.1-sol -m winfer=claude/opus  # WinferCode on two providers
 python3 plugins/harness-bench/bench/run.py -H codex,claude -e codex=high -e claude=high  # a reasoning effort per harness
+python3 plugins/harness-bench/bench/run.py -H codex -m codex=gpt-6-luna -m codex=gpt-6.1-sol::high  # one harness, several models
 python3 plugins/harness-bench/bench/run.py -H oracle                         # reference solutions: every check should pass
 python3 plugins/harness-bench/bench/run.py -H noop                           # untouched projects: every check should fail
 ```
 
-`-e harness=level` sets a reasoning/thinking effort (`default` or none leaves it to the harness): `--effort` for winfer code and Claude Code, `-c model_reasoning_effort=` for Codex, `--thinking` for pi, the `model#variant` suffix for OpenCode. Each harness's `effort` entry in `harnesses.json` says how it's passed and which `levels` the app offers. Results record it as `effort`, and the app compares each harness+model+effort separately ("gpt-6.1-sol · high").
+`-m harness=model` picks the model; repeat it to run one harness on several (in the app: add the harness again under **Contenders**, or duplicate a row), each with its own effort as `-m harness=model::level`. Every harness + model + effort is compared separately, and with `-p harness` a harness's models take turns.
 
-The app lists only installed harnesses: their CLI must be on PATH. winfer code · Claude and winfer code · Codex also need the `claude` and `codex` CLIs (`requires` in `harnesses.json`). `--list` reports this as `installed`.
+WinferCode is one harness with every provider: its models are written `provider/model` (`chatgpt/gpt-6.1-sol`, `claude/sonnet`, `codex/…`, `agy/…`, `local/…`). The app's model picker shows what `winfer code --list-models` offers on this computer (`list_models` in `harnesses.json`), so a provider that isn't signed in isn't listed; without that list it shows the suggestions in `models`. Providers have their own rate limits, so with `-p harness` they run side by side. Results saved when it was one harness per provider (`winfer-claude` on `sonnet`) are shown as WinferCode on `claude/sonnet`.
+
+`-e harness=level` sets a reasoning/thinking effort (`default` or none leaves it to the harness): `--effort` for WinferCode and Claude Code, `-c model_reasoning_effort=` for Codex, `--thinking` for pi, the `model#variant` suffix for OpenCode. Each harness's `effort` entry in `harnesses.json` says how it's passed and which `levels` the app offers (a WinferCode provider can have its own, `providers.*.efforts`). Results record it as `effort`, and the app compares each harness+model+effort separately ("gpt-6.1-sol · high").
+
+The app lists only installed harnesses: their CLI must be on PATH. `--list` reports this as `installed`.
 
 `-p harness` (default) runs all harnesses at the same time, each working through its tasks in turn; `-p all` starts every run at once; `-p none` runs one at a time. Parallel runs share your machine and network, so times are a little slower than alone. `--keep` keeps the work directories (with the harness output in `.bench-output.jsonl`). Results append to `results/<time>.jsonl` next to run.py (the app plugin keeps them in the app data folder). The winfer binary comes from `$WINFER_BIN`, else `src-tauri/target/{release,debug}/winfer`, else `/Applications/winfer.app` (on Windows, `winfer.exe` in the build folders or the install folder under `%LOCALAPPDATA%` / `%ProgramFiles%`).
 
@@ -93,7 +99,7 @@ Each task folder has `task.md` (the prompt), `repo/` and/or `setup.py` (the proj
 - **output** is all tokens the model generated over the run (including reasoning, where the harness reports it). It's billed at the output rate, typically several times the input rate, so a chatty or long-thinking harness shows up here. It has its own chart and per-task figure, and a weight in the overall score.
 - **cost** uses the harness's reported dollar figure when available. Otherwise, known models with token usage get an estimate: `((input - cached) * input_price + cached * cached_price + output * output_price) / 1,000,000`. The rates in `harnesses.json` (`_prices`) are USD per million tokens; `_pricing` records the sources and verification date. Provider prefixes such as `openai/` are accepted. Unknown models, unversioned Claude CLI aliases and missing token usage stay unpriced.
 - Estimated costs have `cost_estimated: true` in new results and appear as `~$0.123` in the app. Saved runs with missing costs are estimated on display using the current map, without rewriting their logs. Reported costs, including zero, are preserved. Totals flag estimates and partial coverage. Estimates use standard short-context token rates; they exclude tool fees, cache-write premiums and long-context, speed or regional surcharges. They do not represent subscription charges.
-- Compare pairs on the same model: `winfer-chatgpt` / `codex` / `pi` (gpt-6.1-sol), `winfer-claude` / `claude` (sonnet). `winfer-claude` and `winfer-codex` run the CLIs' own agents, so they should track `claude` and `codex` closely.
+- Compare pairs on the same model: WinferCode on `chatgpt/gpt-6.1-sol` / `codex` / `pi`, WinferCode on `claude/sonnet` / `claude`. On `claude/…` and `codex/…` WinferCode runs the CLIs' own agents, so they should track `claude` and `codex` closely.
 - Single runs are noisy; use `-n 3` or more before drawing conclusions.
 
 Add harnesses in `harnesses.json` (`{prompt}` and `{winfer}` are substituted; parsers: `winfer`, `claude`, `codex`, `pi`, `none`).

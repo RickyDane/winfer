@@ -55,12 +55,12 @@ describe("harness bench", () => {
       run("codex", "gpt-6.1-sol", true, 10, 80_000, 70_000),
       run("codex", "gpt-6.1-sol", false, 30, 60_000, 50_000),
       run("codex", "gpt-6-luna", true, 5, 40_000, 0),
-      run("winfer-chatgpt", "gpt-6.1-sol", true, 20, 20_000, 0, 0.5),
+      run("winfer", "chatgpt/gpt-6.1-sol", true, 20, 20_000, 0, 0.5),
     ]);
     const sol = rows.find((r) => r.harness === "codex" && r.model === "gpt-6.1-sol");
     expect(sol).toMatchObject({ runs: 2, passed: 1, seconds: 20, input: 70_000, uncached: 10_000, cost: null });
     expect(rows.find((r) => r.model === "gpt-6-luna").runs).toBe(1);
-    expect(rows.find((r) => r.harness === "winfer-chatgpt").cost).toBe(0.5);
+    expect(rows.find((r) => r.harness === "winfer").cost).toBe(0.5);
   });
 });
 

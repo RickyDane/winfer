@@ -5,11 +5,12 @@ Tasks are grouped in suites (coding, understanding, research, discipline). Each 
 fresh copy of the task's project (a git repo, so changes are visible), the harness works
 headless with permissions off, then the task's hidden check decides pass/fail.
 
-    python3 bench/run.py                                  # winfer-chatgpt vs codex, all tasks
+    python3 bench/run.py                                  # WinferCode vs Codex, all tasks
     python3 bench/run.py -s understanding,research        # only these suites
-    python3 bench/run.py -H winfer-chatgpt,codex,pi -t 01,05 -n 3
+    python3 bench/run.py -H winfer,codex,pi -t 01,05 -n 3
     python3 bench/run.py -H oracle                        # checks the checks (reference solutions)
     python3 bench/run.py -H codex -m codex=gpt-6-luna      # another model for one harness
+    python3 bench/run.py -H codex -m codex=gpt-6-luna -m codex=gpt-6.1-sol::high   # several models
     python3 bench/run.py -H codex,claude -e codex=high -e claude=high   # a reasoning effort
     python3 bench/run.py --list                           # harnesses and tasks as JSON (for the UI)
     python3 bench/run.py --pack                           # rebuild suites.tar.gz after editing tasks
@@ -434,6 +435,30 @@ def serve_site(task: Path):
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
 
+def variants(names, specs, models, efforts):
+    """What to run: one (harness, model, effort) per `-m harness=model[::effort]`, so a harness
+    can run on several models; a harness without `-m` runs once on its own model. `-e
+    harness=level` applies to its entries that name no effort of their own."""
+    efforts = dict(e.split("=", 1) for e in efforts if "=" in e)
+    picked = [m.split("=", 1) for m in models if "=" in m]
+    out = []
+    for name in names:
+        for value in [v for n, v in picked if n == name] or [""]:
+            model, own, effort = value.partition("::")
+            effort = effort if own else efforts.get(name, "")
+            v = (name, model or specs[name].get("model", ""), "" if effort == "default" else effort)
+            if v not in out:
+                out.append(v)
+    return out
+
+
+def lane_of(pick, specs):
+    """Runs of one lane take turns, so they don't compete for the same rate limit: a harness's
+    runs, or for a harness with several providers (WinferCode) those on the same one."""
+    name, model, _ = pick
+    return (name, model.split("/", 1)[0] if specs[name].get("providers") else "")
+
+
 def harness_argv(spec, model: str, effort: str, prompt: str):
     """The harness command line: placeholders filled in, plus the effort when one is picked.
     Effort goes in before {prompt} (some CLIs stop reading options at the prompt), or into the
@@ -606,14 +631,14 @@ def fmt_tokens(n):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("-H", "--harnesses", default="winfer-chatgpt,codex")
+    p.add_argument("-H", "--harnesses", default="winfer,codex")
     p.add_argument("-s", "--suites", default="all", help="comma-separated suites, e.g. coding,research")
     p.add_argument("-t", "--tasks", default="all", help="comma-separated task prefixes, e.g. 01,03,u02")
     p.add_argument("-n", "--runs", type=int, default=1)
     p.add_argument("--timeout", type=int, default=900)
     p.add_argument("--keep", action="store_true", help="keep work directories for inspection")
     p.add_argument("--out", default=str(HERE / "results"))
-    p.add_argument("-m", "--model", action="append", default=[], help="harness=model, e.g. codex=gpt-6-luna")
+    p.add_argument("-m", "--model", action="append", default=[], help="harness=model[::effort], repeat to run a harness on several models, e.g. -m codex=gpt-6-luna -m codex=gpt-6.1-sol::high")
     p.add_argument("-e", "--effort", action="append", default=[], help="harness=level, a reasoning/thinking effort, e.g. codex=high (levels in harnesses.json)")
     p.add_argument("--log", help="write per-run results to this JSONL file")
     p.add_argument("--status", help="keep a JSON progress file up to date (for the UI)")
@@ -669,14 +694,13 @@ def main():
         pack(SOURCES, ARCHIVE)
         print(f"{ARCHIVE}: {len(all_tasks(SOURCES))} tasks, {ARCHIVE.stat().st_size // 1024} KB")
         return
-    models = dict(m.split("=", 1) for m in args.model if "=" in m)
     names = [h.strip() for h in args.harnesses.split(",")]
     for n in names:
         if n not in harnesses:
             sys.exit(f"unknown harness {n}; see harnesses.json")
-    efforts = {k: v for k, v in (e.split("=", 1) for e in args.effort if "=" in e) if v and v != "default"}
-    for n in efforts:
-        if n in names and not harnesses.get(n, {}).get("effort"):
+    picks = variants(names, harnesses, args.model, args.effort)
+    for n, _, effort in picks:
+        if effort and not harnesses[n].get("effort"):
             sys.exit(f"{n} has no effort setting; see harnesses.json")
     if args.detach:
         if args.status:
@@ -704,7 +728,7 @@ def main():
     log = Path(args.log) if args.log else Path(args.out) / f"{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
     results = []
-    total = len(tasks) * len(names) * args.runs
+    total = len(tasks) * len(picks) * args.runs
     lock = threading.Lock()
     running = {}  # job id -> what it's doing, for the status file
 
@@ -712,14 +736,21 @@ def main():
         if args.status:
             Path(args.status).write_text(json.dumps({"total": total, "done": len(results), "log": str(log), "pid": os.getpid(), **kw}), encoding="utf-8")
 
-    def job(task, name, k):
-        key = (task.name, name, k)
+    def label(pick):
+        """The harness, with what tells its variants apart when it has several."""
+        name, model, effort = pick
+        several = sum(p[0] == name for p in picks) > 1
+        return " · ".join(x for x in (name, model if several else "", effort) if x)
+
+    def job(task, pick, k):
+        name, model, effort = pick
+        key = (task.name, pick, k)
         with lock:
-            running[key] = {"task": task.name, "harness": name, "run": k + 1, "since": time.time()}
+            running[key] = {"task": task.name, "harness": name, "model": model, "effort": effort, "run": k + 1, "since": time.time()}
             progress(running=list(running.values()))
-            print(f"▸ {task.name} · {name} · run {k + 1}/{args.runs}", flush=True)
+            print(f"▸ {task.name} · {label(pick)} · run {k + 1}/{args.runs}", flush=True)
         for attempt in range(args.retries + 1):
-            r = run_one(name, harnesses[name], task, args.timeout, args.keep, models.get(name, ""), efforts.get(name, ""))
+            r = run_one(name, harnesses[name], task, args.timeout, args.keep, model, effort)
             r["attempts"] = attempt + 1
             with lock:
                 if fingerprint(SUITES) != original:
@@ -735,7 +766,7 @@ def main():
             if not r.get("error") or attempt == args.retries:
                 break
             with lock:
-                print(f"  ERROR {task.name} · {name}: {r['error'][:120]} (retrying in {args.retry_wait}s)", flush=True)
+                print(f"  ERROR {task.name} · {label(pick)}: {r['error'][:120]} (retrying in {args.retry_wait}s)", flush=True)
             time.sleep(args.retry_wait)
         with lock:
             running.pop(key, None)
@@ -744,11 +775,11 @@ def main():
                 f.write(json.dumps(r) + "\n")
             progress(running=list(running.values()))
             status = "PASS" if r["pass"] else "ERROR" if r.get("error") else "FAIL"
-            print(f"  {status}  {task.name} · {name}  {r['seconds']}s  in {fmt_tokens(r['input'])} (cached {fmt_tokens(r['cached'])})  out {fmt_tokens(r['output'])}  tools {r['tools']}", flush=True)
+            print(f"  {status}  {task.name} · {label(pick)}  {r['seconds']}s  in {fmt_tokens(r['input'])} (cached {fmt_tokens(r['cached'])})  out {fmt_tokens(r['output'])}  tools {r['tools']}", flush=True)
             if r["why"]:
                 print("    " + r["why"].replace("\n", "\n    "), flush=True)
 
-    jobs = [(task, name, k) for task in tasks for name in names for k in range(args.runs)]
+    jobs = [(task, pick, k) for task in tasks for pick in picks for k in range(args.runs)]
     if args.parallel == "none":
         for j in jobs:
             job(*j)
@@ -756,33 +787,35 @@ def main():
         with ThreadPoolExecutor(max_workers=len(jobs) or 1) as pool:
             list(pool.map(lambda j: job(*j), jobs))
     else:
-        # One lane per harness: harnesses run side by side, each works through its tasks in turn
-        # (so no harness competes with itself for its rate limit).
-        lane = lambda name: [job(*j) for j in jobs if j[1] == name]
-        with ThreadPoolExecutor(max_workers=len(names) or 1) as pool:
-            list(pool.map(lane, names))
+        # Lanes run side by side, each works through its tasks in turn.
+        lanes = {}
+        for j in jobs:
+            lanes.setdefault(lane_of(j[1], harnesses), []).append(j)
+        with ThreadPoolExecutor(max_workers=len(lanes) or 1) as pool:
+            list(pool.map(lambda lane: [job(*j) for j in lane], lanes.values()))
 
-    # Summary per harness (medians over runs and tasks).
+    # Summary per harness and model (medians over runs and tasks).
     print("\n| harness | pass | median time | median input | median uncached input | median output | tools |")
     print("|---|---|---|---|---|---|---|")
-    for name in names:
-        rs = [r for r in results if r["harness"] == name]
+    of = lambda pick: [r for r in results if (r["harness"], r["model"], r["effort"]) == pick]
+    for pick in picks:
+        rs = of(pick)
         if not rs:
             continue
         med = lambda k: statistics.median(r[k] for r in rs)
         uncached = statistics.median(r["input"] - r["cached"] for r in rs)
         passed = sum(r["pass"] for r in rs)
-        print(f"| {name}{' · ' + efforts[name] if name in efforts else ''} | {passed}/{len(rs)} | {med('seconds'):.0f}s | {fmt_tokens(med('input'))} | {fmt_tokens(uncached)} | {fmt_tokens(med('output'))} | {med('tools'):.0f} |")
+        print(f"| {label(pick)} | {passed}/{len(rs)} | {med('seconds'):.0f}s | {fmt_tokens(med('input'))} | {fmt_tokens(uncached)} | {fmt_tokens(med('output'))} | {med('tools'):.0f} |")
     ran = [s for s in suite_names(snapshot / "suites") if any(r["suite"] == s for r in results)]
     if len(ran) > 1:
         print("\n| harness | " + " | ".join(ran) + " |")
         print("|---|" + "---|" * len(ran))
-        for name in names:
+        for pick in picks:
             cells = []
             for s in ran:
-                rs = [r for r in results if r["harness"] == name and r["suite"] == s]
+                rs = [r for r in of(pick) if r["suite"] == s]
                 cells.append(f"{sum(r['pass'] for r in rs)}/{len(rs)}" if rs else "—")
-            print(f"| {name} | " + " | ".join(cells) + " |")
+            print(f"| {label(pick)} | " + " | ".join(cells) + " |")
     print(f"\nPer-run results: {log}")
     shutil.rmtree(snapshot, ignore_errors=True)
     progress(running=[], finished=time.time())
@@ -878,15 +911,38 @@ def find_runner(log_name: str):
     return pids[0] if pids else None
 
 
+def listed_models(spec):
+    """The models a harness says it can use right now (id -> label), from its `list_models`
+    command; empty when it has none or the command fails."""
+    if not spec.get("list_models"):
+        return {}
+    try:
+        argv = launcher([winfer_bin() if a == "{winfer}" else a for a in spec["list_models"]])
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.SubprocessError, SystemExit):
+        return {}
+    rows = [line.split("\t", 1) for line in r.stdout.splitlines()] if r.returncode == 0 else []
+    return {row[0].strip(): row[1].strip() for row in rows if len(row) == 2 and row[0].strip()}
+
+
+def models_of(spec):
+    """The default model, the models to offer and their labels. A listed model beats a suggested
+    one: the suggestions it doesn't list (a provider that isn't signed in) are left out."""
+    default, models = spec.get("model", ""), spec.get("models", [])
+    labels = listed_models(spec)
+    if labels:
+        known = [m for m in models if m in labels]
+        models = known + [m for m in labels if m not in known]
+        default = default if default in labels else models[0]
+    return {"model": default, "models": models, "labels": labels}
+
+
 def listing(harnesses):
     """Harnesses (with whether their CLI is installed) and tasks, for the UI."""
     def installed(spec):
         argv = spec.get("argv") or []
         if not argv:
             return True
-        # winfer code · Claude / Codex drive the claude and codex CLIs, so those must be there too.
-        if any(shutil.which(c) is None for c in spec.get("requires", [])):
-            return False
         if argv[0] == "{winfer}":
             try:
                 return bool(winfer_bin())
@@ -899,11 +955,12 @@ def listing(harnesses):
         prompt = (t / "task.md").read_text(encoding="utf-8").strip()
         tasks.append({"id": t.name, "suite": suite_of(t), "prompt": prompt, "hash": hashlib.sha1(prompt.encode()).hexdigest()[:8]})
     return {
+        "format": 2,  # raised when the app can't use an older listing (see CATALOG_FORMAT in index.js)
         "suites": [suite_info(s) for s in suite_names()],
         "prices": PRICES,
         "pricing": CATALOG.get("_pricing", {}),
         "harnesses": [
-            {"id": k, "label": v.get("label", k), "model": v.get("model", ""), "models": v.get("models", []), "efforts": (v.get("effort") or {}).get("levels", []), "installed": installed(v)}
+            {"id": k, "label": v.get("label", k), **models_of(v), "efforts": (v.get("effort") or {}).get("levels", []), "providers": v.get("providers"), "installed": installed(v)}
             for k, v in harnesses.items()
         ],
         "tasks": tasks,
