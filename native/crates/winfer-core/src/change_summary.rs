@@ -160,7 +160,7 @@ pub fn worktree_changes(root: &Path, base: Option<&str>) -> Result<(Vec<(Kind, F
         Some(b) => b.to_string(),
         None => default_base(root)?,
     };
-    let merge_base = git(&["merge-base", &base, "HEAD"])?;
+    let merge_base = winfer_backend::worktree::fork_point(root, &base, TIMEOUT)?;
     // No second commit: the working tree, so committed and uncommitted changes show together.
     let diff = |extra: &[&str]| {
         let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"];

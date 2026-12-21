@@ -1,20 +1,21 @@
-//! `@` mentions in Home's chat: the composer offers the workspaces of every machine and the
-//! models task agents can run on after `@`, and a message that mentions some goes to the model
-//! with a note saying exactly which workspace or model spec each one is, so the orchestrator
-//! needn't list or guess them.
+//! `@` mentions in the composer. Every chat offers the paired machines after `@` (beside the
+//! project's files); Home's chat also the workspaces of every machine and the models task agents
+//! can run on. A message that mentions some goes to the model with a note saying exactly which
+//! machine, workspace or model spec each one is, so it needn't list or guess them.
 
 use crate::code::names::{BACKENDS, ModelPick, backend_of, find_model, is_fast, model_name};
 use crate::code::protocol::ModelInfo;
-use crate::code::state::{MENTION_NOTE, MODEL_NOTE};
+use crate::code::state::{MACHINE_NOTE, MENTION_NOTE, MODEL_NOTE};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MentionKind {
     Workspace,
     Model,
+    Machine,
 }
 
-/// A workspace or model the user can mention.
+/// A machine, workspace or model the user can mention.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mention {
     pub kind: MentionKind,
@@ -26,6 +27,14 @@ pub struct Mention {
     pub detail: String,
     /// What the model is told it stands for.
     pub note: String,
+    /// A paired machine: its name as paired and whether it's online.
+    pub machine: Option<MachineRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineRef {
+    pub name: String,
+    pub online: bool,
 }
 
 /// What can run a mentioned model on a task, so the note never asks for something that fails.
@@ -104,6 +113,43 @@ pub fn model_mentions(models: &[ModelInfo], workspaces: &[Mention], runner: Task
             alt,
             detail: format!("model · {shown} · {spec}"),
             note: format!("model {spec} ({shown}). {}", model_use(spec, runner)),
+            machine: None,
+        });
+    }
+    out
+}
+
+/// A paired machine, as far as its mention needs it.
+#[derive(Clone, Debug)]
+pub struct MachinePeer {
+    pub name: String,
+    pub server: bool,
+    pub up: bool,
+}
+
+/// The paired machines as mentions: the name as token ("mac-mini"), qualified when `known`
+/// already has it ("machine/mac-mini").
+pub fn machine_mentions(peers: &[MachinePeer], known: &[Mention]) -> Vec<Mention> {
+    let mut used: HashSet<String> = known.iter().flat_map(|m| std::iter::once(&m.token).chain(&m.alt)).map(|t| t.to_lowercase()).collect();
+    let mut out = Vec::new();
+    for p in peers {
+        let name = slug(&p.name);
+        if name.is_empty() {
+            continue;
+        }
+        // Two machines of one name: "mac-mini", "machine/mac-mini", "machine/mac-mini-2", …
+        let Some(token) = [name.clone(), format!("machine/{name}")].into_iter().chain((2..=peers.len()).map(|n| format!("machine/{name}-{n}"))).find(|t| used.insert(t.clone())) else {
+            continue;
+        };
+        let kind = if p.server { "server" } else { "desktop" };
+        let up = if p.up { "online" } else { "offline" };
+        out.push(Mention {
+            kind: MentionKind::Machine,
+            token,
+            alt: Vec::new(),
+            detail: format!("paired {kind} · {up}"),
+            note: format!("paired machine \"{0}\" ({kind}, {up}). Pass machine: \"{0}\" to list_remote_panes and spawn_remote_agent; its panes are \"{0}:N\".", p.name),
+            machine: Some(MachineRef { name: p.name.clone(), online: p.up }),
         });
     }
     out
@@ -142,12 +188,12 @@ pub fn slug(name: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// The known mentions in `text`, in the order they first appear. `@token` counts when it starts
-/// the text or follows whitespace or an opening bracket, and ends the text or is followed by
-/// whitespace or punctuation.
-pub fn mentioned<'a>(text: &str, known: &'a [Mention]) -> Vec<&'a Mention> {
+/// Where each known mention stands in `text`: `(start, end, mention)` of every `@token`, in
+/// order. `@token` counts when it starts the text or follows whitespace or an opening bracket,
+/// and ends the text or is followed by whitespace or punctuation.
+fn occurrences<'a>(text: &str, known: &'a [Mention]) -> Vec<(usize, usize, &'a Mention)> {
     let lower = text.to_lowercase();
-    let mut found: Vec<(usize, &Mention)> = Vec::new();
+    let mut found: Vec<(usize, usize, &Mention)> = Vec::new();
     // Longest first, so "@mac-mini/web" isn't taken for a shorter "@mac-mini".
     let mut by_len: Vec<(&str, &Mention)> = known.iter().flat_map(|m| std::iter::once(&m.token).chain(&m.alt).map(move |t| (t.as_str(), m))).collect();
     by_len.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
@@ -167,20 +213,50 @@ pub fn mentioned<'a>(text: &str, known: &'a [Mention]) -> Vec<&'a Mention> {
             };
             if before_ok && after_ok && !taken.iter().any(|r| r.start < end && i < r.end) {
                 taken.push(i..end);
-                match found.iter_mut().find(|(_, f)| f.token == m.token) {
-                    Some(f) => f.0 = f.0.min(i),
-                    None => found.push((i, m)),
-                }
+                found.push((i, end, m));
             }
             from = end;
         }
     }
-    found.sort_by_key(|(i, _)| *i);
-    found.into_iter().map(|(_, m)| m).collect()
+    found.sort_by_key(|(i, ..)| *i);
+    found
 }
 
-/// The note for a message's mentions, or None when it mentions none: a part for the workspaces
-/// and one for the models. A "[winfer] …" app event isn't the user choosing a model.
+/// The known mentions in `text`, in the order they first appear (each once).
+pub fn mentioned<'a>(text: &str, known: &'a [Mention]) -> Vec<&'a Mention> {
+    let mut out: Vec<&Mention> = Vec::new();
+    for (.., m) in occurrences(text, known) {
+        if !out.iter().any(|f| f.token == m.token) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// Where a message's text links a machine mention: drawn as the machine's pill (`MachinePills`).
+pub const PILL_URL: &str = "winfer-machine://pill";
+
+/// `text` with each `@machine` as a link to its pill, labelled with the machine's name.
+pub fn pill_markdown(text: &str, known: &[Mention]) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut at = 0;
+    for (start, end, m) in occurrences(text, known) {
+        let Some(machine) = &m.machine else { continue };
+        // Lowercasing can change byte lengths (rare: "İ"): then offsets no longer fit `text`.
+        if end > text.len() || start < at || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        out.push_str(&text[at..start]);
+        let label: String = machine.name.chars().flat_map(|c| if matches!(c, '[' | ']' | '\\' | '`' | '*' | '_') { vec!['\\', c] } else { vec![c] }).collect();
+        out.push_str(&format!("[{label}]({PILL_URL})"));
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// The note for a message's mentions, or None when it mentions none: a part each for the
+/// machines, the workspaces and the models. A "[winfer] …" app event isn't the user choosing a model.
 pub fn note_for(text: &str, known: &[Mention]) -> Option<String> {
     let hits = mentioned(text, known);
     let part = |kind: MentionKind, header: &str, about: &str| {
@@ -190,6 +266,7 @@ pub fn note_for(text: &str, known: &[Mention]) -> Option<String> {
     };
     let event = text.starts_with(winfer_core::code::home_event::PREFIX);
     let parts: Vec<String> = [
+        part(MentionKind::Machine, MACHINE_NOTE, "you don't run on them: work there only through winfer's machine tools"),
         part(MentionKind::Workspace, MENTION_NOTE, "no need to look them up"),
         part(MentionKind::Model, MODEL_NOTE, "their explicit choice, over your model guide; use them as given, without list_models").filter(|_| !event),
     ]
@@ -204,7 +281,7 @@ mod tests {
     use super::*;
 
     fn m(token: &str) -> Mention {
-        Mention { kind: MentionKind::Workspace, token: token.into(), alt: Vec::new(), detail: String::new(), note: format!("workspace {token}") }
+        Mention { kind: MentionKind::Workspace, token: token.into(), alt: Vec::new(), detail: String::new(), note: format!("workspace {token}"), machine: None }
     }
 
     const WINFER: TaskRunner = TaskRunner { agent: Some(("winfer", "WinferCode", true)), winfer: true };
@@ -309,6 +386,26 @@ mod tests {
         assert!(note("claude/opus", codex, false).contains("tell the user"));
         assert!(note("claude/opus", None, true).contains("Pass provider: \"winfer\""));
         assert!(note("claude/opus", None, false).contains("provider: \"claude\" and model: \"opus\""));
+    }
+
+    #[test]
+    fn paired_machines_are_mentions() {
+        let peer = |name: &str, up| MachinePeer { name: name.into(), server: true, up };
+        // A workspace keeps its token; a second machine of that name is told apart.
+        let known = [m("web")];
+        let list = machine_mentions(&[peer("Mac mini", true), peer("web", false), peer("mac-mini", true), peer(" ", true)], &known);
+        assert_eq!(tokens(&list), ["mac-mini", "machine/web", "machine/mac-mini"]);
+        assert_eq!(list[0].detail, "paired server · online");
+        assert_eq!(list[1].detail, "paired server · offline");
+        let note = note_for("run it on @mac-mini.", &list).unwrap();
+        assert!(note.starts_with("[winfer] The user mentioned these machines"), "{note}");
+        assert!(note.contains("- @mac-mini = paired machine \"Mac mini\" (server, online). Pass machine: \"Mac mini\""), "{note}");
+        assert_eq!(crate::code::state::without_note(format!("run it on @mac-mini.\n\n{note}")), "run it on @mac-mini.");
+        assert_eq!(list[0].machine.as_ref().map(|m| (m.name.as_str(), m.online)), Some(("Mac mini", true)));
+        // The bubble draws the machine as a pill; other text and mentions stay.
+        let known: Vec<Mention> = known.iter().cloned().chain(list).collect();
+        assert_eq!(pill_markdown("run it on @mac-mini. not me@mac-mini, @web ok", &known), format!("run it on [Mac mini]({PILL_URL}). not me@mac-mini, @web ok"));
+        assert_eq!(pill_markdown("plain", &known), "plain");
     }
 
     #[test]

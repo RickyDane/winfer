@@ -248,6 +248,8 @@ pub(super) struct ConnectClient {
     pub dev_history_of: Option<String>,
     /// The `review.diff` request the Changes dialog waits on.
     pub diff_request: Option<String>,
+    /// `review.diff` requests for remote worktrees' line counts: request id → stats cache key.
+    pub diff_stat_requests: HashMap<String, (String, Instant)>,
     /// The remote tile asking, and since when (`WINFER_NATIVE_CONNECT_APPROVE`).
     dev_asked: Option<(String, Instant)>,
     /// Agents' calls waiting on another machine: our request id → their MCP call id.
@@ -765,7 +767,12 @@ impl Root {
                 }
             }
             "reviews" => self.on_remote_reviews(&peer, msg, cx),
-            "review.diff" => self.on_remote_diff(&peer, msg, cx),
+            // Another machine asking for one of this machine's worktree panes (a request carries no `diff`).
+            "review.diff" if is_diff_request(msg) => self.answer_pane_diff(&peer, msg, cx),
+            "review.diff" => {
+                self.on_remote_diff_stats(&peer, msg, cx);
+                self.on_remote_diff(&peer, msg, cx);
+            }
             "review.screenshot" => self.on_remote_screenshot(&peer, msg, cx),
             "review.history" => self.on_remote_history(&peer, msg, cx),
             "usage" if self.on_shared_usage(&peer, msg, cx) => {}
@@ -866,6 +873,9 @@ impl Root {
             "ack" | "error" => {
                 let id = msg["id"].as_str().unwrap_or_default();
                 self.usage_request_failed(id);
+                if msg["ok"] != true {
+                    self.remote_diff_stats_failed(id);
+                }
                 if self.connect.diff_request.as_deref() == Some(id) && msg["ok"] != true {
                     self.connect.diff_request = None;
                     self.on_remote_diff(&peer, msg, cx);
@@ -1067,7 +1077,8 @@ impl Root {
         };
         let body: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
         if status::window_focused() {
-            self.toast(title, cx);
+            let open = Command::OpenRemotePane { peer: peer.to_string(), pane: pane.id.clone() };
+            self.push_toast(super::commands::Toast::from_text(&title).opens(open), cx);
             return;
         }
         let kind = if pane.status == AgentStatus::NeedsInput && pane.request_kind.as_deref() == Some("approval") { "approval" } else if pane.status == AgentStatus::NeedsInput { "question" } else { "info" };
@@ -2301,11 +2312,12 @@ impl Root {
                 }
             }
         }
-        // Development aid: open the first remote pane as a tile once it's known.
+        // Development aid: open the first remote pane as a tile once it's known ("1", or its
+        // provider, id or title).
         #[cfg(debug_assertions)]
         if std::env::var_os("WINFER_NATIVE_CONNECT_OPEN").is_some() && !self.connect.dev_opened {
             let want = std::env::var("WINFER_NATIVE_CONNECT_OPEN").unwrap_or_default();
-            let first = self.connect.mirrors.iter().find_map(|(peer, m)| m.panes.iter().find(|p| want == "1" || p.provider == want || (want == "spawned" && self.connect.dev_spawned.as_ref() == Some(&p.id))).map(|p| (peer.clone(), p.id.clone())));
+            let first = self.connect.mirrors.iter().find_map(|(peer, m)| m.panes.iter().find(|p| want == "1" || p.provider == want || p.id == want || p.title == want || (want == "spawned" && self.connect.dev_spawned.as_ref() == Some(&p.id))).map(|p| (peer.clone(), p.id.clone())));
             if let Some((peer, pane)) = first {
                 self.connect.dev_opened = true;
                 self.open_remote_pane(&peer, &pane, window, cx);
@@ -2390,7 +2402,7 @@ impl Root {
             div().id("machine-strip").flex().flex_col().gap(px(7.0)).mx_1().mb_1().px_2().py(px(7.0)).rounded(R_MD).border_1().border_color(c.edge).bg(super::sidebar::card_bg(c))
                 .text_size(T_SM).text_color(if m.up() { c.fg } else { c.muted })
                 .cursor_pointer().hover(move |d| d.bg(c.hover))
-                .hoverable_tooltip(move |_, cx| cx.new(|_| card.clone()).into())
+                .hoverable_tooltip(move |_, cx| card.open(cx))
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                     let items = this.machine_menu(&peer, None);
                     if ready && !items.is_empty() {
@@ -2562,6 +2574,11 @@ impl Root {
 }
 
 /// What `sync_remote_threads` changes (legacy helper kept for tests).
+/// A `review.diff` another machine asks for (an id, no `diff` yet), not an answer to one of ours.
+fn is_diff_request(msg: &Value) -> bool {
+    msg["t"] == "review.diff" && msg.get("diff").is_none() && !msg["id"].is_null()
+}
+
 #[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ThreadPlan {
@@ -2867,9 +2884,22 @@ impl KeptView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, ThreadPlan, Value, View, no_spawn_workspace, parse_status, plan_remote_threads, show_exit, show_snapshot, spawn_workspace, terminal};
+    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, ThreadPlan, Value, View, is_diff_request, no_spawn_workspace, parse_status, plan_remote_threads, show_exit, show_snapshot, spawn_workspace, terminal};
     use crate::model::{AddPane, AppState};
     use gpui_kit::gpui;
+
+    #[test]
+    fn a_machines_diff_request_is_answered_and_its_answer_is_not() {
+        use serde_json::json;
+        // The ask from another machine's Changes dialog or header counts: this desktop answers it.
+        assert!(is_diff_request(&json!({"t": "review.diff", "paneId": "p1", "id": "c4"})));
+        assert!(is_diff_request(&json!({"t": "review.diff", "reviewId": "r1", "id": "c5"})));
+        // The answer (server or desktop) carries the diff and echoes the id: shown, never answered again.
+        assert!(!is_diff_request(&json!({"t": "review.diff", "paneId": "p1", "id": "c4", "diff": "", "untracked": []})));
+        // A pushed diff without an id isn't a request either.
+        assert!(!is_diff_request(&json!({"t": "review.diff", "paneId": "p1"})));
+        assert!(!is_diff_request(&json!({"t": "ack", "ok": false, "id": "c4"})));
+    }
 
     #[test]
     fn a_remote_spawn_uses_a_workspace_here_without_making_or_showing_one() {

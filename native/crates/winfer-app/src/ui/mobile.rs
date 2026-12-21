@@ -611,8 +611,11 @@ impl Root {
         });
         // Not before the saved ones are read: an empty list would say there are none.
         if self.home.loaded {
+            // Not copies of other machines' threads: their own machine reports them, and a phone
+            // paired with both would list each twice.
             let tasks: Vec<Value> = super::home::listed_tasks(&self.home.tasks)
                 .into_iter()
+                .filter(|t| !t.is_copy())
                 .map(|t| {
                     let panes = t.panes.iter().map(String::as_str).filter(|p| s.pane(p).is_some_and(|p| p.remote.is_none())).collect();
                     let machine = t.machine.as_deref().map(|peer| crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into()));

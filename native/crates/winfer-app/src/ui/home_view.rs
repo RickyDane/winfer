@@ -96,10 +96,6 @@ pub(super) fn machine_name(peer: &str) -> Option<String> {
 /// The machine a remote task of the Home demo runs on (`WINFER_NATIVE_HOME_DEMO`).
 pub(super) const DEMO_PEER: &str = "demo-peer";
 
-/// A paired machine's name with a server icon (task cards, a remote task's chat).
-pub(super) fn machine_chip(name: &str, c: Colors) -> Div {
-    home_nav::chip(IconName::Server, name.to_string(), c)
-}
 
 fn pill(text: &str, color: Hsla) -> Div {
     div().flex_shrink_0().px_1p5().h(px(18.0)).flex().items_center().rounded(px(5.0)).bg(Hsla { a: 0.14, ..color }).text_color(color).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).child(text.to_string())
@@ -1224,7 +1220,7 @@ impl Root {
                             .child(div().flex_shrink_0().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(t.title()))
                             .child(pill(status.label(), color))
                             .when(status.spins(), |d| d.child(spinner(color, 12.0, SharedString::from(format!("home-task-sp-{}", t.id)))))
-                            .children(machine.map(|m| machine_chip(&m, c)))
+                            .children(machine.map(|m| super::machines::named_pill(SharedString::from(format!("home-task-machine-{}", t.id)), &m, c)))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("home-task-meta-{}", t.id)))

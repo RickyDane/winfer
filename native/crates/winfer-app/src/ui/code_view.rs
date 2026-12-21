@@ -68,6 +68,8 @@ pub(super) struct Env {
     pub viewport: Option<ListState>,
     /// The chat's parsed messages (`code_md`); without it a message parses its own text.
     pub md: Option<super::code_md::MdStates>,
+    /// The paired machines a user's `@machine` can name, drawn as pills in its bubble.
+    pub machines: Rc<Vec<crate::code::mentions::Mention>>,
 }
 
 impl Env {
@@ -1290,7 +1292,7 @@ impl CodeView {
             }
         }
         let mentions = self.mention_matches(&text, cx);
-        if let Some((path, _)) = mentions.get(self.popup.min(mentions.len().saturating_sub(1))) {
+        if let Some((path, ..)) = mentions.get(self.popup.min(mentions.len().saturating_sub(1))) {
             let at = text.rfind('@').unwrap_or(0);
             self.set_input(&format!("{}@{path} ", &text[..at]), window, cx);
             return;
@@ -1370,21 +1372,27 @@ impl CodeView {
         Some((at, query))
     }
 
-    /// What `@` offers: the workspaces and models (Home's chat), else the project's files. `(token, detail)`.
-    fn mention_matches(&self, text: &str, cx: &App) -> Vec<(String, String)> {
+    /// What `@` offers: the paired machines, then the project's files; in Home's chat its
+    /// workspaces and models instead of files. `(token, detail)`.
+    fn mention_matches(&self, text: &str, cx: &App) -> Vec<(String, String, Option<bool>)> {
         let Some((at, query)) = Self::mention_at(text) else { return Vec::new() };
         if self.popup_closed_at == Some(at) {
             return Vec::new();
         }
         let q = query.to_lowercase();
         let m = self.model.read(cx);
-        if !m.mentions.is_empty() {
-            return crate::code::mentions::matching(&m.mentions, &q).into_iter().map(|x| (x.token.clone(), x.detail.clone())).collect();
+        let known = m.known_mentions();
+        let mut rows: Vec<(String, String, Option<bool>)> = crate::code::mentions::matching(&known, &q).into_iter().map(|x| (x.token.clone(), x.detail.clone(), x.machine.as_ref().map(|m| m.online))).collect();
+        if m.mentions.is_empty()
+            && let Some(files) = &m.state.files
+        {
+            rows.extend(files.iter().filter(|p| p.to_lowercase().contains(&q)).take(200).map(|p| (p.clone(), String::new(), None)));
         }
-        m.state.files.as_ref().map_or(Vec::new(), |f| f.iter().filter(|p| p.to_lowercase().contains(&q)).take(200).map(|p| (p.clone(), String::new())).collect())
+        rows
     }
 
-    fn popup_rows(&self, text: &str, cx: &App) -> Vec<(String, String, String)> {
+    /// `(label, hint, text to insert, online)`; online only for a paired machine (its status dot).
+    fn popup_rows(&self, text: &str, cx: &App) -> Vec<(String, String, String, Option<bool>)> {
         let t = text.trim_start();
         if t.starts_with('/') && !t.contains(char::is_whitespace) {
             let skills = &self.model.read(cx).state.skills;
@@ -1392,7 +1400,7 @@ impl CodeView {
                 .into_iter()
                 .map(|(cmd, d)| {
                     let insert = format!("{cmd} ");
-                    (cmd, d, insert)
+                    (cmd, d, insert, None)
                 })
                 .collect();
         }
@@ -1401,9 +1409,9 @@ impl CodeView {
             return self
                 .mention_matches(text, cx)
                 .into_iter()
-                .map(|(f, detail)| {
+                .map(|(f, detail, online)| {
                     let insert = format!("{prefix}@{f} ");
-                    (f, detail, insert)
+                    (f, detail, insert, online)
                 })
                 .collect();
         }
@@ -1698,7 +1706,7 @@ impl CodeView {
             return false;
         }
         let mentions = self.mention_matches(&text, cx);
-        if let Some((path, _)) = mentions.get(self.popup.min(mentions.len().saturating_sub(1))) {
+        if let Some((path, ..)) = mentions.get(self.popup.min(mentions.len().saturating_sub(1))) {
             let at = text.rfind('@').unwrap_or(0);
             self.set_input(&format!("{}@{path} ", &text[..at]), window, cx);
             return true;
@@ -2010,7 +2018,7 @@ impl CodeView {
                         super::code_md::ensure(&self.md, &self.list, &format!("cw-md-{key}"), text.len(), r + lm, || text_markdown(env, text), cx);
                     }
                     Some(Item::User { key, text, .. }) if !display_user_text(text).is_empty() => {
-                        super::code_md::ensure(&self.md, &self.list, &format!("cw-user-{key}"), text.len(), r + lm, || user_markdown(display_user_text(text)), cx);
+                        super::code_md::ensure(&self.md, &self.list, &format!("cw-user-{key}"), text.len(), r + lm, || user_markdown(display_user_text(text), &env.machines), cx);
                     }
                     _ => {}
                 }
@@ -2480,9 +2488,10 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
                 let id = format!("cw-user-{key}");
                 let said = match env.md.as_ref().and_then(|m| m.borrow().get(&id, text_len)) {
                     Some(state) => TextView::new(&state),
-                    None => TextView::markdown(SharedString::from(id), SharedString::from(user_markdown(text))),
-                }
-                .selectable(true);
+                    None => TextView::markdown(SharedString::from(id.clone()), SharedString::from(user_markdown(text, &env.machines))),
+                };
+                let said = if env.machines.is_empty() { said } else { said.plugin(super::root::home_nav::MachinePills { key: key.to_string(), colors: c }) };
+                let said = said.selectable(true);
                 if !spoken {
                     return d.child(said);
                 }
@@ -2495,8 +2504,8 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
 }
 
 /// A user bubble's markdown: the shown text with the user's line breaks kept.
-fn user_markdown(shown: &str) -> String {
-    shown.replace('\n', "  \n")
+fn user_markdown(shown: &str, machines: &[crate::code::mentions::Mention]) -> String {
+    crate::code::mentions::pill_markdown(shown, machines).replace('\n', "  \n")
 }
 
 /// The text a user bubble shows: the request as typed, without the `User (via voice):` marker that
@@ -2560,6 +2569,7 @@ fn text_markdown(env: &Env, text: &str) -> String {
 fn markdown_ctx(env: &Env) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (env.cwd.as_deref(), env.remote.is_some(), env.refs.as_ref().map(|r| Rc::as_ptr(r) as usize)).hash(&mut h);
+    env.machines.iter().for_each(|m| (&m.token, m.machine.as_ref().map(|m| &m.name)).hash(&mut h));
     h.finish()
 }
 
@@ -3675,7 +3685,7 @@ impl CodeView {
                 body = body.child(div().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).max_h(px(140.0)).overflow_hidden().whitespace_normal().child(a.detail.clone()));
             }
             if let Some(d) = a.diff.as_deref().filter(|d| !d.trim().is_empty()) {
-                let env = Env { c, mono: mono.clone(), scale: 1.0, compact: true, view: cx.entity().downgrade(), flipped: Rc::new(HashSet::new()), toggled: Rc::new(HashMap::new()), expand_thinking: false, expand_shell: false, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now: 0, cwd: None, remote: None, born: Rc::new(HashMap::new()), width: 600.0, height: self.pane_size.height / px(1.0), refs: None, open: None, viewport: None, md: None };
+                let env = Env { c, mono: mono.clone(), scale: 1.0, compact: true, view: cx.entity().downgrade(), flipped: Rc::new(HashSet::new()), toggled: Rc::new(HashMap::new()), expand_thinking: false, expand_shell: false, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now: 0, cwd: None, remote: None, born: Rc::new(HashMap::new()), width: 600.0, height: self.pane_size.height / px(1.0), refs: None, open: None, viewport: None, md: None, machines: Rc::default() };
                 body = body.child(diff_block(&env, d, 400));
             }
             actions = div().flex().gap_2().child(decide("Allow", "Y", Decision::Allow, true, format!("allow-{id}"), model.clone(), id.clone())).child(decide("Always allow", "A", Decision::Always, false, format!("always-{id}"), model.clone(), id.clone())).child(decide("Deny", "N", Decision::Deny, false, format!("deny-{id}"), model.clone(), id.clone()));
@@ -3931,7 +3941,7 @@ impl CodeView {
             .overflow_y_scroll()
             .track_scroll(&self.popup_scroll)
             .p_1();
-        for (i, (label, hint, insert)) in rows.into_iter().enumerate() {
+        for (i, (label, hint, insert, online)) in rows.into_iter().enumerate() {
             list = list.child(
                 div()
                     .id(("cw-pop", i))
@@ -3950,6 +3960,8 @@ impl CodeView {
                         this.set_input(&insert, window, cx);
                         this.focus_composer(window, cx);
                     }))
+                    // A paired machine: green when online, red when offline.
+                    .when_some(online, |d, up| d.child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(if up { c.success } else { c.danger })))
                     .child(
                         div()
                             .font_family(fonts::mono(cx))
@@ -4502,7 +4514,13 @@ impl Render for CodeView {
         }
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
         let remote = self.app.read(cx).pane(&pane_id).and_then(|p| p.remote.as_ref()).map(|r| r.peer.clone());
-        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 32.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()), md: Some(self.md.clone()) };
+        // The machines a user message mentions (only looked up when some message has an `@`).
+        let machines: Vec<_> = if items.iter().any(|i| matches!(i, Item::User { text, .. } if text.contains('@'))) {
+            self.model.read(cx).known_mentions().into_iter().filter(|m| m.machine.is_some()).collect()
+        } else {
+            Vec::new()
+        };
+        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 32.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()), md: Some(self.md.clone()), machines: Rc::new(machines) };
         self.sync_markdown(&items, &env, cx);
         if let Some(peer) = env.remote.clone() {
             self.request_remote_media(&items, &peer, env.cwd.clone().as_deref(), cx);
@@ -5908,6 +5926,78 @@ mod tests {
         view.update(vcx, |v, cx| v.set_sub_threads(Some(card(vec![row("a", AgentStatus::Working, false), row("b", AgentStatus::NeedsInput, true)])), cx));
         draw(vcx);
         assert!(vcx.debug_bounds("sub-threads-t1-row-0").is_none(), "a new status doesn't open it");
+    }
+
+    #[gpui_kit::test]
+    fn a_long_replayed_history_keeps_frames_short_while_it_fills_in(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::{CodeModel, replayed_history};
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+        use std::time::{Duration, Instant};
+
+        cx.update(gpui_kit::init);
+        // Painted once per process the first time a chat works (seconds unoptimized): not the replay's.
+        let _ = (crate::ui::nebula::working_frames(false), crate::ui::nebula::working_frames(true));
+        let mut model = None;
+        let (_view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let m = cx.new(|_| CodeModel::for_test(app.clone()));
+            model = Some(m.clone());
+            CodeView::new(m, app, window, cx)
+        });
+        let model = model.unwrap();
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            let started = Instant::now();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            started.elapsed()
+        };
+        draw(vcx);
+        // A remote chat's whole past arriving at once (a host that doesn't send it in parts).
+        let history = replayed_history(150);
+        let started = Instant::now();
+        vcx.update(|_, cx| model.update(cx, |m, cx| m.feed_for_test(history, cx)));
+        let mut frames = vec![started.elapsed() + draw(vcx)];
+        let mut shown = vec![model.read_with(vcx, |m, _| m.state.items.len())];
+        while vcx.update(|_, cx| model.update(cx, |m, _| m.replaying())) {
+            let started = Instant::now();
+            vcx.executor().advance_clock(Duration::from_millis(4));
+            vcx.run_until_parked();
+            let slice = started.elapsed();
+            frames.push(slice + draw(vcx));
+            shown.push(model.read_with(vcx, |m, _| m.state.items.len()));
+            assert!(frames.len() < 10_000);
+        }
+        let longest = *frames.iter().max().unwrap();
+        let total: Duration = frames.iter().sum();
+        println!("in slices: {} frames (slice + draw), longest {longest:?}, all {total:?}; items shown per frame: {shown:?}; frames {frames:?}", frames.len());
+        assert!(frames.len() > 3, "filled in over several frames");
+        assert!(shown.windows(2).all(|w| w[0] <= w[1]), "only grows");
+        assert!(shown[0] > 0 && shown[0] < *shown.last().unwrap(), "the first frame shows some of it");
+        // Unoptimized test build: generous, but far from the seconds it froze before.
+        assert!(longest < Duration::from_millis(250), "longest frame {longest:?}");
+        assert!(vcx.debug_bounds("cw-composer-card").is_some());
+
+        // The same history applied in one go (as before): one frame for all of it.
+        let mut again = None;
+        let (_view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let m = cx.new(|_| CodeModel::for_test(app.clone()));
+            again = Some(m.clone());
+            CodeView::new(m, app, window, cx)
+        });
+        let again = again.unwrap();
+        draw(vcx);
+        let started = Instant::now();
+        vcx.update(|_, cx| again.update(cx, |m, cx| {
+            m.feed_for_test(replayed_history(150), cx);
+            m.apply_all_for_test(cx);
+        }));
+        let at_once = started.elapsed() + draw(vcx);
+        println!("applied at once: one frame of {at_once:?}");
+        assert_eq!(again.read_with(vcx, |m, _| m.state.items.len()), *shown.last().unwrap());
     }
 
     #[gpui_kit::test]

@@ -158,6 +158,31 @@ pub fn project_leaf_thread<'a>(state: &AppState, tasks: &'a [HomeTask], pane_id:
     own.then_some(tid)
 }
 
+/// The project tab's panes that belong to a settled thread (settled by the user or on its own, or
+/// a merged or cancelled task): hidden there as in the Overview and the sidebar's live sections,
+/// until the thread is moved out of settled. A thread's own agent and its tiled sub-agents alike.
+pub fn settled_project_panes(state: &AppState, tasks: &[HomeTask], threads: &ThreadList, panes: &[String]) -> HashSet<String> {
+    let live = |id: &ThreadId| threads.items.iter().find(|t| t.id == *id).is_none_or(|t| t.is_live());
+    panes
+        .iter()
+        .filter(|id| {
+            let Some(pane) = state.pane(id) else { return false };
+            let remote = pane.remote.as_ref().map(|r| (r.peer.as_str(), r.pane.as_str()));
+            let thread = match home_nav::owning_task(tasks, id, remote) {
+                Some(tid) => ThreadId::Task(tid.to_string()),
+                None => ThreadId::Pane((*id).clone()),
+            };
+            !live(&thread)
+        })
+        .cloned()
+        .collect()
+}
+
+/// The diff-stats cache key of a paired machine's pane (its worktree path there may match one here).
+pub(super) fn remote_diff_key(peer: &str, pane: &str) -> String {
+    format!("remote:{peer}:{pane}")
+}
+
 /// Sums cached diff stats across unique worktree paths so shared worktrees aren't double-counted.
 #[cfg(test)]
 pub fn aggregate_diff_stats<'a>(paths: impl IntoIterator<Item = &'a str>, cache: &HashMap<String, DiffStats>) -> Option<DiffStats> {
@@ -328,6 +353,9 @@ pub(super) struct ThreadUi {
     pub pending_sessions: Vec<(String, crate::model::AddPane)>,
     /// The tiles the Overview shows under the sidebar's project filter (`None`: all of them).
     pub overview_only: Option<HashSet<String>>,
+    /// The project tab's panes of settled threads, hidden there (display only: the project's
+    /// saved layout keeps them, so they come back in place once moved out of settled).
+    pub project_hidden: HashSet<String>,
     /// The archived pane of no thread open full size in the Archived view (`None`: its list).
     pub archive_open: Option<String>,
     /// Rows of the Archived view, counted on its title bar tab.
@@ -384,12 +412,81 @@ impl Root {
         let mut paths: Vec<String> = task
             .panes
             .iter()
-            .filter_map(|pid| s.pane(pid).and_then(|p| p.worktree.as_ref()).map(|w| w.path.clone()))
+            .filter_map(|pid| {
+                let p = s.pane(pid)?;
+                match &p.remote {
+                    // A remote worktree's counts come over Connect, keyed by its machine and pane.
+                    Some(rem) => Some(remote_diff_key(&rem.peer, &rem.pane)),
+                    None => p.worktree.as_ref().map(|w| w.path.clone()),
+                }
+            })
             .collect();
+        // A thread running on another machine: its pane there (its agents' stubs here, if any, above).
+        if let (Some(peer), Some(pane)) = (&task.machine, &task.remote_pane) {
+            paths.push(remote_diff_key(peer, pane));
+        }
         if paths.is_empty() {
             paths.extend(task.worktrees.iter().cloned());
         }
         aggregate_diff_stats_with(paths.iter().map(String::as_str), |p| self.thread_ui.diff_stats.get(p).map(|(st, _)| st))
+    }
+
+    /// Asks paired machines for their worktree panes' changes, on the same refresh times as local ones.
+    fn tick_remote_diffs(&mut self, now: Instant, cx: &mut Context<Self>) {
+        // An unanswered ask (the machine went offline, or runs an older winfer) frees its pane after a minute.
+        let expired: Vec<String> = self.connect.diff_stat_requests.iter().filter(|(_, (_, at))| now.duration_since(*at) >= DIFF_REFRESH_IDLE).map(|(id, _)| id.clone()).collect();
+        for id in expired {
+            self.remote_diff_stats_failed(&id);
+        }
+        let mut asks: Vec<(String, String, String)> = Vec::new();
+        {
+            let s = self.state.read(cx);
+            for t in self.home.tasks.iter().filter(|t| t.stage.open()) {
+                // Its agents' tiles here that run there, and a remote thread's own pane there.
+                let stubs = t.panes.iter().filter_map(|pid| s.pane(pid).filter(|p| !p.archived)).filter_map(|p| p.remote.as_ref().map(|r| (r.peer.clone(), r.pane.clone())));
+                let own = t.machine.clone().zip(t.remote_pane.clone());
+                for (peer, pane) in stubs.chain(own) {
+                    let Some(rp) = self.connect.mirrors.get(&peer).and_then(|m| m.panes.iter().find(|p| p.id == pane)) else { continue };
+                    if rp.branch.is_none() || rp.archived {
+                        continue;
+                    }
+                    let key = remote_diff_key(&peer, &pane);
+                    if self.thread_ui.diff_in_flight.contains(&key) || asks.iter().any(|(k, ..)| *k == key) {
+                        continue;
+                    }
+                    let ttl = if rp.status == AgentStatus::Working { DIFF_REFRESH_WORKING } else { DIFF_REFRESH_IDLE };
+                    if self.thread_ui.diff_stats.get(&key).is_none_or(|(_, at)| now.duration_since(*at) >= ttl) {
+                        asks.push((key, peer, pane));
+                    }
+                }
+            }
+        }
+        for (key, peer, pane) in asks {
+            self.thread_ui.diff_in_flight.insert(key.clone());
+            let id = self.connect_request(&peer, serde_json::json!({"t": "review.diff", "paneId": pane}), None);
+            self.connect.diff_stat_requests.insert(id, (key, now));
+        }
+    }
+
+    pub(super) fn thread_ui_diff_in_flight_remove(&mut self, key: &str) {
+        self.thread_ui.diff_in_flight.remove(key);
+    }
+
+    /// Records a worktree's counts (under its path, or [`remote_diff_key`]), repainting when they changed.
+    pub(super) fn store_diff_stats(&mut self, key: String, st: DiffStats, cx: &mut Context<Self>) {
+        let changed = self.thread_ui.diff_stats.get(&key).is_none_or(|(prev, _)| prev.files != st.files || prev.adds != st.adds || prev.dels != st.dels);
+        self.thread_ui.diff_stats.insert(key, (st, Instant::now()));
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// A failed remote counts request: wait out the refresh time before asking again.
+    pub(super) fn remote_diff_stats_failed(&mut self, id: &str) {
+        if let Some((key, _)) = self.connect.diff_stat_requests.remove(id) {
+            self.thread_ui.diff_in_flight.remove(&key);
+            self.thread_ui.diff_stats.entry(key).or_insert_with(|| (DiffStats::default(), Instant::now())).1 = Instant::now();
+        }
     }
 
     /// Background tick: refreshes cached worktree diff stats without blocking the render path.
@@ -414,6 +511,7 @@ impl Root {
                 }
             }
         }
+        self.tick_remote_diffs(now, cx);
         for (wt, working) in candidates {
             if self.thread_ui.diff_in_flight.contains(&wt.path) {
                 continue;
@@ -1598,6 +1696,30 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn the_project_tab_hides_settled_threads_panes_until_they_are_moved_out() {
+        use winfer_core::settle;
+        let (mut s, ws) = make_state();
+        let pane = |s: &mut AppState, provider: &str| s.add_pane(provider, AddPane { workspace_id: Some(ws.clone()), ..Default::default() });
+        let (direct, shell, own, popped, other) = (pane(&mut s, "claude"), pane(&mut s, "shell"), pane(&mut s, "winfer"), pane(&mut s, "winfer"), pane(&mut s, "winfer"));
+        let tasks = vec![
+            task("t1", 1, Some(&ws), TaskMode::Light, Stage::Running, vec![own.clone(), popped.clone()]),
+            task("t2", 2, Some(&ws), TaskMode::Light, Stage::Running, vec![other.clone()]),
+        ];
+        let all = vec![direct.clone(), shell.clone(), own.clone(), popped.clone(), other.clone()];
+        let hidden = |s: &AppState| settled_project_panes(s, &tasks, &build_threads(s, &tasks, &HashMap::new(), 2000), &all);
+        assert!(hidden(&s).is_empty(), "nothing settled: every pane shows");
+
+        // A settled agent of no thread, and a settled thread with its own and its popped-out agent.
+        s.thread_marks.settle(&settle::pane_key(&direct), 1000, false);
+        s.thread_marks.settle(&settle::task_key("t1"), 1000, true);
+        assert_eq!(hidden(&s), HashSet::from([direct.clone(), own.clone(), popped.clone()]));
+
+        // Moved out of settled: back in the project tab.
+        s.thread_marks.touch(&settle::task_key("t1"), 2000);
+        assert_eq!(hidden(&s), HashSet::from([direct]));
+    }
+
+    #[::core::prelude::v1::test]
     fn project_tab_draws_a_threads_own_pane_as_its_thread_and_keeps_shells_and_sub_agents_as_panes() {
         let (mut s, ws) = make_state();
         let pane = |s: &mut AppState, provider: &str, headless: bool| {
@@ -1678,6 +1800,21 @@ mod tests {
         let ids = overview_tile_ids(&s, &tasks, &threads);
         // Remote task gets ONE thread tile (not duplicated by its orchestrator tile rpane), while standalone rshell stays.
         assert_eq!(ids, vec![thread_tile_id("t-rem"), rshell]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn remote_diff_keys_never_meet_local_paths() {
+        // The same worktree path on two machines (same user, same app folder) stays two entries.
+        let path = "/Users/me/Library/Application Support/dev.winfer.native/worktrees/w/b";
+        let (a, b) = (remote_diff_key("peer-a", "p1"), remote_diff_key("peer-b", "p1"));
+        assert_ne!(a, b);
+        assert_ne!(a, path);
+        let mut cache = HashMap::new();
+        cache.insert(path.to_string(), DiffStats { files: vec!["local.rs".into()], adds: 1, dels: 0, ahead: 0, dirty: true });
+        cache.insert(a.clone(), DiffStats { files: vec!["remote.rs".into()], adds: 7, dels: 3, ahead: 1, dirty: false });
+        let sum = aggregate_diff_stats([a.as_str()], &cache).unwrap();
+        assert_eq!((sum.adds, sum.dels, sum.files.len()), (7, 3, 1));
+        assert!(aggregate_diff_stats([b.as_str()], &cache).is_none());
     }
 
     #[::core::prelude::v1::test]

@@ -1180,6 +1180,7 @@ impl Root {
             cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| match event {
                 CodeEvent::TurnDone => this.on_orch_turn(&turn, cx),
                 CodeEvent::Switched { from, to } => this.on_code_switched(&turn, from, to, cx),
+                CodeEvent::Sent => this.bring_back_on_message(&turn, cx),
             }),
         ];
         let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, busy: false, session: None, local, told: None, _subscriptions: subscriptions };
@@ -1613,6 +1614,11 @@ impl Root {
         }
         let short: String = text.chars().take(MAX_TOAST).collect();
         let mut toast = super::commands::Toast::new(super::commands::ToastKind::Agent, task.as_ref().map_or_else(|| "Home".to_string(), |(title, _, _)| title.to_string())).detail(short.clone());
+        let thread = match home_pane(pane_id) {
+            Some(HomePane::Task(t)) => Some(t.to_string()),
+            _ => None,
+        };
+        toast = toast.opens(super::commands::Command::OpenThread(thread));
         if let Some((_, ws, machine)) = &task {
             toast = toast.chip(super::commands::ToastChip::Workspace(ws.clone().into()));
             if let Some(m) = machine {
@@ -2080,6 +2086,7 @@ impl Root {
                 alt: Vec::new(),
                 token: slug(&w.name),
                 detail: format!("this machine · {count}"),
+                machine: None,
                 note: format!("workspace \"{}\" on this machine, folder {} ({count}{tasks}). Pass workspace: \"{}\"; its panes are \"{}/N\".", w.name, w.root_dir, w.name, w.name),
             });
         }
@@ -2094,6 +2101,7 @@ impl Root {
                         kind: MentionKind::Workspace,
                         alt: Vec::new(),
                         token: format!("{}/{}", slug(&p.name), slug(name)),
+                        machine: None,
                         detail: format!("{} ({up}) · {count}", p.name),
                         note: format!("workspace \"{name}\" on the paired machine \"{}\" ({up}{root}; {count}). Pass workspace: \"{}/{name}\"; coding work there is a remote task (start_task forks it there).", p.name, p.name),
                     });

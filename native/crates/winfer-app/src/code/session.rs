@@ -9,7 +9,12 @@ use crate::status;
 use crate::terminal::{self, CodeHooks, Events, Session, SpawnSettings};
 use gpui_kit::{Context, Entity, EventEmitter};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long one go at a long backlog of lines may hold the UI thread.
+const BACKLOG_SLICE: Duration = Duration::from_millis(8);
+/// The break between two goes, so a frame gets drawn in between.
+const BACKLOG_PAUSE: Duration = Duration::from_millis(4);
 
 /// What the pump receives: bytes from the process, or text typed into the pane from outside.
 enum Msg {
@@ -22,7 +27,13 @@ pub struct CodeModel {
     pub state: CodeState,
     session: Arc<Session>,
     app: Entity<AppState>,
+    /// What the process wrote and isn't applied yet: a long history (a remote chat's replay) is
+    /// applied a slice per frame, so the window keeps drawing while it fills in.
     lines: LineBuffer,
+    /// The process exited, shown once the lines before it are applied.
+    exit_after: Option<String>,
+    /// A task is applying `lines`.
+    draining: bool,
     /// Commands written before the process was up.
     pending: Vec<String>,
     flushing: bool,
@@ -34,7 +45,8 @@ pub struct CodeModel {
     pub attachments: Vec<Attachment>,
     pub plan_sidebar: bool,
     screen_at: u64,
-    /// Workspaces the user can @mention here (Home's chat); empty: `@` mentions files.
+    /// Workspaces and models the user can @mention here (Home's chat); empty: `@` mentions files.
+    /// Paired machines are offered in every chat (see `known_mentions`).
     pub mentions: Vec<super::mentions::Mention>,
     /// A note for the model with the next message, not shown (Home: its memory excerpt).
     pub context_note: Option<String>,
@@ -96,6 +108,8 @@ impl CodeModel {
             session,
             app,
             lines: LineBuffer::default(),
+            exit_after: None,
+            draining: false,
             pending: Vec::new(),
             flushing: false,
             draft: String::new(),
@@ -109,6 +123,26 @@ impl CodeModel {
             remote_peer: None,
             uploading: None,
         }
+    }
+
+    /// Bytes as if the process wrote them (the pump's way in).
+    #[cfg(test)]
+    pub fn feed_for_test(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.on_messages(vec![Msg::Bytes(bytes)], cx);
+    }
+
+    /// Applies everything waiting in one go, the way a replay was applied before it came in slices.
+    #[cfg(test)]
+    pub fn apply_all_for_test(&mut self, cx: &mut Context<Self>) {
+        while self.lines.has_line() {
+            self.apply_slice(cx);
+        }
+    }
+
+    /// Lines are waiting to be applied.
+    #[cfg(test)]
+    pub fn replaying(&mut self) -> bool {
+        self.lines.has_line() || self.draining
     }
 
     pub fn new(pane: Pane, settings: SpawnSettings, session: Arc<Session>, events: Events, app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
@@ -126,7 +160,7 @@ impl CodeModel {
         let plan_sidebar = false;
         let mut state = CodeState::default();
         state.surface = crate::voice::surface(&pane_id);
-        let model = Self { pane_id: pane_id.clone(), state, session: session.clone(), app, lines: LineBuffer::default(), pending: Vec::new(), flushing: false, draft: String::new(), draft_rev: 0, draft_source: None, attachments: Vec::new(), plan_sidebar, screen_at: 0, mentions: Vec::new(), context_note: None, remote_peer: pane.remote.as_ref().map(|r| r.peer.clone()), uploading: None };
+        let model = Self { pane_id: pane_id.clone(), state, session: session.clone(), app, lines: LineBuffer::default(), exit_after: None, draining: false, pending: Vec::new(), flushing: false, draft: String::new(), draft_rev: 0, draft_source: None, attachments: Vec::new(), plan_sidebar, screen_at: 0, mentions: Vec::new(), context_note: None, remote_peer: pane.remote.as_ref().map(|r| r.peer.clone()), uploading: None };
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
                 let mut batch = vec![first];
@@ -216,12 +250,19 @@ impl CodeModel {
         let surface = std::mem::take(&mut self.state).surface;
         self.state.surface = surface;
         self.lines = LineBuffer::default();
+        self.exit_after = None;
         cx.notify();
     }
 
     /// The process exited (the app got `pty://exit` for this pane).
     pub fn on_exit(&mut self, code: u32, cx: &mut Context<Self>) {
-        self.state.apply(Ev::Exited { text: format!("WinferCode exited (code {code})") });
+        let text = format!("WinferCode exited (code {code})");
+        // After the history still being applied, not in the middle of it.
+        if self.lines.has_line() {
+            self.exit_after = Some(text);
+            return;
+        }
+        self.state.apply(Ev::Exited { text });
         self.flush(cx);
         cx.notify();
     }
@@ -229,15 +270,54 @@ impl CodeModel {
     fn on_messages(&mut self, batch: Vec<Msg>, cx: &mut Context<Self>) {
         for msg in batch {
             match msg {
-                Msg::Bytes(bytes) => {
-                    for line in self.lines.push(&bytes) {
-                        if let Some(ev) = parse_line(&line) {
-                            self.on_event(ev, cx);
-                        }
-                    }
-                }
+                Msg::Bytes(bytes) => self.lines.feed(&bytes),
                 Msg::Input(data) => self.input(&data, cx),
             }
+        }
+        self.apply_backlog(cx);
+    }
+
+    /// Applies what fits in a frame's share of `lines` (all of a live chat's usual few) and, if
+    /// lines are left, carries on with the rest after the window has drawn.
+    fn apply_backlog(&mut self, cx: &mut Context<Self>) {
+        self.apply_slice(cx);
+        if !self.lines.has_line() || self.draining {
+            return;
+        }
+        self.draining = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BACKLOG_PAUSE).await;
+                let more = this.update(cx, |m, cx| {
+                    if m.lines.has_line() {
+                        m.apply_slice(cx);
+                    }
+                    m.draining = m.lines.has_line();
+                    m.draining
+                });
+                if !more.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_slice(&mut self, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        let mut applied = 0usize;
+        while let Some(line) = self.lines.next_line() {
+            if let Some(ev) = parse_line(&line) {
+                self.on_event(ev, cx);
+            }
+            applied += 1;
+            if applied % 32 == 0 && started.elapsed() >= BACKLOG_SLICE {
+                break;
+            }
+        }
+        if self.exit_after.is_some() && !self.lines.has_line() {
+            let text = self.exit_after.take().unwrap_or_default();
+            self.state.apply(Ev::Exited { text });
         }
         self.flush(cx);
         self.sync_screen();
@@ -274,6 +354,7 @@ impl CodeModel {
         if let Some(text) = texts.last() {
             let id = self.pane_id.clone();
             status::set_task(&self.app, &id, text, cx);
+            cx.emit(CodeEvent::Sent);
         }
     }
 
@@ -407,9 +488,20 @@ impl CodeModel {
         self.submit_with(text, None, attachments, cx);
     }
 
+    /// What `@` can name here besides files: `mentions` and the paired machines. Not in a chat
+    /// that runs on another machine: its agent's paired machines aren't this one's.
+    pub fn known_mentions(&self) -> Vec<super::mentions::Mention> {
+        let mut known = self.mentions.clone();
+        if self.remote_peer.is_none() {
+            let machines = super::mentions::machine_mentions(&paired_machines(), &known);
+            known.extend(machines);
+        }
+        known
+    }
+
     fn submit_with(&mut self, text: &str, skill: Option<&str>, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
         let items = self.state.items.len();
-        let mut note = super::mentions::note_for(text, &self.mentions);
+        let mut note = super::mentions::note_for(text, &self.known_mentions());
         // Slash commands take no notes.
         if !text.trim_start().starts_with('/') && let Some(context) = self.context_note.take() {
             note = Some(match note {
@@ -548,6 +640,16 @@ pub fn screen_text(state: &CodeState) -> String {
     out
 }
 
+/// The machines paired with this one; none while Connect is off (its tools aren't offered then).
+fn paired_machines() -> Vec<super::mentions::MachinePeer> {
+    let Some(connect) = crate::connect::get() else { return Vec::new() };
+    let peers = connect.peers();
+    if peers.is_empty() || !connect.status().enabled {
+        return Vec::new();
+    }
+    peers.into_iter().map(|p| super::mentions::MachinePeer { server: p.kind == winfer_connect::pairing::Kind::Server, up: connect.is_up(&p.peer_id), name: p.name }).collect()
+}
+
 fn chrono_stamp() -> String {
     let secs = now_ms() / 1000;
     format!("{secs}")
@@ -557,13 +659,185 @@ pub enum CodeEvent {
     TurnDone,
     /// The session left an account that ran out of usage for another (their labels).
     Switched { from: String, to: String },
+    /// A message of the user's went into the chat (typed, sent from outside, from a phone).
+    Sent,
 }
 
 impl EventEmitter<CodeEvent> for CodeModel {}
 
 #[cfg(test)]
+/// A chat's history as its process wrote it, the way a remote tile gets it replayed: turns of
+/// streamed text and tool calls, about `turns` × 30 KiB.
+pub fn replayed_history(turns: usize) -> Vec<u8> {
+    let mut out = String::new();
+    let mut line = |v: serde_json::Value| {
+        out.push_str(&v.to_string());
+        out.push('\n');
+    };
+    for t in 0..turns {
+        line(serde_json::json!({"type": "user", "text": format!("question {t}")}));
+        line(serde_json::json!({"type": "turn_start"}));
+        for d in 0..300 {
+            line(serde_json::json!({"type": "text_delta", "id": format!("a{t}"), "text": format!("word {d} of answer {t}, ")}));
+        }
+        line(serde_json::json!({"type": "tool_start", "id": format!("x{t}"), "name": "Bash", "title": format!("run {t}"), "input": {"command": "ls"}}));
+        for c in 0..50 {
+            line(serde_json::json!({"type": "tool_output", "id": format!("x{t}"), "chunk": format!("{c:>4} {}\n", "output ".repeat(25))}));
+        }
+        line(serde_json::json!({"type": "tool_end", "id": format!("x{t}"), "ok": true, "output": "done"}));
+        line(serde_json::json!({"type": "text", "id": format!("b{t}"), "text": format!("Answer {t} is done.")}));
+        line(serde_json::json!({"type": "turn_done", "ms": 1000}));
+    }
+    out.into_bytes()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a transcript shows, without the clock times it was applied at.
+    fn shown(state: &CodeState) -> String {
+        let mut out = format!("{} items, exited {:?}\n", state.items.len(), state.exited);
+        for item in &state.items {
+            match item {
+                Item::User { text, .. } => out.push_str(&format!("user {text}\n")),
+                Item::Text { text, .. } => out.push_str(&format!("text {text}\n")),
+                Item::Tool { name, output, ok, .. } => out.push_str(&format!("tool {name} {ok:?} {}\n", output.len())),
+                other => out.push_str(&format!("{other:?}\n").chars().filter(|c| !c.is_ascii_digit()).collect::<String>()),
+            }
+        }
+        out
+    }
+
+    /// The same bytes applied all at once, the way the chat did before.
+    fn applied_at_once(bytes: &[u8], exit: Option<u32>) -> String {
+        let mut state = CodeState::default();
+        for line in LineBuffer::default().push(bytes) {
+            if let Some(ev) = parse_line(&line) {
+                state.apply(ev);
+            }
+        }
+        if let Some(code) = exit {
+            state.apply(Ev::Exited { text: format!("WinferCode exited (code {code})") });
+        }
+        shown(&state)
+    }
+
+    /// Lets the replay go on until it's done; returns how many more slices it took and the
+    /// longest one (wall time, with the test's own overhead).
+    fn drain(cx: &mut gpui_kit::TestAppContext, model: &Entity<CodeModel>) -> (usize, Duration) {
+        let (mut slices, mut longest) = (0, Duration::ZERO);
+        while model.update(cx, |m, _| m.lines.has_line()) {
+            let started = Instant::now();
+            cx.executor().advance_clock(BACKLOG_PAUSE);
+            cx.run_until_parked();
+            longest = longest.max(started.elapsed());
+            slices += 1;
+            assert!(slices < 100_000, "the replay never ends");
+        }
+        // The task's last wake-up finds nothing left and ends.
+        cx.executor().advance_clock(BACKLOG_PAUSE);
+        cx.run_until_parked();
+        assert!(model.read_with(cx, |m, _| !m.draining), "the drain task stopped");
+        (slices, longest)
+    }
+
+    fn test_model(cx: &mut gpui_kit::TestAppContext) -> Entity<CodeModel> {
+        use gpui_kit::AppContext;
+        let app = cx.new(|_| crate::model::AppState::new());
+        cx.new(|_| CodeModel::for_test(app.clone()))
+    }
+
+    #[gpui_kit::test]
+    fn a_long_replay_fills_in_a_slice_at_a_time_and_ends_as_if_applied_at_once(cx: &mut gpui_kit::TestAppContext) {
+        let history = replayed_history(120);
+        assert!(history.len() > 3 << 20, "{} bytes", history.len());
+        let model = test_model(cx);
+        let started = Instant::now();
+        model.update(cx, |m, cx| m.on_messages(vec![Msg::Bytes(history.clone())], cx));
+        let first = started.elapsed();
+        let (items, left) = model.update(cx, |m, _| (m.state.items.len(), m.lines.rest().len()));
+        assert!(items > 0 && left > 0, "some shown at once, the rest later: {items} shown, {left} bytes left");
+        let (slices, longest) = drain(cx, &model);
+        assert!(slices > 2, "{slices} slices");
+        // Generous for unoptimized test builds; the slice itself is 8 ms.
+        assert!(first < Duration::from_millis(150) && longest < Duration::from_millis(150), "first {first:?}, longest {longest:?}");
+        assert_eq!(model.read_with(cx, |m, _| shown(&m.state)), applied_at_once(&history, None));
+        println!("{} KiB replayed: first slice {first:?}, then {slices} slices, longest {longest:?}", history.len() >> 10);
+    }
+
+    #[gpui_kit::test]
+    fn a_replay_in_parts_cut_anywhere_ends_the_same(cx: &mut gpui_kit::TestAppContext) {
+        // The host's parts end on lines, but the reader takes any cut, inside a line or a character.
+        let history = replayed_history(40);
+        let model = test_model(cx);
+        for (i, part) in history.chunks(256 << 10).enumerate() {
+            let cut = part.len() / 2 + i % 3;
+            let (a, b) = part.split_at(cut.min(part.len()));
+            model.update(cx, |m, cx| m.on_messages(vec![Msg::Bytes(a.to_vec()), Msg::Bytes(b.to_vec())], cx));
+            cx.executor().advance_clock(BACKLOG_PAUSE);
+            cx.run_until_parked();
+        }
+        drain(cx, &model);
+        assert_eq!(model.read_with(cx, |m, _| shown(&m.state)), applied_at_once(&history, None));
+    }
+
+    #[gpui_kit::test]
+    fn a_live_chats_lines_are_applied_at_once(cx: &mut gpui_kit::TestAppContext) {
+        let model = test_model(cx);
+        let line = |v: serde_json::Value| Msg::Bytes(format!("{v}\n").into_bytes());
+        model.update(cx, |m, cx| {
+            m.on_messages(vec![line(serde_json::json!({"type": "user", "text": "hi"})), line(serde_json::json!({"type": "turn_start"})), line(serde_json::json!({"type": "text_delta", "id": "a", "text": "hello"}))], cx);
+            assert!(!m.lines.has_line() && !m.draining);
+            assert!(matches!(m.state.items.last(), Some(Item::Text { text, .. }) if text == "hello"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn what_comes_during_a_replay_goes_after_it(cx: &mut gpui_kit::TestAppContext) {
+        let history = replayed_history(60);
+        let model = test_model(cx);
+        let live = serde_json::json!({"type": "user", "text": "sent while it loaded"}).to_string() + "\n";
+        model.update(cx, |m, cx| {
+            m.on_messages(vec![Msg::Bytes(history.clone())], cx);
+            assert!(m.lines.has_line());
+            m.on_messages(vec![Msg::Bytes(live.clone().into_bytes())], cx);
+            assert!(!m.state.items.iter().any(|i| matches!(i, Item::User { text, .. } if text == "sent while it loaded")), "not ahead of the history");
+            m.on_exit(0, cx);
+            assert!(m.state.exited.is_none(), "the exit waits for the history");
+        });
+        drain(cx, &model);
+        let mut all = history.clone();
+        all.extend_from_slice(live.as_bytes());
+        assert_eq!(model.read_with(cx, |m, _| shown(&m.state)), applied_at_once(&all, Some(0)));
+    }
+
+    #[gpui_kit::test]
+    fn an_exit_with_nothing_to_replay_shows_at_once(cx: &mut gpui_kit::TestAppContext) {
+        let model = test_model(cx);
+        model.update(cx, |m, cx| {
+            m.on_exit(3, cx);
+            assert_eq!(m.state.exited.as_deref(), Some("WinferCode exited (code 3)"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_snapshot_drops_the_rest_of_the_old_replay(cx: &mut gpui_kit::TestAppContext) {
+        let (old, new) = (replayed_history(60), replayed_history(7));
+        let model = test_model(cx);
+        model.update(cx, |m, cx| m.on_messages(vec![Msg::Bytes(old)], cx));
+        // A slice or two in, the link drops and comes back: the machine sends its past again.
+        cx.executor().advance_clock(BACKLOG_PAUSE);
+        cx.run_until_parked();
+        model.update(cx, |m, cx| {
+            assert!(m.lines.has_line() && m.draining);
+            m.reset(cx);
+            assert!(!m.lines.has_line() && m.state.items.is_empty());
+            m.on_messages(vec![Msg::Bytes(new.clone())], cx);
+        });
+        drain(cx, &model);
+        assert_eq!(model.read_with(cx, |m, _| shown(&m.state)), applied_at_once(&new, None));
+    }
 
     fn attachments(dir: &std::path::Path) -> (Attachment, Attachment) {
         std::fs::create_dir_all(dir).unwrap();
@@ -572,6 +846,22 @@ mod tests {
         let image = Attachment { data: "aW1hZ2U=".into(), mime: "image/png".into(), name: "shot.png".into(), path: None };
         let doc = Attachment { data: String::new(), mime: String::new(), name: "Spec 1.zip".into(), path: Some(file.to_string_lossy().into_owned()) };
         (image, doc)
+    }
+
+    #[gpui_kit::test]
+    fn a_message_sent_into_the_chat_is_told_so_a_settled_thread_comes_back(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let app = cx.new(|_| crate::model::AppState::new());
+        let model = cx.new(|_| CodeModel::for_test(app.clone()));
+        let sent = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = sent.clone();
+        let _sub = cx.update(|cx| cx.subscribe(&model, move |_, e: &CodeEvent, _| if matches!(e, CodeEvent::Sent) { seen.set(seen.get() + 1) }));
+        model.update(cx, |m, cx| m.submit("pick this up again", None, cx));
+        cx.run_until_parked();
+        assert_eq!(sent.get(), 1);
+        model.update(cx, |m, cx| assert!(m.send_text("and this", true, cx)));
+        cx.run_until_parked();
+        assert_eq!(sent.get(), 2, "a message from outside the chat counts too");
     }
 
     #[gpui_kit::test]
