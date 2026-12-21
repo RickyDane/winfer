@@ -764,7 +764,7 @@ impl AppState {
             browser_width: DEFAULT_BROWSER_WIDTH,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             diff_tree: false,
-            git_grid: false,
+            git_grid: true,
             auto_settle: true,
             auto_settle_hours: crate::settle::DEFAULT_HOURS,
             thread_marks: Default::default(),
@@ -876,7 +876,7 @@ impl AppState {
         self.focused_pane_id = active.and_then(|i| first_pane(Some(&workspaces[i])));
         self.sidebar_open = bool_of("sidebarOpen", true);
         self.diff_tree = bool_of("diffTree", false);
-        self.git_grid = bool_of("gitGrid", false);
+        self.git_grid = bool_of("gitGrid", true);
         self.auto_settle = bool_of("autoSettle", true);
         self.auto_settle_hours = ui.get("autoSettleHours").and_then(Value::as_u64).map_or(crate::settle::DEFAULT_HOURS, |h| h.clamp(1, 24 * 90) as u32);
         self.thread_marks = ui.get("threadMarks").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();

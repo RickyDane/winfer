@@ -3,7 +3,8 @@
 //! branch its folder is on), then its Local branches (and the worktrees they're checked out in),
 //! its Remote branches, or its Pull requests. Deleting asks first and says what would be lost; a
 //! branch on a remote goes for everyone who uses it, so that asks on its own. Shown as a list or
-//! a grid of cards; each project reads on its own, with a spinner while it does.
+//! a grid of cards (the default); in the list, projects start folded and open on their header.
+//! Each project reads on its own, with a spinner while it does.
 
 use super::*;
 use super::commands::{ToastKind, ViewTarget};
@@ -388,6 +389,8 @@ pub(super) struct BranchesPage {
     /// Each project's listing, by workspace id.
     repos: HashMap<String, Slot>,
     selected: HashMap<Target, Pick>,
+    /// Projects (workspace ids) unfolded in the list; the rest show their header only.
+    expanded: HashSet<String>,
     deleting: HashSet<Target>,
     #[cfg(debug_assertions)]
     dev_applied: bool,
@@ -779,7 +782,7 @@ impl Root {
 
         // ---- Body: a section per project ----
         let panes: Vec<Pane> = self.state.read(cx).all_panes().cloned().collect();
-        let mut body = div().w_full().max_w(px(page_w)).flex_shrink_0().flex().flex_col().gap(px(26.0));
+        let mut body = div().w_full().max_w(px(page_w)).flex_shrink_0().flex().flex_col().gap(if grid { px(26.0) } else { SP_4 });
         if projects.is_empty() {
             body = body.child(div().py(px(60.0)).text_center().text_size(T_SM).text_color(c.subtle).child("No projects on this machine yet. Open a folder to see its branches."));
         }
@@ -799,20 +802,23 @@ impl Root {
             } else {
                 None
             };
-            let mut section = div().flex().flex_col();
-            section = section.child(self.branch_repo_strip(i, &ws_id, &ws_name, &dir, s.repo.as_ref(), s.prs.as_ref(), s.fetching, busy, c, cx));
-            let prs = s.prs.as_ref();
-            let items: Vec<Item> = match (&s.repo, tab) {
-                (None, _) => vec![Item::Full(match &s.error {
-                    Some(e) if !s.reading => note(c, e).into_any_element(),
-                    _ => loading_note(c, SharedString::from(format!("branches-loading-{i}")), "Reading branches…").into_any_element(),
-                })],
-                (Some(r), Tab::Local) => self.local_rows(i, ws.as_ref(), r, prs, &panes, &hit, &mono, grid, c, cx),
-                (Some(r), Tab::Remote) => self.remote_rows(i, &ws_id, r, prs, &hit, &mono, grid, c, cx),
-                (Some(r), Tab::Prs) => self.pr_rows(i, &ws_id, r, prs, &hit, &mono, grid, c, cx),
-            };
-            let items = if items.is_empty() { vec![Item::Full(note(c, if words.is_empty() { "Nothing here." } else { "Nothing matches." }).into_any_element())] } else { items };
-            section = section.child(div().flex().flex_col().children(arrange(items, grid)));
+            // Folded unless opened: in the list of all projects, and not while searching (a match
+            // has to show).
+            let fold = (!grid && project.is_none() && words.is_empty()).then(|| self.branches_page.expanded.contains(&ws_id));
+            let strip = self.branch_repo_strip(i, &ws_id, &ws_name, &dir, s.repo.as_ref(), s.prs.as_ref(), s.fetching, busy, fold, c, cx);
+            let mut section = div().flex().flex_col().child(strip);
+            if fold != Some(false) {
+                let prs = s.prs.as_ref();
+                let items: Vec<Item> = match (&s.repo, tab) {
+                    // While it reads, the header's spinner says so.
+                    (None, _) => s.error.iter().filter(|_| !s.reading).map(|e| Item::Full(note(c, e).into_any_element())).collect(),
+                    (Some(r), Tab::Local) => self.local_rows(i, ws.as_ref(), r, prs, &panes, &hit, &mono, grid, c, cx),
+                    (Some(r), Tab::Remote) => self.remote_rows(i, &ws_id, r, prs, &hit, &mono, grid, c, cx),
+                    (Some(r), Tab::Prs) => self.pr_rows(i, &ws_id, r, prs, &hit, &mono, grid, c, cx),
+                };
+                let items = if items.is_empty() && busy.is_none() { vec![Item::Full(note(c, if words.is_empty() { "Nothing here." } else { "Nothing matches." }).into_any_element())] } else { items };
+                section = section.child(div().flex().flex_col().when(fold.is_some(), |d| d.pb(SP_5)).children(arrange(items, grid)));
+            }
             body = body.child(section);
         }
         let list = div().id("branches-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().items_center().px(px(20.0)).pt(SP_6).pb(px(80.0)).child(body);
@@ -854,7 +860,7 @@ impl Root {
 
     /// A project's lead: its name and folder, where it comes from, and what it holds.
     #[allow(clippy::too_many_arguments)]
-    fn branch_repo_strip(&self, i: usize, ws_id: &str, name: &str, dir: &str, repo: Option<&RepoView>, prs: Option<&Result<Vec<Pr>, String>>, fetching: bool, busy: Option<&'static str>, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn branch_repo_strip(&self, i: usize, ws_id: &str, name: &str, dir: &str, repo: Option<&RepoView>, prs: Option<&Result<Vec<Pr>, String>>, fetching: bool, busy: Option<&'static str>, fold: Option<bool>, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut facts = div().flex().flex_wrap().items_center().gap_x(SP_5).gap_y(SP_1).text_size(T_SM).text_color(c.muted);
         let fact = |icon: IconName, text: String| div().flex().items_center().gap(SP_2).child(Icon::new(icon).size(ICON_XS).text_color(c.subtle)).child(text);
         if let Some(r) = repo {
@@ -866,6 +872,7 @@ impl Root {
                         .child(div().truncate().child(format!("{remote} · {shown}")))
                         .when_some(web, |d, url| {
                             d.cursor_pointer().hover(|d| d.text_color(c.fg).underline()).tooltip(tip(format!("Open {url}"))).on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.execute(Command::BrowserOpen { url: url.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx);
                             }))
                         });
@@ -889,15 +896,35 @@ impl Root {
             .tooltip(tip("Get the remotes' branches and drop deleted ones (git fetch --all --prune)"))
             .child(Icon::new(IconName::RefreshCw).size(ICON_XS))
             .child(if fetching { "Fetching…" } else { "Fetch" })
-            .on_click(cx.listener(move |this, _, _, cx| this.fetch_branch_repo(id.clone(), cx)));
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.fetch_branch_repo(id.clone(), cx);
+            }));
+        let (id, main) = (ws_id.to_string(), repo.map(|r| r.main.clone()));
         div()
+            .id(("branches-strip", i))
             .flex()
             .items_center()
             .gap(SP_5)
             .pb(SP_4)
-            .mb(SP_2)
+            .when(fold != Some(false), |d| d.mb(SP_2))
             .border_b_1()
             .border_color(c.border)
+            .when_some(fold, |d, open| {
+                d.cursor_pointer()
+                    .pt(SP_3)
+                    .hover(|d| d.bg(c.hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let page = &mut this.branches_page;
+                        if !page.expanded.insert(id.clone()) {
+                            page.expanded.remove(&id);
+                            // Nothing stays picked out of sight.
+                            page.selected.retain(|t, _| main.as_deref() != Some(t.repo()));
+                        }
+                        cx.notify();
+                    }))
+                    .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(ICON_SM).text_color(c.subtle))
+            })
             .child(monogram_tile(name).size(px(26.0)).rounded(px(7.0)).text_size(px(12.0)).line_height(px(26.0)))
             .child(
                 div().flex_1().min_w_0().flex().flex_col().gap(px(3.0))
@@ -1144,7 +1171,7 @@ impl Root {
     #[allow(clippy::too_many_arguments)]
     fn pr_rows(&self, i: usize, ws_id: &str, r: &RepoView, prs: Option<&Result<Vec<Pr>, String>>, hit: &dyn Fn(&str) -> bool, mono: &SharedString, grid: bool, c: Colors, cx: &mut Context<Self>) -> Vec<Item> {
         let list = match prs {
-            None => return vec![Item::Full(loading_note(c, SharedString::from(format!("branches-prs-loading-{i}")), "Reading pull requests…").into_any_element())],
+            None => return Vec::new(),
             Some(Err(e)) => return vec![Item::Full(note(c, &format!("No pull requests: {e}")).into_any_element())],
             Some(Ok(list)) => list,
         };
@@ -1248,11 +1275,6 @@ fn same_folder(a: &str, b: &str) -> bool {
 
 fn note(c: Colors, text: &str) -> Div {
     div().px(SP_4).py(SP_5).text_size(T_SM).text_color(c.subtle).child(text.to_string())
-}
-
-/// A circular progress indicator and what it's waiting for.
-fn loading_note(c: Colors, id: SharedString, text: &'static str) -> Div {
-    div().flex().items_center().gap(SP_3).px(SP_4).py(SP_5).text_size(T_SM).text_color(c.subtle).child(spinner(c.accent, 16.0, id)).child(text)
 }
 
 /// Part of a project's listing: a line across it, or one branch or pull request.
