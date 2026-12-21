@@ -162,6 +162,9 @@ Settings → Connect → Relay URL to `http://127.0.0.1:8799` on both. `WINFER_C
   update button at the bottom left of the sidebar all open the updates dialog: this machine's update with "Install and
   restart" and its notes, and the paired machines. Esc closes only the dialog, also over Settings. The sidebar button also
   shows while only a paired machine has something newer.
+- [ ] The updates dialog's Stable | Nebula switch is the release channel of Settings → Updates: switching checks again, and
+  paired desktops and winferd offer and install the newest of that channel (`winferd update --channel nebula` on a server).
+- [ ] An agent CLI that no longer starts (delete a file of Cursor's install) is offered as outdated; "Update" reinstalls it.
 - [ ] The updates dialog lists each paired machine's winfer (or winferd) and agent CLIs with what's newer; "Update"
   on one, a click on an agent's chip, or "Update all" updates them: agents one after the other, winfer last. The machine
   restarts and comes back with the new version; a failure shows on its row with "Try again". With agents working or waiting

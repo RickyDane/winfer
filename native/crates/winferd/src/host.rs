@@ -15,6 +15,7 @@ use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Wo
 use winfer_core::standby::{self, Action, PaneFacts};
 use winfer_core::terminal::{self, CodeHooks, Event, SESSIONS, SpawnSettings};
 use winfer_core::thread_share::{self, SharedThread};
+use winfer_core::version::Channel;
 use winfer_core::{backend, connect, connect_term, settle, status};
 use winfer_core::question::{self, Asked, PICKER_UNSUPPORTED, Picker};
 
@@ -454,14 +455,14 @@ impl Host {
         Ok(trees)
     }
 
-    /// Installs `tag` (default: the newest release) over this binary and saves the state; the caller
-    /// restarts. Returns the version installed.
-    pub fn update(&self, tag: Option<&str>) -> Result<String, String> {
+    /// Installs `tag` (default: the channel's newest release) over this binary and saves the state;
+    /// the caller restarts. Returns the version installed.
+    pub fn update(&self, tag: Option<&str>, channel: Channel) -> Result<String, String> {
         let tag = match tag {
             Some(t) => t.to_string(),
-            None => crate::update::available().map(Ok).unwrap_or_else(|| {
-                let latest = crate::update::check()?;
-                crate::update::available().ok_or(format!("Already up to date ({latest})."))
+            None => crate::update::available(channel).map(Ok).unwrap_or_else(|| {
+                let latest = crate::update::check(channel)?;
+                crate::update::available(channel).ok_or(format!("Already up to date ({latest})."))
             })?,
         };
         let exe = crate::update::exe()?;
@@ -529,7 +530,7 @@ impl Host {
         let workspaces: Vec<Value> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| json!({ "id": w.id, "name": w.name, "rootDir": winfer_core::folders::expand(&w.root_dir).to_string_lossy(), "active": w.id == s.active_workspace_id })).collect();
         let providers: Vec<Value> = s.providers.iter().filter(|p| p.installed && p.id != "shell").map(|p| json!({ "id": p.id, "name": p.name })).collect();
         let server = json!({
-            "version": crate::update::VERSION, "latest": crate::update::latest_known(), "update": crate::update::available(),
+            "version": crate::update::VERSION, "latest": crate::update::latest_known(crate::update::own_channel()), "update": crate::update::available(crate::update::own_channel()),
             "docker": crate::update::in_docker(), "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "stats": crate::machine::stats(), "phones": crate::phone::paired(),
             // What this winferd can do that older ones can't (clients fall back without it).
@@ -542,7 +543,7 @@ impl Host {
         let ws: Vec<String> = s.workspaces.iter().map(|w| format!("{}={}:{}", w.id, w.name, ordered(w).iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(","))).collect();
         let agents: Vec<&str> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.as_str()).collect();
         let phones: Vec<String> = crate::phone::paired().iter().map(|p| format!("{}{}", p["deviceId"], p["push"])).collect();
-        format!("{}|{}|{:?}|{}", ws.join(";"), agents.join(","), crate::update::available(), phones.join(","))
+        format!("{}|{}|{:?}|{}", ws.join(";"), agents.join(","), crate::update::available(crate::update::own_channel()), phones.join(","))
     }
 
     /// Sends what changed since the last push: the whole mirror when panes came, went or moved,
@@ -742,12 +743,12 @@ impl Host {
             "account.state" => winfer_core::accounts_sync::on_state(peer, msg),
             "server.update" => {
                 // Takes a while (download): answered from its own thread, then the restart.
-                let (peer, id) = (peer.to_string(), msg["id"].clone());
+                let (peer, id, channel) = (peer.to_string(), msg["id"].clone(), asked_channel(msg));
                 std::thread::spawn(move || {
                     let Some(host) = HOST.get() else { return };
                     // Not in the middle of an agent's update; kept until the restart.
                     let _one = winfer_core::remote_updates::exclusive();
-                    let result = host.update(None);
+                    let result = host.update(None, channel);
                     let mut answer = match &result {
                         Ok(v) => json!({"t": "ack", "ok": true, "version": v}),
                         Err(e) => json!({"t": "ack", "ok": false, "error": e}),
@@ -762,12 +763,9 @@ impl Host {
             }
             // What can be updated here: this winferd and the agent CLIs (asks for the newest versions).
             "updates.get" if !peer.starts_with("phone:") => {
-                let (peer, id) = (peer.to_string(), msg["id"].clone());
+                let (peer, id, channel) = (peer.to_string(), msg["id"].clone(), asked_channel(msg));
                 std::thread::spawn(move || {
-                    let _ = crate::update::check();
-                    let docker = crate::update::in_docker();
-                    let winfer = winfer_core::remote_updates::Winfer { version: crate::update::VERSION.into(), latest: crate::update::available(), can_update: !docker, note: docker.then(crate::update::docker_hint) };
-                    let mut answer = winfer_core::remote_updates::report(&winfer);
+                    let mut answer = winfer_core::remote_updates::report(&crate::update::told(channel));
                     answer["id"] = id;
                     send_to(&peer, answer);
                 });
@@ -1723,6 +1721,11 @@ pub(crate) fn send_to(client: &str, msg: Value) {
 fn broadcast(msg: Value) {
     connect::broadcast(&msg);
     let _ = winfer_backend::mobile::mobile_send(None, msg);
+}
+
+/// The release channel a client wants winferd's update from: the one it names, else this build's.
+fn asked_channel(msg: &Value) -> Channel {
+    msg["channel"].as_str().and_then(Channel::parse).unwrap_or_else(crate::update::own_channel)
 }
 
 /// "your phone", or the paired machine's name.

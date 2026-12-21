@@ -1770,7 +1770,7 @@ impl Root {
                     Ok(m) => m,
                     Err(e) => return Some(ToolOutcome::Done(Err(e))),
                 };
-                Some(self.await_reply(call, &peer, &name, json!({"t": "server.update"}), "update", cx))
+                Some(self.await_reply(call, &peer, &name, json!({"t": "server.update", "channel": self.updates.channel().id()}), "update", cx))
             }
             super::machine_updates::TOOL => Some(ToolOutcome::Done(self.update_machines_tool(a, cx))),
             "pair_machine" => Some(ToolOutcome::Done(self.pair_tool(a))),

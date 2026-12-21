@@ -12,6 +12,7 @@ use crate::theme::{H_BTN_SM, ICON_XS, SP_2, SP_3, T_SM, T_XS};
 use gpui_kit::component::tooltip::Tooltip;
 use serde_json::{Value, json};
 use std::time::Instant;
+use winfer_core::version::Channel;
 use winfer_core::remote_updates::{Agent, CAP, Plan, Report, Standing, Step, Winfer};
 
 pub(super) const TOOL: &str = "update_machines";
@@ -124,6 +125,7 @@ impl Root {
 
     /// Asks the machines whose news is older than `max_age` (all of them again with `fresh`).
     fn ask_updates(&mut self, max_age: Duration, fresh: bool) {
+        let channel = self.updates.channel().id();
         let Some(connect) = crate::connect::get() else { return };
         for p in connect.status().peers.iter().filter(|p| p.link.via.is_some()) {
             if !self.tells_updates(&p.peer_id) {
@@ -135,7 +137,7 @@ impl Root {
                 continue;
             }
             u.asked = Some(Instant::now());
-            self.connect_request(&p.peer_id, json!({"t": "updates.get", "fresh": fresh}), None);
+            self.connect_request(&p.peer_id, json!({"t": "updates.get", "fresh": fresh, "channel": channel}), None);
         }
     }
 
@@ -147,6 +149,10 @@ impl Root {
     /// `updates`: what a machine can update.
     pub(super) fn on_machine_updates(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
         let Some(report) = Report::parse(msg) else { return };
+        // From before the channel was switched: it's been asked again.
+        if report.winfer.channel.as_deref().is_some_and(|c| c != self.updates.channel().id()) {
+            return;
+        }
         let u = self.connect.updates.peers.entry(peer.to_string()).or_default();
         u.answered = Some(Instant::now());
         let was = u.plan.running().cloned();
@@ -164,6 +170,17 @@ impl Root {
         }
         self.run_updates(peer, cx);
         cx.notify();
+    }
+
+    /// Another release channel: what was on offer for winfer no longer counts, everyone's asked again.
+    pub(super) fn machines_channel_changed(&mut self) {
+        for u in self.connect.updates.peers.values_mut() {
+            (u.asked, u.answered) = (None, None);
+            if let Some(r) = u.report.as_mut() {
+                (r.winfer.latest, r.winfer.note) = (None, None);
+            }
+        }
+        self.ask_updates(Duration::ZERO, false);
     }
 
     /// A machine said which version it runs: that may be the one it was restarting into.
@@ -202,7 +219,7 @@ impl Root {
                 Some(r)
             }
             None => server.map(|s| Report {
-                winfer: Winfer { version: s.version.clone(), latest: s.update.as_ref().map(|v| v.trim_start_matches('v').to_string()), can_update: !s.docker, note: s.docker.then(|| DOCKER_NOTE.to_string()) },
+                winfer: Winfer { version: s.version.clone(), channel: None, latest: s.update.as_ref().map(|v| v.trim_start_matches('v').to_string()), can_update: !s.docker, note: s.docker.then(|| DOCKER_NOTE.to_string()) },
                 agents: Vec::new(),
             }),
         }
@@ -279,7 +296,7 @@ impl Root {
         let Some(step) = u.plan.start_next() else { return };
         let (msg, wait) = match &step {
             Step::Agent(id) => (json!({"t": "provider.update", "provider": id}), AGENT_WAIT),
-            Step::Winfer => (json!({"t": "server.update"}), WINFER_WAIT),
+            Step::Winfer => (json!({"t": "server.update", "channel": self.updates.channel().id()}), WINFER_WAIT),
         };
         let id = self.connect_request(peer, msg, None);
         self.connect.updates.requests.insert(id.clone(), peer.to_string());
@@ -430,7 +447,8 @@ impl Root {
     // ---- drawing ----
 
     fn copy_docker_pull(&mut self, name: &str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(DOCKER_PULL.to_string()));
+        let tag = if self.updates.channel() == Channel::Nebula { ":nebula" } else { "" };
+        cx.write_to_clipboard(ClipboardItem::new_string(format!("{DOCKER_PULL}{tag}")));
         self.toast(format!("Copied: run it on {name}, then recreate the container"), cx);
     }
 
@@ -569,6 +587,10 @@ impl Root {
         views
     }
 
+    fn checking(&self, peer: &str) -> bool {
+        self.connect.updates.peers.get(peer).is_some_and(PeerUpdates::checking)
+    }
+
     pub(super) fn checking_machines(&self) -> bool {
         self.connect.updates.peers.values().any(PeerUpdates::checking)
     }
@@ -602,7 +624,7 @@ impl Root {
             };
             return row.sub_el(text).into_any_element();
         };
-        row = row.sub_el(version_line(c, app, &r.winfer.version, r.winfer.latest.as_deref(), tells));
+        row = row.sub_el(version_line(c, app, &r.winfer.version, r.winfer.latest.as_deref(), tells && r.winfer.note.is_none() && !self.checking(&m.peer)));
         let standing = |s: &Step| plan.map_or(Standing::Idle, |p| p.standing(s));
         let (news, rest): (Vec<&Agent>, Vec<&Agent>) = r.agents.iter().partition(|a| a.outdated || standing(&Step::Agent(a.id.clone())) != Standing::Idle);
         if !r.agents.is_empty() {
@@ -615,7 +637,7 @@ impl Root {
                     d.child(div().id(SharedString::from(format!("mu-rest-{}", m.peer))).text_size(T_XS).text_color(c.subtle).tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)).child(text))
                 }));
         } else if m.server && !tells {
-            row = row.extra(div().text_size(T_XS).text_color(c.subtle).child("Its agents can be updated from here once winferd is newer."));
+            row = row.extra(div().text_size(T_XS).text_color(c.subtle).child("Its agents and Nebula builds can be installed from here once winferd is newer."));
         }
         if let Some(note) = r.winfer.note.clone().filter(|_| r.winfer.latest.is_some() || !r.winfer.can_update) {
             row = row.extra(div().flex().items_center().gap(SP_2).text_size(T_XS).text_color(c.subtle).child(Icon::new(IconName::Info).size(ICON_XS)).child(div().min_w_0().child(note)));
@@ -674,7 +696,7 @@ mod tests {
 
     fn report() -> Report {
         let agent = |id: &str, name: &str, outdated: bool| Agent { id: id.into(), name: name.into(), current: Some("1.0".into()), latest: Some("1.1".into()), outdated, updatable: true };
-        Report { winfer: Winfer { version: "0.50.0".into(), latest: Some("0.51.0".into()), can_update: true, note: None }, agents: vec![agent("claude", "Claude Code", false), agent("codex", "Codex", true)] }
+        Report { winfer: Winfer { version: "0.50.0".into(), channel: None, latest: Some("0.51.0".into()), can_update: true, note: None }, agents: vec![agent("claude", "Claude Code", false), agent("codex", "Codex", true)] }
     }
 
     #[test]

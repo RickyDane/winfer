@@ -179,8 +179,8 @@ the user confirms) and `list_sign_ins`/`push_sign_in` (`account.push`). Not for 
 
 | t | from | fields |
 |---|---|---|
-| `server.update` | client | — → `ack {ok, version?, error?}`; the machine updates its winferd (or, with the `updates` cap, its desktop winfer) to the newest release on its channel and restarts right after the ack |
-| `updates.get` | client | `fresh?` → `updates {winfer: {version, latest?, canUpdate, note?}, agents: [{id, name, current?, latest?, outdated, updatable}]}` |
+| `server.update` | client | `channel?` (`stable`/`nebula`) → `ack {ok, version?, error?}`; the machine updates its winferd (or, with the `updates` cap, its desktop winfer) to the newest release on that channel (default: its own; a winferd's is the one its build is from) and restarts right after the ack |
+| `updates.get` | client | `fresh?`, `channel?` (as in `server.update`) → `updates {winfer: {version, channel, latest?, canUpdate, note?}, agents: [{id, name, current?, latest?, outdated, updatable}]}` |
 | `provider.update` | client | `provider` (an agent id) → `ack {ok, agent? (as in `updates`), error?}` once its CLI is updated (up to 10 min) |
 | `fs.list` | client | `path` (`~` for home) → `fs {path, parent?, git, dirs: [{name, git}], truncated, error?}` |
 | `file.call` | client | `op` (`list`, `stat`, `read_text`, `write_text`, `read_bytes`, `resolve`, `git_show`, `upload`), op fields → `ack {ok, value?, error?}` (remote file browsing, viewing, editing, diffing and link resolution in the desktop's Files side panel). `upload` (`key`, `name`, `offset`, `size` ≤ 100 MiB, `data` base64 ≤ 4 MiB decoded, `last`) → `{received, path?}`: a file attached to a chat that runs on that machine, sent in 2 MiB chunks; once `last` is in, `path` is where it is there and the chat's `send` names that path. Machines from before this answer `Unknown file op: upload`, shown as "needs a newer winfer" |

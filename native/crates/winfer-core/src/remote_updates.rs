@@ -51,7 +51,9 @@ pub fn update_agent(msg: &Value) -> Value {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Winfer {
     pub version: String,
-    /// The newer version on its channel.
+    /// The release channel `latest` is from ("stable", "nebula").
+    pub channel: Option<String>,
+    /// The newer version on that channel.
     pub latest: Option<String>,
     pub can_update: bool,
     /// Why it can't be updated from here, or what to know before.
@@ -60,7 +62,7 @@ pub struct Winfer {
 
 impl Winfer {
     pub fn json(&self) -> Value {
-        json!({ "version": self.version, "latest": self.latest, "canUpdate": self.can_update, "note": self.note })
+        json!({ "version": self.version, "channel": self.channel, "latest": self.latest, "canUpdate": self.can_update, "note": self.note })
     }
 }
 
@@ -95,6 +97,7 @@ impl Report {
         Some(Report {
             winfer: Winfer {
                 version: w["version"].as_str()?.to_string(),
+                channel: w["channel"].as_str().map(str::to_string),
                 latest: w["latest"].as_str().map(|v| v.trim_start_matches('v').to_string()),
                 can_update: w["canUpdate"] == true,
                 note: w["note"].as_str().map(str::to_string),
@@ -270,21 +273,21 @@ mod tests {
 
     fn report(version: &str, latest: Option<&str>, outdated: &[&str]) -> Report {
         Report {
-            winfer: Winfer { version: version.into(), latest: latest.map(str::to_string), can_update: true, note: None },
+            winfer: Winfer { version: version.into(), channel: None, latest: latest.map(str::to_string), can_update: true, note: None },
             agents: ["claude", "codex"].iter().map(|id| Agent { id: id.to_string(), name: id.to_string(), outdated: outdated.contains(id), updatable: true, ..Default::default() }).collect(),
         }
     }
 
     #[test]
     fn reads_what_it_writes() {
-        let winfer = Winfer { version: "0.50.0".into(), latest: Some("v0.51.0".into()), can_update: true, note: None };
+        let winfer = Winfer { version: "0.50.0".into(), channel: Some("nebula".into()), latest: Some("v0.51.0".into()), can_update: true, note: None };
         let msg = json!({ "t": "updates", "winfer": winfer.json(), "agents": [
             { "id": "codex", "name": "Codex", "current": "0.162.1", "latest": "0.163.0", "outdated": true, "updatable": true },
             { "id": "cursor", "current": "1", "latest": "2", "outdated": true, "updatable": false },
             { "name": "no id" },
         ] });
         let r = Report::parse(&msg).unwrap();
-        assert_eq!(r.winfer.latest.as_deref(), Some("0.51.0"));
+        assert_eq!((r.winfer.latest.as_deref(), r.winfer.channel.as_deref()), (Some("0.51.0"), Some("nebula")));
         assert_eq!(r.agents.len(), 2);
         assert_eq!(r.agents[1].name, "cursor");
         assert_eq!(r.steps(), [agent("codex"), Step::Winfer]);

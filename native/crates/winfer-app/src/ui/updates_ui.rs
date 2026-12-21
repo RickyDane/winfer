@@ -122,7 +122,7 @@ fn check_text(found: &Lookup, current: &str, channel: Channel) -> String {
 }
 
 /// What this machine tells a paired one about its own update (`updates.get`).
-fn told(found: &Result<Lookup, String>, current: &str, dev: bool) -> Winfer {
+fn told(found: &Result<Lookup, String>, current: &str, channel: Channel, dev: bool) -> Winfer {
     let (latest, note) = match found {
         Ok(Lookup::Available(a)) if dev => (Some(a.version.clone()), Some("It's a development build, and those don't update themselves.".to_string())),
         Ok(Lookup::Available(a)) => (Some(a.version.clone()), cfg!(windows).then(|| "Windows asks for administrator permission on that machine.".to_string())),
@@ -130,7 +130,7 @@ fn told(found: &Result<Lookup, String>, current: &str, dev: bool) -> Winfer {
         Ok(Lookup::UpToDate) => (None, None),
         Err(e) => (None, Some(format!("It couldn't check for winfer updates: {e}"))),
     };
-    Winfer { version: current.to_string(), latest, can_update: matches!(found, Ok(Lookup::Available(_))) && !dev, note }
+    Winfer { version: current.to_string(), channel: Some(channel.id().into()), latest, can_update: matches!(found, Ok(Lookup::Available(_))) && !dev, note }
 }
 
 /// The update an install goes ahead with, or why there's none.
@@ -199,6 +199,11 @@ impl UpdatesUi {
     /// The release channel's name ("Stable", "Nebula"), for the settings header.
     pub(super) fn channel_label(&self) -> &'static str {
         channel_name(self.channel)
+    }
+
+    /// The release channel, which the paired machines' winfer is updated from too.
+    pub(super) fn channel(&self) -> Channel {
+        self.channel
     }
 
     pub(super) fn is_checking(&self) -> bool {
@@ -632,7 +637,10 @@ impl Root {
         self.updates.channel = channel;
         self.updates.available = None;
         self.set_rest("updates", "channel", json!(channel.id()), cx);
-        self.check_updates(false, cx);
+        self.machines_channel_changed();
+        // (A check under way is for the old channel: its result is dropped.)
+        self.updates.checking = false;
+        self.check_updates(self.updates.open.is_some(), cx);
     }
 
     /// Checks now; `quiet` (background checks) skips the "up to date" and error toasts.
@@ -670,7 +678,8 @@ impl Root {
                         let first = this.updates.offered.insert(a.version.clone());
                         let version = a.version.clone();
                         this.updates.available = Some(a);
-                        if (first || !quiet) && this.updates.installing.is_none() {
+                        // (The updates dialog shows it already.)
+                        if (first || !quiet) && this.updates.installing.is_none() && this.updates.open != Some(Notes::Updates) {
                             let text = format!("winfer {version} is available");
                             if count > 0 {
                                 this.toast_action(format!("{text} · {count} change{}", if count == 1 { "" } else { "s" }), "See what's new", Command::ShowUpdates, cx);
@@ -854,19 +863,29 @@ impl Root {
         }
     }
 
+    /// The channel a paired machine wants this one's update from: the one it names, else our own.
+    fn asked_channel(&self, msg: &Value) -> Channel {
+        msg["channel"].as_str().and_then(Channel::parse).unwrap_or(self.updates.channel)
+    }
+
     /// `updates.get`: a paired machine asks what can be updated on this one.
     pub(super) fn answer_updates_get(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
         let (peer, id) = (peer.to_string(), msg["id"].clone());
-        let (channel, current) = (self.updates.channel, self.updates.version.clone());
+        let (channel, current) = (self.asked_channel(msg), self.updates.version.clone());
         // "Local only": no checks but the ones someone asks for; what's known is still told.
-        let known = (crate::local_tier::on() && msg["fresh"] != true).then(|| self.updates.available.clone().map_or(Lookup::UpToDate, Lookup::Available));
+        let known = (crate::local_tier::on() && msg["fresh"] != true).then(|| {
+            if channel != self.updates.channel {
+                return Err("it's set to local only; Check asks it anyway".to_string());
+            }
+            Ok(self.updates.available.clone().map_or(Lookup::UpToDate, Lookup::Available))
+        });
         cx.spawn(async move |this, cx| {
             let version = current.clone();
             let found = match known {
-                Some(known) => Ok(known),
+                Some(known) => known,
                 None => backend::background(move || find_update(channel, &version)).await.map_err(|e| e.to_string()).and_then(|r| r),
             };
-            let winfer = told(&found, &current, cfg!(debug_assertions));
+            let winfer = told(&found, &current, channel, cfg!(debug_assertions));
             if let Ok(found) = &found {
                 let _ = this.update(cx, |this, cx| this.show_found(channel, found, cx));
             }
@@ -895,7 +914,7 @@ impl Root {
         if self.updates.is_installing() {
             return answer(Err(BUSY.into()));
         }
-        let (channel, current) = (self.updates.channel, self.updates.version.clone());
+        let (channel, current) = (self.asked_channel(msg), self.updates.version.clone());
         cx.spawn(async move |this, cx| {
             let version = current.clone();
             let found = backend::background(move || find_update(channel, &version)).await.map_err(|e| e.to_string()).and_then(|r| r);
@@ -1002,7 +1021,12 @@ impl Root {
                 let foot = modal_foot()
                     .child(div().flex_1().min_w_0().truncate().pl(px(10.0)).text_size(T_XS).text_color(c.subtle).when(stops, |d| d.child("Restarting stops the agents in your panes.")))
                     .child(close(if stops { "Later" } else { "Done" }, Look::Ghost, cx));
-                (580.0, modal_head(c, Some(IconName::CircleArrowUp), "Updates").child(check), self.updates_body(c, cx), foot)
+                let channels = self.seg_control("updates-channel", vec![(Channel::Stable, "Stable"), (Channel::Nebula, "Nebula")], self.updates.channel, c, cx, |this, channel, cx| {
+                    if this.updates.channel != channel && !this.updates.is_installing() {
+                        this.set_update_channel(channel, cx);
+                    }
+                });
+                (580.0, modal_head(c, Some(IconName::CircleArrowUp), "Updates").child(channels).child(check), self.updates_body(c, cx), foot)
             }
             Notes::Installed => {
                 let (version, releases) = self.updates.installed.clone()?;
@@ -1316,11 +1340,11 @@ mod update_app_tests {
 
     #[test]
     fn tells_a_paired_machine_what_it_can_do() {
-        let none = super::told(&Ok(Lookup::NoBuild("9.0.0".into())), "0.1.0", false);
+        let none = super::told(&Ok(Lookup::NoBuild("9.0.0".into())), "0.1.0", Channel::Nebula, false);
         assert!(none.latest.as_deref() == Some("9.0.0") && !none.can_update && none.note.is_some());
-        let current = super::told(&Ok(Lookup::UpToDate), "0.1.0", false);
+        let current = super::told(&Ok(Lookup::UpToDate), "0.1.0", Channel::Nebula, false);
         assert_eq!((current.version.as_str(), current.latest, current.can_update), ("0.1.0", None, false));
-        assert!(super::told(&Err("offline".into()), "0.1.0", false).note.unwrap().contains("offline"));
+        assert!(super::told(&Err("offline".into()), "0.1.0", Channel::Nebula, false).note.unwrap().contains("offline"));
     }
 
     #[test]
