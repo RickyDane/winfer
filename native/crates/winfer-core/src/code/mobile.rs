@@ -74,6 +74,13 @@ pub fn live_thread(state: &CodeState, limit: usize) -> Vec<Value> {
                 if let Some(report) = (status != "failed").then(|| winfer_backend::viz::phone_report(name, input)).flatten() {
                     row["report"] = report;
                 }
+                // A finished `show_image` / `show_html` is a picture or a page: the phone fetches it
+                // with a `media` request (`media`), the row only says what it is.
+                if status == "done" {
+                    if let Some(m) = media_marker(name, input) {
+                        row["media"] = m;
+                    }
+                }
                 out.push(row);
             }
             Item::Notice { key, text, error: false } => {
@@ -95,6 +102,99 @@ pub fn live_thread(state: &CodeState, limit: usize) -> Vec<Value> {
     }
     let skip = out.len().saturating_sub(limit);
     out.split_off(skip)
+}
+
+/// What a finished `show_image` / `show_html` row tells the phone: what to fetch and how to label it.
+fn media_marker(name: &str, input: &Value) -> Option<Value> {
+    use winfer_backend::media::{ImageSpec, is_show_html, is_show_image};
+    if is_show_image(name) {
+        let spec = ImageSpec::parse(input).ok()?;
+        return Some(json!({ "kind": "image", "caption": spec.caption, "alt": spec.alt }));
+    }
+    if is_show_html(name) {
+        let args = winfer_backend::media::args_of(input, &["html", "path"]);
+        let title = args.get("title").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+        let height = args.get("height").and_then(Value::as_f64).map(|h| h.round().clamp(80.0, 1600.0) as u32);
+        return Some(json!({ "kind": "html", "title": title, "height": height }));
+    }
+    None
+}
+
+/// The biggest picture or page sent to a phone in one frame (raw bytes; relay frames are 1 MiB and
+/// base64'd twice).
+const MEDIA_MAX: usize = 380 * 1024;
+
+/// The chat's tool call `id` (a copy, to read its picture off the UI thread).
+pub fn tool_item(state: &CodeState, id: &str) -> Option<Item> {
+    state.items.iter().find(|i| matches!(i, Item::Tool { key, .. } if key == id)).cloned()
+}
+
+/// The phone's theme from a `media` request: `vars` as `[[name, value], …]` (names without `--`).
+/// Only plain names and values are kept, as they go into the page's CSS.
+pub fn theme_of(vars: &Value, dark: bool) -> (Vec<(String, String)>, bool) {
+    let plain = |s: &str, extra: &str| !s.is_empty() && s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
+    let list = vars.as_array().into_iter().flatten().filter_map(|p| Some((p.get(0)?.as_str()?, p.get(1)?.as_str()?)));
+    (list.filter(|(k, v)| plain(k, "-") && plain(v, " #.,%()'\"-_/")).map(|(k, v)| (k.to_string(), v.to_string())).collect(), dark)
+}
+
+/// What a phone's `media {paneId, toolId}` gets: the picture (a JPEG small enough for a frame) or the
+/// page of the chat's tool call `id`. `vars` and `dark` are the phone's theme, put in the page.
+pub fn media(tool: &Item, vars: &[(String, String)], dark: bool) -> Result<Value, String> {
+    use winfer_backend::media::{self, Fit, HtmlSpec, is_show_html, is_show_image};
+    let Item::Tool { name, input, output, ok, .. } = tool else { return Err("That message has no picture or page.".into()) };
+    if *ok == Some(false) {
+        return Err("That call failed, so there is nothing to show.".into());
+    }
+    if is_show_image(name) {
+        let file = media::stored_of(output).map(std::path::PathBuf::from).filter(|f| f.is_file()).ok_or("This picture is kept on another machine.")?;
+        let bytes = std::fs::read(&file).map_err(|e| format!("can't read the picture: {e}"))?;
+        let (mime, data) = fit_picture(&bytes)?;
+        return Ok(json!({ "t": "media", "kind": "image", "mime": mime, "data": crate::connect_term::b64(&data) }));
+    }
+    if is_show_html(name) {
+        let args = media::shown_html_args(input, output).ok_or("This page is kept on another machine.")?;
+        let spec = HtmlSpec::parse(&args)?;
+        let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let page = media::page(&spec.html, &media::theme_css(&vars, dark), dark, Fit::Width);
+        if page.len() > MEDIA_MAX * 2 {
+            return Err(format!("This page is too big for the phone ({} KB).", page.len() / 1024));
+        }
+        return Ok(json!({ "t": "media", "kind": "html", "html": page, "title": spec.title, "height": spec.height }));
+    }
+    Err("That message has no picture or page.".into())
+}
+
+/// `bytes` as something a phone can take in one frame: a small enough picture goes as it is, a
+/// bigger one is scaled down and sent as a JPEG.
+fn fit_picture(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), String> {
+    let kind = winfer_backend::media::format_of(bytes).ok_or("not a picture")?;
+    let mime = match kind {
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "image/jpeg",
+    };
+    if bytes.len() <= MEDIA_MAX {
+        return Ok((mime, bytes.to_vec()));
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| format!("can't read the picture: {e}"))?;
+    for (side, quality) in [(1600, 80), (1280, 75), (1000, 70), (720, 65), (480, 60)] {
+        let small = if img.width().max(img.height()) > side { img.thumbnail(side, side) } else { img.clone() };
+        // JPEG has no transparency: lay it on white.
+        let rgba = small.to_rgba8();
+        let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
+        for (x, y, p) in rgba.enumerate_pixels() {
+            let a = u32::from(p[3]);
+            let mix = |c: u8| ((u32::from(c) * a + 255 * (255 - a)) / 255) as u8;
+            rgb.put_pixel(x, y, image::Rgb([mix(p[0]), mix(p[1]), mix(p[2])]));
+        }
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(&rgb).map_err(|e| e.to_string())?;
+        if out.len() <= MEDIA_MAX {
+            return Ok(("image/jpeg", out));
+        }
+    }
+    Err("That picture is too big for the phone.".into())
 }
 
 /// Which of the harness's notices the phone shows too: compaction, micro-compaction and a move
@@ -263,6 +363,45 @@ mod tests {
     /// docs/mobile/test-vectors.json: the phone's tests read the same shapes.
     fn vectors() -> Value {
         serde_json::from_str::<Value>(include_str!("../../../../../docs/mobile/test-vectors.json")).unwrap()["protocol"].clone()
+    }
+
+    fn tool(name: &str, input: Value, output: &str) -> Item {
+        Item::Tool { key: "t1".into(), name: name.into(), title: String::new(), input, output: output.into(), ok: Some(true), diff: None, started: 1, ended: Some(2) }
+    }
+
+    #[test]
+    fn show_rows_carry_a_marker_and_media_answers_them() {
+        let dir = std::env::temp_dir().join(format!("winfer-media-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A picture bigger than one frame comes back scaled down as a JPEG.
+        let mut png = Vec::new();
+        let noisy = image::RgbaImage::from_fn(1800, 1200, |x, y| image::Rgba([(x * 7 % 251) as u8, (y * 13 % 241) as u8, ((x ^ y) % 256) as u8, 255]));
+        image::DynamicImage::ImageRgba8(noisy).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert!(png.len() > MEDIA_MAX);
+        let file = dir.join("shot.png");
+        std::fs::write(&file, &png).unwrap();
+        let output = format!("Shown.\nStored at: {}", file.display());
+
+        let image = tool("winfer · show_image", json!({ "path": "shot.png", "caption": "A" }), &output);
+        assert_eq!(media_marker("winfer · show_image", &json!({ "path": "shot.png", "caption": "A" })), Some(json!({ "kind": "image", "caption": "A", "alt": null })));
+        let got = media(&image, &[], true).unwrap();
+        assert_eq!((got["kind"].as_str(), got["mime"].as_str()), (Some("image"), Some("image/jpeg")));
+        assert!(got["data"].as_str().unwrap().len() <= MEDIA_MAX * 4 / 3 + 4);
+
+        // A page comes back themed and sandboxed.
+        let page = tool("winfer · show_html", json!({ "html": "<b>hi</b>", "title": "T", "height": 300 }), "Shown.");
+        let (vars, dark) = theme_of(&json!([["bg", "#101010"], ["font", "-apple-system, 'SF Pro'"], ["x", "red;}</style>"]]), true);
+        assert_eq!(vars.len(), 2, "a value that could close the style is dropped");
+        let got = media(&page, &vars, dark).unwrap();
+        let html = got["html"].as_str().unwrap();
+        assert!(html.contains("<b>hi</b>") && html.contains("--bg:#101010") && html.contains("Content-Security-Policy"));
+        assert_eq!((got["title"].as_str(), got["height"].as_u64()), (Some("T"), Some(300)));
+
+        // A picture kept on another machine isn't here.
+        let away = tool("winfer · show_image", json!({ "path": "x.png" }), "Shown.\nStored at: /nowhere/x.png");
+        assert!(media(&away, &[], true).unwrap_err().contains("another machine"));
+        assert!(media_marker("Bash", &json!({})).is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
