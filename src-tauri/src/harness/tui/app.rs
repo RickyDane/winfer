@@ -2820,9 +2820,7 @@ fn undone_text(paths: &[String]) -> String {
 }
 
 pub(crate) fn git_branch(cwd: &std::path::Path) -> Option<String> {
-    std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
+    crate::env::no_window(std::process::Command::new("git").args(["rev-parse", "--abbrev-ref", "HEAD"]).current_dir(cwd))
         .output()
         .ok()
         .filter(|o| o.status.success())
