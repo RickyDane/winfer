@@ -11,6 +11,7 @@ pub mod manager;
 pub mod pairing;
 pub mod peers;
 pub mod store;
+pub mod tls;
 pub mod transport;
 pub mod wire;
 

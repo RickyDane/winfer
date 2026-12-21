@@ -1,4 +1,5 @@
-//! Primitives on `ring`: HKDF-SHA256, HMAC-SHA256, SHA-256, X25519 and AES-256-GCM.
+//! Primitives on `ring`: HKDF-SHA256, HMAC-SHA256, SHA-256, X25519 and AES-256-GCM; and on `aws-lc-rs`
+//! the hybrid X25519 + ML-KEM-768 key exchange of the handshake.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -96,6 +97,77 @@ impl Default for Ephemeral {
     }
 }
 
+/// ML-KEM-768 sizes (FIPS 203).
+pub const KEM_PUBLIC: usize = 1184;
+pub const KEM_CIPHERTEXT: usize = 1088;
+
+/// Both secrets of a hybrid exchange, ML-KEM's first. Breaking it takes breaking both.
+pub type HybridSecret = [u8; 64];
+
+fn x25519(private: &aws_lc_rs::agreement::PrivateKey, peer: &[u8; 32]) -> Option<[u8; 32]> {
+    use aws_lc_rs::agreement::{UnparsedPublicKey, X25519, agree};
+    agree(private, UnparsedPublicKey::new(&X25519, peer), (), |ss| <[u8; 32]>::try_from(ss).map_err(|_| ())).ok()
+}
+
+fn x25519_key() -> (aws_lc_rs::agreement::PrivateKey, [u8; 32]) {
+    let private = aws_lc_rs::agreement::PrivateKey::generate(&aws_lc_rs::agreement::X25519).expect("X25519 key");
+    let public = private.compute_public_key().expect("public key").as_ref().try_into().expect("32 bytes");
+    (private, public)
+}
+
+fn hybrid(kem: &[u8], dh: &[u8; 32]) -> Option<HybridSecret> {
+    [kem, dh].concat().try_into().ok()
+}
+
+/// The initiator's one-time keys. Used for one handshake, but `open` takes `&self`: an answer to an
+/// earlier attempt (or a forged one) must not use them up.
+pub struct HybridKey {
+    x25519: aws_lc_rs::agreement::PrivateKey,
+    kem: aws_lc_rs::kem::DecapsulationKey,
+    pub x25519_public: [u8; 32],
+    pub kem_public: Vec<u8>,
+}
+
+impl HybridKey {
+    pub fn new() -> HybridKey {
+        let (x25519, x25519_public) = x25519_key();
+        let kem = aws_lc_rs::kem::DecapsulationKey::generate(&aws_lc_rs::kem::ML_KEM_768).expect("ML-KEM key");
+        let kem_public = kem.encapsulation_key().and_then(|k| k.key_bytes().map(|b| b.as_ref().to_vec())).expect("ML-KEM public key");
+        HybridKey { x25519, kem, x25519_public, kem_public }
+    }
+
+    /// The secret the other side sealed. ML-KEM never says a ciphertext was wrong, the secret just
+    /// differs: the handshake's proof is what catches that. None for a bad key or length.
+    pub fn open(&self, x25519_public: &[u8; 32], ciphertext: &[u8]) -> Option<HybridSecret> {
+        let kem = self.kem.decapsulate(ciphertext.into()).ok()?;
+        hybrid(kem.as_ref(), &x25519(&self.x25519, x25519_public)?)
+    }
+}
+
+impl Default for HybridKey {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The responder's half, made for one pair of public keys.
+pub struct HybridAnswer {
+    pub x25519_public: [u8; 32],
+    pub ciphertext: Vec<u8>,
+    pub secret: HybridSecret,
+}
+
+impl HybridAnswer {
+    /// None for a bad key.
+    pub fn to(x25519_public: &[u8; 32], kem_public: &[u8]) -> Option<HybridAnswer> {
+        let kem = aws_lc_rs::kem::EncapsulationKey::new(&aws_lc_rs::kem::ML_KEM_768, kem_public).ok()?;
+        let (ciphertext, kem_secret) = kem.encapsulate().ok()?;
+        let (private, public) = x25519_key();
+        let secret = hybrid(kem_secret.as_ref(), &x25519(&private, x25519_public)?)?;
+        Some(HybridAnswer { x25519_public: public, ciphertext: ciphertext.as_ref().to_vec(), secret })
+    }
+}
+
 /// AES-256-GCM with 64-bit counter nonces: one key per direction, so a nonce never repeats and a
 /// replayed, dropped or reordered frame fails to open.
 pub struct Sealer {
@@ -139,6 +211,31 @@ mod tests {
         let (a, b) = (Ephemeral::new(), Ephemeral::new());
         let (pa, pb) = (a.public, b.public);
         assert_eq!(a.agree(&pb).unwrap(), b.agree(&pa).unwrap());
+    }
+
+    #[test]
+    fn hybrid_exchange_agrees_and_needs_both_halves() {
+        let key = HybridKey::new();
+        assert_eq!(key.kem_public.len(), KEM_PUBLIC);
+        let answer = HybridAnswer::to(&key.x25519_public, &key.kem_public).unwrap();
+        assert_eq!(answer.ciphertext.len(), KEM_CIPHERTEXT);
+        assert_eq!(key.open(&answer.x25519_public, &answer.ciphertext), Some(answer.secret));
+        assert_eq!(key.open(&answer.x25519_public, &answer.ciphertext), Some(answer.secret), "not used up");
+
+        let other = HybridAnswer::to(&key.x25519_public, &key.kem_public).unwrap();
+        assert_ne!(key.open(&other.x25519_public, &answer.ciphertext), Some(answer.secret), "X25519 counts");
+        assert_ne!(key.open(&answer.x25519_public, &other.ciphertext), Some(answer.secret), "ML-KEM counts");
+    }
+
+    #[test]
+    fn hybrid_exchange_rejects_bad_keys() {
+        let key = HybridKey::new();
+        assert!(HybridAnswer::to(&[0; 32], &key.kem_public).is_none(), "X25519 all-zero secret");
+        assert!(HybridAnswer::to(&key.x25519_public, &key.kem_public[1..]).is_none());
+        assert!(HybridAnswer::to(&key.x25519_public, &[0xff; KEM_PUBLIC]).is_none(), "not a reduced ML-KEM key");
+        let answer = HybridAnswer::to(&key.x25519_public, &key.kem_public).unwrap();
+        assert!(key.open(&answer.x25519_public, &answer.ciphertext[1..]).is_none());
+        assert!(key.open(&[0; 32], &answer.ciphertext).is_none());
     }
 
     #[test]

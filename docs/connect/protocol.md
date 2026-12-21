@@ -1,4 +1,4 @@
-# Winfer Connect protocol (v1)
+# Winfer Connect protocol
 
 winfer ⇄ winfer, mutual and end-to-end encrypted. Native app only (`native/crates/winfer-connect`, app glue in
 `native/crates/winfer-app/src/{connect,connect_term}.rs` and `ui/{connect_ui,settings_connect}.rs`).
@@ -31,25 +31,40 @@ HKDF-SHA256, salt `"winfer-connect-v1"`, IKM = `pairKey` (32 bytes):
 |---|---|---|
 | `room` | 16 | relay room id (base64url) |
 | `relay` | 32 | relay auth token (base64url) |
-| `auth` | 32 | HMAC key of the per-connection handshake |
+| `auth` | 32 | HMAC key of the version 1 handshake |
 
 Pair links use the same with IKM = the link's one-time key and infos `pair-room`, `pair-relay`, `pair-auth`.
 
 ## Per-connection handshake
 
 Fixed roles: the instance with the smaller `instanceId` (string order) is the initiator (I), the other the responder
-(R). HMAC parts are length-prefixed (u32 BE).
+(R). HMAC and SHA-256 parts are length-prefixed (u32 BE).
 
 ```
 R → I  hs0                                         optional: "start a handshake" (R (re)connected)
-I → R  hs1 {v:1, i: I, n: Ni(16)}
-R → I  hs2 {v:1, i: R, n: Nr(16), m: HMAC(auth, "resp", Ni, Nr, I, R)}
+I → R  hs1 {v:2, i: I, n: Ni(16), e: X25519 public(32), k: ML-KEM-768 public(1184)}
+R → I  hs2 {v:2, i: R, n: Nr(16), e: X25519 public(32), c: ML-KEM-768 ciphertext(1088), m: HMAC(auth, "resp", Ni, Nr, I, R)}
 I → R  hs3 {m: HMAC(auth, "init", Ni, Nr, I, R)}
-keys   i2r = HKDF(salt = Ni‖Nr, pairKey, "i2r"), r2i = HKDF(…, "r2i")
+       th = SHA256("winfer-connect-hs-v2", I, R, Ni, hs1.e, hs1.k, Nr, hs2.e, hs2.c)
+keys   auth, i2r, r2i = HKDF(salt = th, ML-KEM secret ‖ X25519 secret ‖ pairKey, "auth" | "i2r" | "r2i")
 ```
 
 A new `hs1` always restarts the responder. The initiator retries `hs1` every 5 s while the other side is present and no
 channel is up.
+
+The one-time keys make it post-quantum (hybrid: breaking it takes breaking X25519 and ML-KEM) and give it forward
+secrecy: a `pairKey` found out later doesn't open recorded traffic. They don't replace the pairing: whoever has the
+`pairKey` can still pose as that instance on new connections. That matters for LAN pairings, whose `pairKey` comes from
+X25519 alone (below); a link pairing also mixes in the link's key.
+
+### Version 1
+
+Instances from before send no `e`, `k` and `c` and ignore them. An `hs1` without `k`, or an `hs2` without `c`, makes it
+version 1: `auth` is the pairing's (see "Keys"), and `i2r`, `r2i` = HKDF(salt = Ni‖Nr, pairKey, …).
+
+A responder that knows version 2 and answers an `hs1` without `k` ends `Nr` with the 8 bytes `winfer-2`. The proof covers
+`Nr`, so an initiator that did send `k` and gets a valid version 1 answer ending like that knows the fields were stripped
+on the way, and refuses it.
 
 ## Pairing
 
@@ -76,6 +91,8 @@ either px {reason}                                    cancel
 instance replaces its own old socket (`4000`), a third instance gets `429`, a room is either a mobile room or a peer
 room (`409` otherwise). Presence: `{"t":"presence","peers":n}`. Ping/pong, 1 MiB frames, `DELETE` (revoke, `4001`)
 and the 30-day idle cleanup as for mobile rooms.
+
+The TLS to it is post-quantum too (X25519MLKEM768, `winfer-connect/src/tls.rs`): it hides the room and its token.
 
 ## LAN
 

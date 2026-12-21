@@ -34,6 +34,7 @@ environment:
   WINFER_NATIVE_IDENTIFIER   another data folder, to run a second copy";
 
 fn main() {
+    winfer_connect::tls::install();
     backend::configure(backend::SERVER);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest = args.get(1..).unwrap_or(&[]);

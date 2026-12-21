@@ -32,6 +32,8 @@ pub struct Channel {
     tx: Sealer,
     rx: Sealer,
     partial: Vec<u8>,
+    /// Its keys come from the hybrid handshake (version 2).
+    pub post_quantum: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,7 +45,7 @@ pub enum OpenError {
 
 impl Channel {
     pub fn new(tx_key: &[u8; 32], rx_key: &[u8; 32]) -> Channel {
-        Channel { tx: Sealer::new(tx_key), rx: Sealer::new(rx_key), partial: Vec::new() }
+        Channel { tx: Sealer::new(tx_key), rx: Sealer::new(rx_key), partial: Vec::new(), post_quantum: false }
     }
 
     /// One message as one or more frames.

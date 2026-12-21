@@ -10,6 +10,7 @@ use winfer_connect::store::SecretStore;
 use winfer_connect::{Connect, Event, PairStatus};
 
 fn main() {
+    winfer_connect::tls::install();
     let args: Vec<String> = std::env::args().collect();
     let (dir, relay, mode) = (&args[1], &args[2], args.get(3).map(String::as_str).unwrap_or("host"));
     let name = args.iter().position(|a| a == "--name").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "test-peer".into());

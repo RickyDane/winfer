@@ -75,6 +75,7 @@ fn run_subcommand() -> bool {
 }
 
 fn main() {
+    winfer_connect::tls::install();
     if run_subcommand() {
         return;
     }

@@ -144,6 +144,7 @@ fn pair_by_link_talk_and_revoke() {
 
     wait("links up", || (desk.connect.is_up(&server_id) && server.connect.is_up(&desk_id)).then_some(()));
     assert_eq!(desk.connect.status().peers[0].link.via, Some("relay"));
+    assert!(desk.connect.status().peers[0].link.post_quantum && server.connect.status().peers[0].link.post_quantum);
 
     desk.connect.send(&server_id, json!({"t": "hello", "x": 1}));
     let big = "y".repeat(1_500_000);

@@ -37,6 +37,8 @@ pub struct LinkState {
     pub via: Option<&'static str>,
     pub relay_connected: bool,
     pub lan: bool,
+    /// The transport carrying traffic has post-quantum keys (both sides know handshake version 2).
+    pub post_quantum: bool,
     pub rtt_ms: Option<u32>,
     pub error: Option<String>,
 }
@@ -158,8 +160,14 @@ pub fn spawn(rt: &tokio::runtime::Handle, me: String, peer: String, keys: PairKe
             } else {
                 None
             };
+            let carrying = match best {
+                Some(Via::Lan) => lan.as_ref().and_then(|(p, _)| p.channel.as_ref()),
+                Some(Via::Relay) => relay.channel.as_ref(),
+                None => None,
+            };
             let now = {
                 let mut s = shared.lock().unwrap();
+                s.post_quantum = carrying.is_some_and(|c| c.post_quantum);
                 s.via = best.map(|v| if v == Via::Lan { "lan" } else { "relay" });
                 s.lan = lan.as_ref().is_some_and(|(p, _)| p.channel.is_some());
                 s.clone()
