@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use winfer_connect::Connect;
 use winfer_core::backend;
+use winfer_core::version::Channel;
 
 fn dir() -> PathBuf {
     let dir = backend::data_dir().join("control");
@@ -35,7 +36,7 @@ pub fn tick(connect: &Connect, host: &crate::host::Host) {
     if let Ok(tag) = std::fs::read_to_string(dir.join("update")) {
         let _ = std::fs::remove_file(dir.join("update"));
         let tag = tag.trim();
-        let result = host.update((!tag.is_empty()).then_some(tag));
+        let result = host.update((!tag.is_empty()).then_some(tag), crate::update::own_channel());
         let _ = std::fs::write(dir.join("update.json"), match &result {
             Ok(v) => json!({"ok": true, "version": v}),
             Err(e) => json!({"ok": false, "error": e}),
@@ -230,10 +231,10 @@ pub fn unpair(name: &str) -> i32 {
     }
 }
 
-/// `winferd update [--check] [--version <tag>]`.
-pub fn update(check_only: bool, tag: Option<String>) -> i32 {
+/// `winferd update [--check] [--channel stable|nebula] [--version <tag>]`.
+pub fn update(check_only: bool, channel: Channel, tag: Option<String>) -> i32 {
     use crate::update;
-    let latest = match tag.clone().map(Ok).unwrap_or_else(update::check) {
+    let latest = match tag.clone().map(Ok).unwrap_or_else(|| update::check(channel)) {
         Ok(t) => t,
         Err(e) if e == update::NO_RELEASE => {
             println!("winferd {} · {e}", update::VERSION);
@@ -246,11 +247,11 @@ pub fn update(check_only: bool, tag: Option<String>) -> i32 {
     };
     let newer = winfer_core::version::compare_versions(&latest, update::VERSION) == std::cmp::Ordering::Greater;
     if check_only || (!newer && tag.is_none()) {
-        println!("winferd {} · newest release {latest}{}", update::VERSION, if newer { " (update available)" } else { " (up to date)" });
+        println!("winferd {} · newest {} release {latest}{}", update::VERSION, channel.id(), if newer { " (update available)" } else { " (up to date)" });
         return 0;
     }
     if update::in_docker() {
-        eprintln!("{}", update::docker_hint());
+        eprintln!("{}", update::docker_hint(channel));
         return 1;
     }
     match backend::acquire_instance_lock() {

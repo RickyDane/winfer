@@ -8,7 +8,7 @@ use winfer_core::jarvis_policy::{ActionClass, Effect, ProposedAction, ToolCall, 
 /// Ways of answering that the classifier counts as moving around winfer.
 const ANSWERS: &[&str] = &["notify_user", "end_voice_mode", "end_conversation", "visualize", "show_html", "show_image"];
 /// Whether they only read depends on arguments a permission question doesn't carry.
-const BY_ARGUMENT: &[&str] = &["bg", "watch", "run_in_background", "update_app", "browser_tabs", "remind"];
+const BY_ARGUMENT: &[&str] = &["bg", "watch", "run_in_background", "update_app", "update_machines", "browser_tabs", "remind"];
 
 /// What the conductor's model is told along with such a request.
 pub const NOTE: &str = "[winfer] Overheard while listening continuously, without your name and not as a follow-up. Only answer it or look things up. Run nothing that changes anything; if that's what is asked, ask the user to say it again starting with your name.";
@@ -63,6 +63,7 @@ mod tests {
             assert!(!allows(tool, &json!({ "confirmed": true })), "{tool}");
         }
         assert!(!allows("update_app", &json!({ "action": "install" })));
+        assert!(!allows("update_machines", &json!({ "action": "install" })) && allows("update_machines", &json!({ "action": "check" })));
         assert!(!allows("bg", &json!({ "action": "start", "cmd": "rm -rf build" })));
         assert!(!allows("watch", &json!({ "cmd": "make deploy" })));
         assert!(refusal("start_task").contains("Jarvis"));

@@ -29,6 +29,7 @@ pub mod picture;
 pub mod proactive;
 pub mod question;
 pub mod quota;
+pub mod remote_updates;
 pub mod reminders;
 pub mod request;
 pub mod review;

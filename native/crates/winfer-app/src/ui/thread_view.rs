@@ -414,6 +414,7 @@ pub fn is_destructive_approval(approval: &Approval) -> bool {
         "interrupt_all",
         "update_app",
         "update_server",
+        "update_machines",
         "delete_file",
         "remove_file",
         "rm",

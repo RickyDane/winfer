@@ -6679,7 +6679,7 @@ mod tests {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.model.update(cx, |m, cx| {
-                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(120)), file: None, posts: None });
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(120)), file: None, posts: None, tail: false });
                     cx.notify();
                 });
             });
@@ -6695,7 +6695,7 @@ mod tests {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.model.update(cx, |m, cx| {
-                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(160)), file: None, posts: None });
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(160)), file: None, posts: None, tail: false });
                     cx.notify();
                 });
             });
@@ -6725,7 +6725,7 @@ mod tests {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.model.update(cx, |m, cx| {
-                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(200)), file: None, posts: None });
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(200)), file: None, posts: None, tail: false });
                     cx.notify();
                 });
             });
@@ -6749,7 +6749,7 @@ mod tests {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.model.update(cx, |m, cx| {
-                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(230)), file: None, posts: None });
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(230)), file: None, posts: None, tail: false });
                     cx.notify();
                 });
             });
@@ -6778,7 +6778,7 @@ mod tests {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.model.update(cx, |m, cx| {
-                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(230)), file: Some("/tmp/bg-1.log".into()), posts: None });
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(230)), file: Some("/tmp/bg-1.log".into()), posts: None, tail: false });
                     cx.notify();
                 });
             });

@@ -299,6 +299,9 @@ pub struct CodeState {
     pub turn_out_base: u64,
     pub log_task: Option<String>,
     pub task_log: Option<(String, Option<String>, Option<String>)>,
+    /// The end of running tasks' logs by id, from `task_log` answers: the preview of a chat that
+    /// runs on another machine, whose log files can't be read here.
+    pub bg_tails: std::collections::HashMap<String, String>,
     /// The swarm board's posts, read, and the board (id, post count) they were last asked for.
     pub swarm_posts: Vec<super::swarm::Post>,
     pub swarm_asked: Option<(String, u64)>,
@@ -356,7 +359,7 @@ impl Default for CodeState {
             clears: 0,
             session: None, model: String::new(), actual_model: None, models: Vec::new(), files: None, cwd: None, backend_session: None,
             title: None, branch: None, trim_at: 0, compact_at: 0, mcp: Vec::new(), sessions: None, breakdown: None, btw: Vec::new(),
-            sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, swarm_posts: Vec::new(), swarm_asked: None, swarm_view: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
+            sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, bg_tails: Default::default(), swarm_posts: Vec::new(), swarm_asked: None, swarm_view: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
             items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), subs: Default::default(), pane_spots: Default::default(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
             usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, turn_times: Default::default(), turn_from: None, spent: Default::default(), exited: None, paused_until: None, queued: 0,
             account: None,
@@ -1083,11 +1086,19 @@ impl CodeState {
             }
             Ev::Sessions { sessions } => self.sessions = Some(sessions),
             Ev::ContextBreakdown { tokens, parts } => self.breakdown = Some((tokens, parts)),
-            Ev::TaskLog { id, text, file, posts } => {
+            Ev::TaskLog { id, text, file, posts, tail } => {
                 if let Some(posts) = posts.filter(|_| self.swarm_board().is_some_and(|b| b.ev.id == id)) {
                     self.swarm_posts = super::swarm::Post::read(posts);
                 }
-                if self.log_task.as_deref() == Some(&id) {
+                if self.tasks.iter().any(|t| t.ev.id == id && t.active()) {
+                    let all = text.as_deref().unwrap_or_default();
+                    let mut from = all.len().saturating_sub(super::protocol::TASK_TAIL_MAX);
+                    while !all.is_char_boundary(from) {
+                        from += 1;
+                    }
+                    self.bg_tails.insert(id.clone(), all[from..].to_string());
+                }
+                if !tail && self.log_task.as_deref() == Some(&id) {
                     self.task_log = Some((id, text, file));
                 }
             }
@@ -1695,6 +1706,23 @@ mod tests {
         assert_eq!(t.ev.title.as_deref(), Some("build"));
         assert_eq!(t.ev.status.as_deref(), Some("done"));
         assert_eq!(t.recent_lines, ["one", "two"]);
+    }
+
+    #[test]
+    fn task_log_answers_keep_a_running_tasks_tail_for_previews() {
+        let mut s = CodeState::default();
+        s.apply(ev(json!({ "type": "task", "id": "bg1", "title": "watch", "status": "running" })));
+        s.open_task_log("bg1");
+        s.apply(ev(json!({ "type": "task_log", "id": "bg1", "text": "one\ntwo\n" })));
+        // A preview's answer leaves the open sheet's log alone.
+        s.apply(ev(json!({ "type": "task_log", "id": "bg1", "text": "two\n", "tail": true })));
+        assert_eq!(s.bg_tails["bg1"], "two\n");
+        assert_eq!(s.task_output("bg1").as_deref(), Some("one\ntwo\n"));
+        // An older machine sends everything: only the end is kept.
+        let long = "é".repeat(crate::code::protocol::TASK_TAIL_MAX);
+        s.apply(ev(json!({ "type": "task_log", "id": "bg1", "text": long })));
+        assert!(s.bg_tails["bg1"].len() <= crate::code::protocol::TASK_TAIL_MAX);
+        assert_eq!(Cmd::TaskTail("bg1".into()).json(), json!({ "type": "task_log", "id": "bg1", "max": 16384 }));
     }
 
     #[test]

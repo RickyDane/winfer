@@ -89,39 +89,11 @@ fn escape_tags(line: &str) -> String {
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Channel {
-    Stable,
-    Nebula,
-}
-
-impl Channel {
-    pub fn id(self) -> &'static str {
-        match self {
-            Channel::Stable => "stable",
-            Channel::Nebula => "nebula",
-        }
-    }
-
-    pub fn parse(id: &str) -> Option<Channel> {
-        match id {
-            "stable" => Some(Channel::Stable),
-            "nebula" => Some(Channel::Nebula),
-            _ => None,
-        }
-    }
-
-    /// The channel of a build, from its version (Nebula builds are versioned X.Y.Z-N).
-    pub fn of_version(version: &str) -> Channel {
-        if version.contains('-') { Channel::Nebula } else { Channel::Stable }
-    }
-
-    /// The feed on the latest (stable) release, or on the release each Nebula build replaces.
-    pub fn feed(self) -> String {
-        match self {
-            Channel::Stable => format!("https://github.com/{REPO}/releases/latest/download/{FEED_FILE}"),
-            Channel::Nebula => format!("https://github.com/{REPO}/releases/download/nebula-channel/{FEED_FILE}"),
-        }
+/// A channel's feed: on the latest (stable) release, or on the release each Nebula build replaces.
+pub fn feed_url(channel: Channel) -> String {
+    match channel {
+        Channel::Stable => format!("https://github.com/{REPO}/releases/latest/download/{FEED_FILE}"),
+        Channel::Nebula => format!("https://github.com/{REPO}/releases/download/nebula-channel/{FEED_FILE}"),
     }
 }
 
@@ -161,7 +133,7 @@ pub fn split_area(change: &str) -> (Option<String>, String) {
     (None, change.to_string())
 }
 
-pub use winfer_core::version::compare_versions;
+pub use winfer_core::version::{Channel, compare_versions};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Release {
@@ -251,7 +223,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
 /// The channel's feed (blocking). None while there's none: the latest stable release predates
 /// native builds, or its native bundles are still building.
 pub fn fetch_feed(channel: Channel) -> Result<Option<Feed>, String> {
-    match agent(Duration::from_secs(15)).get(&channel.feed()).header("User-Agent", "winfer").call() {
+    match agent(Duration::from_secs(15)).get(&feed_url(channel)).header("User-Agent", "winfer").call() {
         Ok(mut res) => res.body_mut().read_json::<Feed>().map(Some).map_err(|e| e.to_string()),
         Err(ureq::Error::StatusCode(404)) => Ok(None),
         Err(e) => Err(format!("GitHub answered: {e}")),
@@ -618,8 +590,8 @@ mod tests {
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             assert_eq!(platform(), "darwin-aarch64");
         }
-        assert!(Channel::Stable.feed().ends_with("/releases/latest/download/latest-native.json"));
-        assert!(Channel::Nebula.feed().ends_with("/releases/download/nebula-channel/latest-native.json"));
+        assert!(feed_url(Channel::Stable).ends_with("/releases/latest/download/latest-native.json"));
+        assert!(feed_url(Channel::Nebula).ends_with("/releases/download/nebula-channel/latest-native.json"));
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod limits;
 use std::time::Duration;
 use winfer_backend::{harness, hooks, mcp, usage};
 use winfer_core::backend;
+use winfer_core::version::Channel;
 
 const HELP: &str = "winferd: winfer for servers
 
@@ -25,7 +26,9 @@ usage:
   winferd mobile pair|list|revoke <name>                 pair a phone with this server (QR code), list or forget phones
   winferd deploy-key                                     this server's ssh key, for cloning private repositories
   winferd service install|uninstall                      run at login/boot (systemd user unit, launchd agent)
-  winferd update [--check] [--version <tag>]             update to the newest release (and restart the daemon)
+  winferd update [--check] [--channel stable|nebula] [--version <tag>]
+                                                         update to the newest release (and restart the daemon);
+                                                         the channel defaults to the one this build is from
   winferd --version
 
 environment:
@@ -75,7 +78,13 @@ fn main() {
                 Err(e) => fail(&e),
             }
         }
-        Some("update") => std::process::exit(control::update(rest.iter().any(|a| a == "--check"), flag(rest, "--version"))),
+        Some("update") => {
+            let channel = match flag(rest, "--channel") {
+                Some(c) => Channel::parse(&c).unwrap_or_else(|| fail("the channel is stable or nebula")),
+                None => update::own_channel(),
+            };
+            std::process::exit(control::update(rest.iter().any(|a| a == "--check"), channel, flag(rest, "--version")))
+        }
         Some("help" | "--help" | "-h") => println!("{HELP}"),
         Some(other) => fail(&format!("unknown command {other}\n\n{HELP}")),
     }

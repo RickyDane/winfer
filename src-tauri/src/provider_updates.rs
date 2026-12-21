@@ -3,6 +3,7 @@
 //! How a CLI updates depends on how it was installed: Homebrew installs (the binary lives under
 //! `Cellar/` or `Caskroom/`) go through `brew upgrade`, npm installs through the package manager
 //! that owns the `node_modules` folder, everything else through the CLI's own update subcommand.
+//! One that doesn't even run anymore can't update itself: its vendor's install script does it.
 //! The newest version comes from Homebrew for brew installs, otherwise from the provider's
 //! `update` source in providers.json (an npm package or a page that names it).
 
@@ -198,11 +199,48 @@ fn locate(provider: &Provider) -> Option<(crate::env::Launcher, PathBuf)> {
     Some((launcher, real))
 }
 
-fn current_version(launcher: &crate::env::Launcher) -> Option<String> {
+/// What `--version` says of an installed CLI.
+#[derive(Debug, PartialEq)]
+enum Current {
+    Version(String),
+    /// It fails: the install is damaged (files missing).
+    Broken,
+    Unknown,
+}
+
+impl Current {
+    fn of(result: Option<(bool, String)>) -> Current {
+        match result {
+            // (A crash prints numbers too: "node:internal/modules/cjs/loader:1603".)
+            Some((false, _)) => Current::Broken,
+            Some((true, out)) => out.lines().find_map(parse_version).map_or(Current::Unknown, Current::Version),
+            None => Current::Unknown,
+        }
+    }
+}
+
+fn current_version(launcher: &crate::env::Launcher) -> Current {
     let mut args = launcher.args.clone();
     args.push("--version".into());
-    let (_, out) = run(&launcher.program, &args, Duration::from_secs(15))?;
-    out.lines().find_map(parse_version)
+    Current::of(run(&launcher.program, &args, Duration::from_secs(15)))
+}
+
+/// The vendor's install script for this system, for a CLI that isn't a package manager's.
+fn installer<'a>(provider: &'a Provider, install: &Install) -> Option<&'a str> {
+    let source = provider.update.as_ref().filter(|_| *install == Install::Own)?;
+    if cfg!(windows) { source.installer_windows.as_deref() } else { source.installer.as_deref() }
+}
+
+/// The command that runs the install script at `url`.
+fn install_command(url: &str) -> Result<(PathBuf, Vec<String>), String> {
+    if cfg!(windows) {
+        crate::net_lock::check(url, "the agent update")?;
+        let shell = crate::env::find_command("powershell").ok_or("PowerShell isn't installed")?;
+        return Ok((shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"].map(String::from).into_iter().chain([format!("irm '{url}' | iex")]).collect()));
+    }
+    let script = http_get(url).filter(|s| s.starts_with("#!")).ok_or(format!("couldn't download {url}"))?;
+    let bash = crate::env::find_command("bash").ok_or("bash isn't installed")?;
+    Ok((bash, vec!["-c".into(), script]))
 }
 
 fn latest_version(provider: &Provider, install: &Install) -> Option<String> {
@@ -265,9 +303,16 @@ fn update_command(provider: &Provider, launcher: &crate::env::Launcher, install:
 pub fn status(provider: &Provider) -> Option<VersionStatus> {
     let (launcher, real) = locate(provider)?;
     let install = install_kind(&real);
-    let current = current_version(&launcher);
     let latest = latest_version(provider, &install);
-    let outdated = matches!((&latest, &current), (Some(l), Some(c)) if is_newer(l, c));
+    let (current, outdated) = match current_version(&launcher) {
+        Current::Version(c) => {
+            let newer = latest.as_ref().is_some_and(|l| is_newer(l, &c));
+            (Some(c), newer)
+        }
+        // Whichever version it is, it has to be installed again.
+        Current::Broken => (None, latest.is_some() && installer(provider, &install).is_some()),
+        Current::Unknown => (None, false),
+    };
     Some(VersionStatus {
         id: provider.id.clone(),
         updatable: update_command(provider, &launcher, &install).is_some(),
@@ -299,8 +344,11 @@ pub async fn providers_update(id: String) -> Result<VersionStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (launcher, real) = locate(&provider).ok_or(format!("{} isn't installed", provider.name))?;
         let install = install_kind(&real);
-        let (program, args) = update_command(&provider, &launcher, &install)
-            .ok_or(format!("winfer doesn't know how to update {}", provider.name))?;
+        let reinstall = installer(&provider, &install).filter(|_| current_version(&launcher) == Current::Broken);
+        let (program, args) = match reinstall {
+            Some(url) => install_command(url)?,
+            None => update_command(&provider, &launcher, &install).ok_or(format!("winfer doesn't know how to update {}", provider.name))?,
+        };
         let (ok, out) = run(&program, &args, Duration::from_secs(600)).ok_or("the update didn't finish within 10 minutes")?;
         if !ok {
             let tail: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -351,6 +399,22 @@ mod tests {
         assert_eq!(parse_version("opencode v2.0.28").as_deref(), Some("2.0.28"));
         assert_eq!(parse_version("2026.08.11-e8db854").as_deref(), Some("2026.08.11-e8db854"));
         assert_eq!(parse_version("no version here"), None);
+    }
+
+    #[test]
+    fn a_crash_is_no_version() {
+        let crash = "node:internal/modules/cjs/loader:1603\nError: Cannot find module 'tree-sitter'\nNode.js v26.12.1\n";
+        assert_eq!(Current::of(Some((false, crash.into()))), Current::Broken);
+        assert_eq!(Current::of(Some((true, "2026.10.22-27dcf5f\n".into()))), Current::Version("2026.10.22-27dcf5f".into()));
+        assert_eq!(Current::of(None), Current::Unknown);
+    }
+
+    #[test]
+    fn only_a_cli_of_its_own_is_reinstalled() {
+        let cursor = providers::find("cursor").unwrap();
+        assert!(installer(&cursor, &Install::Own).is_some_and(|url| url.starts_with("https://cursor.com/install")));
+        assert_eq!(installer(&cursor, &Install::Brew { name: "cursor-cli".into(), cask: true }), None);
+        assert_eq!(installer(&providers::find("codex").unwrap(), &Install::Own), None);
     }
 
     #[test]

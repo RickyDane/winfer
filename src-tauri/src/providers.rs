@@ -72,6 +72,12 @@ pub struct UpdateSource {
     pub url: Option<String>,
     #[serde(default)]
     pub after: Option<String>,
+    /// The vendor's install script (bash), which puts back a CLI that no longer runs and so can't
+    /// update itself; and the one for Windows (PowerShell).
+    #[serde(default)]
+    pub installer: Option<String>,
+    #[serde(default)]
+    pub installer_windows: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

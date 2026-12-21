@@ -191,6 +191,21 @@ struct HeaderBgItem {
     persistent: bool,
     /// Running on another machine, for that machine's pane shown here: (peer, its pane id).
     remote: Option<(String, String)>,
+    /// The paired machine whose disk has `log_file`: it can't be read here.
+    host: Option<String>,
+    /// The end of that log, as the machine last sent it ([`Cmd::TaskTail`]).
+    host_tail: Option<String>,
+}
+
+impl HeaderBgItem {
+    /// The last `n` lines of its log, from this disk or as its machine sent them.
+    fn log_lines(&self, n: usize) -> Vec<String> {
+        match (&self.host, &self.log_file) {
+            (Some(_), _) => self.host_tail.as_deref().map(|t| tail_lines(t, n)).unwrap_or_default(),
+            (None, Some(path)) => bg_log_tail(path, n),
+            (None, None) => Vec::new(),
+        }
+    }
 }
 
 /// Lines of output an expanded background row shows.
@@ -253,11 +268,6 @@ fn bg_log_tail(path: &str, n: usize) -> Vec<String> {
     tail_lines(&String::from_utf8_lossy(&buf), n)
 }
 
-/// Last non-empty line of a shell's log file.
-fn bg_log_last_line(path: &str) -> Option<String> {
-    bg_log_tail(path, 1).pop()
-}
-
 /// `WINFER_NATIVE_BG_DEMO`: the value, when the development aid is on.
 #[cfg(debug_assertions)]
 fn bg_demo() -> Option<String> {
@@ -270,7 +280,7 @@ fn bg_demo_items() -> Vec<HeaderBgItem> {
     let now = crate::code::state::now_ms();
     let item = |id: &str, title: &str, ago_ms: u64| HeaderBgItem {
         id: id.into(), title: title.into(), description: None, agent: None, model: None, last: None, recent_lines: Vec::new(),
-        started_at: now.saturating_sub(ago_ms), log_file: None, from_code: false, persistent: false, remote: None,
+        started_at: now.saturating_sub(ago_ms), log_file: None, from_code: false, persistent: false, remote: None, host: None, host_tail: None,
     };
     let mut out = Vec::new();
     let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -1887,7 +1897,8 @@ impl Root {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         if let Some(model) = self.chat_model(pane_id) {
-            let st = &model.read(cx).state;
+            let model = model.read(cx);
+            let (st, host) = (&model.state, model.remote_peer.clone());
             for t in &st.tasks {
                 if t.ev.status.as_deref() != Some("running") {
                     continue;
@@ -1907,6 +1918,8 @@ impl Root {
                     from_code: true,
                     persistent: false,
                     remote: None,
+                    host: host.clone(),
+                    host_tail: st.bg_tails.get(&t.ev.id).cloned(),
                 });
             }
         }
@@ -1928,6 +1941,8 @@ impl Root {
                     from_code: false,
                     persistent: false,
                     remote: None,
+                    host: None,
+                    host_tail: None,
                 });
             }
         }
@@ -1944,6 +1959,8 @@ impl Root {
                 from_code: false,
                 persistent: true,
                 remote: None,
+                host: None,
+                host_tail: None,
                 id: w.id,
             }));
         }
@@ -1967,6 +1984,8 @@ impl Root {
                     from_code: false,
                     persistent: t["label"] == "persistent",
                     remote: Some((r.peer.clone(), r.pane.clone())),
+                    host: Some(r.peer.clone()),
+                    host_tail: None,
                     agent,
                 });
             }
@@ -1986,6 +2005,22 @@ impl Root {
             let w = window.viewport_size().width / px(1.0);
             self.bg_popover = Some((crate::voice::CONDUCTOR.to_string(), point(px(w - 90.0), px(62.0))));
             self.bg_expanded.insert("demo-shell-1".to_string());
+        }
+    }
+
+    /// Asks a chat on another machine for the end of each log the popover shows open: its files
+    /// can't be read here.
+    fn poll_bg_tails(&mut self, cx: &mut Context<Self>) {
+        let Some((pane_id, _)) = &self.bg_popover else { return };
+        let Some(model) = self.chat_model(pane_id) else { return };
+        let ids: Vec<String> = self
+            .running_bg_items(pane_id, cx)
+            .into_iter()
+            .filter(|t| t.from_code && t.agent.is_none() && t.host.is_some() && t.log_file.is_some() && self.bg_expanded.contains(&t.id))
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            model.update(cx, |m, cx| m.send(crate::code::protocol::Cmd::TaskTail(id), cx));
         }
     }
 
@@ -2121,25 +2156,37 @@ impl Root {
     /// task, "Show in chat".
     fn render_bg_output(&self, pane_id: &str, item: &HeaderBgItem, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> Div {
         use crate::ui::kit::{self, Look, Size};
-        let mut lines = item.log_file.as_deref().map(|p| bg_log_tail(p, BG_OUTPUT_LINES)).unwrap_or_default();
+        let mut lines = item.log_lines(BG_OUTPUT_LINES);
         if lines.is_empty() {
             lines = item.recent_lines.iter().rev().take(BG_OUTPUT_LINES).rev().cloned().collect();
         }
-        let mut out = div().id(SharedString::from(format!("bg-out-{}", item.id))).max_h(px(140.0)).overflow_y_scroll().flex().flex_col().rounded_lg().bg(c.app).border_1().border_color(c.border).px_2p5().py_2()
-            .font_family(mono).text_size(px(11.0)).text_color(c.muted);
+        // No height cap: the tail is already short, and in a capped flex column the clipped lines
+        // shrink below their text height. The popover's list scrolls instead.
+        let mut out = div().flex().flex_col().rounded_lg().bg(c.app).border_1().border_color(c.border).px_2p5().py_2()
+            .font_family(mono).text_size(px(11.0)).line_height(px(16.0)).text_color(c.muted);
         if lines.is_empty() {
-            out = out.child(div().text_color(c.subtle).child("No output yet"));
+            let empty = match &item.host {
+                // Only the other machine's chat process can be asked for a log.
+                Some(peer) if item.agent.is_none() && !item.from_code => format!("Output is only on {}", crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into())),
+                Some(_) if item.log_file.is_some() && item.host_tail.is_none() => "Loading…".into(),
+                _ => "No output yet".into(),
+            };
+            out = out.child(div().text_color(c.subtle).child(empty));
         }
         for line in lines {
-            out = out.child(div().whitespace_nowrap().overflow_hidden().child(line));
+            out = out.child(div().flex_shrink_0().whitespace_nowrap().overflow_hidden().child(line));
         }
         let mut actions = div().flex().items_center().gap_1p5().pt_2();
         if let Some(path) = item.log_file.clone() {
+            let host = item.host.clone();
             actions = actions.child(kit::labeled(c, SharedString::from(format!("bg-open-log-{}", item.id)), Some(IconName::FileText), "Open log", Look::Line, Size::Sm, true)
                 .tooltip(|window, cx| Tooltip::new("Open the whole log in the file viewer").build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.bg_popover = None;
-                    this.viewer.update(cx, |v, cx| v.open(path.clone(), None, false, cx));
+                    this.viewer.update(cx, |v, cx| match &host {
+                        Some(peer) => v.open_remote(peer, path.clone(), None, false, cx),
+                        None => v.open(path.clone(), None, false, cx),
+                    });
                     this.reveal_panel(SidePanel::Viewer, cx);
                 })));
         }
@@ -2184,7 +2231,8 @@ impl Root {
         let last = if is_agent {
             item.recent_lines.last().cloned().or_else(|| item.last.clone()).unwrap_or_else(|| "starting…".into())
         } else {
-            item.log_file.as_deref().and_then(bg_log_last_line)
+            // Another machine's log is only fetched while its row is open: older text would look current.
+            (item.host.is_none() || self.bg_expanded.contains(&item.id)).then(|| item.log_lines(1).pop()).flatten()
                 .or_else(|| item.description.clone())
                 .or_else(|| item.last.clone())
                 .unwrap_or_default()
@@ -2215,6 +2263,7 @@ impl Root {
                 if !this.bg_expanded.remove(&toggle) {
                     this.bg_expanded.insert(toggle.clone());
                 }
+                this.poll_bg_tails(cx);
                 cx.notify();
             }))
             .child(div().size(px(24.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(c.hover).border_1().border_color(c.border).text_color(tint)
@@ -2253,11 +2302,14 @@ impl Root {
         // Re-render every second while open so elapsed time and shell output stay live.
         if !self.bg_ticking {
             self.bg_ticking = true;
-            cx.spawn(async move |this, cx| loop {
+            cx.spawn(async move |this, cx| for tick in 1u32.. {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let keep = this.update(cx, |this, cx| {
                     let open = this.bg_popover.is_some();
                     if open {
+                        if tick % 2 == 0 {
+                            this.poll_bg_tails(cx);
+                        }
                         cx.notify();
                     } else {
                         this.bg_ticking = false;
@@ -2349,8 +2401,7 @@ fn bg_live_dot(color: Hsla, id: SharedString) -> impl IntoElement {
 mod tests {
     use super::super::home::TaskMode;
     use super::{
-        HeaderArchiveKind, HeaderCloseKind, archive_thread_confirm_detail, bg_log_last_line,
-        bg_log_tail, close_thread_confirm_detail, cost_breakdown, pane_header_cursor, strip_ansi,
+        HeaderArchiveKind, HeaderCloseKind, archive_thread_confirm_detail, bg_log_tail, close_thread_confirm_detail, cost_breakdown, pane_header_cursor, strip_ansi,
         tail_lines, thread_header_capabilities,
     };
 
@@ -2449,7 +2500,6 @@ mod tests {
         std::fs::write(&path, body).unwrap();
         let path = path.to_string_lossy().into_owned();
         assert_eq!(bg_log_tail(&path, 2), vec!["line 4998", "line 4999"]);
-        assert_eq!(bg_log_last_line(&path).as_deref(), Some("line 4999"));
         assert!(bg_log_tail("/nonexistent/w9.log", 3).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
