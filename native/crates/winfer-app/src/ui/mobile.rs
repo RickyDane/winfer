@@ -1073,6 +1073,20 @@ impl Root {
                 reply(json!({ "t": "ack", "ok": false, "error": "That form is no longer open." }))
             }
             "changes.get" | "changes.diff" => self.mobile_changes(&pane, &kind, &req, reply),
+            // The picture or page of a `show_image` / `show_html` row (`toolId` is the row's id).
+            "media" => {
+                let Some(model) = self.chat(&pane.id) else { return reply(json!({ "t": "ack", "ok": false, "error": "That chat isn't open." })) };
+                let (vars, dark) = crate::code::mobile::theme_of(&req["vars"], req["dark"].as_bool().unwrap_or(true));
+                let Some(item) = crate::code::mobile::tool_item(&model.read(cx).state, req["toolId"].as_str().unwrap_or_default()) else { return reply(json!({ "t": "ack", "ok": false, "error": "That message is gone." })) };
+                cx.spawn(async move |_, _| {
+                    let shown = tauri::async_runtime::spawn_blocking(move || crate::code::mobile::media(&item, &vars, dark)).await;
+                    reply(match shown.map_err(|e| e.to_string()).and_then(|r| r) {
+                        Ok(v) => v,
+                        Err(e) => json!({ "t": "ack", "ok": false, "error": e }),
+                    });
+                })
+                .detach();
+            }
             "choose" => {
                 let n = req["option"].as_u64().unwrap_or(0) as usize;
                 if let Some(model) = self.chat(&asker).filter(|m| m.read(cx).state.approvals.first().is_some_and(|a| !a.questions.is_empty())) {

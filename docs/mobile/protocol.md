@@ -107,6 +107,7 @@ interface Message {
                           // <task-notification>; Codex: *_call_output; winfer code: saved state)
   background?: boolean;   // tools: a background shell or subagent, which outlives its call
   kind?: "compact" | "microcompact" | "account"; // notice (winfer code): compaction, micro-compaction, account change at a usage limit
+  media?: { kind: "image"; caption?: string; alt?: string } | { kind: "html"; title?: string; height?: number }; // tools: a finished `show_image` / `show_html`; fetch its content with `media`
   report?: Report;        // tools: a `visualize` call's validated report (see mobile/src/protocol.ts); the phone draws it as charts/tables instead of a tool row
 }
 ```
@@ -194,6 +195,12 @@ at 256 KB so a chunk fits a relay frame; the phone saves the reassembled Blob vi
 `workspaceId`; for a paired machine's workspace the desktop answers `docs`, `list`, `read` (with `readOnly: true`) and
 downloads over Connect's `file.call` (`list`/`stat`/`read_bytes` with `root`, so that machine rejects `..` and symlink
 escapes too); `write`/`comment` are refused there.
+
+Media: `media {paneId, toolId, vars: [name, value][], dark}` (`toolId` is the row's `id`; `vars` the phone's theme: bg, fg,
+muted, accent, border, panel, card, good, warn, bad, font, mono) → `{t: "media", kind: "image", mime, data (base64)}` (a
+picture over ~380 KB is scaled down and sent as a JPEG, so it fits one frame) or `{t: "media", kind: "html", html, title?,
+height?}` (the page with the theme and the sandbox's CSP in it; the phone shows it in `<iframe sandbox="allow-scripts"
+srcdoc>`). `ack ok:false` when the call is gone or its content is kept on another machine (a paired machine's chat).
 
 Frames: one watch per phone (watching another replaces it). `panel.frame {feed: browser|android, seq, data (JPEG,
 base64), width, height, workspaceId?, tab?}`: `width`/`height` are the page's viewport in CSS pixels (browser) or the

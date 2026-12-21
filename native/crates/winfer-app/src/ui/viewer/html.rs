@@ -92,6 +92,10 @@ pub(super) struct HtmlView {
     /// Whether the viewer is on screen with nothing drawn over it (set by the root view).
     allowed: bool,
     visible: bool,
+    /// The window the webview is (or is being) built in: the viewer can move to a window of its own.
+    host: Option<WindowId>,
+    /// Counts the webviews started, so one built for a window the viewer has left since is dropped.
+    build: u64,
 }
 
 pub(super) fn is_html(path: &str) -> bool {
@@ -338,7 +342,29 @@ impl ViewerPanel {
         }
     }
 
+    /// Drops the HTML page's webview, a native view inside the window it was built in, as when
+    /// the viewer leaves that window; the window it shows in next builds its own.
+    pub fn release_html(&mut self, cx: &mut Context<Self>) {
+        if let Some(webview) = self.html.webview.take() {
+            let _ = webview.focus_parent();
+            let _ = webview.set_visible(false);
+        }
+        // A webview still being built for the old window is dropped when it's done (`start_html`).
+        self.html.host = None;
+        self.html.build += 1;
+        self.html.starting = false;
+        self.html.failed = None;
+        self.html.visible = false;
+        self.html.placed = None;
+        self.html.loaded = None;
+        cx.notify();
+    }
+
     pub(super) fn sync_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let here = window.window_handle().window_id();
+        if self.html.host.is_some_and(|host| host != here) {
+            self.release_html(cx);
+        }
         let want = self.wanted_html();
         if want.is_some() && self.html.webview.is_none() && !self.html.starting && self.html.failed.is_none() {
             self.start_html(window, cx);
@@ -388,6 +414,9 @@ impl ViewerPanel {
     /// Builds the webview from a task, as the plugin host does (WebView2 pumps messages while building).
     fn start_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.html.starting = true;
+        self.html.host = Some(window.window_handle().window_id());
+        self.html.build += 1;
+        let build = self.html.build;
         let root = self.html.root.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(parent) = cx.update(|window, _| wry::raw_window_handle::HasWindowHandle::window_handle(window).map(|h| ParentWindow(h.as_raw()))) else {
@@ -433,6 +462,10 @@ impl ViewerPanel {
                     .map_err(|err| err.to_string())
             });
             let ok = this.update(cx, |this, cx| {
+                if this.html.build != build || this.html.host.is_none() {
+                    // The viewer moved to another window while this was built: that one builds its own.
+                    return false;
+                }
                 this.html.starting = false;
                 match built {
                     Ok(webview) => this.html.webview = Some(webview),

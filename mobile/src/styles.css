@@ -644,3 +644,11 @@ html[data-nav="tab"]::view-transition-old(root),html[data-nav="tab"]::view-trans
 .code.diffv .add {background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--fg)}
 .code.diffv .del {background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--fg)}
 .code.diffv .hunk {color:var(--accent)}.code.diffv .meta {color:var(--subtle)}
+.media-fig {margin:6px 0;min-width:0}
+.media-img {display:block;max-width:100%;max-height:520px;border-radius:12px;border:1px solid var(--line)}
+.media-cap,.media-title {font-size:12.5px;color:var(--muted);margin-top:4px}
+.media-title {margin:0 0 4px}
+.media-page {display:block;width:100%;border:1px solid var(--line);border-radius:12px;background:var(--bg)}
+.media-card {padding:8px 0}
+.media-big {position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.92);display:grid;place-items:center;touch-action:pinch-zoom}
+.media-big img {max-width:100%;max-height:100%;object-fit:contain}

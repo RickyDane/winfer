@@ -238,6 +238,12 @@ export type ReportBlock = { title: string | null; caption: string | null; span: 
   | { type: "text"; markdown: string }
 );
 
+/** What a `show_image` / `show_html` row says about its content (`media` in the protocol doc). */
+export type MediaMarker = { kind: "image"; caption?: string | null; alt?: string | null } | { kind: "html"; title?: string | null; height?: number | null };
+
+/** A `media` reply: the picture (base64, a size that fits one frame) or the themed page. */
+export type MediaData = { kind: "image"; mime: string; data: string } | { kind: "html"; html: string; title?: string | null; height?: number | null };
+
 export interface Message {
   id: string;
   /** "thinking": a text-less marker ending the thread while the agent reasons; never shown. */
@@ -257,6 +263,8 @@ export interface Message {
   background?: boolean;
   /** Tools: the chart, table or tiles a `visualize` call made; shown instead of the tool row. */
   report?: Report;
+  /** Tools: a finished `show_image` / `show_html` call; the phone fetches its picture or page with a `media` request. */
+  media?: MediaMarker;
   /** "bg": a finished background task: `text` is its one-line summary, `detail` its command and output. */
   detail?: string;
   /** "notice": what the session note is about (context compaction, or a move to another account at a usage limit). */
@@ -370,6 +378,8 @@ export type PhoneMsg =
   | { t: "pane.new"; workspaceId: string; provider?: string; text?: string; model?: string; effort?: string; mode?: string; worktree?: boolean }
   // Features `form`, `changes`, `usage.accounts`, `push.prefs`.
   | { t: "answer"; paneId: string; formId: string; answers: string[] }
+  // A `show_image` / `show_html` row's content: `toolId` is the row's id, `vars` the phone's theme as [name, value].
+  | { t: "media"; paneId: string; toolId: string; vars: [string, string][]; dark: boolean }
   | { t: "changes.get"; paneId: string }
   | { t: "changes.diff"; paneId: string; path: string }
   | { t: "usage.set"; autoSwitch: boolean }
@@ -510,6 +520,7 @@ export type DesktopMsg =
   | { t: "models"; id?: string; provider: string; models: ModelOption[]; defaultModel?: string | null; defaultEffort?: string | null; defaultEfforts?: string[] }
   | { t: "usage"; id?: string; providers: UsageProvider[]; tokens?: UsageTokens | null; now: number; autoSwitch?: boolean }
   | ({ t: "changes"; id?: string } & Changes)
+  | ({ t: "media"; id?: string } & MediaData)
   | { t: "diff"; id?: string; paneId: string; path: string; diff: string; cut?: boolean }
   | { t: "ack"; id: string; ok: boolean; error?: string; paneId?: string; value?: unknown; received?: number }
   | { t: "error"; id?: string; error: string }

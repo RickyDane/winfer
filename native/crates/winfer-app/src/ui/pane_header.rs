@@ -1693,6 +1693,16 @@ impl Root {
         div()
             .id(SharedString::from(format!("header-{id}")))
             .group(group_id.clone())
+            .on_hover(cx.listener({
+                let id = id.clone();
+                move |this, hovered: &bool, _, cx| {
+                    let now = if *hovered { Some(id.clone()) } else { this.hovered_header.clone().filter(|h| *h != id) };
+                    if now != this.hovered_header {
+                        this.hovered_header = now;
+                        cx.notify();
+                    }
+                }
+            }))
             .relative()
             .flex_shrink_0()
             .mx(crate::theme::SP_3)
@@ -1802,8 +1812,11 @@ impl Root {
                                     .id(SharedString::from(format!("hdr-actions-{id}")))
                                     .items_center()
                                     .gap(px(1.0))
-                                    .when(always_show_actions || focused, |d| d.flex())
-                                    .when(!(always_show_actions || focused), |d| d.hidden().group_hover(group_id.clone(), |d| d.flex()))
+                                    // Not `hidden()` with a `group_hover` showing it: the pointer reaching the
+                                    // header between a frame's prepaint and paint (as on restoring a zoomed
+                                    // tile beneath it) painted buttons never prepainted, a GPUI panic.
+                                    .when(always_show_actions || focused || self.hovered_header.as_deref() == Some(id.as_str()), |d| d.flex())
+                                    .when(!(always_show_actions || focused || self.hovered_header.as_deref() == Some(id.as_str())), |d| d.hidden())
                                     .children(actions),
                             )
                             .children(close),
@@ -2127,10 +2140,7 @@ impl Root {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.bg_popover = None;
                     this.viewer.update(cx, |v, cx| v.open(path.clone(), None, false, cx));
-                    this.update_state(cx, |s| {
-                        s.browser_open = true;
-                        s.side_panel = Some(SidePanel::Viewer);
-                    });
+                    this.reveal_panel(SidePanel::Viewer, cx);
                 })));
         }
         if item.from_code {

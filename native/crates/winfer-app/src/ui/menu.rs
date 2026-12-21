@@ -279,7 +279,7 @@ impl Root {
 
     fn menu_keystroke(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // The menu is in the main window, not the browser's own.
-        if self.menu.is_none() || self.browser_window == Some(window.window_handle()) {
+        if self.menu.is_none() || self.panel_windows.values().any(|w| *w == window.window_handle()) {
             return false;
         }
         if key == "escape" {

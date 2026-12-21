@@ -6,8 +6,8 @@ import type { Message } from "../protocol";
 const stripToolPrefix = (tool: string | undefined, text: string) =>
   tool && text.toLowerCase().startsWith(`${tool.toLowerCase()} `) ? text.slice(tool.length + 1) : text;
 
-/** A finished `visualize` call: drawn as a chart row of its own, never folded into a run of tools. */
-export const isReport = (m: Message) => m.role === "tool" && !!m.report && m.state !== "failed";
+/** A finished `visualize`, `show_image` or `show_html` call: drawn as a row of its own, never folded into a run of tools. */
+export const isReport = (m: Message) => m.role === "tool" && (!!m.report || !!m.media) && m.state !== "failed";
 
 export type DisplayRow =
   | { kind: "msg"; msg: Message }
