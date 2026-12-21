@@ -102,6 +102,8 @@ fn main() {
         eprintln!("winfer is already running");
         return;
     };
+    // What the last update left: the replaced app or .exe, an unfinished install.
+    std::thread::spawn(updates::cleanup);
     ui::browser::native::load();
     telemetry::install_hooks();
     // The phone protocol's extensions this app answers (docs/mobile/protocol.md, "Features").
