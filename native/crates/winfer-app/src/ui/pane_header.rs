@@ -4,7 +4,7 @@
 
 use crate::theme::{T_MD, T_SM, T_XS};
 use super::model_badge::pane_mark;
-use super::super::code_view::{dot_spinner, spinner};
+use super::super::code_view::dot_spinner;
 use super::commands::{Command, PaneRef};
 use super::home::{HomeTask, TaskMode};
 use super::menu::MenuItem;
@@ -1979,8 +1979,10 @@ impl Root {
             .collect()
     }
 
-    /// Compact pill on the pane header showing running subagents and background shells.
+    /// The pane header's chip for running subagents, background shells and watchers: a quiet
+    /// raised button (live dot, a glyph and count per kind), the accent ring while its popover is open.
     pub(super) fn render_bg_chip(&self, pane_id: &str, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::ui::kit::{self, Look, Size};
         let items = self.running_bg_items(pane_id, cx);
         if items.is_empty() {
             return None;
@@ -2003,24 +2005,31 @@ impl Root {
         let tip = format!("{} running\nClick for details", parts.join(" · "));
         let pid = pane_id.to_string();
         let mono = crate::fonts::mono(cx);
-        let mut chip = div()
-            .id(SharedString::from(format!("bg-chip-{pane_id}")))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap_1p5()
-            .h(px(24.0))
-            .pl(px(4.0))
-            .pr_2()
-            .rounded_full()
-            .border_1()
-            .border_color(Hsla { a: if open { 0.36 } else { 0.26 }, ..c.accent })
-            .bg(Hsla { a: if open { 0.22 } else { 0.13 }, ..c.accent })
-            .text_size(T_XS)
-            .font_weight(FontWeight::MEDIUM)
+        // Green while something runs; amber when only watchers do (they outlive the thread).
+        let live = if agents + shells > 0 { c.success } else { c.warning };
+        let kind = |icon: IconName, n: usize, word: &'static str| {
+            div().flex().items_center().gap(px(5.0))
+                .child(Icon::new(icon).size(px(12.0)))
+                .child(div().flex().items_center().gap_1()
+                    .child(div().font_family(mono.clone()).text_color(c.fg).child(n.to_string()))
+                    .child(word))
+        };
+        let mut kinds = Vec::new();
+        if agents > 0 {
+            kinds.push(kind(IconName::Bot, agents, if agents == 1 { "agent" } else { "agents" }));
+        }
+        if shells > 0 {
+            kinds.push(kind(IconName::SquareTerminal, shells, if shells == 1 { "shell" } else { "shells" }));
+        }
+        if watchers > 0 {
+            kinds.push(kind(IconName::Eye, watchers, watcher_word));
+        }
+        let mut chip = kit::btn(c, SharedString::from(format!("bg-chip-{pane_id}")), Look::Line, Size::Sm, true)
+            .gap(px(6.0))
+            .pl(px(9.0))
+            .pr(px(8.0))
             .text_color(if open { c.fg } else { c.muted })
-            .cursor_pointer()
-            .hover(move |d| d.bg(Hsla { a: 0.17, ..c.accent }).text_color(c.fg))
+            .when(open, |d| d.border_color(c.accent).shadow(kit::ring(c)).bg(c.raised))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
@@ -2031,33 +2040,14 @@ impl Root {
                 }
                 cx.notify();
             }))
-            .child(
-                div().relative().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(Hsla { a: 0.18, ..c.accent })
-                    .child(Icon::new(if agents > 0 { IconName::Bot } else { IconName::SquareTerminal }).size(px(10.0)).text_color(c.accent))
-                    .child(div().absolute().top(px(-1.0)).right(px(-1.0)).size(px(4.5)).rounded_full().bg(c.accent)),
-            );
-        if agents > 0 {
-            chip = chip.child(div().flex().items_center().gap_1()
-                .child(div().font_family(mono.clone()).text_color(c.fg).child(agents.to_string()))
-                .child(if agents == 1 { "agent" } else { "agents" }));
-        }
-        if agents > 0 && shells > 0 {
-            chip = chip.child(div().size(px(3.0)).rounded_full().bg(Hsla { a: 0.6, ..c.subtle }));
-        }
-        if shells > 0 {
-            chip = chip.child(div().flex().items_center().gap_1()
-                .child(div().font_family(mono.clone()).text_color(c.fg).child(shells.to_string()))
-                .child(if shells == 1 { "shell" } else { "shells" }));
-        }
-        if watchers > 0 {
-            if agents + shells > 0 {
-                chip = chip.child(div().size(px(3.0)).rounded_full().bg(Hsla { a: 0.6, ..c.subtle }));
+            .child(bg_live_dot(live, SharedString::from(format!("bg-live-{pane_id}"))));
+        for (i, k) in kinds.into_iter().enumerate() {
+            if i > 0 {
+                chip = chip.child(div().w(px(1.0)).h(px(11.0)).flex_shrink_0().bg(c.border_strong));
             }
-            chip = chip.child(div().flex().items_center().gap_1()
-                .child(div().font_family(mono).text_color(c.fg).child(watchers.to_string()))
-                .child(watcher_word));
+            chip = chip.child(k);
         }
-        chip = chip.child(Icon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown }).size(px(11.0)).text_color(c.subtle));
+        chip = chip.child(Icon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown }).size(px(12.0)).text_color(c.subtle));
         Some(chip.into_any_element())
     }
 
@@ -2065,27 +2055,22 @@ impl Root {
     /// every second), then explicit actions: "Open log" (the file viewer) and, for a chat's
     /// task, "Show in chat".
     fn render_bg_output(&self, pane_id: &str, item: &HeaderBgItem, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> Div {
+        use crate::ui::kit::{self, Look, Size};
         let mut lines = item.log_file.as_deref().map(|p| bg_log_tail(p, BG_OUTPUT_LINES)).unwrap_or_default();
         if lines.is_empty() {
             lines = item.recent_lines.iter().rev().take(BG_OUTPUT_LINES).rev().cloned().collect();
         }
-        let mut out = div().id(SharedString::from(format!("bg-out-{}", item.id))).max_h(px(180.0)).overflow_y_scroll().flex().flex_col().rounded_md().bg(c.app).border_1().border_color(c.edge).px_2().py_1p5()
-            .font_family(mono).text_size(px(10.5)).text_color(c.muted);
+        let mut out = div().id(SharedString::from(format!("bg-out-{}", item.id))).max_h(px(140.0)).overflow_y_scroll().flex().flex_col().rounded_lg().bg(c.app).border_1().border_color(c.border).px_2p5().py_2()
+            .font_family(mono).text_size(px(11.0)).text_color(c.muted);
         if lines.is_empty() {
             out = out.child(div().text_color(c.subtle).child("No output yet"));
         }
         for line in lines {
             out = out.child(div().whitespace_nowrap().overflow_hidden().child(line));
         }
-        let action = |id: String, icon: IconName, label: &'static str| {
-            div().id(SharedString::from(id)).flex().items_center().gap_1().h(px(20.0)).px_1p5().rounded_md().text_size(px(10.5)).text_color(c.subtle).cursor_pointer()
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .child(Icon::new(icon).size(px(10.0)))
-                .child(label)
-        };
-        let mut actions = div().flex().items_center().gap_1().pt_1();
+        let mut actions = div().flex().items_center().gap_1p5().pt_2();
         if let Some(path) = item.log_file.clone() {
-            actions = actions.child(action(format!("bg-open-log-{}", item.id), IconName::FileText, "Open log")
+            actions = actions.child(kit::labeled(c, SharedString::from(format!("bg-open-log-{}", item.id)), Some(IconName::FileText), "Open log", Look::Line, Size::Sm, true)
                 .tooltip(|window, cx| Tooltip::new("Open the whole log in the file viewer").build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.bg_popover = None;
@@ -2098,7 +2083,7 @@ impl Root {
         }
         if item.from_code {
             let (pid, id) = (pane_id.to_string(), item.id.clone());
-            actions = actions.child(action(format!("bg-in-chat-{}", item.id), IconName::MessageSquareText, "Show in chat")
+            actions = actions.child(kit::labeled(c, SharedString::from(format!("bg-in-chat-{}", item.id)), Some(IconName::MessageSquareText), "Show in chat", Look::Ghost, Size::Sm, true)
                 .tooltip(|window, cx| Tooltip::new("Show its output in the chat").build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.bg_popover = None;
@@ -2113,10 +2098,89 @@ impl Root {
                     cx.notify();
                 })));
         }
-        div().flex().flex_col().pl(px(38.0)).pr_2p5().pb_2().child(out).child(actions)
+        div().flex().flex_col().ml(px(33.0)).mt_2().child(out).child(actions)
     }
 
-    /// Anchored popover listing all running subagents & background shells for a pane, with log viewer and stop actions.
+    /// One popover row: a two-line header (title, then a status/last-output line) with the kind's
+    /// icon on the left and elapsed time, Stop and a chevron on the right; the output opens under it.
+    fn render_bg_row(&self, pane_id: &str, item: HeaderBgItem, c: Colors, mono: SharedString, now: u64, cx: &mut Context<Self>) -> Div {
+        use crate::ui::kit::{self, Look, Size};
+        let is_agent = item.agent.is_some();
+        let (icon, tint) = if is_agent {
+            (IconName::Bot, c.accent)
+        } else if item.persistent {
+            (IconName::Eye, c.warning)
+        } else {
+            (IconName::SquareTerminal, c.success)
+        };
+        let kind_label = match (&item.agent, &item.model) {
+            (Some(a), Some(m)) => Some(format!("{a} · {}", crate::code::names::model_name(m, None))),
+            (Some(a), None) => Some(a.clone()),
+            _ => None,
+        };
+        let elapsed = bg_clock(now.saturating_sub(item.started_at));
+        let last = if is_agent {
+            item.recent_lines.last().cloned().or_else(|| item.last.clone()).unwrap_or_else(|| "starting…".into())
+        } else {
+            item.log_file.as_deref().and_then(bg_log_last_line)
+                .or_else(|| item.description.clone())
+                .or_else(|| item.last.clone())
+                .unwrap_or_default()
+        };
+        let (stop_pid, stop_id, stop_code) = (pane_id.to_string(), item.id.clone(), item.from_code);
+        let expanded = self.bg_expanded.contains(&item.id);
+        let tip = item.description.clone().map(|d| format!("{d}\nClick to {} its output", if expanded { "hide" } else { "show" })).unwrap_or_else(|| format!("Click to {} its output", if expanded { "hide" } else { "show" }));
+        // Keyed by id, not position: the list re-renders every second and shifts as items
+        // start and end, and a click must stay on the row it began on.
+        let key = item.id.clone();
+        let toggle = item.id.clone();
+        // Shells say it runs in their second line (dot, "running", the last output); agents and
+        // watchers show their last output or command alone.
+        let sub = if is_agent || item.persistent {
+            div().truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(last)
+        } else {
+            div().flex().items_center().gap(px(5.0)).font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle)
+                .child(div().size(px(5.0)).flex_shrink_0().rounded_full().bg(c.success))
+                .child(div().truncate().child(if last.is_empty() { "running · shell".to_string() } else { format!("running · shell · {last}") }))
+        };
+        let title = div().truncate().text_size(if is_agent || item.persistent { T_MD } else { T_SM }).font_weight(FontWeight::MEDIUM).text_color(c.fg)
+            .when(!is_agent && !item.persistent, |d| d.font_family(mono.clone()))
+            .child(item.title.clone());
+        let header = div().id(SharedString::from(format!("bg-row-{key}"))).flex().items_center().gap(px(9.0)).min_h(px(26.0)).cursor_pointer()
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            // Shows or hides its output right here; the full log only opens from "Open log".
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.bg_expanded.remove(&toggle) {
+                    this.bg_expanded.insert(toggle.clone());
+                }
+                cx.notify();
+            }))
+            .child(div().size(px(24.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(c.hover).border_1().border_color(c.border).text_color(tint)
+                .child(Icon::new(icon).size(px(13.0))))
+            .child(div().flex_1().min_w_0().flex().flex_col().child(title).child(sub))
+            .when_some(kind_label, |d, l| d.child(div().flex_shrink_0().h(px(18.0)).flex().items_center().px_1p5().rounded(px(5.0)).border_1().border_color(c.border).text_size(px(10.5)).text_color(c.subtle).child(l)))
+            .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(elapsed))
+            .child(
+                kit::labeled(c, SharedString::from(format!("bg-stop-{key}")), Some(IconName::Square), "Stop", Look::Danger, Size::Sm, true)
+                    .tooltip(|window, cx| Tooltip::new("Stop this background task").build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.stop_bg_item(&stop_pid, &stop_id, stop_code, cx);
+                    })),
+            )
+            .child(Icon::new(if expanded { IconName::ChevronUp } else { IconName::ChevronDown }).size(px(12.0)).flex_shrink_0().text_color(c.subtle));
+        let mut row = div().flex().flex_col().rounded_lg().p_2().child(header);
+        if expanded {
+            row = row.bg(c.hover).child(self.render_bg_output(pane_id, &item, c, mono, cx));
+        } else {
+            row = row.hover(move |d| d.bg(c.hover));
+        }
+        row
+    }
+
+    /// Anchored popover listing all running subagents, background shells and watchers for a pane,
+    /// grouped by kind (labelled only when more than one kind runs), with log viewer and stop actions.
     pub(super) fn render_bg_popover(&mut self, c: &Colors, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (pane_id, anchor) = self.bg_popover.clone()?;
         let items = self.running_bg_items(&pane_id, cx);
@@ -2147,92 +2211,50 @@ impl Root {
         let c = *c;
         let mono = crate::fonts::mono(cx);
         let now = crate::code::state::now_ms();
-        let agents = items.iter().filter(|t| t.agent.is_some()).count();
-        let shells = items.len() - agents;
+        let (agents, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|t| t.agent.is_some());
+        let (watchers, shells): (Vec<_>, Vec<_>) = rest.into_iter().partition(|t| t.persistent);
+        let kinds = [!agents.is_empty(), !shells.is_empty(), !watchers.is_empty()].iter().filter(|k| **k).count();
         let win_w = window.viewport_size().width / px(1.0);
-        let width = 380.0_f32.min((win_w - 16.0).max(240.0));
+        let width = 420.0_f32.min((win_w - 16.0).max(240.0));
         let left = (anchor.x / px(1.0) - width + 40.0).clamp(8.0, (win_w - width - 8.0).max(8.0));
         let top = (anchor.y / px(1.0) + 14.0).max(40.0);
 
-        let mut head = div().flex().items_center().gap_2().px_3().py_2()
-            .child(div().flex_1().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("In the background"));
-        if agents > 0 {
-            head = head.child(div().flex().items_center().gap_1().rounded_full().bg(Hsla { a: 0.14, ..c.accent }).px_2().py(px(1.0)).text_size(px(10.5)).font_family(mono.clone()).text_color(c.accent)
-                .child(Icon::new(IconName::Bot).size(px(10.5)))
-                .child(agents.to_string()));
+        // Counts by kind: coloured like the row icons when several kinds run, a quiet hairline pill otherwise.
+        let pill = |icon: IconName, n: usize, color: Hsla| {
+            let (fg, bg) = if kinds > 1 { (color, Hsla { a: 0.13, ..color }) } else { (c.muted, c.hover) };
+            div().flex().items_center().gap_1().h(px(18.0)).px_1p5().rounded(px(5.0)).bg(bg).text_size(px(11.0)).font_family(mono.clone()).text_color(fg)
+                .when(kinds <= 1, |d| d.border_1().border_color(c.border))
+                .child(Icon::new(icon).size(px(11.0)))
+                .child(n.to_string())
+        };
+        let mut head = div().flex().items_center().gap_2().px_3p5().pt_2p5().pb_2()
+            .child(div().flex_1().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("In the background"));
+        if !agents.is_empty() {
+            head = head.child(pill(IconName::Bot, agents.len(), c.accent));
         }
-        if shells > 0 {
-            head = head.child(div().flex().items_center().gap_1().rounded_full().bg(Hsla { a: 0.14, ..c.success }).px_2().py(px(1.0)).text_size(px(10.5)).font_family(mono.clone()).text_color(c.success)
-                .child(Icon::new(IconName::SquareTerminal).size(px(10.5)))
-                .child(shells.to_string()));
+        if !shells.is_empty() {
+            head = head.child(pill(IconName::SquareTerminal, shells.len(), c.success));
+        }
+        if !watchers.is_empty() {
+            head = head.child(pill(IconName::Eye, watchers.len(), c.warning));
         }
 
-        let mut rows = div().id("bg-pop-list").flex().flex_col().gap_1().p_1p5().max_h(px(320.0)).overflow_y_scroll();
-        for item in items {
-            let is_agent = item.agent.is_some();
-            let kind_label = match (&item.agent, &item.model) {
-                (Some(a), Some(m)) => format!("{a} · {}", crate::code::names::model_name(m, None)),
-                (Some(a), None) => a.clone(),
-                (None, _) if item.persistent => "persistent".to_string(),
-                (None, _) => "shell".to_string(),
-            };
-            let elapsed_str = bg_clock(now.saturating_sub(item.started_at));
-            let sub_line = if is_agent {
-                item.recent_lines.last().cloned().or_else(|| item.last.clone()).unwrap_or_else(|| "starting…".into())
-            } else {
-                item.log_file.as_deref().and_then(bg_log_last_line)
-                    .or_else(|| item.description.clone())
-                    .or_else(|| item.last.clone())
-                    .unwrap_or_else(|| "running…".into())
-            };
-            let (stop_pid, stop_id, stop_code) = (pane_id.clone(), item.id.clone(), item.from_code);
-            let expanded = self.bg_expanded.contains(&item.id);
-            let tip = item.description.clone().map(|d| format!("{d}\nClick to {} its output", if expanded { "hide" } else { "show" })).unwrap_or_else(|| format!("Click to {} its output", if expanded { "hide" } else { "show" }));
-            // Keyed by id, not position: the list re-renders every second and shifts as items
-            // start and end, and a click must stay on the row it began on.
-            let key = item.id.clone();
-            let toggle = item.id.clone();
-            let header = div().id(SharedString::from(format!("bg-row-{key}"))).flex().flex_col().gap_1().rounded_lg().px_2p5().py_2().cursor_pointer().hover(move |d| d.bg(c.hover))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                // Shows or hides its output right here; the full log only opens from "Open log".
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.bg_expanded.remove(&toggle) {
-                        this.bg_expanded.insert(toggle.clone());
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div().flex().items_center().gap_2()
-                        .child(div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(Hsla { a: 0.14, ..if is_agent { c.accent } else { c.success } })
-                            .child(Icon::new(if is_agent { IconName::Bot } else { IconName::SquareTerminal }).size(px(11.0)).text_color(if is_agent { c.accent } else { c.success })))
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(item.title.clone()))
-                        .child(div().flex_shrink_0().rounded_sm().bg(c.hover).px_1p5().py(px(1.0)).text_size(px(10.0)).text_color(c.subtle).child(kind_label))
-                        .child(
-                            div().flex_shrink_0().flex().items_center().gap_1().text_size(px(10.5)).text_color(c.subtle)
-                                .child(spinner(c.accent, 11.0, SharedString::from(format!("bg-sp-{}", item.id))))
-                                .child("running"),
-                        )
-                        .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(elapsed_str))
-                        .child(
-                            div().id(SharedString::from(format!("bg-stop-{key}"))).flex_shrink_0().flex().items_center().gap_1().h(px(22.0)).px_2().rounded_md().bg(Hsla { a: 0.10, ..c.danger }).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c.danger).cursor_pointer()
-                                .hover(move |d| d.bg(Hsla { a: 0.22, ..c.danger }))
-                                .tooltip(|window, cx| Tooltip::new("Stop this background task").build(window, cx))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.stop_bg_item(&stop_pid, &stop_id, stop_code, cx);
-                                }))
-                                .child(Icon::new(IconName::Square).size(px(9.0)))
-                                .child("Stop"),
-                        )
-                        .child(Icon::new(if expanded { IconName::ChevronUp } else { IconName::ChevronDown }).size(px(11.0)).flex_shrink_0().text_color(c.subtle)),
-                )
-                .when(!expanded, |d| d.child(div().pl(px(28.0)).truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(sub_line)));
-            let mut row = div().flex().flex_col().child(header);
-            if expanded {
-                row = row.child(self.render_bg_output(&pane_id, &item, c, mono.clone(), cx));
+        let mut body = div().id("bg-pop-list").flex().flex_col().pb_1p5().px_1p5().max_h(px(460.0)).overflow_y_scroll();
+        let mut first = true;
+        for (label, group) in [("SUB-AGENTS", agents), ("SHELLS", shells), ("PERSISTENT WATCHERS", watchers)] {
+            if group.is_empty() {
+                continue;
             }
-            rows = rows.child(row);
+            if kinds > 1 {
+                if !first {
+                    body = body.child(div().h(px(1.0)).mx_2().my_1().bg(c.border));
+                }
+                body = body.child(div().px_2().pt_2().pb_1().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(label));
+            }
+            first = false;
+            for item in group {
+                body = body.child(self.render_bg_row(&pane_id, item, c, mono.clone(), now, cx));
+            }
         }
 
         Some(
@@ -2242,14 +2264,23 @@ impl Root {
                     cx.notify();
                 }))
                 .child(
-                    div().id("bg-popover").absolute().left(px(left)).top(px(top)).w(px(width)).overflow_hidden().rounded_xl().bg(c.raised).shadow_lg().occlude()
+                    div().id("bg-popover").absolute().left(px(left)).top(px(top)).w(px(width)).overflow_hidden().rounded_xl().bg(c.float).border_1().border_color(c.border_strong).shadow_lg().occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(head)
-                        .child(rows),
+                        .child(body),
                 )
                 .into_any_element(),
         )
     }
+}
+
+/// The chip's "live" dot: a small pulsing circle. Only a mounted one asks for frames.
+fn bg_live_dot(color: Hsla, id: SharedString) -> impl IntoElement {
+    div().size(px(6.0)).flex_shrink_0().rounded_full().bg(color).with_animation(
+        id,
+        Animation::new(Duration::from_millis(1800)).repeat().with_max_fps(20.0),
+        |d, t| d.opacity(0.35 + 0.65 * (0.5 + 0.5 * (t * std::f32::consts::TAU).cos())),
+    )
 }
 
 #[cfg(test)]
