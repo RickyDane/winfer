@@ -8,8 +8,14 @@ use crate::model::{AppState, Pane};
 use crate::status;
 use crate::terminal::{self, CodeHooks, Events, Session, SpawnSettings};
 use gpui_kit::{Context, Entity, EventEmitter};
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long one go at a long backlog of lines may hold the UI thread.
+const BACKLOG_SLICE: Duration = Duration::from_millis(8);
+/// The break between two goes, so a frame gets drawn in between.
+const BACKLOG_PAUSE: Duration = Duration::from_millis(4);
 
 /// What the pump receives: bytes from the process, or text typed into the pane from outside.
 enum Msg {
@@ -23,6 +29,11 @@ pub struct CodeModel {
     session: Arc<Session>,
     app: Entity<AppState>,
     lines: LineBuffer,
+    /// Lines read but not applied yet: a long history (a remote chat's replay) is applied a
+    /// slice per frame, so the window keeps drawing while it fills in.
+    backlog: VecDeque<String>,
+    /// A task is applying `backlog`.
+    draining: bool,
     /// Commands written before the process was up.
     pending: Vec<String>,
     flushing: bool,
@@ -96,6 +107,8 @@ impl CodeModel {
             session,
             app,
             lines: LineBuffer::default(),
+            backlog: VecDeque::new(),
+            draining: false,
             pending: Vec::new(),
             flushing: false,
             draft: String::new(),
@@ -126,7 +139,7 @@ impl CodeModel {
         let plan_sidebar = false;
         let mut state = CodeState::default();
         state.surface = crate::voice::surface(&pane_id);
-        let model = Self { pane_id: pane_id.clone(), state, session: session.clone(), app, lines: LineBuffer::default(), pending: Vec::new(), flushing: false, draft: String::new(), draft_rev: 0, draft_source: None, attachments: Vec::new(), plan_sidebar, screen_at: 0, mentions: Vec::new(), context_note: None, remote_peer: pane.remote.as_ref().map(|r| r.peer.clone()), uploading: None };
+        let model = Self { pane_id: pane_id.clone(), state, session: session.clone(), app, lines: LineBuffer::default(), backlog: VecDeque::new(), draining: false, pending: Vec::new(), flushing: false, draft: String::new(), draft_rev: 0, draft_source: None, attachments: Vec::new(), plan_sidebar, screen_at: 0, mentions: Vec::new(), context_note: None, remote_peer: pane.remote.as_ref().map(|r| r.peer.clone()), uploading: None };
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
                 let mut batch = vec![first];
@@ -216,12 +229,19 @@ impl CodeModel {
         let surface = std::mem::take(&mut self.state).surface;
         self.state.surface = surface;
         self.lines = LineBuffer::default();
+        self.backlog.clear();
         cx.notify();
     }
 
     /// The process exited (the app got `pty://exit` for this pane).
     pub fn on_exit(&mut self, code: u32, cx: &mut Context<Self>) {
-        self.state.apply(Ev::Exited { text: format!("WinferCode exited (code {code})") });
+        let text = format!("WinferCode exited (code {code})");
+        // After the history still being applied, not in the middle of it.
+        if !self.backlog.is_empty() {
+            self.backlog.push_back(serde_json::json!({ "type": "exited", "text": text }).to_string());
+            return;
+        }
+        self.state.apply(Ev::Exited { text });
         self.flush(cx);
         cx.notify();
     }
@@ -230,13 +250,51 @@ impl CodeModel {
         for msg in batch {
             match msg {
                 Msg::Bytes(bytes) => {
-                    for line in self.lines.push(&bytes) {
-                        if let Some(ev) = parse_line(&line) {
-                            self.on_event(ev, cx);
-                        }
-                    }
+                    let lines = self.lines.push(&bytes);
+                    self.backlog.extend(lines);
                 }
                 Msg::Input(data) => self.input(&data, cx),
+            }
+        }
+        self.apply_backlog(cx);
+    }
+
+    /// Applies what fits in a frame's share of `backlog` (all of a live chat's usual few lines)
+    /// and, if lines are left, carries on with the rest after the window has drawn.
+    fn apply_backlog(&mut self, cx: &mut Context<Self>) {
+        self.apply_slice(cx);
+        if self.backlog.is_empty() || self.draining {
+            return;
+        }
+        self.draining = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BACKLOG_PAUSE).await;
+                let more = this.update(cx, |m, cx| {
+                    if !m.backlog.is_empty() {
+                        m.apply_slice(cx);
+                    }
+                    m.draining = !m.backlog.is_empty();
+                    m.draining
+                });
+                if !more.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_slice(&mut self, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        let mut applied = 0usize;
+        while let Some(line) = self.backlog.pop_front() {
+            if let Some(ev) = parse_line(&line) {
+                self.on_event(ev, cx);
+            }
+            applied += 1;
+            if applied % 32 == 0 && started.elapsed() >= BACKLOG_SLICE {
+                break;
             }
         }
         self.flush(cx);

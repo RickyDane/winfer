@@ -533,13 +533,19 @@ pub struct LineBuffer {
 }
 
 impl LineBuffer {
+    /// The complete lines in `bytes` (with what an earlier push left unfinished). Linear in the
+    /// input: a replayed history can be megabytes of lines in one push.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
         self.buf.extend_from_slice(bytes);
         let mut lines = Vec::new();
-        while let Some(i) = self.buf.iter().position(|b| *b == b'\n' || *b == b'\r') {
-            let line: Vec<u8> = self.buf.drain(..=i).collect();
-            lines.push(String::from_utf8_lossy(&line[..line.len() - 1]).into_owned());
+        let mut start = 0;
+        for (i, b) in self.buf.iter().enumerate() {
+            if *b == b'\n' || *b == b'\r' {
+                lines.push(String::from_utf8_lossy(&self.buf[start..i]).into_owned());
+                start = i + 1;
+            }
         }
+        self.buf.drain(..start);
         lines
     }
 }
