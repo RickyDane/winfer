@@ -658,8 +658,7 @@ impl ViewerPanel {
             }
             s.viewer.active = Some(path.clone());
             if !background {
-                s.side_panel = Some(crate::model::SidePanel::Viewer);
-                s.browser_open = true;
+                s.show_side_panel(crate::model::SidePanel::Viewer);
             }
             cx.notify();
         });

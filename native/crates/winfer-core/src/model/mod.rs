@@ -502,7 +502,7 @@ impl View {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SidePanel {
     Browser,
     Device,
@@ -511,6 +511,14 @@ pub enum SidePanel {
 }
 
 impl SidePanel {
+    /// Every side panel module, in the order its tabs show.
+    pub const ALL: [Self; 4] = [Self::Browser, Self::Device, Self::Terminal, Self::Viewer];
+
+    /// The module a saved name names, if any.
+    pub fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.name() == s)
+    }
+
     fn parse(s: &str) -> Self {
         match s {
             "device" => Self::Device,
@@ -520,7 +528,7 @@ impl SidePanel {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Browser => "browser",
             Self::Device => "device",
@@ -654,6 +662,11 @@ pub struct AppState {
     pub run_times: HashMap<String, progress::RunTime>,
     /// Panes explicitly promoted from headless sub-threads into tiled panes (`pop_out`).
     pub popped_out_panes: Vec<String>,
+    /// Side panel modules shown in a window of their own instead of the side panel, kept across
+    /// launches (their windows open again on start).
+    pub popped_panels: Vec<SidePanel>,
+    /// A popped-out module something asked to show: the root view brings its window forward.
+    pub raise_panel: Option<SidePanel>,
     /// Threads grouped side by side from the sidebar (`groups.rs`).
     pub thread_groups: crate::groups::ThreadGroups,
     /// The group the overview shows instead of every thread (its group view).
@@ -664,13 +677,13 @@ pub struct AppState {
 }
 
 /// `ui` fields the typed state above owns; everything else round-trips through `rest`.
-const OWNED_UI: [&str; 39] = [
+const OWNED_UI: [&str; 40] = [
     "viewer", "remoteWorkspaces",
     "activeWorkspaceId", "sidebarOpen", "expandedWorkspaces", "browserOpen", "agentModels", "autoApprove",
     "systemPrompt", "enabledTools", "defaultProvider", "editor", "shortcuts", "browserWidth", "sidebarWidth", "sidePanel",
     "theme", "view", "terminalFontSize", "overviewLayout", "showPaneCost", "pageTabIconsOnly",
     "recentSessions", "paneTasks", "paneSetups", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
-    "headlessPanes", "parentPanes", "poppedOutPanes", "paneModels", "diffTree", "autoSettle", "autoSettleHours", "threadMarks",
+    "headlessPanes", "parentPanes", "poppedOutPanes", "poppedPanels", "paneModels", "diffTree", "autoSettle", "autoSettleHours", "threadMarks",
     "threadGroups", "activeGroup",
 ];
 
@@ -785,6 +798,22 @@ impl AppState {
         self.side_panel.unwrap_or(SidePanel::Browser)
     }
 
+    /// Whether a side panel module is in a window of its own.
+    pub fn is_popped(&self, panel: SidePanel) -> bool {
+        self.popped_panels.contains(&panel)
+    }
+
+    /// Shows a side panel module: its own window while it's popped out (the side panel stays as
+    /// it is), else the side panel on its tab.
+    pub fn show_side_panel(&mut self, panel: SidePanel) {
+        if self.is_popped(panel) {
+            self.raise_panel = Some(panel);
+        } else {
+            self.side_panel = Some(panel);
+            self.browser_open = true;
+        }
+    }
+
     pub fn browser_settings(&self) -> BrowserSettings {
         BrowserSettings::read(&self.rest)
     }
@@ -893,6 +922,12 @@ impl AppState {
         self.browser_width = num_of("browserWidth", DEFAULT_BROWSER_WIDTH);
         self.sidebar_width = num_of("sidebarWidth", DEFAULT_SIDEBAR_WIDTH);
         self.side_panel = Some(SidePanel::parse(&str_of("sidePanel").unwrap_or_default()));
+        self.popped_panels = Vec::new();
+        for p in list_of("poppedPanels").iter().filter_map(|n| SidePanel::from_name(n)) {
+            if !self.popped_panels.contains(&p) {
+                self.popped_panels.push(p);
+            }
+        }
         self.viewer = ui.get("viewer").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         self.theme = str_of("theme").unwrap_or_else(|| "dark".into());
         self.theme_mode = if str_of("themeMode").as_deref() == Some("system") { "system".into() } else { "manual".into() };
@@ -990,7 +1025,7 @@ impl AppState {
             "systemPrompt": self.system_prompt, "enabledTools": self.enabled_tools,
             "defaultProvider": self.default_provider, "editor": self.editor, "shortcuts": self.shortcuts,
             "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width, "diffTree": self.diff_tree, "autoSettle": self.auto_settle, "autoSettleHours": self.auto_settle_hours, "threadMarks": self.thread_marks,
-            "sidePanel": self.side_panel().name(), "viewer": self.viewer, "theme": self.theme, "themeMode": self.theme_mode, "themePicks": self.theme_picks, "accent": self.accent, "themeAccent": self.theme_accent, "view": self.view().name(),
+            "sidePanel": self.side_panel().name(), "poppedPanels": self.popped_panels.iter().map(|p| p.name()).collect::<Vec<_>>(), "viewer": self.viewer, "theme": self.theme, "themeMode": self.theme_mode, "themePicks": self.theme_picks, "accent": self.accent, "themeAccent": self.theme_accent, "view": self.view().name(),
             "terminalFontSize": self.terminal_font_size, "overviewLayout": self.overview.layout,
             "showPaneCost": self.show_pane_cost,
             "pageTabIconsOnly": self.page_tab_icons_only, "recentSessions": recent, "paneTasks": tasks,
@@ -2280,6 +2315,35 @@ mod tests {
 
         assert!(back.fold_back(&sub));
         assert!(back.popped_out_panes.is_empty());
+    }
+
+    #[test]
+    fn popped_panels_persist_and_show_raises_their_window() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        s.popped_panels = vec![SidePanel::Terminal, SidePanel::Viewer];
+
+        // A popped-out module is raised in its window; the side panel stays as it was.
+        s.show_side_panel(SidePanel::Viewer);
+        assert_eq!(s.raise_panel, Some(SidePanel::Viewer));
+        assert!(!s.browser_open);
+        // One still docked opens in the side panel.
+        s.show_side_panel(SidePanel::Device);
+        assert_eq!((s.side_panel(), s.browser_open), (SidePanel::Device, true));
+
+        let mut snap = s.snapshot();
+        assert_eq!(snap["ui"]["poppedPanels"], serde_json::json!(["terminal", "viewer"]));
+        let mut back = AppState::new();
+        back.hydrate(snap.clone());
+        assert_eq!(back.popped_panels, vec![SidePanel::Terminal, SidePanel::Viewer]);
+        assert_eq!(back.raise_panel, None);
+        assert!(!back.rest.contains_key("poppedPanels"), "owned, not kept as an unknown setting");
+
+        // Unknown names and repeats are dropped.
+        snap["ui"]["poppedPanels"] = serde_json::json!(["browser", "nope", "browser", "device"]);
+        let mut odd = AppState::new();
+        odd.hydrate(snap);
+        assert_eq!(odd.popped_panels, vec![SidePanel::Browser, SidePanel::Device]);
     }
 
     #[test]

@@ -336,26 +336,33 @@ fn snapshot_loop(window: AnyWindowHandle, cx: &mut App) {
     .detach();
 }
 
-/// The browser panel as the content of its own window.
-struct UndockedBrowser {
-    browser: Entity<BrowserPanel>,
-    state: Entity<AppState>,
+/// A side panel module (browser, devices, terminal, files) as the content of its own window.
+struct PoppedPanel {
+    panel: SidePanel,
     root: WeakEntity<Root>,
     /// The main window, where app shortcuts pressed here are run.
     main: AnyWindowHandle,
+    /// Redraws with the root view: the side terminal's tabs and the panel's state live there.
+    _root_changed: Option<Subscription>,
 }
 
-impl Render for UndockedBrowser {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = theme::colors(&self.state.read(cx).theme);
+impl Render for PoppedPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = self.panel;
+        let body = self.root.update(cx, |r, cx| r.render_popped_panel(panel, window, cx)).unwrap_or_else(|_| div().into_any_element());
         div()
             .size_full()
-            .child(super::hole::root_background(c.panel))
-            .text_color(c.fg)
-            .font_family(crate::fonts::sans(cx))
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                let _ = this.root.update(cx, |r, cx| {
+                    r.note_user_activity();
+                    // A click that reaches GPUI is outside the HTML webviews: keys belong to GPUI again.
+                    r.viewer.read(cx).reclaim_keyboard();
+                });
+            }))
             // App shortcuts (⌘K, ⌘⇧U, ⌘⇧C, …) work from this window too, unless the browser owns the key.
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if crate::ui::browser::shortcuts::browser_owns_keystroke(&event.keystroke, crate::ui::browser::shortcuts::MAC) {
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let _ = this.root.update(cx, |r, _| r.note_user_activity());
+                if panel == SidePanel::Browser && crate::ui::browser::shortcuts::browser_owns_keystroke(&event.keystroke, crate::ui::browser::shortcuts::MAC) {
                     return;
                 }
                 let root = this.root.clone();
@@ -364,12 +371,32 @@ impl Render for UndockedBrowser {
                     cx.stop_propagation();
                 }
             }))
-            .child(self.browser.clone())
+            .child(body)
     }
 }
 
-/// Where the undocked browser window was last, kept across launches (like the Tauri app's).
-mod browser_bounds {
+/// A side panel module's name, as its tab shows it.
+fn panel_title(panel: SidePanel) -> &'static str {
+    match panel {
+        SidePanel::Browser => "Browser",
+        SidePanel::Device => "Devices",
+        SidePanel::Terminal => "Terminal",
+        SidePanel::Viewer => "Files",
+    }
+}
+
+fn panel_icon(panel: SidePanel) -> IconName {
+    match panel {
+        SidePanel::Browser => IconName::Globe,
+        SidePanel::Device => IconName::Smartphone,
+        SidePanel::Terminal => IconName::SquareTerminal,
+        SidePanel::Viewer => IconName::FileText,
+    }
+}
+
+/// Where each popped-out module's window was last, kept across launches (like the Tauri app's).
+mod panel_bounds {
+    use crate::model::SidePanel;
     use gpui_kit::*;
     use serde::{Deserialize, Serialize};
     use tauri::Manager;
@@ -383,13 +410,18 @@ mod browser_bounds {
         height: f32,
     }
 
-    fn path() -> Option<std::path::PathBuf> {
-        crate::backend::app().path().app_data_dir().ok().map(|d| d.join("browser-window.json"))
+    fn path(panel: SidePanel) -> Option<std::path::PathBuf> {
+        // The browser keeps the file it always had.
+        let name = match panel {
+            SidePanel::Browser => "browser-window.json".to_string(),
+            p => format!("{}-window.json", p.name()),
+        };
+        crate::backend::app().path().app_data_dir().ok().map(|d| d.join(name))
     }
 
     /// The saved place, if it's still on a connected screen.
-    pub fn load(cx: &App) -> Option<Bounds<Pixels>> {
-        let b: Saved = serde_json::from_slice(&std::fs::read(path()?).ok()?).ok()?;
+    pub fn load(panel: SidePanel, cx: &App) -> Option<Bounds<Pixels>> {
+        let b: Saved = serde_json::from_slice(&std::fs::read(path(panel)?).ok()?).ok()?;
         if !(b.width >= 100.0 && b.height >= 100.0 && b.x.is_finite() && b.y.is_finite()) {
             return None;
         }
@@ -397,13 +429,13 @@ mod browser_bounds {
         cx.displays().iter().any(|d| d.bounds().intersects(&bounds)).then_some(bounds)
     }
 
-    pub fn save(window: &Window) {
+    pub fn save(panel: SidePanel, window: &Window) {
         let b = window.window_bounds().get_bounds();
         let saved = Saved { x: f32::from(b.origin.x), y: f32::from(b.origin.y), width: f32::from(b.size.width), height: f32::from(b.size.height) };
         if saved.width < 100.0 || saved.height < 100.0 {
             return;
         }
-        if let (Some(path), Ok(json)) = (path(), serde_json::to_vec(&saved)) {
+        if let (Some(path), Ok(json)) = (path(panel), serde_json::to_vec(&saved)) {
             let _ = std::fs::write(path, json);
         }
     }
@@ -560,8 +592,12 @@ pub struct Root {
     code_models: HashMap<String, Entity<CodeModel>>,
     code_views: HashMap<String, Entity<CodeView>>,
     code_choice: HashMap<String, bool>,
-    /// The browser panel's own window, while it's undocked.
-    browser_window: Option<AnyWindowHandle>,
+    /// The windows of the side panel modules popped out of it (`AppState::popped_panels`).
+    panel_windows: HashMap<SidePanel, AnyWindowHandle>,
+    /// The popped-out modules' windows were opened again after launch.
+    panels_restored: bool,
+    /// The main window, whose root view this is.
+    main_window: Option<AnyWindowHandle>,
     updates: updates_ui::UpdatesUi,
     /// Settings → Diagnostics: the list of usage data sent (telemetry.rs).
     pub(super) usage_info_open: bool,
@@ -673,6 +709,8 @@ impl Root {
         // or when the window closes first.
         cx.on_app_quit(|this, cx| {
             this.flush_save(cx);
+            // The popped-out modules' windows open again where they are now.
+            this.save_panel_bounds(cx);
             async {}
         })
         .detach();
@@ -688,6 +726,9 @@ impl Root {
         cx.observe(&state, move |this, _, cx| {
             *shared_workspaces.lock() = this.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| (w.id.clone(), w.name.clone())).collect();
             winfer_backend::browser::chrome::set_hardware_acceleration(this.state.read(cx).browser_settings().hardware_acceleration);
+            // Here, not in a render: the main window may be hidden while a module's window is shown.
+            this.restore_panel_windows(cx);
+            this.raise_requested_panel(cx);
             this.schedule_save(cx);
             cx.notify();
         })
@@ -851,7 +892,7 @@ impl Root {
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), branches_page: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), branches_page: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), panel_windows: HashMap::new(), panels_restored: false, main_window: Some(window.window_handle()), updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -1167,92 +1208,251 @@ impl Root {
         Some(view)
     }
 
+    /// The browser's own window, while it's popped out.
+    pub(super) fn browser_window(&self) -> Option<AnyWindowHandle> {
+        self.panel_windows.get(&SidePanel::Browser).copied()
+    }
+
     /// Moves the browser panel into a window of its own, or back into the side panel.
     /// `window` is the main window (shortcuts pressed in the browser's window are run there).
     pub(super) fn toggle_browser_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(handle) = self.browser_window.take() {
-            // Deferred: this may run from a key press in that very window, which is busy until it returns.
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, _| {
-                    browser_bounds::save(window);
-                    window.remove_window();
-                });
+        self.toggle_panel_window(SidePanel::Browser, window.window_handle(), cx);
+    }
+
+    /// Moves a side panel module into a window of its own, or back into the side panel.
+    /// `main` is the main window (shortcuts pressed in the module's window are run there).
+    pub(super) fn toggle_panel_window(&mut self, panel: SidePanel, main: AnyWindowHandle, cx: &mut Context<Self>) {
+        if self.panel_windows.contains_key(&panel) {
+            self.dock_panel(panel, cx);
+        } else {
+            self.pop_out_panel(panel, main, cx);
+        }
+    }
+
+    /// Puts a popped-out module back into the side panel, which shows it.
+    pub(super) fn dock_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
+        let Some(handle) = self.panel_windows.remove(&panel) else { return };
+        self.panel_docked(panel, cx);
+        // Deferred: this may run from a key press in that very window, which is busy until it returns.
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| {
+                panel_bounds::save(panel, window);
+                window.remove_window();
             });
-            self.browser.update(cx, |b, cx| {
+        });
+        self.update_state(cx, |s| {
+            s.popped_panels.retain(|p| *p != panel);
+            s.side_panel = Some(panel);
+            s.browser_open = true;
+        });
+        cx.notify();
+    }
+
+    /// What a module needs once it's out of its window again (the window itself may still be there).
+    fn panel_docked(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
+        match panel {
+            SidePanel::Browser => self.browser.update(cx, |b, cx| {
                 b.undocked = false;
                 cx.notify();
-            });
-            self.update_state(cx, |s| {
-                s.browser_open = true;
-                s.side_panel = Some(SidePanel::Browser);
-            });
-            cx.notify();
-            return;
+            }),
+            // Its HTML page is a native view inside that window: it goes with it, and the side panel builds its own.
+            SidePanel::Viewer => self.viewer.update(cx, |v, cx| v.release_html(cx)),
+            SidePanel::Device | SidePanel::Terminal => {}
         }
-        let (browser, root, state, main) = (self.browser.clone(), cx.entity().downgrade(), self.state.clone(), window.window_handle());
-        let bounds = browser_bounds::load(cx).unwrap_or_else(|| Bounds::centered(None, size(px(1100.0), px(800.0)), cx));
+    }
+
+    /// Opens a module's own window; `main` is the main window. The side panel stays as it is.
+    fn pop_out_panel(&mut self, panel: SidePanel, main: AnyWindowHandle, cx: &mut Context<Self>) {
+        let root = cx.entity().downgrade();
+        let state = self.state.clone();
+        let bounds = panel_bounds::load(panel, cx).unwrap_or_else(|| {
+            let (w, h) = match panel {
+                SidePanel::Browser | SidePanel::Viewer => (1100.0, 800.0),
+                SidePanel::Terminal => (820.0, 520.0),
+                SidePanel::Device => (460.0, 860.0),
+            };
+            Bounds::centered(None, size(px(w), px(h)), cx)
+        });
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(360.0), px(300.0))),
-            titlebar: Some(TitlebarOptions { title: Some("winfer browser".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some(format!("winfer {}", panel_title(panel).to_lowercase()).into()), ..Default::default() }),
             window_background: super::hole::window_background(),
             ..Default::default()
         };
         let opened = cx.open_window(options, move |window, cx| {
-            let (browser, root, state) = (browser.clone(), root.clone(), state.clone());
             window.on_window_should_close(cx, {
                 let root = root.clone();
                 move |window, cx| {
-                    // Closed by its own close button: the browser goes back into the side panel.
-                    browser_bounds::save(window);
+                    // Closed by its own close button: the module goes back into the side panel (shown or not, as it was).
+                    panel_bounds::save(panel, window);
                     let _ = root.update(cx, |this, cx| {
-                        this.browser_window = None;
-                        this.browser.update(cx, |b, cx| {
-                            b.undocked = false;
-                            cx.notify();
-                        });
+                        if this.panel_windows.remove(&panel).is_some() {
+                            this.panel_docked(panel, cx);
+                            this.update_state(cx, |s| s.popped_panels.retain(|p| *p != panel));
+                        }
                         cx.notify();
                     });
                     true
                 }
             });
-            let view = cx.new(|_| UndockedBrowser { browser, state, root, main });
+            let view = cx.new(|cx| {
+                // The browser redraws itself and only takes the theme from the state; the others'
+                // windows also show what the root view keeps (the side terminal's tabs, plugins' buttons).
+                let changed = match (panel, root.upgrade()) {
+                    (SidePanel::Browser, _) | (_, None) => cx.observe(&state, |_, _, cx| cx.notify()),
+                    (_, Some(root)) => cx.observe(&root, |_, _, cx| cx.notify()),
+                };
+                PoppedPanel { panel, root: root.clone(), main, _root_changed: Some(changed) }
+            });
             cx.new(|cx| gpui_kit::component::Root::new(view, window, cx).bg(transparent_black()))
         });
-        if let Ok(handle) = opened {
-            self.browser_window = Some(handle.into());
+        let Ok(handle) = opened else {
+            // It stays in the side panel (also when it was to open again after a launch).
+            self.update_state(cx, |s| s.popped_panels.retain(|p| *p != panel));
+            return;
+        };
+        self.panel_windows.insert(panel, handle.into());
+        if panel == SidePanel::Browser {
             self.browser.update(cx, |b, cx| {
                 b.undocked = true;
                 cx.notify();
             });
-            self.update_state(cx, |s| {
-                s.browser_open = true;
-                s.side_panel = Some(SidePanel::Browser);
-            });
-            cx.notify();
-        }
-    }
-
-    /// Shows the browser for a page about to open in it: its own window while it's undocked (the
-    /// side panel stays as it is), else the side panel's Browser tab.
-    pub(super) fn reveal_browser(&mut self, cx: &mut Context<Self>) {
-        if self.browser_window.is_some() {
-            self.raise_browser_window(cx);
-            return;
         }
         self.update_state(cx, |s| {
-            s.browser_open = true;
-            s.side_panel = Some(SidePanel::Browser);
+            if !s.popped_panels.contains(&panel) {
+                s.popped_panels.push(panel);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Opens the windows of the modules that were popped out when winfer last quit, once the
+    /// state is loaded. Not from a render: the main window may start hidden (desktop mode).
+    fn restore_panel_windows(&mut self, cx: &mut Context<Self>) {
+        if self.panels_restored || !self.state.read(cx).hydrated {
+            return;
+        }
+        let Some(main) = self.main_window else { return };
+        self.panels_restored = true;
+        let panels = self.state.read(cx).popped_panels.clone();
+        if panels.is_empty() {
+            return;
+        }
+        // Deferred: windows aren't opened from inside a render.
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |this, cx| {
+                for panel in panels {
+                    if !this.panel_windows.contains_key(&panel) {
+                        this.pop_out_panel(panel, main, cx);
+                    }
+                }
+            });
         });
     }
 
-    /// Brings the undocked browser window to the front.
-    pub(super) fn raise_browser_window(&self, cx: &mut Context<Self>) {
-        let Some(handle) = self.browser_window else { return };
+    /// Closes the popped-out modules' windows as the main window closes, leaving them popped out
+    /// (`AppState::popped_panels`), so they open again with it on the next launch.
+    pub(super) fn close_panel_windows(&mut self, cx: &mut Context<Self>) {
+        for (panel, handle) in self.panel_windows.drain() {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| {
+                    panel_bounds::save(panel, window);
+                    window.remove_window();
+                });
+            });
+        }
+    }
+
+    /// Remembers where each popped-out module's window is.
+    fn save_panel_bounds(&self, cx: &mut Context<Self>) {
+        for (panel, handle) in &self.panel_windows {
+            let panel = *panel;
+            let _ = handle.update(cx, |_, window, _| panel_bounds::save(panel, window));
+        }
+    }
+
+    /// Shows a popped-out module asked for by `AppState::show_side_panel`.
+    fn raise_requested_panel(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.state.read(cx).raise_panel else { return };
+        self.state.update(cx, |s, _| s.raise_panel = None);
+        if self.panel_windows.contains_key(&panel) {
+            self.raise_panel_window(panel, cx);
+        } else {
+            // Its window is gone (or not open yet): show it in the side panel.
+            self.update_state(cx, |s| {
+                s.side_panel = Some(panel);
+                s.browser_open = true;
+            });
+        }
+    }
+
+    /// Shows the browser for a page about to open in it: its own window while it's popped out
+    /// (the side panel stays as it is), else the side panel's Browser tab.
+    pub(super) fn reveal_browser(&mut self, cx: &mut Context<Self>) {
+        self.reveal_panel(SidePanel::Browser, cx);
+    }
+
+    /// Shows a module: its own window while it's popped out, else the side panel on its tab.
+    pub(super) fn reveal_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
+        if self.panel_windows.contains_key(&panel) {
+            self.raise_panel_window(panel, cx);
+            return;
+        }
+        self.update_state(cx, |s| {
+            s.side_panel = Some(panel);
+            s.browser_open = true;
+        });
+    }
+
+    /// Brings a popped-out module's window to the front.
+    pub(super) fn raise_panel_window(&self, panel: SidePanel, cx: &mut Context<Self>) {
+        let Some(handle) = self.panel_windows.get(&panel).copied() else { return };
         // Deferred: this may run from a key press in that very window.
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
         });
+    }
+
+    /// A popped-out module's window content: the module, under a header with its name and a
+    /// button that docks it back (the browser has that button in its own toolbar).
+    fn render_popped_panel(&mut self, panel: SidePanel, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let c = theme::colors(&self.state.read(cx).theme);
+        let sans = crate::fonts::sans(cx);
+        if panel == SidePanel::Browser {
+            return div().size_full().child(super::hole::root_background(c.panel)).text_color(c.fg).font_family(sans).child(self.browser.clone()).into_any_element();
+        }
+        let body: AnyElement = match panel {
+            SidePanel::Viewer => {
+                // This window has nothing drawn over the viewer: its HTML pages may show (here).
+                self.viewer.update(cx, |v, cx| v.set_html_allowed(true, window, cx));
+                self.viewer.clone().into_any_element()
+            }
+            SidePanel::Terminal => self.render_side_terminal(&c, cx),
+            SidePanel::Device | SidePanel::Browser => self.android.clone().into_any_element(),
+        };
+        let header = div().flex().items_center().gap(theme::SP_1).h(theme::H_HEADER).flex_shrink_0().px(theme::SP_4).border_b_1().border_color(c.edge)
+            .child(Icon::new(panel_icon(panel)).size(theme::ICON_SM).text_color(c.muted))
+            .child(div().pl(theme::SP_1).text_size(theme::T_SM).text_color(c.fg).child(panel_title(panel)))
+            .child(div().flex_1())
+            .children(if panel == SidePanel::Device { self.render_panel_actions("android", c, cx) } else { Vec::new() })
+            .child(
+                crate::ui::kit::icon_button(c, "dock-panel", false)
+                    .tooltip(crate::ui::code_view::tip("Dock back into the side panel"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.dock_panel(panel, cx)))
+                    .child(Icon::new(IconName::PanelRight).size(theme::ICON_SM)),
+            );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(super::hole::root_background(c.panel))
+            .text_color(c.fg)
+            .font_family(sans)
+            .child(header)
+            .child(div().relative().flex_1().min_h_0().overflow_hidden().child(super::hole::background(c.app, Corners::default())).child(body))
+            .into_any_element()
     }
 
     fn forget_code(&mut self, id: &str) {
@@ -1507,37 +1707,63 @@ impl Root {
             .into_any_element()
     }
 
-    fn render_side_panel(&mut self, c: &Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn render_side_panel(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let c = *c;
         let panel = self.state.read(cx).side_panel();
-        let tab = |this: &Self, cx: &mut Context<Self>, id: &'static str, icon: IconName, label: &'static str, target: SidePanel| {
-            let _ = this;
+        let popped = self.panel_windows.contains_key(&panel);
+        let tab = |this: &Self, cx: &mut Context<Self>, id: &'static str, target: SidePanel| {
             let active = panel == target;
             crate::ui::kit::chip(c, id, active)
-                .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::SidePanel { panel: target, show: true }, window, cx)))
-                .child(Icon::new(icon).size(theme::ICON_SM))
-                .child(label)
+                // A tab always switches the side panel, also to a module in its own window (it then
+                // offers to show or dock that window).
+                .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| {
+                    s.side_panel = Some(target);
+                    s.browser_open = true;
+                })))
+                .child(Icon::new(panel_icon(target)).size(theme::ICON_SM))
+                .child(panel_title(target))
+                .when(this.panel_windows.contains_key(&target), |d| d.child(Icon::new(IconName::AppWindow).size(theme::ICON_XS).text_color(c.subtle)))
         };
+        let main = window.window_handle();
         let header = div().flex().items_center().gap(theme::SP_1).h(theme::H_HEADER).flex_shrink_0().px(theme::SP_4).border_b_1().border_color(c.edge)
-            .child(tab(self, cx, "side-browser", IconName::Globe, "Browser", SidePanel::Browser))
-            .child(tab(self, cx, "side-device", IconName::Smartphone, "Devices", SidePanel::Device))
-            .child(tab(self, cx, "side-terminal", IconName::SquareTerminal, "Terminal", SidePanel::Terminal))
-            .child(tab(self, cx, "side-viewer", IconName::FileText, "Files", SidePanel::Viewer))
+            .child(tab(self, cx, "side-browser", SidePanel::Browser))
+            .child(tab(self, cx, "side-device", SidePanel::Device))
+            .child(tab(self, cx, "side-terminal", SidePanel::Terminal))
+            .child(tab(self, cx, "side-viewer", SidePanel::Viewer))
             .child(div().flex_1())
             .children(match panel {
+                _ if popped => Vec::new(),
                 SidePanel::Browser => self.render_panel_actions("browser", c, cx),
                 SidePanel::Device => self.render_panel_actions("android", c, cx),
                 _ => Vec::new(),
+            })
+            // The browser has this button in its own toolbar.
+            .when(!popped && panel != SidePanel::Browser, |d| {
+                d.child(
+                    crate::ui::kit::icon_button(c, "pop-out-panel", true)
+                        .tooltip(crate::ui::code_view::tip(match panel {
+                            SidePanel::Device => "Pop the devices out into their own window",
+                            SidePanel::Terminal => "Pop the terminal out into its own window",
+                            _ => "Pop the files out into their own window",
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_panel_window(panel, main, cx)))
+                        .child(Icon::new(IconName::AppWindow).size(theme::ICON_SM)),
+                )
             });
         let body: AnyElement = match panel {
-            SidePanel::Browser if self.browser_window.is_some() => div().size_full().flex().flex_col().items_center().justify_center().gap_2().text_xs().text_color(c.muted)
+            _ if popped => div().size_full().flex().flex_col().items_center().justify_center().gap_2().text_xs().text_color(c.muted)
                 .child(Icon::new(IconName::AppWindow).size(px(20.0)))
-                .child("The browser is in its own window.")
+                .child(format!("{} {} in {} own window.", match panel {
+                    SidePanel::Browser => "The browser",
+                    SidePanel::Device => "The devices",
+                    SidePanel::Terminal => "The terminal",
+                    SidePanel::Viewer => "The files",
+                }, if matches!(panel, SidePanel::Device | SidePanel::Viewer) { "are" } else { "is" }, if matches!(panel, SidePanel::Device | SidePanel::Viewer) { "their" } else { "its" }))
                 .child(div().flex().gap_2()
-                    .child(div().id("show-browser-window").rounded_md().border_1().border_color(c.edge).px_3().py_1().cursor_pointer().text_color(c.fg).hover(move |d| d.bg(c.hover))
-                        .on_click(cx.listener(|this, _, _, cx| this.raise_browser_window(cx))).child("Show window"))
-                    .child(div().id("dock-browser").rounded_md().border_1().border_color(c.edge).px_3().py_1().cursor_pointer().text_color(c.fg).hover(move |d| d.bg(c.hover))
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_browser_window(window, cx))).child("Dock it back")))
+                    .child(div().id("show-panel-window").rounded_md().border_1().border_color(c.edge).px_3().py_1().cursor_pointer().text_color(c.fg).hover(move |d| d.bg(c.hover))
+                        .on_click(cx.listener(move |this, _, _, cx| this.raise_panel_window(panel, cx))).child("Show window"))
+                    .child(div().id("dock-panel-back").rounded_md().border_1().border_color(c.edge).px_3().py_1().cursor_pointer().text_color(c.fg).hover(move |d| d.bg(c.hover))
+                        .on_click(cx.listener(move |this, _, _, cx| this.dock_panel(panel, cx))).child("Dock it back")))
                 .into_any_element(),
             SidePanel::Browser => self.browser.clone().into_any_element(),
             SidePanel::Viewer => self.viewer.clone().into_any_element(),
@@ -2790,13 +3016,18 @@ impl Render for Root {
             _ => self.render_tiles(tree, zoomed, &threads, &c, window, cx),
         };
         let indicator = self.drop_indicator(&c, cx);
-        let device_on = side_open && self.state.read(cx).side_panel() == SidePanel::Device;
+        // A module is on screen in the side panel on its tab, or in its own window.
+        let shows = |this: &Self, panel: SidePanel, cx: &App| (side_open && this.state.read(cx).side_panel() == panel) || this.panel_windows.contains_key(&panel);
+        let device_on = shows(self, SidePanel::Device, cx);
         self.android.update(cx, |a, cx| a.set_visible(device_on, cx));
-        let browser_on = (side_open && self.state.read(cx).side_panel() == SidePanel::Browser) || self.browser_window.is_some();
+        let browser_on = shows(self, SidePanel::Browser, cx);
         self.browser.update(cx, |b, cx| b.set_visible(browser_on, window, cx));
-        let viewer_on = side_open && self.state.read(cx).side_panel() == SidePanel::Viewer && !self.modal_layer_open(cx);
-        self.viewer.update(cx, |v, cx| v.set_html_allowed(viewer_on, window, cx));
-        let mut side_panel = side_open.then(|| self.render_side_panel(&c, cx));
+        // In its own window the viewer's HTML pages are placed by that window's render.
+        if !self.panel_windows.contains_key(&SidePanel::Viewer) {
+            let viewer_on = side_open && self.state.read(cx).side_panel() == SidePanel::Viewer && !self.modal_layer_open(cx);
+            self.viewer.update(cx, |v, cx| v.set_html_allowed(viewer_on, window, cx));
+        }
+        let mut side_panel = side_open.then(|| self.render_side_panel(&c, window, cx));
         let palette = self.render_palette(&c, cx);
         let sheet = self.render_cheat_sheet(&c, cx);
         let question = self.render_question(&c, cx);

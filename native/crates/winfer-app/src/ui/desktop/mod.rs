@@ -216,6 +216,8 @@ impl Root {
         window.on_window_should_close(cx, move |window, cx| {
             root.update(cx, |this, cx| {
                 if !this.desktop_prefs(cx).on {
+                    // The modules' own windows go with it; they're still popped out on the next launch.
+                    this.close_panel_windows(cx);
                     return true;
                 }
                 this.hide_main(window, cx);

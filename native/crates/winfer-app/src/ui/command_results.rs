@@ -667,7 +667,9 @@ impl Root {
             C::SidePanel { panel, show } => {
                 self.execute(C::SidePanel { panel, show }, window, cx);
                 let s = self.state.read(cx);
-                Ok(if s.browser_open && s.side_panel() == panel { format!("Showing the {} in the side panel.", side_panel_label(panel)) } else { "Side panel hidden.".into() })
+                Ok(if s.is_popped(panel) {
+                    format!("Showing the {} in its own window.", side_panel_label(panel))
+                } else if s.browser_open && s.side_panel() == panel { format!("Showing the {} in the side panel.", side_panel_label(panel)) } else { "Side panel hidden.".into() })
             }
             C::Theme(id) => {
                 self.execute(C::Theme(id.clone()), window, cx);

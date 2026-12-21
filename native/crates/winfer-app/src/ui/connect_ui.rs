@@ -2190,10 +2190,7 @@ impl Root {
         {
             self.connect.dev_browser = true;
             if self.browser.update(cx, |b, cx| b.show_server(&peer, ws.as_deref(), cx)) {
-                self.update_state(cx, |s| {
-                    s.browser_open = true;
-                    s.side_panel = Some(crate::model::SidePanel::Browser);
-                });
+                self.reveal_browser(cx);
             }
         }
         // Development aid: unpair the first server's first phone, as its Unpair button does
@@ -2502,10 +2499,7 @@ impl Root {
 
     pub(super) fn browse_remote_files(&mut self, peer: &str, ws: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let start = ws.and_then(|id| self.connect.mirrors.get(peer)?.workspace_roots.get(id).cloned());
-        self.update_state(cx, |s| {
-            s.browser_open = true;
-            s.side_panel = Some(crate::model::SidePanel::Viewer);
-        });
+        self.reveal_panel(crate::model::SidePanel::Viewer, cx);
         let peer = peer.to_string();
         self.viewer.update(cx, |v, cx| v.browse_remote(Some(peer), start, window, cx));
     }

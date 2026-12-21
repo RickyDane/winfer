@@ -1178,10 +1178,7 @@ impl Root {
             C::BrowserCloseTab => self.browser.update(cx, |b, _| b.close_current()),
             C::BrowserHistory(delta) => self.browser.update(cx, |b, cx| b.go(delta, cx)),
             C::BrowserPick => {
-                self.update_state(cx, |s| {
-                    s.browser_open = true;
-                    s.side_panel = Some(SidePanel::Browser);
-                });
+                self.reveal_browser(cx);
                 self.browser.update(cx, |b, cx| b.toggle_pick(cx));
             }
             C::LiveVoice => self.toggle_voice(window, cx),
@@ -1191,7 +1188,7 @@ impl Root {
             C::ShowReleaseNotes(available) => self.show_release_notes(available, cx),
             C::BrowserUndock => self.toggle_browser_window(window, cx),
             C::BrowserFocusUrl => {
-                if let Some(handle) = self.browser_window {
+                if let Some(handle) = self.browser_window() {
                     // In its own window: bring that forward and focus the address bar there.
                     let browser = self.browser.clone();
                     cx.defer(move |cx| {
@@ -1229,6 +1226,8 @@ impl Root {
             C::SetSidebar(show) => self.update_state(cx, |s| s.sidebar_open = show),
             C::SetThreadDensity(density) => self.update_state(cx, |s| density.write(s)),
             C::SetBrowser(show) => self.update_state(cx, |s| s.browser_open = show),
+            // A module in its own window: that window comes forward (the side panel stays as it is).
+            C::SidePanel { panel, .. } if self.panel_windows.contains_key(&panel) => self.raise_panel_window(panel, cx),
             C::SidePanel { panel, show } => self.update_state(cx, |s| {
                 if !show && s.browser_open && s.side_panel() == panel {
                     s.browser_open = false;

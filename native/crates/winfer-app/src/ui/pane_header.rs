@@ -2090,10 +2090,7 @@ impl Root {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.bg_popover = None;
                     this.viewer.update(cx, |v, cx| v.open(path.clone(), None, false, cx));
-                    this.update_state(cx, |s| {
-                        s.browser_open = true;
-                        s.side_panel = Some(SidePanel::Viewer);
-                    });
+                    this.reveal_panel(SidePanel::Viewer, cx);
                 })));
         }
         if item.from_code {
