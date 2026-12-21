@@ -613,6 +613,8 @@ pub struct AppState {
     pub sidebar_width: f64,
     /// The diff view lists changed files as a folder tree.
     pub diff_tree: bool,
+    /// The Git page shows branches and pull requests as a grid of cards, not a list.
+    pub git_grid: bool,
     /// Threads untouched for `auto_settle_hours` move to Settled by themselves.
     pub auto_settle: bool,
     pub auto_settle_hours: u32,
@@ -664,14 +666,14 @@ pub struct AppState {
 }
 
 /// `ui` fields the typed state above owns; everything else round-trips through `rest`.
-const OWNED_UI: [&str; 39] = [
+const OWNED_UI: [&str; 40] = [
     "viewer", "remoteWorkspaces",
     "activeWorkspaceId", "sidebarOpen", "expandedWorkspaces", "browserOpen", "agentModels", "autoApprove",
     "systemPrompt", "enabledTools", "defaultProvider", "editor", "shortcuts", "browserWidth", "sidebarWidth", "sidePanel",
     "theme", "view", "terminalFontSize", "overviewLayout", "showPaneCost", "pageTabIconsOnly",
     "recentSessions", "paneTasks", "paneSetups", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
     "headlessPanes", "parentPanes", "poppedOutPanes", "paneModels", "diffTree", "autoSettle", "autoSettleHours", "threadMarks",
-    "threadGroups", "activeGroup",
+    "threadGroups", "activeGroup", "gitGrid",
 ];
 
 #[derive(Clone, Debug)]
@@ -762,6 +764,7 @@ impl AppState {
             browser_width: DEFAULT_BROWSER_WIDTH,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             diff_tree: false,
+            git_grid: true,
             auto_settle: true,
             auto_settle_hours: crate::settle::DEFAULT_HOURS,
             thread_marks: Default::default(),
@@ -873,6 +876,7 @@ impl AppState {
         self.focused_pane_id = active.and_then(|i| first_pane(Some(&workspaces[i])));
         self.sidebar_open = bool_of("sidebarOpen", true);
         self.diff_tree = bool_of("diffTree", false);
+        self.git_grid = bool_of("gitGrid", true);
         self.auto_settle = bool_of("autoSettle", true);
         self.auto_settle_hours = ui.get("autoSettleHours").and_then(Value::as_u64).map_or(crate::settle::DEFAULT_HOURS, |h| h.clamp(1, 24 * 90) as u32);
         self.thread_marks = ui.get("threadMarks").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
@@ -989,7 +993,7 @@ impl AppState {
             "agentModels": self.agent_models, "paneNotes": self.pane_notes.iter().filter(|(id, _)| open.contains(&id.as_str())).collect::<HashMap<_, _>>(), "autoApprove": self.auto_approve,
             "systemPrompt": self.system_prompt, "enabledTools": self.enabled_tools,
             "defaultProvider": self.default_provider, "editor": self.editor, "shortcuts": self.shortcuts,
-            "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width, "diffTree": self.diff_tree, "autoSettle": self.auto_settle, "autoSettleHours": self.auto_settle_hours, "threadMarks": self.thread_marks,
+            "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width, "diffTree": self.diff_tree, "gitGrid": self.git_grid, "autoSettle": self.auto_settle, "autoSettleHours": self.auto_settle_hours, "threadMarks": self.thread_marks,
             "sidePanel": self.side_panel().name(), "viewer": self.viewer, "theme": self.theme, "themeMode": self.theme_mode, "themePicks": self.theme_picks, "accent": self.accent, "themeAccent": self.theme_accent, "view": self.view().name(),
             "terminalFontSize": self.terminal_font_size, "overviewLayout": self.overview.layout,
             "showPaneCost": self.show_pane_cost,

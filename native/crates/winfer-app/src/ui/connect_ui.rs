@@ -2394,7 +2394,7 @@ impl Root {
             div().id("machine-strip").flex().flex_col().gap(px(7.0)).mx_1().mb_1().px_2().py(px(7.0)).rounded(R_MD).border_1().border_color(c.edge).bg(super::sidebar::card_bg(c))
                 .text_size(T_SM).text_color(if m.up() { c.fg } else { c.muted })
                 .cursor_pointer().hover(move |d| d.bg(c.hover))
-                .hoverable_tooltip(move |_, cx| cx.new(|_| card.clone()).into())
+                .hoverable_tooltip(move |_, cx| card.open(cx))
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                     let items = this.machine_menu(&peer, None);
                     if ready && !items.is_empty() {
