@@ -759,9 +759,9 @@ impl CodeView {
             // The answer is markdown, as in the chat.
             let answer = match (b.answer, b.error) {
                 (Some(a), _) => div().w_full().min_w_0().text_size(T_MD).line_height(relative(1.6)).text_color(crate::theme::alpha(c.fg, 0.92))
-                    .child(gpui_kit::component::text::TextView::markdown(SharedString::from(format!("btw-{}", b.id)), SharedString::from(a)).style(super::code_view::md_style(c)).selectable(true)),
-                (_, Some(e)) => div().text_size(T_MD).text_color(c.danger).whitespace_normal().child(e),
-                _ => div().text_size(T_MD).text_color(c.muted).child("Thinking…"),
+                    .child(gpui_kit::component::text::TextView::markdown(SharedString::from(format!("btw-{}", b.id)), SharedString::from(a)).style(super::code_view::md_style(c)).selectable(true)).into_any_element(),
+                (_, Some(e)) => div().text_size(T_MD).text_color(c.danger).whitespace_normal().child(e).into_any_element(),
+                _ => shimmer_text("Thinking…", format!("btw-think-{}", b.id), c.muted, c.fg, T_MD).into_any_element(),
             };
             out = out.child(div().flex().flex_col().gap_1p5().when(i > 0, |d| d.pt_4().border_t_1().border_color(c.border))
                 .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(b.question))
@@ -769,6 +769,22 @@ impl CodeView {
         }
         out.into_any_element()
     }
+}
+
+/// Text whose colour sweeps left to right as a soft gradient highlight (muted → bright → muted), so a pending state reads as live.
+fn shimmer_text(text: &'static str, id: String, base: Hsla, peak: Hsla, size: Pixels) -> impl IntoElement {
+    let n = text.chars().count().max(2);
+    div().flex().flex_row().text_size(size).whitespace_nowrap().with_animation(SharedString::from(id), Animation::new(std::time::Duration::from_millis(1800)).repeat().with_max_fps(30.0), move |d, t| {
+        // Head travels past both ends so the band fully enters and leaves.
+        let head = -0.35 + 1.7 * t;
+        d.children(text.chars().enumerate().map(|(i, ch)| {
+            let x = i as f32 / (n - 1) as f32;
+            let k = (1.0 - (x - head).abs() / 0.35).max(0.0);
+            let k = k * k * (3.0 - 2.0 * k);
+            let col = Hsla { h: base.h + (peak.h - base.h) * k, s: base.s + (peak.s - base.s) * k, l: base.l + (peak.l - base.l) * k, a: base.a + (peak.a - base.a) * k };
+            div().text_color(col).child(ch.to_string())
+        }))
+    })
 }
 
 #[cfg(test)]
