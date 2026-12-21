@@ -117,6 +117,11 @@ pub fn thread(pane: &str, limit: usize) -> Option<Vec<Value>> {
     Some(list)
 }
 
+/// The chat's tool call `id` (a copy), for the picture or page its row shows.
+pub fn tool_item(pane: &str, id: &str) -> Option<winfer_core::code::state::Item> {
+    mobile::tool_item(&CHATS.lock().get(pane)?.state, id)
+}
+
 /// The last `lines` lines of the chat as text, as `read_pane` shows a WinferCode pane (its
 /// screen is only the event stream); None when `pane` isn't a chat seen here.
 pub fn transcript(pane: &str, lines: usize) -> Option<String> {

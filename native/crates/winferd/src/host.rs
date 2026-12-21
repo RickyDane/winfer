@@ -634,6 +634,18 @@ impl Host {
                     send_to(&peer, answer);
                 });
             }
+            // The picture or page of a `show_image` / `show_html` row (`toolId` is the row's id).
+            "media" => {
+                let pane = msg["paneId"].as_str().unwrap_or_default();
+                let Some(item) = crate::chats::tool_item(pane, msg["toolId"].as_str().unwrap_or_default()) else { return reply(no("That message is gone.")) };
+                let (vars, dark) = winfer_core::code::mobile::theme_of(&msg["vars"], msg["dark"].as_bool().unwrap_or(true));
+                let (peer, id) = (peer.to_string(), msg["id"].clone());
+                std::thread::spawn(move || {
+                    let mut answer = winfer_core::code::mobile::media(&item, &vars, dark).unwrap_or_else(|e| json!({"t": "ack", "ok": false, "error": e}));
+                    answer["id"] = id;
+                    send_to(&peer, answer);
+                });
+            }
             "tool.call" if msg["name"] == "add_workspace" => {
                 // A clone takes a while: answered from its own thread.
                 let (peer, msg) = (peer.to_string(), msg.clone());

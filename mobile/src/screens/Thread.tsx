@@ -24,6 +24,7 @@ import { backendOf, effortLabel } from "../ui/models";
 import { hasPanel, paneWorkspace } from "./Overview";
 import { findTaskOrchestratorPane } from "./tasks";
 import { VizReport } from "./Viz";
+import { MediaRow } from "./Media";
 import { has } from "../features";
 import { FormTakeover } from "../ui/FormTakeover";
 import { PlanBlock, PrChip } from "../ui/ExtraBits";
@@ -696,6 +697,12 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
       feed.push(
         <div key={m.id} className="viz-wrap">
           <VizReport report={m.report} />
+        </div>,
+      );
+    else if (m.media)
+      feed.push(
+        <div key={m.id} className="viz-wrap">
+          <MediaRow client={client} paneId={paneId} msg={m} media={m.media} />
         </div>,
       );
     else if (m.role === "bg")
