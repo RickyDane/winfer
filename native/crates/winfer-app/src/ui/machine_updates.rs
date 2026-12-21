@@ -4,7 +4,7 @@
 //! of them.
 
 use super::machines::MachineView;
-use super::settings_kit::{alpha, badge, orow, rows, sect, section_head};
+use super::settings_kit::{badge, orow, rows, sect, section_head};
 use super::settings_system::{Look, button};
 use super::updates_ui::spinning_icon;
 use super::*;
@@ -507,12 +507,12 @@ impl Root {
             _ => (c.muted, format!("winfer doesn't know how to update {} there", a.name)),
         };
         let m = m.clone();
-        div().id(SharedString::from(format!("mu-agent-{}-{}", m.peer, a.id))).h(px(20.0)).flex().items_center().gap(SP_2).px(SP_3).rounded(px(5.0)).bg(alpha(color, 0.12)).text_size(T_XS).text_color(color)
+        div().id(SharedString::from(format!("mu-agent-{}-{}", m.peer, a.id))).h(px(20.0)).flex().items_center().gap(SP_2).text_size(T_XS).text_color(color)
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(crate::ui::code_pickers::mark(c, &a.id, 12.0, 1.0))
             .child(format!("{} {}", a.name, versions(a)))
             .when(standing == Standing::Running, |d| d.child(spinning_icon(IconName::LoaderCircle, 10.0, None, SharedString::from(format!("mu-spin-{}-{}", m.peer, a.id)))))
-            .when(clickable, |d| d.cursor_pointer().hover(move |d| d.bg(alpha(color, 0.22)))
+            .when(clickable, |d| d.cursor_pointer().hover(move |d| d.text_color(c.fg))
                 .on_click(cx.listener(move |this, _, window, cx| this.update_machines(vec![(m.clone(), vec![step.clone()])], window, cx))))
             .into_any_element()
     }
