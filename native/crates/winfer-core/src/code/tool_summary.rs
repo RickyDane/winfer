@@ -55,7 +55,7 @@ fn winfer_summary(tool: &str, input: &Value) -> Option<String> {
         "fork_task" => task(" · ", s("context")),
         "set_task_model" => task(" → ", s("model")),
         "start_task" => s("goal"),
-        "update_app" => s("action"),
+        "update_app" | "update_machines" => s("action"),
         "read_pane" | "send_to_pane" | "answer_agent" => {
             let pane = s("pane");
             if pane.is_empty() { pane } else { format!("pane {pane}") }

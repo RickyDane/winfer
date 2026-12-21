@@ -120,6 +120,8 @@ mod settings_connect;
 mod connect_ui;
 #[path = "machines.rs"]
 pub(crate) mod machines;
+#[path = "machine_updates.rs"]
+mod machine_updates;
 #[path = "connect_folder.rs"]
 mod connect_folder;
 #[path = "memory_ui.rs"]

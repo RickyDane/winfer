@@ -199,6 +199,8 @@ pub(super) struct ConnectClient {
     pub mirrors: HashMap<String, Mirror>,
     /// What each paired machine is and how it's doing (`machine.get`), and its link over time.
     pub machines: super::machines::Machines,
+    /// What each can update, and the updates under way there.
+    pub updates: super::machine_updates::MachineUpdates,
     /// Sessions there whose thread was closed here (peer, pane): not listed again while they run.
     pub dismissed: HashMap<(String, String), Instant>,
     /// This machine's threads as the others were last told, and when.
@@ -326,7 +328,8 @@ pub(super) fn agent_tools() -> Vec<Value> {
             "text": {"type": "string", "description": "For send: what to tell the agent"}
         }, "required": ["review", "action"]}}),
         json!({"name": "machine_usage", "description": "A paired machine's agent usage limits: per agent and account, how much is left of each window and when it resets.", "inputSchema": {"type": "object", "properties": {"machine": machine}, "required": ["machine"]}}),
-        json!({"name": "update_server", "description": "Update a paired winfer server (winferd) to the newest release; it restarts. list_machines shows which have an update.", "inputSchema": {"type": "object", "properties": {"machine": machine}, "required": ["machine"]}}),
+        super::machine_updates::tool(),
+        json!({"name": "update_server", "description": "Update a paired winfer server (winferd) to the newest release; it restarts. list_machines shows which have an update; update_machines updates several, desktops and agent CLIs too.", "inputSchema": {"type": "object", "properties": {"machine": machine}, "required": ["machine"]}}),
         json!({"name": "pair_machine", "description": "Pair another machine with this one. mode \"link\": make a one-time pair link (10 minutes) and the commands that install and pair a server with it (run one on the server; the pairing then completes by itself). \"join\": join a pair link another winfer made. \"nearby\": ask a machine on this network (list_machines shows them) to pair; \"address\": the same by host:port. Nearby and address pairings show a code on both screens that the user confirms.", "inputSchema": {"type": "object", "properties": {
             "mode": {"type": "string", "enum": ["link", "join", "nearby", "address"]},
             "link": {"type": "string", "description": "For join: the winfer-connect: link"},
@@ -349,6 +352,7 @@ impl Root {
         let peer = payload["peer"].as_str().unwrap_or_default().to_string();
         if !crate::connect::is_phone(&peer) {
             self.machine_link_changed(&peer, payload["up"] == true, cx);
+            self.machine_updates_link(&peer, payload["up"] == true);
         }
         if payload["up"] == true {
             self.connect_request(&peer, json!({"t": "panes.get"}), None);
@@ -660,6 +664,9 @@ impl Root {
         if matches!(kind, "thread" | "ack" | "error") {
             self.chat_read_reply(msg);
         }
+        if matches!(kind, "ack" | "error") && self.on_update_reply(msg, cx) {
+            return;
+        }
         if TOOL_REQUESTS.contains(&kind) {
             return self.on_tool_call(&peer, msg, window, cx);
         }
@@ -685,6 +692,10 @@ impl Root {
         match kind {
             "machine.get" => self.answer_machine_get(&peer, msg, cx),
             "machine" => self.on_machine_info(&peer, msg, cx),
+            "updates" => self.on_machine_updates(&peer, msg, cx),
+            "updates.get" if !crate::connect::is_phone(&peer) => self.answer_updates_get(&peer, msg, cx),
+            "provider.update" if !crate::connect::is_phone(&peer) => self.answer_provider_update(&peer, msg, cx),
+            "server.update" if !crate::connect::is_phone(&peer) => self.answer_server_update(&peer, msg, cx),
             "hello" | "mem.hello" | "mem.delta" | "mem.ack" => self.on_memory_message(&peer, msg, cx),
             "workspace.remove" => {
                 let key = msg["workspaceId"].as_str().or(msg["name"].as_str()).unwrap_or_default().to_string();
@@ -817,7 +828,11 @@ impl Root {
                 };
                 super::thread_sync::add_orchestrators(&mut mirror);
                 let panes_snapshot = mirror.panes.clone();
+                let version = mirror.server.as_ref().map(|s| s.version.clone());
                 self.connect.mirrors.insert(peer.clone(), mirror);
+                if let Some(v) = version {
+                    self.machine_runs(&peer, &v, cx);
+                }
                 for rp in &panes_snapshot {
                     self.sync_remote_tiles(&peer, rp, cx);
                 }
@@ -1561,9 +1576,11 @@ impl Root {
                     let m = self.connect.mirrors.get(&p.peer_id);
                     let agents = m.map_or(0, |m| m.panes.iter().filter(|x| !x.archived).count());
                     let workspaces = m.map(|m| m.workspaces.iter().map(|w| w.1.clone()).collect::<Vec<_>>().join(", ")).filter(|w| !w.is_empty()).map_or(String::new(), |w| format!(" · workspaces: {w}"));
-                    let server = m.and_then(|m| m.server.as_ref()).map_or(String::new(), |s| match &s.update {
-                        Some(u) => format!(" · winferd {} (update to {u} available)", s.version),
-                        None => format!(" · winferd {}", s.version),
+                    let app = if p.kind == Kind::Server { "winferd" } else { "winfer" };
+                    let server = self.updates_of(&p.peer_id).map_or(String::new(), |r| {
+                        let agents: Vec<&str> = r.outdated().map(|a| a.name.as_str()).collect();
+                        let update = r.winfer.latest.as_ref().map_or(String::new(), |u| format!(" (update to {u} available)"));
+                        format!(" · {app} {}{update}{}", r.winfer.version, if agents.is_empty() { String::new() } else { format!(" · newer agents: {}", agents.join(", ")) })
                     });
                     format!("{} · {kind} · {state} · {agents} pane{}{workspaces}{server}", p.name, if agents == 1 { "" } else { "s" })
                 }));
@@ -1755,6 +1772,7 @@ impl Root {
                 };
                 Some(self.await_reply(call, &peer, &name, json!({"t": "server.update"}), "update", cx))
             }
+            super::machine_updates::TOOL => Some(ToolOutcome::Done(self.update_machines_tool(a, cx))),
             "pair_machine" => Some(ToolOutcome::Done(self.pair_tool(a))),
             "list_sign_ins" => {
                 let call = call.to_string();
@@ -1828,7 +1846,7 @@ impl Root {
         }
         let server = crate::connect::get().and_then(|c| c.peers().into_iter().find(|p| p.peer_id == peer)).is_some_and(|p| p.kind == Kind::Server);
         if !server {
-            return Err(format!("{name} is a desktop; this works on winfer servers."));
+            return Err(format!("{name} is a desktop; update_machines updates those."));
         }
         Ok((peer, name))
     }
@@ -2458,20 +2476,10 @@ impl Root {
         }
         let p = peer.to_string();
         items.push(MenuItem::run("New workspace (folder or git clone)…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_remote_folder(&p, window, cx)));
-        // A newer winferd there: update it from here.
-        if let Some((sv, update)) = mirror.server.clone().and_then(|sv| sv.update.clone().map(|u| (sv, u))) {
-            let (p, name) = (peer.to_string(), crate::connect::peer_name(peer).unwrap_or_else(|| "the machine".into()));
-            let label = if sv.docker { format!("Copy docker pull command (winferd {} → {update})", sv.version) } else { format!("Update winferd {} → {update} and restart it", sv.version) };
+        // Something newer for it: update it from here.
+        if let Some(item) = self.update_menu_item(peer) {
             items.push(MenuItem::Separator);
-            items.push(MenuItem::run(label, move |this: &mut Root, _: &mut Window, cx: &mut Context<Root>| {
-                if sv.docker {
-                    cx.write_to_clipboard(ClipboardItem::new_string("docker pull ghcr.io/rickydane/winferd".to_string()));
-                    this.toast(format!("{name} runs in Docker: pull the new image (copied) and recreate the container"), cx);
-                } else {
-                    this.connect_request(&p, json!({"t": "server.update"}), Some(format!("Couldn't update {name}")));
-                    this.toast(format!("Updating {name} to {update}…"), cx);
-                }
-            }));
+            items.push(item);
         }
         items.push(MenuItem::Separator);
         let notify = crate::connect::get().and_then(|c| c.status().peers.into_iter().find(|p| p.peer_id == peer)).is_some_and(|p| p.notify);

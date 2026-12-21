@@ -21,6 +21,8 @@ pub fn info(version: &str) -> Value {
         "arch": std::env::consts::ARCH,
         "form": form(),
         "stats": stats(),
+        // What it can do that older ones can't.
+        "caps": [crate::remote_updates::CAP],
     })
 }
 

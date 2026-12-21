@@ -745,6 +745,8 @@ impl Host {
                 let (peer, id) = (peer.to_string(), msg["id"].clone());
                 std::thread::spawn(move || {
                     let Some(host) = HOST.get() else { return };
+                    // Not in the middle of an agent's update; kept until the restart.
+                    let _one = winfer_core::remote_updates::exclusive();
                     let result = host.update(None);
                     let mut answer = match &result {
                         Ok(v) => json!({"t": "ack", "ok": true, "version": v}),
@@ -756,6 +758,27 @@ impl Host {
                         std::thread::sleep(std::time::Duration::from_secs(1));
                         crate::update::restart(&crate::update::exe().unwrap_or_default());
                     }
+                });
+            }
+            // What can be updated here: this winferd and the agent CLIs (asks for the newest versions).
+            "updates.get" if !peer.starts_with("phone:") => {
+                let (peer, id) = (peer.to_string(), msg["id"].clone());
+                std::thread::spawn(move || {
+                    let _ = crate::update::check();
+                    let docker = crate::update::in_docker();
+                    let winfer = winfer_core::remote_updates::Winfer { version: crate::update::VERSION.into(), latest: crate::update::available(), can_update: !docker, note: docker.then(crate::update::docker_hint) };
+                    let mut answer = winfer_core::remote_updates::report(&winfer);
+                    answer["id"] = id;
+                    send_to(&peer, answer);
+                });
+            }
+            "provider.update" if !peer.starts_with("phone:") => {
+                eprintln!("updating {} for {}", msg["provider"].as_str().unwrap_or_default(), client_name(peer));
+                let (peer, msg) = (peer.to_string(), msg.clone());
+                std::thread::spawn(move || {
+                    let mut answer = winfer_core::remote_updates::update_agent(&msg);
+                    answer["id"] = msg["id"].clone();
+                    send_to(&peer, answer);
                 });
             }
             "usage.get" => {
