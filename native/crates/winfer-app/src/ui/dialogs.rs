@@ -630,6 +630,46 @@ impl Root {
         .detach();
     }
 
+    /// Another machine's `review.diff` for one of this machine's worktree panes (a server answers it
+    /// in winferd; a desktop here). Unanswered, the asker's Changes dialog spun forever.
+    pub(super) fn answer_pane_diff(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
+        let (peer, id) = (peer.to_string(), msg["id"].clone());
+        let pane_id = msg["paneId"].as_str().unwrap_or_default().to_string();
+        let wt = (!pane_id.is_empty())
+            .then(|| self.state.read(cx).pane(&pane_id).filter(|p| p.remote.is_none()).and_then(|p| p.worktree.clone()))
+            .flatten();
+        let Some(wt) = wt else {
+            let error = if pane_id.is_empty() { "That review is gone." } else { "Only work in a worktree has changes to show." };
+            return crate::connect::send(&peer, serde_json::json!({"t": "ack", "ok": false, "error": error, "id": id}));
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let diff = tauri::async_runtime::spawn(async move { worktree::worktree_diff(commands::worktree_info(&wt)?).await }).await;
+                let mut answer = match diff.map_err(|e| e.to_string()).and_then(|r| r) {
+                    Ok(d) => {
+                        let mut v = serde_json::to_value(d).unwrap_or_default();
+                        v["t"] = serde_json::json!("review.diff");
+                        v["paneId"] = serde_json::json!(pane_id);
+                        v
+                    }
+                    Err(e) => serde_json::json!({"t": "ack", "ok": false, "error": e}),
+                };
+                answer["id"] = id;
+                crate::connect::send(&peer, answer);
+            })
+            .detach();
+    }
+
+    /// Line counts for a remote worktree pane, from a `review.diff` (the header's Changes button).
+    pub(super) fn on_remote_diff_stats(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
+        let Some(pane_id) = msg["paneId"].as_str() else { return };
+        let key = super::thread_overview::remote_diff_key(peer, pane_id);
+        self.connect.diff_stat_requests.retain(|_, (k, _)| k != &key);
+        self.thread_ui_diff_in_flight_remove(&key);
+        let st = review::diff_stats(msg);
+        self.store_diff_stats(key, st, cx);
+    }
+
     /// Hands loaded changes to the dialog, if it still shows `pane`.
     fn show_diff(&mut self, pane: &str, loaded: Result<Loaded, String>, cx: &mut Context<Self>) {
         let Some(d) = self.diff_dialog.as_mut().filter(|d| d.pane == pane) else { return };

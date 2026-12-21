@@ -178,6 +178,11 @@ pub fn settled_project_panes(state: &AppState, tasks: &[HomeTask], threads: &Thr
         .collect()
 }
 
+/// The diff-stats cache key of a paired machine's pane (its worktree path there may match one here).
+pub(super) fn remote_diff_key(peer: &str, pane: &str) -> String {
+    format!("remote:{peer}:{pane}")
+}
+
 /// Sums cached diff stats across unique worktree paths so shared worktrees aren't double-counted.
 #[cfg(test)]
 pub fn aggregate_diff_stats<'a>(paths: impl IntoIterator<Item = &'a str>, cache: &HashMap<String, DiffStats>) -> Option<DiffStats> {
@@ -407,12 +412,81 @@ impl Root {
         let mut paths: Vec<String> = task
             .panes
             .iter()
-            .filter_map(|pid| s.pane(pid).and_then(|p| p.worktree.as_ref()).map(|w| w.path.clone()))
+            .filter_map(|pid| {
+                let p = s.pane(pid)?;
+                match &p.remote {
+                    // A remote worktree's counts come over Connect, keyed by its machine and pane.
+                    Some(rem) => Some(remote_diff_key(&rem.peer, &rem.pane)),
+                    None => p.worktree.as_ref().map(|w| w.path.clone()),
+                }
+            })
             .collect();
+        // A thread running on another machine: its pane there (its agents' stubs here, if any, above).
+        if let (Some(peer), Some(pane)) = (&task.machine, &task.remote_pane) {
+            paths.push(remote_diff_key(peer, pane));
+        }
         if paths.is_empty() {
             paths.extend(task.worktrees.iter().cloned());
         }
         aggregate_diff_stats_with(paths.iter().map(String::as_str), |p| self.thread_ui.diff_stats.get(p).map(|(st, _)| st))
+    }
+
+    /// Asks paired machines for their worktree panes' changes, on the same refresh times as local ones.
+    fn tick_remote_diffs(&mut self, now: Instant, cx: &mut Context<Self>) {
+        // An unanswered ask (the machine went offline, or runs an older winfer) frees its pane after a minute.
+        let expired: Vec<String> = self.connect.diff_stat_requests.iter().filter(|(_, (_, at))| now.duration_since(*at) >= DIFF_REFRESH_IDLE).map(|(id, _)| id.clone()).collect();
+        for id in expired {
+            self.remote_diff_stats_failed(&id);
+        }
+        let mut asks: Vec<(String, String, String)> = Vec::new();
+        {
+            let s = self.state.read(cx);
+            for t in self.home.tasks.iter().filter(|t| t.stage.open()) {
+                // Its agents' tiles here that run there, and a remote thread's own pane there.
+                let stubs = t.panes.iter().filter_map(|pid| s.pane(pid).filter(|p| !p.archived)).filter_map(|p| p.remote.as_ref().map(|r| (r.peer.clone(), r.pane.clone())));
+                let own = t.machine.clone().zip(t.remote_pane.clone());
+                for (peer, pane) in stubs.chain(own) {
+                    let Some(rp) = self.connect.mirrors.get(&peer).and_then(|m| m.panes.iter().find(|p| p.id == pane)) else { continue };
+                    if rp.branch.is_none() || rp.archived {
+                        continue;
+                    }
+                    let key = remote_diff_key(&peer, &pane);
+                    if self.thread_ui.diff_in_flight.contains(&key) || asks.iter().any(|(k, ..)| *k == key) {
+                        continue;
+                    }
+                    let ttl = if rp.status == AgentStatus::Working { DIFF_REFRESH_WORKING } else { DIFF_REFRESH_IDLE };
+                    if self.thread_ui.diff_stats.get(&key).is_none_or(|(_, at)| now.duration_since(*at) >= ttl) {
+                        asks.push((key, peer, pane));
+                    }
+                }
+            }
+        }
+        for (key, peer, pane) in asks {
+            self.thread_ui.diff_in_flight.insert(key.clone());
+            let id = self.connect_request(&peer, serde_json::json!({"t": "review.diff", "paneId": pane}), None);
+            self.connect.diff_stat_requests.insert(id, (key, now));
+        }
+    }
+
+    pub(super) fn thread_ui_diff_in_flight_remove(&mut self, key: &str) {
+        self.thread_ui.diff_in_flight.remove(key);
+    }
+
+    /// Records a worktree's counts (under its path, or [`remote_diff_key`]), repainting when they changed.
+    pub(super) fn store_diff_stats(&mut self, key: String, st: DiffStats, cx: &mut Context<Self>) {
+        let changed = self.thread_ui.diff_stats.get(&key).is_none_or(|(prev, _)| prev.files != st.files || prev.adds != st.adds || prev.dels != st.dels);
+        self.thread_ui.diff_stats.insert(key, (st, Instant::now()));
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// A failed remote counts request: wait out the refresh time before asking again.
+    pub(super) fn remote_diff_stats_failed(&mut self, id: &str) {
+        if let Some((key, _)) = self.connect.diff_stat_requests.remove(id) {
+            self.thread_ui.diff_in_flight.remove(&key);
+            self.thread_ui.diff_stats.entry(key).or_insert_with(|| (DiffStats::default(), Instant::now())).1 = Instant::now();
+        }
     }
 
     /// Background tick: refreshes cached worktree diff stats without blocking the render path.
@@ -437,6 +511,7 @@ impl Root {
                 }
             }
         }
+        self.tick_remote_diffs(now, cx);
         for (wt, working) in candidates {
             if self.thread_ui.diff_in_flight.contains(&wt.path) {
                 continue;
@@ -1725,6 +1800,21 @@ mod tests {
         let ids = overview_tile_ids(&s, &tasks, &threads);
         // Remote task gets ONE thread tile (not duplicated by its orchestrator tile rpane), while standalone rshell stays.
         assert_eq!(ids, vec![thread_tile_id("t-rem"), rshell]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn remote_diff_keys_never_meet_local_paths() {
+        // The same worktree path on two machines (same user, same app folder) stays two entries.
+        let path = "/Users/me/Library/Application Support/dev.winfer.native/worktrees/w/b";
+        let (a, b) = (remote_diff_key("peer-a", "p1"), remote_diff_key("peer-b", "p1"));
+        assert_ne!(a, b);
+        assert_ne!(a, path);
+        let mut cache = HashMap::new();
+        cache.insert(path.to_string(), DiffStats { files: vec!["local.rs".into()], adds: 1, dels: 0, ahead: 0, dirty: true });
+        cache.insert(a.clone(), DiffStats { files: vec!["remote.rs".into()], adds: 7, dels: 3, ahead: 1, dirty: false });
+        let sum = aggregate_diff_stats([a.as_str()], &cache).unwrap();
+        assert_eq!((sum.adds, sum.dels, sum.files.len()), (7, 3, 1));
+        assert!(aggregate_diff_stats([b.as_str()], &cache).is_none());
     }
 
     #[::core::prelude::v1::test]

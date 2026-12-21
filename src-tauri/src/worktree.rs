@@ -138,6 +138,39 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     git_with_timeout(dir, args, GIT_TIMEOUT)
 }
 
+/// The refs a worktree's changes are measured against: its base branch and, when it has one, that
+/// branch's upstream (`main` and `origin/main`). A branch that merged the newer `origin/main` in
+/// otherwise counted everything that landed there since the local `main` was last updated as its
+/// own change, and kept showing files a PR had already removed.
+pub fn base_refs(dir: &Path, base: &str) -> Vec<String> {
+    let mut refs = vec![base.to_string()];
+    let upstream = git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", &format!("{base}@{{upstream}}")]).ok().filter(|u| !u.is_empty()).or_else(|| {
+        // No tracking set up: the usual remote's branch of that name.
+        let name = base.strip_prefix("refs/heads/").unwrap_or(base);
+        let candidate = format!("origin/{name}");
+        git(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{candidate}")]).ok().map(|_| candidate)
+    });
+    refs.extend(upstream.filter(|u| u != base));
+    refs
+}
+
+/// Where HEAD branched off its base, counting the base's upstream: the newest common ancestor of
+/// HEAD and either of [`base_refs`].
+pub fn fork_point(dir: &Path, base: &str, timeout: Duration) -> Result<String, String> {
+    let refs = base_refs(dir, base);
+    let mut args = vec!["merge-base", "HEAD"];
+    args.extend(refs.iter().map(String::as_str));
+    git_with_timeout(dir, &args, timeout)
+}
+
+/// Commits on HEAD that neither the base nor its upstream has.
+fn commits_ahead(dir: &Path, base: &str) -> Result<u32, String> {
+    let refs = base_refs(dir, base);
+    let mut args = vec!["rev-list", "--count", "HEAD", "--not"];
+    args.extend(refs.iter().map(String::as_str));
+    Ok(git(dir, &args)?.parse().unwrap_or(0))
+}
+
 fn repo_root(dir: &Path) -> Option<PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"])
         .ok()
@@ -616,7 +649,7 @@ pub fn cap_diff(mut text: String, max: usize) -> (String, bool) {
 
 pub fn diff(info: &WorktreeInfo) -> Result<WorktreeDiff, String> {
     let path = Path::new(&info.path);
-    let merge_base = git(path, &["merge-base", &info.base, "HEAD"])?;
+    let merge_base = fork_point(path, &info.base, GIT_TIMEOUT)?;
     // Diffing against the merge base with no second commit compares to the working tree,
     // so committed and uncommitted changes show together.
     // Fixed prefixes and rename detection whatever the user's git config says.
@@ -633,12 +666,7 @@ pub fn diff(info: &WorktreeInfo) -> Result<WorktreeDiff, String> {
         .collect::<Vec<_>>();
     let untracked_line_counts: Vec<u64> = untracked.iter().map(|f| text_lines(&path.join(f))).collect();
     let untracked_lines = untracked_line_counts.iter().sum();
-    let ahead = git(
-        path,
-        &["rev-list", "--count", &format!("{}..HEAD", info.base)],
-    )?
-    .parse()
-    .unwrap_or(0);
+    let ahead = commits_ahead(path, &info.base)?;
     let dirty = !git(path, &["status", "--porcelain"])?.is_empty();
     Ok(WorktreeDiff {
         diff,
@@ -714,7 +742,7 @@ pub fn merge(info: &WorktreeInfo) -> Result<String, String> {
 /// Files a worktree changed since it branched off, committed or not (untracked included).
 fn changed_files(info: &WorktreeInfo) -> Result<Vec<String>, String> {
     let path = Path::new(&info.path);
-    let merge_base = git(path, &["merge-base", &info.base, "HEAD"])?;
+    let merge_base = fork_point(path, &info.base, GIT_TIMEOUT)?;
     let mut files: Vec<String> = git(path, &["diff", "--name-only", "--no-renames", &merge_base])?
         .lines()
         .chain(git(path, &["ls-files", "--others", "--exclude-standard"])?.lines())
@@ -1846,6 +1874,30 @@ mod tests {
              && echo one > a.txt && git add . && git commit -qm init",
         );
         dir
+    }
+
+    #[test]
+    fn changes_are_measured_from_the_upstream_base_too() {
+        // A remote with a newer main than the local one; the branch merged it in, then removed
+        // a file it had added.
+        let origin = repo();
+        let dir = temp_dir("clone");
+        sh(&dir, &format!("git clone -q '{}' c && cd c && git config user.email t@t && git config user.name t", origin.display()));
+        let clone = dir.join("c");
+        sh(&clone, "git switch -q -c work && echo mine > mine.txt && echo tmp > tmp.txt && git add . && git commit -qm mine");
+        sh(&origin, "echo up > upstream.txt && git add . && git commit -qm upstream");
+        sh(&clone, "git fetch -q && git merge -q --no-edit origin/main && git rm -q tmp.txt && git commit -qm 'drop tmp'");
+        let info = WorktreeInfo { repo: clone.display().to_string(), path: clone.display().to_string(), branch: "work".into(), base: "main".into() };
+        assert_eq!(base_refs(&clone, "main"), vec!["main".to_string(), "origin/main".to_string()]);
+        let d = diff(&info).unwrap();
+        // Only this branch's own file: not upstream.txt (landed on origin/main), not the removed tmp.txt.
+        assert!(d.diff.contains("b/mine.txt"), "{}", d.diff);
+        assert!(!d.diff.contains("upstream.txt") && !d.diff.contains("tmp.txt"), "{}", d.diff);
+        assert_eq!(changed_files(&info).unwrap(), vec!["mine.txt".to_string()]);
+        // Its own two commits; the merge of origin/main counts as one of its own too.
+        assert_eq!(d.ahead, 3);
+        // A base with no upstream is measured against itself alone.
+        assert_eq!(base_refs(&origin, "main"), vec!["main".to_string()]);
     }
 
     #[test]
