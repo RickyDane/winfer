@@ -424,6 +424,47 @@ impl MarkdownPlugin for LinkChips {
     }
 }
 
+/// Markdown plugin: draws the links `code::mentions::pill_markdown` makes as the machine's pill
+/// (its icon, status dot and name; hovering shows its card), inline in a user's message.
+pub(in crate::ui) struct MachinePills {
+    pub key: String,
+    pub colors: Colors,
+}
+
+#[derive(Clone, Copy)]
+struct Pill {
+    at: usize,
+}
+
+impl MarkdownPlugin for MachinePills {
+    fn name(&self) -> &str {
+        "machine-pill"
+    }
+
+    fn parse(&self, node: &markdown_ast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Link(link) = node else {
+            return None;
+        };
+        if link.url != crate::code::mentions::PILL_URL {
+            return None;
+        }
+        let mut label = String::new();
+        plain_text(&link.children, &mut label);
+        if label.trim().is_empty() {
+            return None;
+        }
+        let at = cx.offset() + link.position.as_ref().map_or(0, |p| p.start.offset);
+        Some(MarkdownNode::new("machine-pill", Pill { at }).text(label))
+    }
+
+    fn render_inline(&self, node: &MarkdownNode, _: &InlineRenderContext, _: &mut Window, _: &mut App) -> Option<InlineElement> {
+        let pill = node.data::<Pill>()?;
+        let id = SharedString::from(format!("mp-{}-{}", self.key, pill.at));
+        // The label's baseline inside the 18px pill, so it sits on the text's.
+        Some(InlineElement::new(super::machines::named_pill(id, node.as_text(), self.colors)).with_baseline(px(13.0)))
+    }
+}
+
 /// Markdown as one line of plain text (task cards, banner, rows): headings, quotes, list marks, emphasis,
 /// code marks and link targets dropped, whitespace collapsed.
 pub fn one_line(md: &str) -> String {
