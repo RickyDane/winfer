@@ -1104,10 +1104,10 @@ impl Root {
         let pane_id = id.to_string();
         cx.observe(&model, move |this, _, cx| this.on_code_changed(&pane_id, cx)).detach();
         let pane_id = id.to_string();
-        cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| {
-            if let CodeEvent::Switched { from, to } = event {
-                this.on_code_switched(&pane_id, from, to, cx);
-            }
+        cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| match event {
+            CodeEvent::Switched { from, to } => this.on_code_switched(&pane_id, from, to, cx),
+            CodeEvent::Sent => this.bring_back_on_message(&pane_id, cx),
+            CodeEvent::TurnDone => {}
         })
         .detach();
         Some(model)

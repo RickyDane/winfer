@@ -274,6 +274,7 @@ impl CodeModel {
         if let Some(text) = texts.last() {
             let id = self.pane_id.clone();
             status::set_task(&self.app, &id, text, cx);
+            cx.emit(CodeEvent::Sent);
         }
     }
 
@@ -557,6 +558,8 @@ pub enum CodeEvent {
     TurnDone,
     /// The session left an account that ran out of usage for another (their labels).
     Switched { from: String, to: String },
+    /// A message of the user's went into the chat (typed, sent from outside, from a phone).
+    Sent,
 }
 
 impl EventEmitter<CodeEvent> for CodeModel {}
@@ -572,6 +575,22 @@ mod tests {
         let image = Attachment { data: "aW1hZ2U=".into(), mime: "image/png".into(), name: "shot.png".into(), path: None };
         let doc = Attachment { data: String::new(), mime: String::new(), name: "Spec 1.zip".into(), path: Some(file.to_string_lossy().into_owned()) };
         (image, doc)
+    }
+
+    #[gpui_kit::test]
+    fn a_message_sent_into_the_chat_is_told_so_a_settled_thread_comes_back(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let app = cx.new(|_| crate::model::AppState::new());
+        let model = cx.new(|_| CodeModel::for_test(app.clone()));
+        let sent = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = sent.clone();
+        let _sub = cx.update(|cx| cx.subscribe(&model, move |_, e: &CodeEvent, _| if matches!(e, CodeEvent::Sent) { seen.set(seen.get() + 1) }));
+        model.update(cx, |m, cx| m.submit("pick this up again", None, cx));
+        cx.run_until_parked();
+        assert_eq!(sent.get(), 1);
+        model.update(cx, |m, cx| assert!(m.send_text("and this", true, cx)));
+        cx.run_until_parked();
+        assert_eq!(sent.get(), 2, "a message from outside the chat counts too");
     }
 
     #[gpui_kit::test]
