@@ -430,7 +430,12 @@ mod panel_bounds {
     }
 
     pub fn save(panel: SidePanel, window: &Window) {
-        let b = window.window_bounds().get_bounds();
+        let mut b = window.window_bounds().get_bounds();
+        // A window opens with its content this size; on macOS the bounds also count the title
+        // bar, so saving them would make the window that much taller on every launch.
+        if let WindowBounds::Windowed(_) = window.window_bounds() {
+            b.size = window.viewport_size();
+        }
         let saved = Saved { x: f32::from(b.origin.x), y: f32::from(b.origin.y), width: f32::from(b.size.width), height: f32::from(b.size.height) };
         if saved.width < 100.0 || saved.height < 100.0 {
             return;
