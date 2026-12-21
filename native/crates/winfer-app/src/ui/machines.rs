@@ -662,7 +662,7 @@ impl Root {
         let card = self.machine_card_view(m, c, cx);
         let peer = m.peer.clone();
         chip(c, m, size, show_link).id(id).cursor_pointer().hover(move |d| d.border_color(c.subtle))
-            .hoverable_tooltip(move |_, cx| cx.new(|_| card.clone()).into())
+            .hoverable_tooltip(move |_, cx| card.open(cx))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 let items = this.machine_menu(&peer, None);
@@ -743,6 +743,66 @@ pub struct MachineCard {
     sessions: (usize, usize, usize, usize),
     providers: Vec<String>,
     rtt: Vec<f32>,
+}
+
+impl MachineCard {
+    /// The card as a hover popover's view, kept current while it's up.
+    pub(super) fn open(&self, cx: &mut App) -> AnyView {
+        let card = self.clone();
+        cx.new(|cx| {
+            cx.spawn(async move |this, cx| {
+                while this.update(cx, |this: &mut MachineCard, cx| this.reread(cx)).is_ok() {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                }
+            })
+            .detach();
+            card
+        })
+        .into()
+    }
+
+    /// Takes the machine as it's known now, and has its numbers asked for often.
+    fn reread(&mut self, cx: &mut Context<Self>) {
+        let (peer, c) = (self.m.peer.clone(), self.c);
+        let fresh = self.root.update(cx, |root, cx| {
+            root.watch_machines(cx);
+            let m = root.machine_view(&peer)?;
+            Some(root.machine_card_view(&m, c, cx))
+        });
+        if let Ok(Some(fresh)) = fresh {
+            *self = fresh;
+            cx.notify();
+        }
+    }
+}
+
+/// The app's Root, for chips drawn without its context (a thread's transcript, a toast).
+struct RootRef(WeakEntity<Root>);
+
+impl Global for RootRef {}
+
+pub(super) fn set_root(root: WeakEntity<Root>, cx: &mut App) {
+    cx.set_global(RootRef(root));
+}
+
+/// Adds the machine's card on hover, when a paired machine has this name.
+pub(super) fn with_card(el: Stateful<Div>, name: &str, c: Colors) -> Stateful<Div> {
+    if !crate::connect::get().is_some_and(|connect| connect.status().peers.iter().any(|p| p.name == name)) {
+        return el;
+    }
+    let name = name.to_string();
+    el.hoverable_tooltip(move |_, cx| {
+        let card = cx.try_global::<RootRef>().and_then(|r| r.0.upgrade()).and_then(|root| {
+            root.update(cx, |root, cx| {
+                let m = root.machine_view_named(&name)?;
+                Some(root.machine_card_view(&m, c, cx))
+            })
+        });
+        match card {
+            Some(card) => card.open(cx),
+            None => cx.new(|_| gpui::Empty).into(),
+        }
+    })
 }
 
 impl Render for MachineCard {
