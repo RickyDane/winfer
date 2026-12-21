@@ -1370,7 +1370,8 @@ impl CodeView {
         Some((at, query))
     }
 
-    /// What `@` offers: the workspaces and models (Home's chat), else the project's files. `(token, detail)`.
+    /// What `@` offers: the paired machines, then the project's files; in Home's chat its
+    /// workspaces and models instead of files. `(token, detail)`.
     fn mention_matches(&self, text: &str, cx: &App) -> Vec<(String, String)> {
         let Some((at, query)) = Self::mention_at(text) else { return Vec::new() };
         if self.popup_closed_at == Some(at) {
@@ -1378,10 +1379,14 @@ impl CodeView {
         }
         let q = query.to_lowercase();
         let m = self.model.read(cx);
-        if !m.mentions.is_empty() {
-            return crate::code::mentions::matching(&m.mentions, &q).into_iter().map(|x| (x.token.clone(), x.detail.clone())).collect();
+        let known = m.known_mentions();
+        let mut rows: Vec<(String, String)> = crate::code::mentions::matching(&known, &q).into_iter().map(|x| (x.token.clone(), x.detail.clone())).collect();
+        if m.mentions.is_empty()
+            && let Some(files) = &m.state.files
+        {
+            rows.extend(files.iter().filter(|p| p.to_lowercase().contains(&q)).take(200).map(|p| (p.clone(), String::new())));
         }
-        m.state.files.as_ref().map_or(Vec::new(), |f| f.iter().filter(|p| p.to_lowercase().contains(&q)).take(200).map(|p| (p.clone(), String::new())).collect())
+        rows
     }
 
     fn popup_rows(&self, text: &str, cx: &App) -> Vec<(String, String, String)> {
