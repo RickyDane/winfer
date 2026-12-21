@@ -398,6 +398,10 @@ impl Root {
                 }
             })
             .collect();
+        // A thread running on another machine: its pane there (its agents' stubs here, if any, above).
+        if let (Some(peer), Some(pane)) = (&task.machine, &task.remote_pane) {
+            paths.push(remote_diff_key(peer, pane));
+        }
         if paths.is_empty() {
             paths.extend(task.worktrees.iter().cloned());
         }
@@ -415,19 +419,21 @@ impl Root {
         {
             let s = self.state.read(cx);
             for t in self.home.tasks.iter().filter(|t| t.stage.open()) {
-                for pid in &t.panes {
-                    let Some(p) = s.pane(pid).filter(|p| !p.archived) else { continue };
-                    let Some(rem) = &p.remote else { continue };
-                    if self.remote_pane_branch(&rem.peer, &rem.pane).is_none() {
+                // Its agents' tiles here that run there, and a remote thread's own pane there.
+                let stubs = t.panes.iter().filter_map(|pid| s.pane(pid).filter(|p| !p.archived)).filter_map(|p| p.remote.as_ref().map(|r| (r.peer.clone(), r.pane.clone())));
+                let own = t.machine.clone().zip(t.remote_pane.clone());
+                for (peer, pane) in stubs.chain(own) {
+                    let Some(rp) = self.connect.mirrors.get(&peer).and_then(|m| m.panes.iter().find(|p| p.id == pane)) else { continue };
+                    if rp.branch.is_none() || rp.archived {
                         continue;
                     }
-                    let key = remote_diff_key(&rem.peer, &rem.pane);
-                    if self.thread_ui.diff_in_flight.contains(&key) {
+                    let key = remote_diff_key(&peer, &pane);
+                    if self.thread_ui.diff_in_flight.contains(&key) || asks.iter().any(|(k, ..)| *k == key) {
                         continue;
                     }
-                    let ttl = if p.status == AgentStatus::Working { DIFF_REFRESH_WORKING } else { DIFF_REFRESH_IDLE };
+                    let ttl = if rp.status == AgentStatus::Working { DIFF_REFRESH_WORKING } else { DIFF_REFRESH_IDLE };
                     if self.thread_ui.diff_stats.get(&key).is_none_or(|(_, at)| now.duration_since(*at) >= ttl) {
-                        asks.push((key, rem.peer.clone(), rem.pane.clone()));
+                        asks.push((key, peer, pane));
                     }
                 }
             }
