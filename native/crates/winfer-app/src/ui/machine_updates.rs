@@ -1,13 +1,14 @@
 //! Updating the paired machines from here: their winfer or winferd and their agent CLIs
 //! (docs/connect/protocol.md, "Updates"). What each can update is asked for in the background;
-//! Settings → Updates lists them all, Settings → Connect and the machine's menu one of them.
+//! the updates dialog (updates_ui.rs) lists them all, Settings → Connect and the machine's menu one
+//! of them.
 
 use super::machines::MachineView;
-use super::settings_kit::{alpha, badge, orow, rows, sect};
+use super::settings_kit::{alpha, badge, orow, rows, sect, section_head};
 use super::settings_system::{Look, button};
 use super::updates_ui::spinning_icon;
 use super::*;
-use crate::theme::{H_BTN_SM, ICON_XS, SP_2, SP_3, SP_4, T_SM, T_XS};
+use crate::theme::{H_BTN_SM, ICON_XS, SP_2, SP_3, T_SM, T_XS};
 use gpui_kit::component::tooltip::Tooltip;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -516,30 +517,70 @@ impl Root {
             .into_any_element()
     }
 
-    /// Settings → Updates: the paired machines, what each can update, and "Update all".
-    pub(super) fn machines_updates_section(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let views = self.machine_views();
+    /// Settings → Updates, "Winfer Connect": how the paired machines stand, and the way to the
+    /// updates dialog. None without paired machines.
+    pub(super) fn machines_updates_entry(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let views = self.shown_machines(cx);
         if views.is_empty() {
             return None;
         }
-        self.watch_machines(cx);
-        self.ask_updates(FRESH_SHOWN, false);
+        let busy: Vec<String> = views.iter().filter(|m| self.plan_of(&m.peer).is_some_and(Plan::is_busy)).map(|m| m.name.clone()).collect();
+        let waiting: Vec<String> = self.machines_to_update().into_iter().map(|(m, _)| m.name).collect();
+        let icon: AnyElement = if busy.is_empty() {
+            Icon::new(IconName::Monitor).size(px(18.0)).into_any_element()
+        } else {
+            spinning_icon(IconName::LoaderCircle, 16.0, Some(c.accent), "mu-entry-spin").into_any_element()
+        };
+        let news = !busy.is_empty() || !waiting.is_empty();
+        let line = div().when(news, |d| d.text_color(c.accent)).child(entry_line(&busy, &waiting, self.checking_machines()));
+        let row = orow(c, Some(icon), format!("{} paired machine{}", views.len(), if views.len() == 1 { "" } else { "s" }), None).sub_el(line)
+            .right(button(c, "mu-open", None, "Show updates", Look::Plain, true).h(H_BTN_SM).on_click(cx.listener(|this, _, _, cx| this.open_updates(cx))));
+        Some(sect(c, "Winfer Connect").hint("winfer and the coding agents on your paired machines.").child(rows(c).child(row)).into_any_element())
+    }
+
+    /// The updates dialog's paired machines: what each can update, and "Update all".
+    pub(super) fn machines_updates_list(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let views = self.shown_machines(cx);
+        if views.is_empty() {
+            return None;
+        }
         let waiting = self.machines_to_update();
-        let checking = self.connect.updates.peers.values().any(PeerUpdates::checking);
         let n = waiting.len();
-        let right = div().flex().items_center().gap(SP_3)
-            .child(button(c, "mu-check", Some(IconName::RefreshCw), if checking { "Checking…" } else { "Check" }, Look::Ghost, !checking).h(H_BTN_SM)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ask_updates(Duration::ZERO, true);
-                    cx.notify();
-                })))
-            .when(n > 0, |d| d.child(button(c, "mu-all", Some(IconName::Download), if n == 1 { "Update".to_string() } else { format!("Update all {n}") }, Look::Primary, true).h(H_BTN_SM)
-                .on_click(cx.listener(move |this, _, window, cx| this.update_machines(waiting.clone(), window, cx)))));
+        // (This machine's own update is the dialog's main action when there is one.)
+        let look = if self.updates.available.is_some() { Look::Plain } else { Look::Primary };
+        let all = (n > 1).then(|| button(c, "mu-all", Some(IconName::Download), format!("Update all {n}"), look, true).h(H_BTN_SM)
+            .on_click(cx.listener(move |this, _, window, cx| this.update_machines(waiting.clone(), window, cx))).into_any_element());
         let mut list = rows(c);
         for m in &views {
             list = list.child(self.machine_updates_row(m, c, cx));
         }
-        Some(sect(c, "Paired machines").hint("winfer and the coding agents on them. Updating winfer restarts it there.").right(right).child(list).into_any_element())
+        Some(div().flex().flex_col().gap(SP_3)
+            .child(section_head(c, "Winfer Connect", Some("Updating winfer restarts it there."), Vec::new(), all))
+            .child(list).into_any_element())
+    }
+
+    /// The paired machines, for something that shows their updates now: keeps those fresh.
+    fn shown_machines(&mut self, cx: &mut Context<Self>) -> Vec<MachineView> {
+        let views = self.machine_views();
+        if !views.is_empty() {
+            self.watch_machines(cx);
+            self.ask_updates(FRESH_SHOWN, false);
+        }
+        views
+    }
+
+    pub(super) fn checking_machines(&self) -> bool {
+        self.connect.updates.peers.values().any(PeerUpdates::checking)
+    }
+
+    pub(super) fn updating_machines(&self) -> bool {
+        self.connect.updates.peers.values().any(|p| p.plan.is_busy())
+    }
+
+    /// Asks every paired machine again what it can update.
+    pub(super) fn check_machines(&mut self, cx: &mut Context<Self>) {
+        self.ask_updates(Duration::ZERO, true);
+        cx.notify();
     }
 
     fn machine_updates_row(&self, m: &MachineView, c: Colors, cx: &mut Context<Self>) -> AnyElement {
@@ -561,14 +602,7 @@ impl Root {
             };
             return row.sub_el(text).into_any_element();
         };
-        let line = div().flex().items_center().gap(SP_2).min_w_0()
-            .child(format!("{app} {}", r.winfer.version))
-            .map(|d| match &r.winfer.latest {
-                Some(l) => d.child(div().text_color(c.accent).child(format!("→ {l}"))),
-                None if tells => d.child(div().text_color(c.subtle).child("· up to date")),
-                None => d,
-            });
-        row = row.sub_el(line);
+        row = row.sub_el(version_line(c, app, &r.winfer.version, r.winfer.latest.as_deref(), tells));
         let standing = |s: &Step| plan.map_or(Standing::Idle, |p| p.standing(s));
         let (news, rest): (Vec<&Agent>, Vec<&Agent>) = r.agents.iter().partition(|a| a.outdated || standing(&Step::Agent(a.id.clone())) != Standing::Idle);
         if !r.agents.is_empty() {
@@ -590,9 +624,38 @@ impl Root {
             row = row.extra(div().text_size(T_XS).text_color(c.danger).child(format!("Couldn't update {app}: {e}")));
         }
         if let Some(action) = self.updates_action(m, &r, c, cx) {
-            row = row.right(div().px(SP_4).child(action));
+            row = row.right(action);
         }
         row.into_any_element()
+    }
+}
+
+/// "winfer 0.50.0 → 0.51.0", or "· up to date" once that's `known`.
+pub(super) fn version_line(c: Colors, app: &str, version: &str, latest: Option<&str>, known: bool) -> Div {
+    div().flex().items_center().gap(SP_2).min_w_0()
+        .child(format!("{app} {version}"))
+        .map(|d| match latest {
+            Some(l) => d.child(div().text_color(c.accent).child(format!("→ {l}"))),
+            None if known => d.child(div().text_color(c.subtle).child("· up to date")),
+            None => d,
+        })
+}
+
+/// How the paired machines stand, in a line: those updating, else those with something newer.
+fn entry_line(busy: &[String], waiting: &[String], checking: bool) -> String {
+    let who = |names: &[String]| match names {
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        _ => format!("{} machines", names.len()),
+    };
+    if !busy.is_empty() {
+        format!("Updating {}…", who(busy))
+    } else if !waiting.is_empty() {
+        format!("Updates for {}", who(waiting))
+    } else if checking {
+        "Checking…".into()
+    } else {
+        "Nothing newer found".into()
     }
 }
 
@@ -607,7 +670,7 @@ fn done_text(report: &Report, step: &Step) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Agent, Duration, FRESH_IDLE, Instant, PeerUpdates, Report, Step, Winfer, done_text, summary, wanted};
+    use super::{Agent, Duration, FRESH_IDLE, Instant, PeerUpdates, Report, Step, Winfer, done_text, entry_line, summary, wanted};
 
     fn report() -> Report {
         let agent = |id: &str, name: &str, outdated: bool| Agent { id: id.into(), name: name.into(), current: Some("1.0".into()), latest: Some("1.1".into()), outdated, updatable: true };
@@ -646,6 +709,16 @@ mod tests {
         assert!(!u.due(FRESH_IDLE, "0.50.0"));
         assert!(u.due(FRESH_IDLE, "0.51.0"));
         assert!(u.due(Duration::ZERO, "0.50.0"));
+    }
+
+    #[test]
+    fn says_how_the_machines_stand() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(entry_line(&names(&["srv"]), &names(&["studio"]), true), "Updating srv…");
+        assert_eq!(entry_line(&[], &names(&["srv", "studio"]), true), "Updates for srv and studio");
+        assert_eq!(entry_line(&[], &names(&["a", "b", "c"]), false), "Updates for 3 machines");
+        assert_eq!(entry_line(&[], &[], true), "Checking…");
+        assert_eq!(entry_line(&[], &[], false), "Nothing newer found");
     }
 
     #[test]

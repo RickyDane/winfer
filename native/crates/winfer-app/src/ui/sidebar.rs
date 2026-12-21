@@ -2434,19 +2434,24 @@ impl Root {
         let def = theme::theme_by_id(&theme_id);
         let pair = theme::theme_by_id(&def.pair).name.clone();
         let dark = def.mode == "dark";
+        // The updates dialog's button: an update for this machine or a paired one, or one under way.
         let update = self.updates.available.as_ref().map(|a| a.version.clone());
-        let installing = self.updates.is_installing();
+        let own_install = self.updates.is_installing();
         let install_pct = self.updates.install_percent();
+        let updating_machines = self.updating_machines();
+        let installing = own_install || updating_machines;
+        let machines = self.machines_to_update();
+        let news = update.is_some() || updating_machines || !machines.is_empty();
         let settings_tip = settings_tip.to_string();
         let icon_button = move |id: &'static str| crate::ui::kit::icon_button(c, id, true);
-        let update_button = update.map(|version| {
-            let tip = if installing {
-                match install_pct {
-                    Some(pct) => format!("Installing winfer {version} ({pct}%)…"),
-                    None => format!("Installing winfer {version}…"),
-                }
-            } else {
-                format!("Update to winfer {version}")
+        let update_button = news.then(|| {
+            let tip = match (update, install_pct, machines.as_slice()) {
+                (Some(version), Some(pct), _) => format!("Installing winfer {version} ({pct}%)…"),
+                (Some(version), None, _) if own_install => format!("Installing winfer {version}…"),
+                _ if updating_machines => "Updating paired machines…".to_string(),
+                (Some(version), ..) => format!("Update to winfer {version}"),
+                (None, _, [(m, _)]) => format!("Updates for {}", m.name),
+                (None, _, more) => format!("Updates for {} machines", more.len()),
             };
             let icon: AnyElement = if installing {
                 super::updates_ui::spinning_icon(IconName::LoaderCircle, 12.0, None, "sidebar-update-spin").into_any_element()
@@ -2464,13 +2469,7 @@ impl Root {
             div().id("sidebar-update").relative().size(px(24.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(7.0)).bg(Hsla { a: 0.14, ..c.accent }).text_color(c.accent).cursor_pointer()
                 .hover(move |d| d.bg(Hsla { a: 0.24, ..c.accent }))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.updates.is_installing() {
-                        this.execute(Command::Settings(Some("updates".into())), window, cx);
-                    } else {
-                        this.execute(Command::ShowReleaseNotes(true), window, cx);
-                    }
-                }))
+                .on_click(cx.listener(|this, _, window, cx| this.execute(Command::ShowUpdates, window, cx)))
                 .child(icon)
                 .child(dot)
         });
