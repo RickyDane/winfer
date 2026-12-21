@@ -2,16 +2,17 @@
 //! over and clean up. Each project leads with where it comes from (its remote, default branch, the
 //! branch its folder is on), then its Local branches (and the worktrees they're checked out in),
 //! its Remote branches, or its Pull requests. Deleting asks first and says what would be lost; a
-//! branch on a remote goes for everyone who uses it, so that asks on its own.
+//! branch on a remote goes for everyone who uses it, so that asks on its own. Shown as a list or
+//! a grid of cards; each project reads on its own, with a spinner while it does.
 
 use super::*;
 use super::commands::{ToastKind, ViewTarget};
 use super::pull_requests::{Pr, PrState};
-use super::settings_kit::{badge, checkbox, count_pill, utab, utab_bar};
+use super::settings_kit::{badge, checkbox, count_pill, seg_item, seg_track, utab, utab_bar};
 use super::sidebar::monogram_tile;
 use crate::model::{Pane, Workspace};
-use crate::theme::{H_BTN_SM, ICON_SM, ICON_XS, R_LG, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XS, alpha};
-use crate::ui::code_view::tip;
+use crate::theme::{H_BTN_SM, ICON_SM, ICON_XS, R_LG, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XS, alpha};
+use crate::ui::code_view::{spinner, tip};
 use crate::ui::kit::{self, Look, Size};
 use super::menu::MenuItem;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -21,10 +22,22 @@ use std::path::Path;
 use std::time::Instant;
 use winfer_backend::worktree;
 
-/// A project as the page shows it: its repository (or why not), reading, fetching, its pull requests.
-type Section = (Project, Option<RepoView>, Option<String>, bool, bool, Option<Result<Vec<Pr>, String>>);
-/// The page's column: header, tabs and list line up in it.
+/// A project as the page shows it: its repository (or why not) and pull requests, and what's
+/// being read for it right now.
+struct Section {
+    project: Project,
+    repo: Option<RepoView>,
+    error: Option<String>,
+    reading: bool,
+    fetching: bool,
+    prs_reading: bool,
+    prs: Option<Result<Vec<Pr>, String>>,
+}
+/// The page's column: header, tabs and list line up in it. Wider as a grid.
 const PAGE_W: f32 = 960.0;
+const GRID_PAGE_W: f32 = 1320.0;
+/// The narrowest a grid card gets: the column count follows from it.
+const CARD_W: f32 = 290.0;
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Deleting on a remote goes over the network.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -599,13 +612,14 @@ impl Root {
         let c = *c;
         #[cfg(debug_assertions)]
         if !self.branches_page.dev_applied {
-            // Development aid: `WINFER_NATIVE_VIEW=branches[:remote|prs|select]` (select: two local
+            // Development aid: `WINFER_NATIVE_VIEW=branches[:remote|prs|select|grid]` (select: two local
             // branches picked, once they're read).
             self.branches_page.dev_applied = true;
             match std::env::var("WINFER_NATIVE_VIEW").ok().as_deref().and_then(|v| v.strip_prefix("branches:")) {
                 Some("remote") => self.branches_page.tab = Tab::Remote,
                 Some("prs") => self.branches_page.tab = Tab::Prs,
                 Some("select") => self.branches_page.dev_select = true,
+                Some("grid") => self.update_state(cx, |s| s.git_grid = true),
                 _ => {}
             }
         }
@@ -622,6 +636,8 @@ impl Root {
         };
         let tab = self.branches_page.tab;
         let mono = crate::fonts::mono(cx);
+        let grid = self.state.read(cx).git_grid;
+        let page_w = if grid { GRID_PAGE_W } else { PAGE_W };
 
         // Each shown project once per repository (two projects can be folders of one).
         let mut seen = HashSet::new();
@@ -639,12 +655,12 @@ impl Root {
                 {
                     return None;
                 }
-                Some((p.clone(), repo, error, slot.reading && slot.repo.is_none(), slot.fetching, slot.prs.clone()))
+                Some(Section { project: p.clone(), repo, error, reading: slot.reading, fetching: slot.fetching, prs_reading: slot.prs_reading, prs: slot.prs.clone() })
             })
             .collect();
         #[cfg(debug_assertions)]
         if self.branches_page.dev_select
-            && let Some(r) = sections.iter().find_map(|s| s.1.as_ref())
+            && let Some(r) = sections.iter().find_map(|s| s.repo.as_ref())
         {
             self.branches_page.dev_select = false;
             for b in r.local.iter().filter(|b| local_blocked(b, r, false, false).is_none()).take(2) {
@@ -653,14 +669,18 @@ impl Root {
             }
         }
         let (mut n_local, mut n_remote, mut n_prs) = (0, 0, 0);
-        for (_, repo, _, _, _, prs) in &sections {
-            if let Some(r) = repo {
+        // Counts still coming in spin beside their tab.
+        let (mut branches_due, mut prs_due) = (false, false);
+        for s in &sections {
+            if let Some(r) = &s.repo {
                 n_local += r.local.len() + r.detached.len();
                 n_remote += r.remote.len();
             }
-            if let Some(Ok(list)) = prs {
+            if let Some(Ok(list)) = &s.prs {
                 n_prs += list.iter().filter(|p| matches!(p.state, PrState::Open | PrState::Draft)).count();
             }
+            branches_due |= s.repo.is_none() && s.reading;
+            prs_due |= s.prs.is_none() && (s.reading || s.prs_reading);
         }
 
         // ---- Header: what this is, search, the project shown ----
@@ -706,7 +726,7 @@ impl Root {
             .child(Icon::new(IconName::RotateCw).size(ICON_SM));
         let header = div()
             .w_full()
-            .max_w(px(PAGE_W))
+            .max_w(px(page_w))
             .flex()
             .items_center()
             .gap(SP_5)
@@ -726,45 +746,73 @@ impl Root {
             .child(picker)
             .child(refresh);
 
-        // ---- Tabs ----
-        let tab_item = |id: &'static str, icon: IconName, label: &'static str, which: Tab, n: usize| {
-            utab(c, id, Some(icon), label, tab == which, Some(count_pill(c, n, false).into_any_element())).on_click(cx.listener(move |this, _, _, cx| {
+        // ---- Tabs, and list or grid ----
+        let tab_item = |id: &'static str, icon: IconName, label: &'static str, which: Tab, n: usize, due: bool| {
+            let extra = div().flex().items_center().gap(SP_3)
+                .child(count_pill(c, n, false))
+                .when(due, |d| d.child(spinner(c.subtle, 11.0, SharedString::from(format!("{id}-spin")))));
+            utab(c, id, Some(icon), label, tab == which, Some(extra.into_any_element())).on_click(cx.listener(move |this, _, _, cx| {
                 this.branches_page.tab = which;
                 this.branches_page.selected.clear();
                 cx.notify();
             }))
         };
-        let tabs = div().w_full().max_w(px(PAGE_W)).flex_shrink_0().child(
+        let view_item = |id: &'static str, icon: IconName, label: &'static str, which: bool| {
+            seg_item(c, id, grid == which)
+                .px(SP_3)
+                .tooltip(tip(label))
+                .child(Icon::new(icon).size(ICON_SM))
+                .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| s.git_grid = which)))
+        };
+        let view = seg_track(c)
+            .child(view_item("branches-view-list", IconName::LayoutList, "List", false))
+            .child(view_item("branches-view-grid", IconName::LayoutGrid, "Grid", true));
+        let tabs = div().w_full().max_w(px(page_w)).flex_shrink_0().child(
             utab_bar(c)
                 .mb(px(0.0))
-                .child(tab_item("branches-tab-local", IconName::GitBranch, "Local", Tab::Local, n_local))
-                .child(tab_item("branches-tab-remote", IconName::Cloud, "Remote", Tab::Remote, n_remote))
-                .child(tab_item("branches-tab-prs", IconName::GitPullRequest, "Pull requests", Tab::Prs, n_prs)),
+                .child(tab_item("branches-tab-local", IconName::GitBranch, "Local", Tab::Local, n_local, branches_due))
+                .child(tab_item("branches-tab-remote", IconName::Cloud, "Remote", Tab::Remote, n_remote, branches_due))
+                .child(tab_item("branches-tab-prs", IconName::GitPullRequest, "Pull requests", Tab::Prs, n_prs, prs_due))
+                .child(div().flex_1())
+                .child(div().self_center().child(view)),
         );
 
         // ---- Body: a section per project ----
         let panes: Vec<Pane> = self.state.read(cx).all_panes().cloned().collect();
-        let mut body = div().w_full().max_w(px(PAGE_W)).flex_shrink_0().flex().flex_col().gap(px(26.0));
+        let mut body = div().w_full().max_w(px(page_w)).flex_shrink_0().flex().flex_col().gap(px(26.0));
         if projects.is_empty() {
             body = body.child(div().py(px(60.0)).text_center().text_size(T_SM).text_color(c.subtle).child("No projects on this machine yet. Open a folder to see its branches."));
         }
-        for (i, (proj, repo, error, reading, fetching, prs)) in sections.into_iter().enumerate() {
-            let (ws_id, ws_name, dir) = proj.clone();
+        for (i, s) in sections.into_iter().enumerate() {
+            let (ws_id, ws_name, dir) = s.project.clone();
             let ws = self.state.read(cx).workspaces.iter().find(|w| w.id == ws_id).cloned();
             // A project that isn't a repository says so only when it's the one shown.
-            if error.is_some() && project.is_none() {
+            if s.error.is_some() && project.is_none() {
                 continue;
             }
-            let mut section = div().flex().flex_col();
-            section = section.child(self.branch_repo_strip(i, &ws_id, &ws_name, &dir, repo.as_ref(), prs.as_ref(), fetching, c, cx));
-            let rows: Vec<AnyElement> = match (&repo, tab) {
-                (None, _) => vec![note(c, &if reading { "Reading branches…".to_string() } else { error.clone().unwrap_or_else(|| "Reading branches…".into()) }).into_any_element()],
-                (Some(r), Tab::Local) => self.local_rows(i, ws.as_ref(), r, prs.as_ref(), &panes, &hit, &mono, c, cx),
-                (Some(r), Tab::Remote) => self.remote_rows(i, &ws_id, r, prs.as_ref(), &hit, &mono, c, cx),
-                (Some(r), Tab::Prs) => self.pr_rows(i, &ws_id, r, prs.as_ref(), &hit, &mono, c, cx),
+            let busy = if s.fetching {
+                Some("Fetching…")
+            } else if s.reading {
+                Some("Reading branches…")
+            } else if s.prs_reading {
+                Some("Reading pull requests…")
+            } else {
+                None
             };
-            let rows = if rows.is_empty() { vec![note(c, if words.is_empty() { "Nothing here." } else { "Nothing matches." }).into_any_element()] } else { rows };
-            section = section.child(div().flex().flex_col().children(rows));
+            let mut section = div().flex().flex_col();
+            section = section.child(self.branch_repo_strip(i, &ws_id, &ws_name, &dir, s.repo.as_ref(), s.prs.as_ref(), s.fetching, busy, c, cx));
+            let prs = s.prs.as_ref();
+            let items: Vec<Item> = match (&s.repo, tab) {
+                (None, _) => vec![Item::Full(match &s.error {
+                    Some(e) if !s.reading => note(c, e).into_any_element(),
+                    _ => loading_note(c, SharedString::from(format!("branches-loading-{i}")), "Reading branches…").into_any_element(),
+                })],
+                (Some(r), Tab::Local) => self.local_rows(i, ws.as_ref(), r, prs, &panes, &hit, &mono, grid, c, cx),
+                (Some(r), Tab::Remote) => self.remote_rows(i, &ws_id, r, prs, &hit, &mono, grid, c, cx),
+                (Some(r), Tab::Prs) => self.pr_rows(i, &ws_id, r, prs, &hit, &mono, grid, c, cx),
+            };
+            let items = if items.is_empty() { vec![Item::Full(note(c, if words.is_empty() { "Nothing here." } else { "Nothing matches." }).into_any_element())] } else { items };
+            section = section.child(div().flex().flex_col().children(arrange(items, grid)));
             body = body.child(section);
         }
         let list = div().id("branches-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().items_center().px(px(20.0)).pt(SP_6).pb(px(80.0)).child(body);
@@ -806,7 +854,7 @@ impl Root {
 
     /// A project's lead: its name and folder, where it comes from, and what it holds.
     #[allow(clippy::too_many_arguments)]
-    fn branch_repo_strip(&self, i: usize, ws_id: &str, name: &str, dir: &str, repo: Option<&RepoView>, prs: Option<&Result<Vec<Pr>, String>>, fetching: bool, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn branch_repo_strip(&self, i: usize, ws_id: &str, name: &str, dir: &str, repo: Option<&RepoView>, prs: Option<&Result<Vec<Pr>, String>>, fetching: bool, busy: Option<&'static str>, c: Colors, cx: &mut Context<Self>) -> Div {
         let mut facts = div().flex().flex_wrap().items_center().gap_x(SP_5).gap_y(SP_1).text_size(T_SM).text_color(c.muted);
         let fact = |icon: IconName, text: String| div().flex().items_center().gap(SP_2).child(Icon::new(icon).size(ICON_XS).text_color(c.subtle)).child(text);
         if let Some(r) = repo {
@@ -855,14 +903,19 @@ impl Root {
                 div().flex_1().min_w_0().flex().flex_col().gap(px(3.0))
                     .child(div().flex().items_baseline().gap(SP_4)
                         .child(div().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(name.to_string()))
-                        .child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(super::where_picker::short_folder(name, dir))))
+                        .child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(super::where_picker::short_folder(name, dir)))
+                        .when_some(busy, |d, what| d.child(
+                            div().flex().flex_shrink_0().self_center().items_center().gap(SP_2).text_size(T_XS).text_color(c.muted)
+                                .child(spinner(c.accent, 12.0, ("branches-spin", i)))
+                                .child(what),
+                        )))
                     .child(facts),
             )
             .child(fetch)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn local_rows(&self, i: usize, ws: Option<&Workspace>, r: &RepoView, prs: Option<&Result<Vec<Pr>, String>>, panes: &[Pane], hit: &dyn Fn(&str) -> bool, mono: &SharedString, c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn local_rows(&self, i: usize, ws: Option<&Workspace>, r: &RepoView, prs: Option<&Result<Vec<Pr>, String>>, panes: &[Pane], hit: &dyn Fn(&str) -> bool, mono: &SharedString, grid: bool, c: Colors, cx: &mut Context<Self>) -> Vec<Item> {
         let pane_refs: Vec<&Pane> = panes.iter().collect();
         let ws_id = ws.map(|w| w.id.clone()).unwrap_or_default();
         let pr_list: &[Pr] = match prs {
@@ -880,7 +933,7 @@ impl Root {
             .collect();
         if !mergeable.is_empty() {
             let n = mergeable.len();
-            out.push(
+            out.push(Item::Full(
                 div().flex().items_center().justify_end().pb(SP_2)
                     .child(kit::btn(c, ("branches-select-merged", i), Look::Ghost, Size::Sm, true)
                         .tooltip(tip("Select the branches already merged into the default branch"))
@@ -893,7 +946,7 @@ impl Root {
                             cx.notify();
                         })))
                     .into_any_element(),
-            );
+            ));
         }
         for (j, b) in r.local.iter().enumerate().filter(|(_, b)| hit(&b.name)) {
             let used = self.branch_in_use(b, r, &pane_refs, &ws_id);
@@ -937,9 +990,6 @@ impl Root {
                 (Some(up), track) => meta.push(format!("{} {up}", track.replace("ahead ", "↑").replace("behind ", "↓").replace(", ", " "))),
                 (None, _) => meta.push("local only".into()),
             }
-            if !b.subject.is_empty() {
-                meta.push(b.subject.clone());
-            }
             // Its menu: open it, look at it, remove only the worktree, delete.
             let mut items: Vec<MenuItem> = Vec::new();
             if let (Some(w), Some(t)) = (ws, tree.as_ref().filter(|t| !t.missing)) {
@@ -976,7 +1026,7 @@ impl Root {
             let row = branch_row(
                 c,
                 SharedString::from(format!("branches-local-{i}-{j}")),
-                RowLook { icon, name: b.name.clone(), mono: mono.clone(), tags, pr, meta: meta.join("  ·  "), age: age(b.last_commit_at), selected, blocked, busy },
+                RowLook { icon, name: b.name.clone(), mono: mono.clone(), tags, pr, meta: meta.join("  ·  "), subject: b.subject.clone(), age: age(b.last_commit_at), selected, blocked, busy, grid },
                 cx.listener({
                     let pick = pick.clone();
                     move |this, _: &ClickEvent, _, cx| this.toggle_branch_pick(pick.clone(), cx)
@@ -985,7 +1035,7 @@ impl Root {
                 cx.listener(move |this, _: &ClickEvent, window, cx| this.delete_branch_picks(vec![pick.clone()], window, cx)),
                 cx,
             );
-            out.push(row.into_any_element());
+            out.push(Item::Card(row.into_any_element()));
         }
         for (j, (commit, t)) in r.detached.iter().enumerate().filter(|(_, (commit, t))| hit(commit) || hit(&t.path)) {
             let pick = Pick { target: Target::Worktree { repo: r.main.clone(), path: t.path.clone(), label: commit.clone() }, unmerged: false, dirty: t.dirty };
@@ -1002,7 +1052,7 @@ impl Root {
             let row = branch_row(
                 c,
                 SharedString::from(format!("branches-detached-{i}-{j}")),
-                RowLook { icon: IconName::FolderGit2, name: commit.clone(), mono: mono.clone(), tags, pr: None, meta: format!("worktree {} on no branch", folder_name(&t.path)), age: None, selected, blocked: busy.then_some("Being deleted"), busy },
+                RowLook { icon: IconName::FolderGit2, name: commit.clone(), mono: mono.clone(), tags, pr: None, meta: format!("worktree {} on no branch", folder_name(&t.path)), subject: String::new(), age: None, selected, blocked: busy.then_some("Being deleted"), busy, grid },
                 cx.listener({
                     let pick = pick.clone();
                     move |this, _: &ClickEvent, _, cx| this.toggle_branch_pick(pick.clone(), cx)
@@ -1011,7 +1061,7 @@ impl Root {
                 cx.listener(move |this, _: &ClickEvent, window, cx| this.delete_branch_picks(vec![pick.clone()], window, cx)),
                 cx,
             );
-            out.push(row.into_any_element());
+            out.push(Item::Card(row.into_any_element()));
         }
         out
     }
@@ -1024,7 +1074,7 @@ impl Root {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn remote_rows(&self, i: usize, ws_id: &str, r: &RepoView, prs: Option<&Result<Vec<Pr>, String>>, hit: &dyn Fn(&str) -> bool, mono: &SharedString, c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn remote_rows(&self, i: usize, ws_id: &str, r: &RepoView, prs: Option<&Result<Vec<Pr>, String>>, hit: &dyn Fn(&str) -> bool, mono: &SharedString, grid: bool, c: Colors, cx: &mut Context<Self>) -> Vec<Item> {
         let pr_list: &[Pr] = match prs {
             Some(Ok(list)) => list,
             _ => &[],
@@ -1033,7 +1083,7 @@ impl Root {
         let mergeable: Vec<Pick> = r.remote.iter().filter(|b| b.merged && !b.is_default).map(remote_pick(r)).collect();
         if !mergeable.is_empty() {
             let n = mergeable.len();
-            out.push(
+            out.push(Item::Full(
                 div().flex().items_center().justify_end().pb(SP_2)
                     .child(kit::btn(c, ("branches-select-merged-remote", i), Look::Ghost, Size::Sm, true)
                         .tooltip(tip("Select the remote branches already merged into the default branch"))
@@ -1046,7 +1096,7 @@ impl Root {
                             cx.notify();
                         })))
                     .into_any_element(),
-            );
+            ));
         }
         for (j, b) in r.remote.iter().enumerate().filter(|(_, b)| hit(&b.name)) {
             let pick = remote_pick(r)(b);
@@ -1077,7 +1127,7 @@ impl Root {
             let row = branch_row(
                 c,
                 SharedString::from(format!("branches-remote-{i}-{j}")),
-                RowLook { icon: IconName::Cloud, name: b.name.clone(), mono: mono.clone(), tags, pr, meta: b.subject.clone(), age: age(b.last_commit_at), selected, blocked, busy },
+                RowLook { icon: IconName::Cloud, name: b.name.clone(), mono: mono.clone(), tags, pr, meta: String::new(), subject: b.subject.clone(), age: age(b.last_commit_at), selected, blocked, busy, grid },
                 cx.listener({
                     let pick = pick.clone();
                     move |this, _: &ClickEvent, _, cx| this.toggle_branch_pick(pick.clone(), cx)
@@ -1086,16 +1136,16 @@ impl Root {
                 cx.listener(move |this, _: &ClickEvent, window, cx| this.delete_branch_picks(vec![pick.clone()], window, cx)),
                 cx,
             );
-            out.push(row.into_any_element());
+            out.push(Item::Card(row.into_any_element()));
         }
         out
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn pr_rows(&self, i: usize, ws_id: &str, r: &RepoView, prs: Option<&Result<Vec<Pr>, String>>, hit: &dyn Fn(&str) -> bool, mono: &SharedString, c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn pr_rows(&self, i: usize, ws_id: &str, r: &RepoView, prs: Option<&Result<Vec<Pr>, String>>, hit: &dyn Fn(&str) -> bool, mono: &SharedString, grid: bool, c: Colors, cx: &mut Context<Self>) -> Vec<Item> {
         let list = match prs {
-            None => return vec![note(c, "Reading pull requests…").into_any_element()],
-            Some(Err(e)) => return vec![note(c, &format!("No pull requests: {e}")).into_any_element()],
+            None => return vec![Item::Full(loading_note(c, SharedString::from(format!("branches-prs-loading-{i}")), "Reading pull requests…").into_any_element())],
+            Some(Err(e)) => return vec![Item::Full(note(c, &format!("No pull requests: {e}")).into_any_element())],
             Some(Ok(list)) => list,
         };
         let mut open: Vec<&Pr> = list.iter().filter(|p| matches!(p.state, PrState::Open | PrState::Draft)).collect();
@@ -1109,7 +1159,7 @@ impl Root {
             if shown.is_empty() {
                 continue;
             }
-            out.push(div().pt(SP_4).pb(SP_2).text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child(group.to_uppercase()).into_any_element());
+            out.push(Item::Full(div().pt(SP_4).pb(SP_2).text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child(group.to_uppercase()).into_any_element()));
             for (j, pr) in shown.into_iter().enumerate() {
                 let (icon, color, tip_text) = super::sidebar::pr_look(pr, c);
                 let local = r.local.iter().find(|b| b.name == pr.branch);
@@ -1123,46 +1173,58 @@ impl Root {
                 let can_open_thread = !ws_id.is_empty() && local.is_none_or(|b| b.tree.as_ref().is_none_or(|t| !t.is_main)) && pr.state != PrState::Merged && pr.state != PrState::Closed;
                 let remote_name = r.remotes.first().map(|(n, _)| n.clone()).unwrap_or_else(|| "origin".into());
                 let thread_branch = if local.is_some() { branch.clone() } else { format!("{remote_name}/{branch}") };
-                out.push(
+                let id = SharedString::from(format!("branches-pr-{i}-{group}-{j}"));
+                let status = div().w(px(16.0)).flex_shrink_0().flex().justify_center().text_color(color).child(icon);
+                let number = div().flex_shrink_0().font_family(mono.clone()).text_size(T_SM).text_color(c.muted).child(format!("#{}", pr.number));
+                let title = div().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(pr.title.clone());
+                let draft = (pr.state == PrState::Draft).then(|| badge(c.muted, "draft"));
+                let branch_name = div().min_w_0().truncate().font_family(mono.clone()).child(pr.branch.clone());
+                let place = (!where_.is_empty()).then(|| badge(c.subtle, where_));
+                let checks = pr.checks.map(|k| div().flex_shrink_0().text_color(color).child(k.word()));
+                let thread = can_open_thread.then(|| {
+                    kit::btn(c, SharedString::from(format!("branches-pr-thread-{i}-{group}-{j}")), Look::Ghost, Size::Sm, true)
+                        .tooltip(tip("A new thread in a worktree on this branch"))
+                        .child(Icon::new(IconName::MessageSquarePlus).size(ICON_XS))
+                        .child("Thread")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_new_thread_on_branch(w.clone(), &thread_branch, window, cx);
+                        }))
+                });
+                let external = Icon::new(IconName::ExternalLink).size(ICON_XS).text_color(c.subtle);
+                let open_pr = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.execute(Command::BrowserOpen { url: url.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx);
+                });
+                let el = if grid {
+                    card(c, id, false)
+                        .child(div().flex().items_center().gap(SP_3).child(status).child(number).children(draft).child(div().flex_1()).child(external))
+                        .child(title)
+                        .child(div().flex().items_center().gap(SP_3).min_w_0().text_size(T_SM).text_color(c.subtle).child(branch_name))
+                        .child(div().flex().items_center().gap(SP_3).min_h(H_BTN_SM).mt_auto().text_size(T_SM).text_color(c.subtle)
+                            .children(place)
+                            .children(checks)
+                            .child(div().flex_1())
+                            .children(thread))
+                } else {
                     div()
-                        .id(SharedString::from(format!("branches-pr-{i}-{group}-{j}")))
+                        .id(id)
                         .flex()
                         .items_center()
                         .gap(SP_5)
                         .min_h(px(ROW_H))
                         .px(SP_4)
                         .rounded(R_SM)
-                        .cursor_pointer()
                         .hover(|d| d.bg(c.hover))
-                        .tooltip(tip(tip_text))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.execute(Command::BrowserOpen { url: url.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx);
-                        }))
-                        .child(div().w(px(16.0)).flex_shrink_0().flex().justify_center().text_color(color).child(icon))
+                        .child(status)
                         .child(
                             div().flex_1().min_w_0().flex().flex_col().gap(px(2.0))
-                                .child(div().flex().items_center().gap(SP_3)
-                                    .child(div().flex_shrink_0().font_family(mono.clone()).text_size(T_SM).text_color(c.muted).child(format!("#{}", pr.number)))
-                                    .child(div().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(pr.title.clone()))
-                                    .when(pr.state == PrState::Draft, |d| d.child(badge(c.muted, "draft"))))
-                                .child(div().flex().items_center().gap(SP_3).text_size(T_SM).text_color(c.subtle)
-                                    .child(div().min_w_0().truncate().font_family(mono.clone()).child(pr.branch.clone()))
-                                    .when(!where_.is_empty(), |d| d.child(badge(c.subtle, where_)))
-                                    .when_some(pr.checks, |d, k| d.child(div().text_color(color).child(k.word()))))
+                                .child(div().flex().items_center().gap(SP_3).child(number).child(title).children(draft))
+                                .child(div().flex().items_center().gap(SP_3).text_size(T_SM).text_color(c.subtle).child(branch_name).children(place).children(checks)),
                         )
-                        .when(can_open_thread, |d| {
-                            d.child(kit::btn(c, SharedString::from(format!("branches-pr-thread-{i}-{group}-{j}")), Look::Ghost, Size::Sm, true)
-                                .tooltip(tip("A new thread in a worktree on this branch"))
-                                .child(Icon::new(IconName::MessageSquarePlus).size(ICON_XS))
-                                .child("Thread")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.open_new_thread_on_branch(w.clone(), &thread_branch, window, cx);
-                                })))
-                        })
-                        .child(Icon::new(IconName::ExternalLink).size(ICON_XS).text_color(c.subtle))
-                        .into_any_element(),
-                );
+                        .children(thread)
+                        .child(external)
+                };
+                out.push(Item::Card(el.cursor_pointer().tooltip(tip(tip_text)).on_click(open_pr).into_any_element()));
             }
         }
         out
@@ -1188,6 +1250,54 @@ fn note(c: Colors, text: &str) -> Div {
     div().px(SP_4).py(SP_5).text_size(T_SM).text_color(c.subtle).child(text.to_string())
 }
 
+/// A circular progress indicator and what it's waiting for.
+fn loading_note(c: Colors, id: SharedString, text: &'static str) -> Div {
+    div().flex().items_center().gap(SP_3).px(SP_4).py(SP_5).text_size(T_SM).text_color(c.subtle).child(spinner(c.accent, 16.0, id)).child(text)
+}
+
+/// Part of a project's listing: a line across it, or one branch or pull request.
+enum Item {
+    Full(AnyElement),
+    Card(AnyElement),
+}
+
+/// The listing as laid out: one under the other, or (`grid`) runs of cards side by side.
+fn arrange(items: Vec<Item>, grid: bool) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    let mut cards = Vec::new();
+    for item in items {
+        match item {
+            Item::Card(el) if grid => cards.push(el),
+            Item::Card(el) => out.push(el),
+            Item::Full(el) => {
+                if !cards.is_empty() {
+                    out.push(card_grid(std::mem::take(&mut cards)));
+                }
+                out.push(el);
+            }
+        }
+    }
+    if !cards.is_empty() {
+        out.push(card_grid(cards));
+    }
+    out
+}
+
+/// Cards in as many equal columns as fit. Empty fillers keep a short last row in its columns
+/// (padded and edged like a card at the sides, so they take the same width).
+fn card_grid(cards: Vec<AnyElement>) -> AnyElement {
+    let fillers = (0..(GRID_PAGE_W / CARD_W) as usize - 1).map(|_| div().flex_1().min_w(px(CARD_W)).h(px(0.0)).px(SP_4).border_l_1().border_r_1().border_color(gpui_kit::transparent_black()));
+    div().flex().flex_wrap().gap_x(SP_4).gap_y(SP_4).py(SP_2).children(cards).children(fillers).into_any_element()
+}
+
+/// One card of a [`card_grid`]: outlined, no fill until hovered or picked.
+fn card(c: Colors, id: SharedString, selected: bool) -> Stateful<Div> {
+    div().id(id).flex_1().min_w(px(CARD_W)).flex().flex_col().gap(SP_3).p(SP_4).rounded(R_MD).border_1()
+        .border_color(if selected { alpha(c.accent, 0.6) } else { c.border })
+        .when(selected, |d| d.bg(alpha(c.accent, 0.08)))
+        .when(!selected, |d| d.hover(|d| d.bg(c.hover).border_color(c.border_strong)))
+}
+
 /// What a branch row shows.
 struct RowLook {
     icon: IconName,
@@ -1195,12 +1305,17 @@ struct RowLook {
     mono: SharedString,
     tags: Vec<AnyElement>,
     pr: Option<Pr>,
+    /// Where it's checked out and how it stands against its remote.
     meta: String,
+    /// Its last commit.
+    subject: String,
     age: Option<String>,
     selected: bool,
     /// Why it can't be deleted.
     blocked: Option<&'static str>,
     busy: bool,
+    /// A card of the grid, not a row of the list.
+    grid: bool,
 }
 
 /// One branch: a checkbox, its name, tags and pull request, a line about it, its age, its menu
@@ -1214,7 +1329,7 @@ fn branch_row(
     on_delete: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &mut Context<Root>,
 ) -> Stateful<Div> {
-    let RowLook { icon, name, mono, tags, pr, meta, age, selected, blocked, busy } = row;
+    let RowLook { icon, name, mono, tags, pr, meta, subject, age, selected, blocked, busy, grid } = row;
     let can_pick = blocked.is_none();
     let pr_el = pr.map(|pr| {
         let (icon, color, tip_text) = super::sidebar::pr_look(&pr, c);
@@ -1239,6 +1354,24 @@ fn branch_row(
         .when(!can_pick, |d| d.opacity(0.3).when_some(blocked, |d, why| d.tooltip(tip(why))))
         .child(Icon::new(IconName::Trash).size(ICON_SM));
     let menu = kit::icon_button(c, SharedString::from(format!("{id}-menu")), true).tooltip(tip("More")).on_click(on_menu).child(Icon::new(IconName::Ellipsis).size(ICON_SM));
+    let icon = div().flex_shrink_0().text_color(c.subtle).child(Icon::new(icon).size(ICON_SM));
+    if grid {
+        let has_tags = !tags.is_empty() || pr_el.is_some();
+        return card(c, id, selected)
+            .when(busy, |d| d.opacity(0.5))
+            .child(div().flex().items_center().gap(SP_3)
+                .child(pick_box)
+                .child(icon)
+                .child(div().flex_1().min_w_0().truncate().font_family(mono).text_size(T_MD).text_color(c.fg).child(name))
+                .child(menu))
+            .when(has_tags, |d| d.child(div().flex().flex_wrap().items_center().gap(SP_3).children(tags).children(pr_el)))
+            .when(!meta.is_empty(), |d| d.child(div().truncate().text_size(T_SM).text_color(c.subtle).child(meta)))
+            .when(!subject.is_empty(), |d| d.child(div().truncate().text_size(T_SM).text_color(c.muted).child(subject)))
+            .child(div().flex().items_center().mt_auto()
+                .child(div().flex_1().text_size(T_SM).text_color(c.subtle).children(age))
+                .child(delete));
+    }
+    let meta = [meta, subject].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ·  ");
     div()
         .id(id)
         .flex()
@@ -1251,7 +1384,7 @@ fn branch_row(
         .when(!selected, |d| d.hover(|d| d.bg(c.hover)))
         .when(busy, |d| d.opacity(0.5))
         .child(pick_box)
-        .child(div().flex_shrink_0().text_color(c.subtle).child(Icon::new(icon).size(ICON_SM)))
+        .child(icon)
         .child(
             div().flex_1().min_w_0().flex().flex_col().gap(px(2.0))
                 .child(div().flex().items_center().gap(SP_3).min_w_0()
