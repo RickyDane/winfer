@@ -526,27 +526,72 @@ pub fn parse_line(line: &str) -> Option<Ev> {
     Some(Ev::Notice { text: line.to_string(), compaction: None })
 }
 
-/// Splits a byte stream into lines, keeping the partial tail for the next chunk.
+/// Splits a byte stream into lines, keeping the partial tail for the next chunk. Lines can be
+/// taken all at once ([`push`](Self::push)) or one at a time ([`feed`](Self::feed), then
+/// [`next_line`](Self::next_line)), and either way each byte is looked at once: a replayed history
+/// can be megabytes in one go, or one long line in many parts.
 #[derive(Default)]
 pub struct LineBuffer {
     buf: Vec<u8>,
+    /// Where the next line starts.
+    start: usize,
+    /// Up to here there's no line end after `start`.
+    scanned: usize,
 }
 
 impl LineBuffer {
-    /// The complete lines in `bytes` (with what an earlier push left unfinished). Linear in the
-    /// input: a replayed history can be megabytes of lines in one push.
+    /// The complete lines in `bytes` (with what an earlier push left unfinished).
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.feed(bytes);
+        std::iter::from_fn(|| self.next_line()).collect()
+    }
+
+    /// Adds bytes, to be taken with `next_line`.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        // Drops what was taken once it's at least half the buffer (so each byte moves once or so).
+        if self.start > 0 && self.start * 2 >= self.buf.len() {
+            self.buf.drain(..self.start);
+            self.scanned -= self.start;
+            self.start = 0;
+        }
         self.buf.extend_from_slice(bytes);
-        let mut lines = Vec::new();
-        let mut start = 0;
-        for (i, b) in self.buf.iter().enumerate() {
-            if *b == b'\n' || *b == b'\r' {
-                lines.push(String::from_utf8_lossy(&self.buf[start..i]).into_owned());
-                start = i + 1;
+    }
+
+    /// The next complete line, if one is in.
+    pub fn next_line(&mut self) -> Option<String> {
+        let end = self.line_end()?;
+        let line = String::from_utf8_lossy(&self.buf[self.start..end]).into_owned();
+        self.start = end + 1;
+        self.scanned = self.start;
+        if self.start == self.buf.len() {
+            self.buf.clear();
+            (self.start, self.scanned) = (0, 0);
+        }
+        Some(line)
+    }
+
+    /// A complete line is in.
+    pub fn has_line(&mut self) -> bool {
+        self.line_end().is_some()
+    }
+
+    fn line_end(&mut self) -> Option<usize> {
+        let from = self.scanned.max(self.start);
+        match self.buf[from..].iter().position(|b| *b == b'\n' || *b == b'\r') {
+            Some(i) => {
+                self.scanned = from + i;
+                Some(from + i)
+            }
+            None => {
+                self.scanned = self.buf.len();
+                None
             }
         }
-        self.buf.drain(..start);
-        lines
+    }
+
+    /// What's left: an unfinished line, after any lines not taken yet.
+    pub fn rest(&self) -> &[u8] {
+        &self.buf[self.start..]
     }
 }
 
@@ -615,6 +660,122 @@ mod tests {
         assert_eq!(Cmd::SetEffort(None).json()["effort"], Value::Null);
         assert_eq!(Cmd::SetUltracode(true).json()["type"], "set_ultracode");
         assert_eq!(Cmd::SetUltracode(true).json()["ultracode"], true);
+    }
+
+    /// The splitting `LineBuffer` did before it was made linear: what it must still give.
+    fn lines_the_old_way(buf: &mut Vec<u8>, bytes: &[u8]) -> Vec<String> {
+        buf.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(i) = buf.iter().position(|b| *b == b'\n' || *b == b'\r') {
+            let line: Vec<u8> = buf.drain(..=i).collect();
+            lines.push(String::from_utf8_lossy(&line[..line.len() - 1]).into_owned());
+        }
+        lines
+    }
+
+    /// JSON lines as a replayed history has them, with CRLF, lone CR, blank lines and
+    /// multi-byte characters.
+    fn sample_history(lines: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..lines {
+            let line = match i % 5 {
+                0 => format!(r#"{{"type":"text_delta","id":"t{i}","text":"Grüße — 日本語 {i} 🚀"}}"#),
+                1 => format!(r#"{{"type":"tool_output","id":"x{i}","chunk":"line {i}\\nmore"}}"#),
+                2 => String::new(),
+                3 => format!("plain text {i}"),
+                _ => format!(r#"{{"type":"turn_done","ms":{i}}}"#),
+            };
+            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(match i % 3 { 0 => b"\n" as &[u8], 1 => b"\r\n", _ => b"\r" });
+        }
+        out
+    }
+
+    #[test]
+    fn line_buffer_splits_like_before_however_the_bytes_come() {
+        let history = sample_history(2000);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..50 {
+            let (mut new, mut old_buf) = (LineBuffer::default(), Vec::new());
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            let mut rest = &history[..];
+            while !rest.is_empty() {
+                // Pieces from 1 byte (cutting inside characters and CRLFs) to whole histories.
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let most = if round == 0 { rest.len() } else { [1, 7, 64, 4096][round % 4] };
+                let n = 1 + (seed >> 33) as usize % most;
+                let (piece, tail) = rest.split_at(n.min(rest.len()));
+                got.extend(new.push(piece));
+                want.extend(lines_the_old_way(&mut old_buf, piece));
+                rest = tail;
+            }
+            assert_eq!(got, want, "round {round}");
+            assert_eq!(new.rest(), &old_buf[..], "round {round}: the unfinished rest");
+        }
+        assert!(LineBuffer::default().push(&history).iter().any(|l| l.contains("日本語")));
+    }
+
+    #[test]
+    fn line_buffer_gives_lines_one_at_a_time_between_feeds() {
+        let history = sample_history(3000);
+        let want = LineBuffer::default().push(&history);
+        let mut b = LineBuffer::default();
+        let mut got = Vec::new();
+        for (i, part) in history.chunks(997).enumerate() {
+            b.feed(part);
+            // Takes a few lines per part, so the buffer holds both taken and untaken lines.
+            for _ in 0..i % 4 {
+                got.extend(b.next_line());
+            }
+        }
+        while b.has_line() {
+            got.push(b.next_line().unwrap());
+        }
+        assert_eq!(got, want);
+        assert!(b.next_line().is_none());
+        // One long line in many parts (a big `restore` line): looked at once, not again per part.
+        let mut b = LineBuffer::default();
+        let started = std::time::Instant::now();
+        for _ in 0..64 {
+            b.feed(&[b'x'; 256 << 10]);
+            assert!(!b.has_line());
+        }
+        b.feed(b"\n");
+        assert_eq!(b.next_line().map(|l| l.len()), Some(64 * (256 << 10)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(b.rest().is_empty());
+    }
+
+    #[test]
+    fn line_buffer_takes_a_chat_ring_of_history_at_once_quickly() {
+        // A whole CHAT_RING (8 MiB) in one push: was quadratic (seconds), is one pass.
+        let mut history = Vec::new();
+        while history.len() < 8 << 20 {
+            history.extend_from_slice(br#"{"type":"text_delta","id":"t1","text":"some streamed words of an answer"}"#);
+            history.push(b'\n');
+        }
+        let started = std::time::Instant::now();
+        let lines = LineBuffer::default().push(&history);
+        let took = started.elapsed();
+        assert_eq!(lines.len(), history.iter().filter(|b| **b == b'\n').count());
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    }
+
+    /// The old and new splitting on a full CHAT_RING; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn line_buffer_timing() {
+        let mut history = Vec::new();
+        while history.len() < 8 << 20 {
+            history.extend_from_slice(br#"{"type":"text_delta","id":"t1","text":"some streamed words of an answer"}"#);
+            history.push(b'\n');
+        }
+        let started = std::time::Instant::now();
+        let n = LineBuffer::default().push(&history).len();
+        println!("new: {n} lines in {:?}", started.elapsed());
+        let started = std::time::Instant::now();
+        let n = lines_the_old_way(&mut Vec::new(), &history).len();
+        println!("old: {n} lines in {:?}", started.elapsed());
     }
 
     #[test]
