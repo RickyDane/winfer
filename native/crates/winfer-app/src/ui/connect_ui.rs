@@ -2304,11 +2304,12 @@ impl Root {
                 }
             }
         }
-        // Development aid: open the first remote pane as a tile once it's known.
+        // Development aid: open the first remote pane as a tile once it's known ("1", or its
+        // provider, id or title).
         #[cfg(debug_assertions)]
         if std::env::var_os("WINFER_NATIVE_CONNECT_OPEN").is_some() && !self.connect.dev_opened {
             let want = std::env::var("WINFER_NATIVE_CONNECT_OPEN").unwrap_or_default();
-            let first = self.connect.mirrors.iter().find_map(|(peer, m)| m.panes.iter().find(|p| want == "1" || p.provider == want || (want == "spawned" && self.connect.dev_spawned.as_ref() == Some(&p.id))).map(|p| (peer.clone(), p.id.clone())));
+            let first = self.connect.mirrors.iter().find_map(|(peer, m)| m.panes.iter().find(|p| want == "1" || p.provider == want || p.id == want || p.title == want || (want == "spawned" && self.connect.dev_spawned.as_ref() == Some(&p.id))).map(|p| (peer.clone(), p.id.clone())));
             if let Some((peer, pane)) = first {
                 self.connect.dev_opened = true;
                 self.open_remote_pane(&peer, &pane, window, cx);

@@ -117,7 +117,33 @@ pub fn attach(pane: &str, peer: &str, chat: bool, provider: &str) {
     let t = host.entry(pane.to_string()).or_default();
     t.watchers.insert(peer.to_string());
     let snapshot = past_for(peer, t.ring.iter().copied().collect());
-    crate::connect::send(peer, json!({"t": "term.snapshot", "paneId": pane, "data": b64(&snapshot), "chat": chat, "provider": provider}));
+    // In parts: the peer shows the first while the rest is on its way, and no part is a frame of
+    // megabytes to decode at once. The rest go as `term.out`, which every peer appends.
+    let mut parts = snapshot_parts(&snapshot).into_iter();
+    let first = parts.next().unwrap_or_default();
+    crate::connect::send(peer, json!({"t": "term.snapshot", "paneId": pane, "data": b64(first), "chat": chat, "provider": provider}));
+    for part in parts {
+        crate::connect::send(peer, json!({"t": "term.out", "paneId": pane, "data": b64(part)}));
+    }
+}
+
+/// How much of a pane's past goes in one message.
+const SNAPSHOT_PART: usize = 256 << 10;
+
+/// `past` cut into parts of about `SNAPSHOT_PART`, each ending on a line where there is one.
+fn snapshot_parts(past: &[u8]) -> Vec<&[u8]> {
+    let mut parts = Vec::new();
+    let mut rest = past;
+    while rest.len() > SNAPSHOT_PART {
+        let cut = rest[SNAPSHOT_PART..].iter().position(|b| *b == b'\n').map_or(rest.len(), |i| SNAPSHOT_PART + i + 1);
+        let (part, tail) = rest.split_at(cut);
+        parts.push(part);
+        rest = tail;
+    }
+    if !rest.is_empty() || parts.is_empty() {
+        parts.push(rest);
+    }
+    parts
 }
 
 /// What `peer` gets of a pane's past: a phone's relay carries frames up to 1 MiB (base64'd and
@@ -243,6 +269,24 @@ pub fn is_reclaimed(local: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_parts_end_on_lines_and_add_up() {
+        assert_eq!(snapshot_parts(b""), [b"" as &[u8]]);
+        assert_eq!(snapshot_parts(b"a\nb\n"), [b"a\nb\n" as &[u8]]);
+        let line = [b'x'; 1000];
+        let mut past = Vec::new();
+        for _ in 0..1000 {
+            past.extend_from_slice(&line);
+            past.push(b'\n');
+        }
+        let parts = snapshot_parts(&past);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|p| p.ends_with(b"\n") && p.len() <= SNAPSHOT_PART + 1001));
+        assert_eq!(parts.concat(), past);
+        // No line ending: one part, cut nowhere.
+        assert_eq!(snapshot_parts(&vec![b'x'; SNAPSHOT_PART * 2]).len(), 1);
+    }
 
     fn ring(pane: &str) -> Vec<u8> {
         HOST.lock().unwrap().get(pane).map(|t| t.ring.iter().copied().collect()).unwrap_or_default()
