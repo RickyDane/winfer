@@ -389,6 +389,8 @@ pub(super) fn sparkline(values: Vec<f32>, max: Option<f32>, color: Hsla, fill: b
 /// How big a [`chip`] is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChipSize {
+    /// The header's, level with the buttons next to it.
+    Md,
     Xs,
     Sm,
 }
@@ -396,17 +398,35 @@ pub(super) enum ChipSize {
 /// The one way a machine is named across the app: its kind of computer with a status dot, its
 /// name, and (when it helps) the round trip.
 pub(super) fn chip(c: Colors, m: &MachineView, size: ChipSize, show_link: bool) -> Div {
-    let (h, text, icon, dot, pad) = match size {
-        ChipSize::Xs => (17.0, 10.5, 10.0, 5.0, 4.0),
-        ChipSize::Sm => (20.0, 11.5, 12.0, 6.0, 5.0),
-    };
     let link = show_link && m.reach != Reach::Offline;
-    div().flex_shrink_0().flex().items_center().gap(px(pad)).h(px(h)).pl(px(pad)).pr(px(pad + 2.0)).rounded(px(5.0)).border_1().border_color(c.border_strong)
-        .text_size(px(text)).text_color(c.muted).whitespace_nowrap()
-        .child(div().relative().flex_shrink_0().child(m.icon().size(px(icon)).text_color(if m.up() { c.muted } else { c.subtle }))
-            .child(div().absolute().right(px(-2.5)).bottom(px(-1.5)).size(px(dot)).rounded_full().border_1().border_color(c.panel).bg(reach_color(m.reach, c))))
-        .child(div().min_w_0().truncate().text_color(if m.up() { c.fg } else { c.muted }).child(m.name.clone()))
-        .when(link, |d| d.child(div().flex_shrink_0().text_color(c.subtle).child(m.link_short())))
+    pill(c, &m.name, m.icon(), Some(m.reach), size)
+        .when(link, |d| d.child(div().flex_shrink_0().font_weight(FontWeight::NORMAL).text_color(c.subtle).child(m.link_short())))
+}
+
+/// The pill itself: the computer's icon with the link's dot (none when the machine isn't paired),
+/// then its name.
+fn pill(c: Colors, name: &str, icon: Icon, reach: Option<Reach>, size: ChipSize) -> Div {
+    let (h, text, glyph, dot, gap, pad) = match size {
+        ChipSize::Xs => (18.0, 10.5, 10.5, 5.5, 5.0, 7.0),
+        ChipSize::Sm => (20.0, 11.5, 12.0, 6.0, 6.0, 8.0),
+        ChipSize::Md => (24.0, 11.5, 13.0, 6.5, 7.0, 9.0),
+    };
+    div().flex_shrink_0().flex().items_center().gap(px(gap)).h(px(h)).px(px(pad)).rounded_full()
+        .border_1().border_color(c.border_strong).bg(c.raised).text_size(px(text)).font_weight(FontWeight::MEDIUM).whitespace_nowrap()
+        .text_color(if reach.is_none_or(|r| r == Reach::Up) { c.fg } else { c.muted })
+        .child(div().relative().flex_shrink_0().child(icon.size(px(glyph)).text_color(c.muted))
+            .children(reach.map(|r| div().absolute().right(px(-2.5)).bottom(px(-1.5)).size(px(dot)).rounded_full().border_1().border_color(c.raised).bg(reach_color(r, c)))))
+        .child(div().min_w_0().truncate().child(name.to_string()))
+}
+
+/// The pill of a machine known by its name only (task cards, sub-agent rows, toasts, the file
+/// viewer); hovering it shows the machine's card.
+pub(crate) fn named_pill(id: impl Into<ElementId>, name: &str, c: Colors) -> Stateful<Div> {
+    let (icon, reach) = match peer_glance(name) {
+        Some((icon, reach, _)) => (icon, Some(reach)),
+        None => (machine_icon(None, name, false), None),
+    };
+    with_card(pill(c, name, icon, reach, ChipSize::Xs).id(id), name, c)
 }
 
 /// A machine's tile: its icon in a hairline square, with the status dot on its corner.
@@ -661,7 +681,7 @@ impl Root {
     pub(super) fn machine_chip(&self, m: &MachineView, size: ChipSize, show_link: bool, id: impl Into<ElementId>, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
         let card = self.machine_card_view(m, c, cx);
         let peer = m.peer.clone();
-        chip(c, m, size, show_link).id(id).cursor_pointer().hover(move |d| d.border_color(c.subtle))
+        chip(c, m, size, show_link).id(id).cursor_pointer().hover(move |d| d.bg(c.hover))
             .hoverable_tooltip(move |_, cx| card.open(cx))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 cx.stop_propagation();
@@ -785,13 +805,36 @@ pub(super) fn set_root(root: WeakEntity<Root>, cx: &mut App) {
     cx.set_global(RootRef(root));
 }
 
+/// The header pill's trailing part: how busy its CPU is.
+pub(super) fn pill_load(c: Colors, pct: f32) -> Div {
+    div().flex().items_center().gap(px(6.0))
+        .child(div().w(px(1.0)).h(px(11.0)).mr(px(1.0)).bg(c.border_strong))
+        .child(div().w(px(24.0)).child(meter(c, pct, level_color(pct, c), 3.0)))
+        .child(div().min_w(px(26.0)).text_size(px(10.5)).text_color(c.subtle).child(format!("{pct:.0}%")))
+}
+
+impl Root {
+    /// The pill of the machine a thread runs on, with its load while it's up.
+    pub(super) fn header_machine_pill(&mut self, name: &str, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = "thread-hdr-machine";
+        let Some(m) = self.machine_view_named(name) else { return named_pill(id, name, c) };
+        // Its load is on screen: keep it asked for.
+        self.watch_machines(cx);
+        let load = m.stats().filter(|_| m.up()).and_then(Stats::cpu_pct);
+        let el = pill(c, &m.name, m.icon(), Some(m.reach), ChipSize::Md)
+            .children(load.map(|p| pill_load(c, p)))
+            .when(!m.up(), |d| d.child(div().text_color(c.subtle).child(m.link_short())));
+        with_card(el.id(id), name, c)
+    }
+}
+
 /// Adds the machine's card on hover, when a paired machine has this name.
 pub(super) fn with_card(el: Stateful<Div>, name: &str, c: Colors) -> Stateful<Div> {
     if !crate::connect::get().is_some_and(|connect| connect.status().peers.iter().any(|p| p.name == name)) {
         return el;
     }
     let name = name.to_string();
-    el.hoverable_tooltip(move |_, cx| {
+    el.hover(move |d| d.bg(c.hover)).hoverable_tooltip(move |_, cx| {
         let card = cx.try_global::<RootRef>().and_then(|r| r.0.upgrade()).and_then(|root| {
             root.update(cx, |root, cx| {
                 let m = root.machine_view_named(&name)?;

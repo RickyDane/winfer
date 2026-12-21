@@ -617,7 +617,7 @@ impl Root {
         }
         if !t.chips.is_empty() {
             body = body.child(div().mt_1().flex().flex_wrap().gap_1().children(t.chips.iter().map(|chip| match chip {
-                ToastChip::Machine(name) => super::home_view::machine_chip(SharedString::from(format!("toast-machine-{name}")), name, c).into_any_element(),
+                ToastChip::Machine(name) => super::machines::named_pill(SharedString::from(format!("toast-machine-{name}")), name, c).into_any_element(),
                 ToastChip::Workspace(name) => div()
                     .h(px(18.0))
                     .px(px(6.0))
