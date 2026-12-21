@@ -606,7 +606,9 @@ impl Root {
         } else if view == View::Overview {
             s.shown_layout(false).as_ref().map(leaves).unwrap_or_default()
         } else {
-            s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default()
+            // Settled threads' panes don't show on the project tab.
+            let hidden = &self.thread_ui.project_hidden;
+            s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived && !hidden.contains(&p.id)).map(|p| p.id.clone()).collect()).unwrap_or_default()
         };
         match target {
             PaneRef::Focused => s.focused_pane_id.clone().filter(|id| ids.contains(id)),

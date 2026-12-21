@@ -1105,10 +1105,10 @@ impl Root {
         let pane_id = id.to_string();
         cx.observe(&model, move |this, _, cx| this.on_code_changed(&pane_id, cx)).detach();
         let pane_id = id.to_string();
-        cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| {
-            if let CodeEvent::Switched { from, to } = event {
-                this.on_code_switched(&pane_id, from, to, cx);
-            }
+        cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| match event {
+            CodeEvent::Switched { from, to } => this.on_code_switched(&pane_id, from, to, cx),
+            CodeEvent::Sent => this.bring_back_on_message(&pane_id, cx),
+            CodeEvent::TurnDone => {}
         })
         .detach();
         Some(model)
@@ -1667,8 +1667,35 @@ impl Root {
         let tree = s.shown_layout(width > 0.0 && width < winfer_core::groups::NARROW_WIDTH)?;
         match &self.thread_ui.overview_only {
             Some(keep) if s.view() == View::Overview && s.group_view().is_none() => thread_first::prune_tiles(&tree, keep),
+            _ if s.view() == View::Workspace && s.group_view().is_none() && self.project_pruned(&tree) => {
+                let hidden = &self.thread_ui.project_hidden;
+                hidden.iter().fold(Some(tree), |t, id| layout::remove_leaf(t.as_ref(), id))
+            }
             _ => Some(tree),
         }
+    }
+
+    /// The project tab's focus never stays on a pane it hides (its thread was settled): the
+    /// first pane that shows takes it, so keys and commands can't reach the settled thread.
+    fn leave_settled_panes(&mut self, cx: &mut Context<Self>) {
+        let next = {
+            let s = self.state.read(cx);
+            let hidden = s.view() == View::Workspace && s.focused_pane_id.as_ref().is_some_and(|f| self.thread_ui.project_hidden.contains(f));
+            if !hidden {
+                return;
+            }
+            self.shown_layout(cx).as_ref().map(leaves).and_then(|l| l.into_iter().next())
+        };
+        self.focused_view = None;
+        self.state.update(cx, |s, _| match next {
+            Some(id) => s.focus_pane(&id),
+            None => s.focused_pane_id = None,
+        });
+    }
+
+    /// Whether the project tab hides some of `tree`'s panes (their threads are settled).
+    fn project_pruned(&self, tree: &LayoutNode) -> bool {
+        !self.thread_ui.project_hidden.is_empty() && leaves(tree).iter().any(|l| self.thread_ui.project_hidden.contains(l))
     }
 
     /// Whether the tile area is narrow enough for a group of four to show as 2×2.
@@ -2128,6 +2155,8 @@ impl Root {
             (_, Some(shown)) => place(&shown, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
             // No gutters while the project filter hides tiles (their paths would miss the saved layout).
             _ if self.state.read(cx).view() == View::Overview && self.state.read(cx).group_view().is_none() && self.thread_ui.overview_only.is_some() => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
+            // Nor while the project tab hides settled threads' panes.
+            _ if self.state.read(cx).view() == View::Workspace && !self.thread_ui.project_hidden.is_empty() => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
             _ => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut gutters),
         }
         // The project tab keeps the project's own pane layout, but a thread's own agent pane shows
@@ -2744,6 +2773,12 @@ impl Render for Root {
         self.sync_thread_groups(&threads, window, cx);
         let filter = threads::active_filter(&self.sidebar.filters, self.sidebar.filter_workspace.as_deref());
         self.thread_ui.overview_only = thread_first::filtered_tiles(&threads, filter.as_deref());
+        self.thread_ui.project_hidden = {
+            let s = self.state.read(cx);
+            let panes = s.active().and_then(|w| w.layout.as_ref()).map(leaves).unwrap_or_default();
+            thread_overview::settled_project_panes(s, &self.home.tasks, &threads, &panes)
+        };
+        self.leave_settled_panes(cx);
         let live_count = self.overview_tile_count_from(&threads, cx);
         self.thread_ui.archived_count = threads.archived.len();
         let (theme_id, view, sidebar_open, side_open, side_width, tree, zoomed) = {
@@ -2751,7 +2786,8 @@ impl Render for Root {
             // The Overview's tiles, or the project's panes; the start page is the welcome screen.
             let (tree, zoomed) = match s.view() {
                 View::Overview => (self.shown_layout(cx), s.overview.zoomed_pane_id.clone()),
-                View::Workspace => s.active().map_or((None, None), |w| (w.layout.clone(), w.zoomed_pane_id.clone())),
+                // Settled threads' panes stay out of it, as of the Overview and the sidebar.
+                View::Workspace => s.active().map_or((None, None), |w| (self.shown_layout(cx), w.zoomed_pane_id.clone())),
                 _ => (None, None),
             };
             (s.theme.clone(), s.view(), s.sidebar_open, s.browser_open, s.browser_width as f32, tree, zoomed)

@@ -104,6 +104,31 @@ impl Root {
         }
     }
 
+    /// A message went to a pane's chat: a settled thread is in use again and moves out of
+    /// settled right away (a copied one on the machine it belongs to), its agents waking.
+    pub(super) fn bring_back_on_message(&mut self, pane: &str, cx: &mut Context<Self>) {
+        let key = self.message_thread_key(pane, cx);
+        let settled = match key.strip_prefix("task:").and_then(|id| self.task(id)).and_then(|t| t.copied.as_ref()) {
+            Some(c) => c.settled.is_some(),
+            None => self.state.read(cx).thread_marks.settled(&key).is_some(),
+        };
+        if settled {
+            self.settle_thread(&key, false, cx);
+            self.tick_standby(cx);
+        }
+    }
+
+    /// The thread a pane belongs to, as a key; a tile of another machine's pane finds the copied
+    /// thread it mirrors.
+    fn message_thread_key(&self, pane: &str, cx: &App) -> String {
+        let s = self.state.read(cx);
+        let remote = s.pane(pane).and_then(|p| p.remote.as_ref()).map(|r| (r.peer.as_str(), r.pane.as_str()));
+        match remote.and_then(|r| super::home_nav::owning_task(&self.home.tasks, pane, Some(r))) {
+            Some(task) => settle::task_key(task),
+            None => self.pane_thread_key(pane),
+        }
+    }
+
     /// Output of a terminal pane.
     pub(super) fn note_pane_output(&mut self, pane: &str, cx: &mut Context<Self>) {
         // What it still said as it was put on standby.

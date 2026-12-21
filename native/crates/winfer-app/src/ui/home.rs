@@ -1180,6 +1180,7 @@ impl Root {
             cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| match event {
                 CodeEvent::TurnDone => this.on_orch_turn(&turn, cx),
                 CodeEvent::Switched { from, to } => this.on_code_switched(&turn, from, to, cx),
+                CodeEvent::Sent => this.bring_back_on_message(&turn, cx),
             }),
         ];
         let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, busy: false, session: None, local, told: None, _subscriptions: subscriptions };
