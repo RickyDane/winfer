@@ -259,7 +259,11 @@ pub fn install(bundle: &Bundle, progress: impl Fn(u64, Option<u64>)) -> Result<P
         #[cfg(windows)]
         return swap_in_as_admin(&target, &staging, &data, &bundle.signature);
     });
-    let _ = std::fs::remove_dir_all(&staging);
+    // The replaced app stays until the next start (`cleanup`): this copy still runs from it, and
+    // quitting loads parts of it (the browser engine's).
+    if !(cfg!(target_os = "macos") && result.is_ok()) {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
     result
 }
 
@@ -418,9 +422,41 @@ pub fn cleanup() {
     }
 }
 
-/// Starts the installed update. It waits for this copy to quit (RELAUNCH_ENV) before taking over.
+/// Waits for the quitting copy ($0, a pid) to be gone, then starts the update ($1). A copy that
+/// hangs as it quits is ended after a minute. On macOS through LaunchServices (`open`), so the app
+/// starts as if opened from the Finder: in front, and outside this copy's process tree.
+#[cfg(unix)]
+const RELAUNCH_SCRIPT: &str = r#"
+i=0
+while kill -0 "$0" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -eq 600 ] && kill -9 "$0" 2>/dev/null
+    sleep 0.1
+done
+if [ "$(uname)" = Darwin ]; then exec /usr/bin/open "$1"; else exec "$1"; fi
+"#;
+
+#[cfg(unix)]
+/// What a relaunch starts: the .app on macOS (…/winfer.app/Contents/MacOS/winfer), the binary
+/// elsewhere.
+fn relaunch_target(exe: &Path) -> &Path {
+    match exe.ancestors().nth(3) {
+        Some(app) if cfg!(target_os = "macos") && app.extension().is_some_and(|e| e == "app") => app,
+        _ => exe,
+    }
+}
+
+/// Starts the installed update once this copy has quit (`cx.quit()` right after). On Windows the
+/// new copy starts at once and waits for this one to let go of the instance lock (RELAUNCH_ENV).
 pub fn relaunch(exe: &Path) -> Result<(), String> {
     use std::process::Stdio;
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(RELAUNCH_SCRIPT).arg(std::process::id().to_string()).arg(relaunch_target(exe));
+        cmd
+    };
+    #[cfg(not(unix))]
     let mut cmd = std::process::Command::new(exe);
     cmd.env(RELAUNCH_ENV, "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(home) = dirs::home_dir() {

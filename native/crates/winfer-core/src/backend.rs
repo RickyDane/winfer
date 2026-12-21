@@ -94,8 +94,34 @@ pub fn acquire_instance_lock() -> Option<std::fs::File> {
     let dir = dirs::data_dir()?.join(identifier());
     std::fs::create_dir_all(&dir).ok()?;
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("instance.lock")).ok()?;
-    file.try_lock().ok()?;
-    Some(file)
+    lock_exclusive(&file).then_some(file)
+}
+
+/// A POSIX record lock, not flock: a flock belongs to the open file, which every forked child
+/// shares until it execs, so a child stuck between fork and exec (a terminal's spawn can hang
+/// there) would hold it after this process quits and keep the next start, an update's restart
+/// too, out. A record lock belongs to this process alone. Released when the file is closed, so
+/// the instance lock file must be opened only here (each caller is its own process).
+#[cfg(unix)]
+fn lock_exclusive(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // Versions before took a flock, which Linux keeps apart from record locks: one of them still
+    // running (or quitting into this update) holds it. Only tried, never kept.
+    if file.try_lock().is_err() {
+        return false;
+    }
+    let _ = file.unlock();
+    // SAFETY: a zeroed flock is valid; l_len 0 locks the whole file.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    // SAFETY: the fd is open for writing for the call's duration.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) == 0 }
+}
+
+#[cfg(not(unix))]
+fn lock_exclusive(file: &std::fs::File) -> bool {
+    file.try_lock().is_ok()
 }
 
 pub fn start() -> Result<(), String> {
@@ -151,6 +177,54 @@ pub fn shutdown() {
     crate::watchers::shutdown();
     if let Some(h) = crate::hooks::get() {
         h.stopping();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lock_tests {
+    use super::lock_exclusive;
+
+    /// Runs `f` in a forked child (only system calls: the test runner has other threads) and
+    /// returns its answer.
+    fn in_child(f: impl FnOnce() -> bool) -> bool {
+        // SAFETY: the child makes system calls only, then _exits.
+        unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::_exit(f() as i32);
+            }
+            let mut status = 0;
+            libc::waitpid(pid, &mut status, 0);
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 1
+        }
+    }
+
+    #[test]
+    fn only_this_process_holds_the_instance_lock() {
+        let path = std::env::temp_dir().join(format!("wf-instance-lock-{}", std::process::id()));
+        let open = || std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).unwrap();
+        let (held, other) = (open(), open());
+        assert!(lock_exclusive(&held));
+        assert!(!in_child(|| lock_exclusive(&other)), "another process took a held lock");
+        // A child that forked and never exec'd (a hung terminal spawn) shares the open file.
+        // SAFETY: the child only sleeps, then _exits.
+        let sleeper = unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::sleep(30);
+                libc::_exit(0);
+            }
+            pid
+        };
+        drop(held);
+        let free = in_child(|| lock_exclusive(&other));
+        // SAFETY: our own child.
+        unsafe {
+            libc::kill(sleeper, libc::SIGKILL);
+            libc::waitpid(sleeper, std::ptr::null_mut(), 0);
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!(free, "a forked child kept the lock after its parent let go");
     }
 }
 
