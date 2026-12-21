@@ -158,6 +158,26 @@ pub fn project_leaf_thread<'a>(state: &AppState, tasks: &'a [HomeTask], pane_id:
     own.then_some(tid)
 }
 
+/// The project tab's panes that belong to a settled thread (settled by the user or on its own, or
+/// a merged or cancelled task): hidden there as in the Overview and the sidebar's live sections,
+/// until the thread is moved out of settled. A thread's own agent and its tiled sub-agents alike.
+pub fn settled_project_panes(state: &AppState, tasks: &[HomeTask], threads: &ThreadList, panes: &[String]) -> HashSet<String> {
+    let live = |id: &ThreadId| threads.items.iter().find(|t| t.id == *id).is_none_or(|t| t.is_live());
+    panes
+        .iter()
+        .filter(|id| {
+            let Some(pane) = state.pane(id) else { return false };
+            let remote = pane.remote.as_ref().map(|r| (r.peer.as_str(), r.pane.as_str()));
+            let thread = match home_nav::owning_task(tasks, id, remote) {
+                Some(tid) => ThreadId::Task(tid.to_string()),
+                None => ThreadId::Pane((*id).clone()),
+            };
+            !live(&thread)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Sums cached diff stats across unique worktree paths so shared worktrees aren't double-counted.
 #[cfg(test)]
 pub fn aggregate_diff_stats<'a>(paths: impl IntoIterator<Item = &'a str>, cache: &HashMap<String, DiffStats>) -> Option<DiffStats> {
@@ -328,6 +348,9 @@ pub(super) struct ThreadUi {
     pub pending_sessions: Vec<(String, crate::model::AddPane)>,
     /// The tiles the Overview shows under the sidebar's project filter (`None`: all of them).
     pub overview_only: Option<HashSet<String>>,
+    /// The project tab's panes of settled threads, hidden there (display only: the project's
+    /// saved layout keeps them, so they come back in place once moved out of settled).
+    pub project_hidden: HashSet<String>,
     /// The archived pane of no thread open full size in the Archived view (`None`: its list).
     pub archive_open: Option<String>,
     /// Rows of the Archived view, counted on its title bar tab.
@@ -1595,6 +1618,30 @@ mod tests {
         let threads3 = build_threads(&s, &tasks, &HashMap::new(), 2000);
         let ids3 = overview_tile_ids(&s, &tasks, &threads3);
         assert_eq!(ids3, vec![thread_tile_id("t1"), shell, direct]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_project_tab_hides_settled_threads_panes_until_they_are_moved_out() {
+        use winfer_core::settle;
+        let (mut s, ws) = make_state();
+        let pane = |s: &mut AppState, provider: &str| s.add_pane(provider, AddPane { workspace_id: Some(ws.clone()), ..Default::default() });
+        let (direct, shell, own, popped, other) = (pane(&mut s, "claude"), pane(&mut s, "shell"), pane(&mut s, "winfer"), pane(&mut s, "winfer"), pane(&mut s, "winfer"));
+        let tasks = vec![
+            task("t1", 1, Some(&ws), TaskMode::Light, Stage::Running, vec![own.clone(), popped.clone()]),
+            task("t2", 2, Some(&ws), TaskMode::Light, Stage::Running, vec![other.clone()]),
+        ];
+        let all = vec![direct.clone(), shell.clone(), own.clone(), popped.clone(), other.clone()];
+        let hidden = |s: &AppState| settled_project_panes(s, &tasks, &build_threads(s, &tasks, &HashMap::new(), 2000), &all);
+        assert!(hidden(&s).is_empty(), "nothing settled: every pane shows");
+
+        // A settled agent of no thread, and a settled thread with its own and its popped-out agent.
+        s.thread_marks.settle(&settle::pane_key(&direct), 1000, false);
+        s.thread_marks.settle(&settle::task_key("t1"), 1000, true);
+        assert_eq!(hidden(&s), HashSet::from([direct.clone(), own.clone(), popped.clone()]));
+
+        // Moved out of settled: back in the project tab.
+        s.thread_marks.touch(&settle::task_key("t1"), 2000);
+        assert_eq!(hidden(&s), HashSet::from([direct]));
     }
 
     #[::core::prelude::v1::test]

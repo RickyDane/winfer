@@ -1067,7 +1067,8 @@ impl Root {
         };
         let body: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
         if status::window_focused() {
-            self.toast(title, cx);
+            let open = Command::OpenRemotePane { peer: peer.to_string(), pane: pane.id.clone() };
+            self.push_toast(super::commands::Toast::from_text(&title).opens(open), cx);
             return;
         }
         let kind = if pane.status == AgentStatus::NeedsInput && pane.request_kind.as_deref() == Some("approval") { "approval" } else if pane.status == AgentStatus::NeedsInput { "question" } else { "info" };
@@ -2304,11 +2305,12 @@ impl Root {
                 }
             }
         }
-        // Development aid: open the first remote pane as a tile once it's known.
+        // Development aid: open the first remote pane as a tile once it's known ("1", or its
+        // provider, id or title).
         #[cfg(debug_assertions)]
         if std::env::var_os("WINFER_NATIVE_CONNECT_OPEN").is_some() && !self.connect.dev_opened {
             let want = std::env::var("WINFER_NATIVE_CONNECT_OPEN").unwrap_or_default();
-            let first = self.connect.mirrors.iter().find_map(|(peer, m)| m.panes.iter().find(|p| want == "1" || p.provider == want || (want == "spawned" && self.connect.dev_spawned.as_ref() == Some(&p.id))).map(|p| (peer.clone(), p.id.clone())));
+            let first = self.connect.mirrors.iter().find_map(|(peer, m)| m.panes.iter().find(|p| want == "1" || p.provider == want || p.id == want || p.title == want || (want == "spawned" && self.connect.dev_spawned.as_ref() == Some(&p.id))).map(|p| (peer.clone(), p.id.clone())));
             if let Some((peer, pane)) = first {
                 self.connect.dev_opened = true;
                 self.open_remote_pane(&peer, &pane, window, cx);
@@ -2393,7 +2395,7 @@ impl Root {
             div().id("machine-strip").flex().flex_col().gap(px(7.0)).mx_1().mb_1().px_2().py(px(7.0)).rounded(R_MD).border_1().border_color(c.edge).bg(super::sidebar::card_bg(c))
                 .text_size(T_SM).text_color(if m.up() { c.fg } else { c.muted })
                 .cursor_pointer().hover(move |d| d.bg(c.hover))
-                .hoverable_tooltip(move |_, cx| cx.new(|_| card.clone()).into())
+                .hoverable_tooltip(move |_, cx| card.open(cx))
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                     let items = this.machine_menu(&peer, None);
                     if ready && !items.is_empty() {

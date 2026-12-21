@@ -38,6 +38,10 @@ pub enum Command {
     Split { dir: SplitDir },
     Close(PaneRef),
     Focus(PaneRef),
+    /// Opens a Home task's thread; `None`: Home's own chat.
+    OpenThread(Option<String>),
+    /// Opens a session of a paired machine (its thread; a shell's pane).
+    OpenRemotePane { peer: String, pane: String },
     FocusDir(Direction),
     SwapDir(Direction),
     Resize { target: PaneRef, axis: SplitDir, delta: f64 },
@@ -395,6 +399,8 @@ pub(super) struct Toast {
     pub detail: Option<SharedString>,
     pub chips: Vec<ToastChip>,
     pub actions: Vec<(SharedString, Command)>,
+    /// What a click on the card itself runs: opens what the toast is about.
+    pub open: Option<Command>,
     /// Time left before it goes; `None` stays until dismissed.
     pub left: Option<Duration>,
     pub life: Option<Duration>,
@@ -402,7 +408,7 @@ pub(super) struct Toast {
 
 impl Toast {
     pub(super) fn new(kind: ToastKind, title: impl Into<SharedString>) -> Self {
-        Self { id: 0, key: None, kind, title: title.into(), detail: None, chips: Vec::new(), actions: Vec::new(), left: None, life: None }
+        Self { id: 0, key: None, kind, title: title.into(), detail: None, chips: Vec::new(), actions: Vec::new(), open: None, left: None, life: None }
     }
 
     /// A toast from the free text the old `toast(text)` calls pass: kind guessed from the wording,
@@ -421,6 +427,11 @@ impl Toast {
 
     pub(super) fn action(mut self, label: impl Into<SharedString>, command: Command) -> Self {
         self.actions.push((label.into(), command));
+        self
+    }
+
+    pub(super) fn opens(mut self, command: Command) -> Self {
+        self.open = Some(command);
         self
     }
 
@@ -595,7 +606,9 @@ impl Root {
         } else if view == View::Overview {
             s.shown_layout(false).as_ref().map(leaves).unwrap_or_default()
         } else {
-            s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default()
+            // Settled threads' panes don't show on the project tab.
+            let hidden = &self.thread_ui.project_hidden;
+            s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived && !hidden.contains(&p.id)).map(|p| p.id.clone()).collect()).unwrap_or_default()
         };
         match target {
             PaneRef::Focused => s.focused_pane_id.clone().filter(|id| ids.contains(id)),
@@ -846,6 +859,9 @@ impl Root {
                     self.open_session(&provider, AddPane { prompt: prompt.clone(), worktree, model: model.clone(), ..Default::default() }, None, window, cx);
                 }
             }
+            C::OpenThread(Some(task)) => self.open_thread(&task, None, cx),
+            C::OpenThread(None) => self.open_home_chat(window, cx),
+            C::OpenRemotePane { peer, pane } => self.open_remote_pane(&peer, &pane, window, cx),
             C::SetModel { target, model } => {
                 let Some(id) = self.resolve_pane(&target, cx) else { return };
                 if let Err(e) = self.set_pane_model(&id, model.as_deref(), false, cx) {

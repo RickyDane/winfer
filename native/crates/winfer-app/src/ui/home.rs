@@ -1180,6 +1180,7 @@ impl Root {
             cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| match event {
                 CodeEvent::TurnDone => this.on_orch_turn(&turn, cx),
                 CodeEvent::Switched { from, to } => this.on_code_switched(&turn, from, to, cx),
+                CodeEvent::Sent => this.bring_back_on_message(&turn, cx),
             }),
         ];
         let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, busy: false, session: None, local, told: None, _subscriptions: subscriptions };
@@ -1613,6 +1614,11 @@ impl Root {
         }
         let short: String = text.chars().take(MAX_TOAST).collect();
         let mut toast = super::commands::Toast::new(super::commands::ToastKind::Agent, task.as_ref().map_or_else(|| "Home".to_string(), |(title, _, _)| title.to_string())).detail(short.clone());
+        let thread = match home_pane(pane_id) {
+            Some(HomePane::Task(t)) => Some(t.to_string()),
+            _ => None,
+        };
+        toast = toast.opens(super::commands::Command::OpenThread(thread));
         if let Some((_, ws, machine)) = &task {
             toast = toast.chip(super::commands::ToastChip::Workspace(ws.clone().into()));
             if let Some(m) = machine {

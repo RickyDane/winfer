@@ -1655,23 +1655,7 @@ impl ViewerPanel {
         let open_in = actual_path.to_string();
         let is_remote = remote_peer.is_some();
         let row = div().flex().items_center().gap(SP_2).px(SP_4).h(px(42.0)).flex_shrink_0().bg(c.raised).border_b_1().border_color(c.edge)
-            .when_some(remote_label, |d, machine| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .rounded_sm()
-                        .bg(Hsla { a: 0.12, ..c.accent })
-                        .px_1p5()
-                        .py_0p5()
-                        .text_size(px(10.5))
-                        .text_color(c.accent)
-                        .child(Icon::new(IconName::Server).size(px(10.5)).text_color(c.accent))
-                        .child(machine),
-                )
-            })
+            .when_some(remote_label, |d, machine| d.child(crate::ui::root::machines::named_pill("viewer-machine", &machine, c)))
             .child(div().flex_1().min_w_0().truncate().mx_1().text_size(T_XS).text_color(c.muted).child(shown));
         let row = if editing {
             row.when(self.conflict, |d| d.child(div().text_xs().text_color(c.warning).child("Changed on disk")))

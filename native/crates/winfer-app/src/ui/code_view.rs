@@ -5916,6 +5916,78 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_long_replayed_history_keeps_frames_short_while_it_fills_in(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::{CodeModel, replayed_history};
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+        use std::time::{Duration, Instant};
+
+        cx.update(gpui_kit::init);
+        // Painted once per process the first time a chat works (seconds unoptimized): not the replay's.
+        let _ = (crate::ui::nebula::working_frames(false), crate::ui::nebula::working_frames(true));
+        let mut model = None;
+        let (_view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let m = cx.new(|_| CodeModel::for_test(app.clone()));
+            model = Some(m.clone());
+            CodeView::new(m, app, window, cx)
+        });
+        let model = model.unwrap();
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            let started = Instant::now();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            started.elapsed()
+        };
+        draw(vcx);
+        // A remote chat's whole past arriving at once (a host that doesn't send it in parts).
+        let history = replayed_history(150);
+        let started = Instant::now();
+        vcx.update(|_, cx| model.update(cx, |m, cx| m.feed_for_test(history, cx)));
+        let mut frames = vec![started.elapsed() + draw(vcx)];
+        let mut shown = vec![model.read_with(vcx, |m, _| m.state.items.len())];
+        while vcx.update(|_, cx| model.update(cx, |m, _| m.replaying())) {
+            let started = Instant::now();
+            vcx.executor().advance_clock(Duration::from_millis(4));
+            vcx.run_until_parked();
+            let slice = started.elapsed();
+            frames.push(slice + draw(vcx));
+            shown.push(model.read_with(vcx, |m, _| m.state.items.len()));
+            assert!(frames.len() < 10_000);
+        }
+        let longest = *frames.iter().max().unwrap();
+        let total: Duration = frames.iter().sum();
+        println!("in slices: {} frames (slice + draw), longest {longest:?}, all {total:?}; items shown per frame: {shown:?}; frames {frames:?}", frames.len());
+        assert!(frames.len() > 3, "filled in over several frames");
+        assert!(shown.windows(2).all(|w| w[0] <= w[1]), "only grows");
+        assert!(shown[0] > 0 && shown[0] < *shown.last().unwrap(), "the first frame shows some of it");
+        // Unoptimized test build: generous, but far from the seconds it froze before.
+        assert!(longest < Duration::from_millis(250), "longest frame {longest:?}");
+        assert!(vcx.debug_bounds("cw-composer-card").is_some());
+
+        // The same history applied in one go (as before): one frame for all of it.
+        let mut again = None;
+        let (_view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let m = cx.new(|_| CodeModel::for_test(app.clone()));
+            again = Some(m.clone());
+            CodeView::new(m, app, window, cx)
+        });
+        let again = again.unwrap();
+        draw(vcx);
+        let started = Instant::now();
+        vcx.update(|_, cx| again.update(cx, |m, cx| {
+            m.feed_for_test(replayed_history(150), cx);
+            m.apply_all_for_test(cx);
+        }));
+        let at_once = started.elapsed() + draw(vcx);
+        println!("applied at once: one frame of {at_once:?}");
+        assert_eq!(again.read_with(vcx, |m, _| m.state.items.len()), *shown.last().unwrap());
+    }
+
+    #[gpui_kit::test]
     fn a_new_chat_is_docked_with_its_setup_as_the_first_message(cx: &mut gpui_kit::TestAppContext) {
         use super::{CodeView, DisplayRow};
         use crate::code::session::CodeModel;
