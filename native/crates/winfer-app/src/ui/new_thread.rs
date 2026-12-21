@@ -9,7 +9,7 @@ use super::home::FirstMessage;
 use super::settings_kit::{seg_item, seg_track, switch};
 use super::sidebar::monogram_tile;
 use crate::ui::kit::{Look, Size, chip};
-use super::where_picker::{OnPick, WhereList, WherePick, where_items, where_rows, where_search};
+use super::where_picker::{OnPick, WhereList, WherePick, folder_available, where_items, where_rows, where_search};
 use super::*;
 use crate::code::protocol::Mode;
 use crate::model::{AppState, NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID, WorktreeInfo};
@@ -71,7 +71,7 @@ pub fn default_target(state: &AppState, preferred: Option<&str>, remotes: &[Remo
         if pref == NO_PROJECT_WORKSPACE_ID {
             return TargetChoice::NoProject;
         }
-        if state.workspaces.iter().any(|w| w.id == pref && w.is_user_workspace()) {
+        if state.workspaces.iter().any(|w| w.id == pref && w.is_user_workspace() && folder_available(&w.root_dir)) {
             return TargetChoice::Workspace(pref.to_string());
         }
         if let Some(ws) = state.workspaces.iter().find(|w| w.id == pref)
@@ -92,7 +92,7 @@ pub fn default_target(state: &AppState, preferred: Option<&str>, remotes: &[Remo
     }
     // The project used last, else the first one.
     let recent = state.recent_where();
-    let user = || state.workspaces.iter().filter(|w| w.is_user_workspace());
+    let user = || state.workspaces.iter().filter(|w| w.is_user_workspace() && folder_available(&w.root_dir));
     if let Some(last) = recent.iter().find_map(|k| user().find(|w| w.id == *k)).or_else(|| user().next()) {
         return TargetChoice::Workspace(last.id.clone());
     }
@@ -328,7 +328,7 @@ impl Root {
         let show_other_harnesses = provider != "winfer";
         let focus = cx.focus_handle();
         let mut where_list = WhereList::new(window, cx, |this| this.sidebar.new_thread.as_mut().map(|nt| &mut nt.where_list));
-        let items = where_items(self.state.read(cx), &remotes, "");
+        let items = where_items(self.state.read(cx), &remotes, "", false);
         where_list.set_cursor(items.iter().position(|i| i.pick == WherePick::Target(target.clone())).unwrap_or(0), items.len());
         // Typing searches the projects at once; the dialog's keys work from there.
         where_list.focus(window, cx);
@@ -374,8 +374,9 @@ impl Root {
 
     /// The "Where" rows the dialog shows for its current search.
     fn new_thread_where_items(&self, cx: &App) -> Vec<super::where_picker::WhereItem> {
-        let query = self.sidebar.new_thread.as_ref().map(|nt| nt.where_list.query(cx)).unwrap_or_default();
-        where_items(self.state.read(cx), &self.online_remote_targets(), &query)
+        let nt = self.sidebar.new_thread.as_ref();
+        let query = nt.map(|nt| nt.where_list.query(cx)).unwrap_or_default();
+        where_items(self.state.read(cx), &self.online_remote_targets(), &query, nt.is_some_and(|nt| nt.where_list.show_unavailable))
     }
 
     /// Picks "Where" row `index`: a target is selected (a double click starts it); "Open folder…"
@@ -398,6 +399,14 @@ impl Root {
                 }
             }
             WherePick::OpenFolder => self.open_folder_for_new_thread(window, cx),
+            WherePick::ToggleUnavailable => {
+                if let Some(nt) = self.sidebar.new_thread.as_mut() {
+                    nt.where_list.show_unavailable = !nt.where_list.show_unavailable;
+                    nt.where_list.cursor = index;
+                }
+                cx.notify();
+            }
+            WherePick::Unavailable(id) => self.execute(Command::WorkspaceRemove(id), window, cx),
         }
     }
 
@@ -729,6 +738,16 @@ impl Root {
     }
 
     pub(super) fn render_new_thread(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // The picked project was removed while the dialog is open: pick another.
+        if let Some(TargetChoice::Workspace(id)) = self.sidebar.new_thread.as_ref().map(|nt| &nt.target)
+            && !self.state.read(cx).workspaces.iter().any(|w| w.id == *id)
+        {
+            let target = default_target(self.state.read(cx), None, &self.online_remote_targets());
+            if let Some(nt) = self.sidebar.new_thread.as_mut() {
+                nt.target = target;
+                nt.use_worktree = None;
+            }
+        }
         self.load_new_thread_branches(cx);
         let (focus, target, show_other_harnesses, use_worktree, branch, branch_cursor, starting, error) = {
             let nt = self.sidebar.new_thread.as_ref()?;
@@ -1130,6 +1149,9 @@ mod tests {
         let mut s = AppState::new();
         s.seed_home_workspace();
         let ws1 = s.workspaces[0].id.clone();
+        for dir in ["/tmp/margo"] {
+            std::fs::create_dir_all(winfer_core::folders::expand(dir)).unwrap();
+        }
         let ws2 = s.create_workspace("MARGO", "/tmp/margo");
         s.set_active_workspace(&ws1);
 

@@ -7,6 +7,7 @@ use super::*;
 use crate::backend;
 use crate::updates::{self, Channel, Feed, Release, ReleaseChanges};
 use crate::voice::{CONDUCTOR, HomePane, home_pane};
+use gpui_kit::component::text::TextView;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -228,8 +229,8 @@ impl UpdatesUi {
     /// Development aid: the dialog with made-up notes.
     #[cfg(debug_assertions)]
     pub(super) fn preview(&mut self) {
-        let release = |v: &str, c: &[&str]| ReleaseChanges { version: v.into(), changes: c.iter().map(|s| s.to_string()).collect() };
-        self.installed = Some((self.version.clone(), vec![release("0.2.0", &["Browser: phone view and page handles", "chat pane for winfer code", "fix crash on start"]), release("0.1.9", &["Viewer: PDFs"])]));
+        let release = |v: &str, notes: &str| ReleaseChanges::new(v.into(), Some(notes));
+        self.installed = Some((self.version.clone(), vec![release("0.2.0", "- Browser: phone view and page handles\n- chat pane for `winfer code`\n- fix **crash** on start, see [the notes](https://github.com)"), release("0.1.9", "- Viewer: PDFs")]));
         self.open = Some(Notes::Installed);
     }
 
@@ -263,7 +264,7 @@ impl UpdatesUi {
             version: "0.2.0".into(),
             bundle: updates::Bundle { url: String::new(), signature: String::new() },
             page: String::new(),
-            notes: vec![ReleaseChanges { version: "0.2.0".into(), changes: vec!["Updates: smooth progress ring and shimmer while downloading".into()] }],
+            notes: vec![ReleaseChanges::new("0.2.0".into(), Some("- Updates: smooth progress ring and shimmer while downloading"))],
         });
     }
 }
@@ -560,26 +561,28 @@ fn update_progress_bar(c: Colors, got: u64, total: u64) -> AnyElement {
 /// Every release's changes, under its version when there are several.
 fn release_changes(c: Colors, releases: &[ReleaseChanges]) -> Div {
     let several = releases.len() > 1;
-    let shown: Vec<&ReleaseChanges> = releases.iter().filter(|r| !r.changes.is_empty()).collect();
+    let shown: Vec<&ReleaseChanges> = releases.iter().filter(|r| !r.markdown.is_empty()).collect();
     div().flex().flex_col().gap_4()
         .when(shown.is_empty(), |d| d.child(div().text_size(T_MD).text_color(c.muted).child("No notes for this release.")))
         .children(shown.into_iter().map(|r| {
             div().flex().flex_col().gap_2()
                 .when(several, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child(r.version.to_uppercase())))
-                .children(r.changes.iter().map(|change| change_row(c, change, 13.0)))
+                .child(release_markdown(c, format!("whats-new-{}", r.version), &r.markdown, 13.0))
         }))
 }
 
-/// One change of a release: a dot, its area (if it names one) and the text.
-fn change_row(c: Colors, change: &str, size: f32) -> Div {
-    let (area, text) = updates::split_area(change);
-    let mut cap = text.chars();
-    let text: String = cap.next().map_or(String::new(), |f| f.to_uppercase().chain(cap).collect());
-    div().flex().items_start().gap_2().text_size(px(size)).text_color(c.fg)
-        .child(div().mt(px(size * 0.5)).size(px(5.0)).flex_shrink_0().rounded_full().bg(Hsla { a: 0.7, ..c.accent }))
-        .child(div().flex_1().min_w_0().flex().flex_wrap().items_center().gap_1p5()
-            .when_some(area, |d, a| d.child(div().px_1p5().rounded_sm().bg(c.hover).text_size(px(size - 1.5)).text_color(c.muted).child(a)))
-            .child(div().min_w_0().max_w_full().whitespace_normal().child(text)))
+/// A release's notes, rendered from their Markdown. Only web links open: the notes are remote text.
+fn release_markdown(c: Colors, id: String, markdown: &str, size: f32) -> Div {
+    div().w_full().min_w_0().text_size(px(size)).line_height(relative(1.55)).text_color(c.fg).child(
+        TextView::markdown(SharedString::from(id), SharedString::from(markdown.to_string()))
+            .style(crate::ui::code_view::md_style(c))
+            .selectable(true)
+            .on_link_click(|href, _, _, cx| {
+                if href.starts_with("https://") || href.starts_with("http://") {
+                    cx.open_url(href);
+                }
+            }),
+    )
 }
 
 fn channel_name(channel: Channel) -> &'static str {
@@ -609,7 +612,7 @@ impl Root {
                 let current = version.clone();
                 let notes = backend::background(move || updates::fetch_releases().map(|r| updates::releases_between(&r, Some(&last), &current))).await.ok().and_then(Result::ok).unwrap_or_default();
                 let _ = this.update(cx, |this, cx| {
-                    if notes.iter().any(|r| !r.changes.is_empty()) {
+                    if notes.iter().any(|r| !r.markdown.is_empty()) {
                         this.updates.installed = Some((version, notes));
                         this.updates.open = Some(Notes::Installed);
                         cx.notify();
@@ -1132,6 +1135,7 @@ impl Root {
             _ => "winfer is up to date".to_string(),
         };
         let changes = |notes: &[ReleaseChanges]| notes.iter().map(|r| r.changes.len()).sum::<usize>();
+        let noted = |notes: &[ReleaseChanges]| notes.iter().any(|r| !r.markdown.is_empty());
         let subtitle = match (&available, &error, progress, checking) {
             (Some(_), _, Some((got, total)), _) => match install_phase(got, total) {
                 InstallPhase::Finalizing => "Verifying signature and replacing winfer — restarting shortly".to_string(),
@@ -1242,22 +1246,18 @@ impl Root {
         });
 
         let (notes_title, notes_note, notes) = match (&available, &installed) {
-            (Some(a), _) if changes(&a.notes) > 0 => (format!("What's coming in {}", a.version), (a.notes.len() > 1).then(|| format!("{} releases since yours", a.notes.len())), a.notes.clone()),
-            (_, Some((v, r))) if changes(r) > 0 => (format!("What's new in {v}"), (r.len() > 1).then(|| format!("{} releases since your last version", r.len())), r.clone()),
+            (Some(a), _) if noted(&a.notes) => (format!("What's coming in {}", a.version), (a.notes.len() > 1).then(|| format!("{} releases since yours", a.notes.len())), a.notes.clone()),
+            (_, Some((v, r))) if noted(r) => (format!("What's new in {v}"), (r.len() > 1).then(|| format!("{} releases since your last version", r.len())), r.clone()),
             _ => (String::new(), None, Vec::new()),
         };
         let machines = self.machines_updates_entry(c, cx);
         // Each release: its version in a narrow column, its changes beside it.
         let notes_list = (!notes.is_empty()).then(|| {
             let mut list = div().flex().flex_col().gap(SP_6);
-            for r in notes.iter().filter(|r| !r.changes.is_empty()) {
-                let mut changes = div().flex_1().min_w_0().flex().flex_col().gap(SP_2);
-                for change in &r.changes {
-                    changes = changes.child(change_row(c, change, 12.5));
-                }
+            for r in notes.iter().filter(|r| !r.markdown.is_empty()) {
                 list = list.child(div().flex().items_start().gap(SP_6)
                     .child(div().w(px(RELEASE_COL_W)).flex_shrink_0().pt(SP_1).font_family(mono.clone()).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(r.version.clone()))
-                    .child(changes));
+                    .child(div().flex_1().min_w_0().child(release_markdown(c, format!("release-notes-{}", r.version), &r.markdown, 12.5))));
             }
             list
         });

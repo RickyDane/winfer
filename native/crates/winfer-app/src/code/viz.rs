@@ -3,7 +3,7 @@
 //! (`Report`) and its validation live in the backend (`winfer_backend::viz`).
 
 use serde_json::Value;
-use winfer_backend::viz::{Block, Kind, Report, Slice, Span, is_visualize, spec_of};
+use winfer_backend::viz::{Block, Column, Kind, Report, Slice, Span, is_visualize, spec_of};
 
 /// The report a tool row shows as a chart: only for a successful `visualize` call whose input
 /// still parses (saved sessions replay old inputs).
@@ -41,6 +41,35 @@ pub fn span_of(block: &Block, cols: usize) -> usize {
         None => natural,
     }
     .clamp(1, cols)
+}
+
+/// A table's column widths in px, adding up to `width`, from what the columns hold: `char_w` is a
+/// character's rough width and `pad` a cell's two sides together. When everything fits on one
+/// line the spare room is shared out in proportion; else short columns keep what they need and
+/// the long ones split the rest (their text wraps).
+pub fn column_widths(columns: &[Column], rows: &[Vec<String>], width: f32, char_w: f32, pad: f32) -> Vec<f32> {
+    let want: Vec<f32> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let longest = rows.iter().filter_map(|r| r.get(i)).map(|t| t.chars().count()).fold(c.label.chars().count(), usize::max);
+            longest.max(1) as f32 * char_w + pad
+        })
+        .collect();
+    let total: f32 = want.iter().sum();
+    if total <= width {
+        return want.iter().map(|w| w * width / total).collect();
+    }
+    // Narrowest first: each takes what it wants, up to an even share of what is still free.
+    let mut order: Vec<usize> = (0..want.len()).collect();
+    order.sort_by(|&a, &b| want[a].total_cmp(&want[b]));
+    let mut out = vec![0.0; want.len()];
+    let mut free = width;
+    for (n, &i) in order.iter().enumerate() {
+        out[i] = want[i].min(free / (order.len() - n) as f32);
+        free -= out[i];
+    }
+    out
 }
 
 /// Splits blocks (by their spans) into grid rows, in order: a block that doesn't fit what is
@@ -219,6 +248,18 @@ mod tests {
     fn labels_thin_out_to_fit() {
         assert_eq!(label_step(6, 8), 1);
         assert_eq!(label_step(30, 8), 4);
+    }
+
+    #[test]
+    fn table_columns_fit_their_content() {
+        let col = |l: &str| Column { label: l.into(), align: winfer_backend::viz::Align::Left };
+        let cols = [col("Area"), col("Score"), col("Why")];
+        let short = vec![vec!["ab".to_string(), "1".to_string(), "c".to_string()]];
+        let w = column_widths(&cols, &short, 600.0, 10.0, 0.0);
+        assert!((w.iter().sum::<f32>() - 600.0).abs() < 0.1 && w[1] > w[0]);
+        // Long text gets what the short columns don't need.
+        let long = vec![vec!["ab".to_string(), "1".to_string(), "x".repeat(200)]];
+        assert_eq!(column_widths(&cols, &long, 600.0, 10.0, 0.0), [40.0, 50.0, 510.0]);
     }
 
     #[test]

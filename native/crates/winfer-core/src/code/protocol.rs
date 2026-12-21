@@ -331,7 +331,8 @@ pub enum Ev {
     ContextBreakdown { tokens: u64, #[serde(default)] parts: Option<Vec<ContextPart>> },
     Btw { id: String, #[serde(default)] answer: Option<String>, #[serde(default)] error: Option<String> },
     /// `posts`: a swarm board's posts, read (its board task only).
-    TaskLog { id: String, #[serde(default)] text: Option<String>, #[serde(default)] file: Option<String>, #[serde(default)] posts: Option<Vec<super::swarm::BoardPost>> },
+    /// `tail`: the answer to a [`Cmd::TaskTail`], only the log's end (the output sheet ignores it).
+    TaskLog { id: String, #[serde(default)] text: Option<String>, #[serde(default)] file: Option<String>, #[serde(default)] posts: Option<Vec<super::swarm::BoardPost>>, #[serde(default)] tail: bool },
     Models { models: Vec<ModelInfo> },
     Files { files: Vec<String> },
     /// `quiet`: only shown, not resumed (a settled thread's agent stands by).
@@ -384,6 +385,9 @@ pub enum Decision {
     Deny,
 }
 
+/// How much of a log a [`Cmd::TaskTail`] asks for.
+pub const TASK_TAIL_MAX: usize = 16 * 1024;
+
 /// Commands to the session, as the JSON line the process reads.
 #[derive(Clone, Debug)]
 pub enum Cmd {
@@ -413,6 +417,9 @@ pub enum Cmd {
     Sessions,
     ContextBreakdown { tokens: u64 },
     TaskLog(String),
+    /// Only the end of a task's log, for a preview of a chat whose log file is on another
+    /// machine. Older `winfer code` ignores `max` and sends the whole tail.
+    TaskTail(String),
     SubLog(String),
     Resume(String),
     Files,
@@ -468,6 +475,7 @@ impl Cmd {
             Cmd::Sessions => json!({ "type": "sessions" }),
             Cmd::ContextBreakdown { tokens } => json!({ "type": "context_breakdown", "tokens": tokens }),
             Cmd::TaskLog(id) => json!({ "type": "task_log", "id": id }),
+            Cmd::TaskTail(id) => json!({ "type": "task_log", "id": id, "max": TASK_TAIL_MAX }),
             Cmd::SubLog(id) => json!({ "type": "sub_log", "id": id }),
             Cmd::Resume(id) => json!({ "type": "resume", "id": id }),
             Cmd::Files => json!({ "type": "files" }),

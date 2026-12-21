@@ -107,7 +107,7 @@ fn mark_color(mark: Mark, c: Colors) -> Hsla {
 /// The repository around `root` (its branch and changed files), with paths as `root` spells them.
 fn read_git(root: &str) -> Option<Git> {
     let git = |dir: &str, args: &[&str]| {
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+        let out = winfer_backend::env::no_window(std::process::Command::new("git").arg("-C").arg(dir).args(args)).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let top = git(root, &["rev-parse", "--show-toplevel"])?.trim().to_string();
