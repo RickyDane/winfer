@@ -248,6 +248,8 @@ pub(super) struct ConnectClient {
     pub dev_history_of: Option<String>,
     /// The `review.diff` request the Changes dialog waits on.
     pub diff_request: Option<String>,
+    /// `review.diff` requests for remote worktrees' line counts: request id → stats cache key.
+    pub diff_stat_requests: HashMap<String, (String, Instant)>,
     /// The remote tile asking, and since when (`WINFER_NATIVE_CONNECT_APPROVE`).
     dev_asked: Option<(String, Instant)>,
     /// Agents' calls waiting on another machine: our request id → their MCP call id.
@@ -765,7 +767,12 @@ impl Root {
                 }
             }
             "reviews" => self.on_remote_reviews(&peer, msg, cx),
-            "review.diff" => self.on_remote_diff(&peer, msg, cx),
+            // Another machine asking for one of this machine's worktree panes (a request carries no `diff`).
+            "review.diff" if msg.get("diff").is_none() && !msg["id"].is_null() => self.answer_pane_diff(&peer, msg, cx),
+            "review.diff" => {
+                self.on_remote_diff_stats(&peer, msg, cx);
+                self.on_remote_diff(&peer, msg, cx);
+            }
             "review.screenshot" => self.on_remote_screenshot(&peer, msg, cx),
             "review.history" => self.on_remote_history(&peer, msg, cx),
             "usage" if self.on_shared_usage(&peer, msg, cx) => {}
@@ -866,6 +873,9 @@ impl Root {
             "ack" | "error" => {
                 let id = msg["id"].as_str().unwrap_or_default();
                 self.usage_request_failed(id);
+                if msg["ok"] != true {
+                    self.remote_diff_stats_failed(id);
+                }
                 if self.connect.diff_request.as_deref() == Some(id) && msg["ok"] != true {
                     self.connect.diff_request = None;
                     self.on_remote_diff(&peer, msg, cx);
