@@ -74,7 +74,7 @@ struct GitOutput {
 /// index and take `index.lock`, making an agent's own git commands in that worktree fail with
 /// "Another git process seems to be running".
 fn run_git(dir: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, String> {
-    let mut child = crate::env::no_window(&mut Command::new("git"))
+    let mut child = crate::env::no_window(&mut Command::new(crate::env::program("git")))
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -1184,7 +1184,7 @@ fn run_git_cancellable(dir: &Path, args: &[&str], timeout: Duration, cancel: &At
     if cancel.load(Ordering::Acquire) {
         return Err(GitStepError::Cancelled);
     }
-    let mut child = crate::env::no_window(&mut Command::new("git"))
+    let mut child = crate::env::no_window(&mut Command::new(crate::env::program("git")))
         .arg("-C")
         .arg(dir)
         .args(args)

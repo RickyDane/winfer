@@ -607,7 +607,7 @@ fn grep(cwd: &Path, args: &Value) -> Outcome {
     let path = args["path"].as_str().map(|p| resolve(cwd, p)).unwrap_or_else(|| cwd.to_path_buf());
     let mut cmd;
     if crate::env::find_command("rg").is_some() {
-        cmd = Command::new("rg");
+        cmd = Command::new(crate::env::program("rg"));
         cmd.args(["-n", "--no-heading", "--color", "never", "-M", "200", "--max-count", "30"]);
         if args["i"].as_bool() == Some(true) {
             cmd.arg("-i");
@@ -617,7 +617,7 @@ fn grep(cwd: &Path, args: &Value) -> Outcome {
         }
         cmd.arg("-e").arg(pattern).arg(&path);
     } else {
-        cmd = Command::new("grep");
+        cmd = Command::new(crate::env::program("grep"));
         cmd.args(["-rnEI", "--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=target"]);
         if args["i"].as_bool() == Some(true) {
             cmd.arg("-i");

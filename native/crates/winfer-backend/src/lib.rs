@@ -38,3 +38,5 @@
 #[path = "../../../../src-tauri/src/diagnostics.rs"] pub mod diagnostics;
 #[path = "../../../../src-tauri/src/transfer.rs"] pub mod transfer;
 #[path = "../../../../src-tauri/src/worktree.rs"] pub mod worktree;
+/// posix_spawn in place of fork, which crashes children once the browser engine is loaded.
+#[cfg(target_os = "macos")] pub mod spawn;

@@ -652,6 +652,14 @@ fn spawn_io(cmd: CommandBuilder, serve: bool, size: PtySize) -> Result<ProcessIo
         return Ok(ProcessIo { master: None, child: Box::new(child), reader, writer });
     }
     let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
+    // portable-pty forks; on macOS a forked child of a process that loaded the browser engine
+    // can crash or hang in the atfork handlers before it gets to exec (see spawn.rs).
+    #[cfg(target_os = "macos")]
+    let child: Box<dyn portable_pty::Child + Send + Sync> = {
+        let tty = pair.master.tty_name().ok_or("the PTY has no slave path")?;
+        Box::new(crate::spawn::spawn_pty(&cmd, &tty).map_err(|e| e.to_string())?)
+    };
+    #[cfg(not(target_os = "macos"))]
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     drop(pair.slave);
     let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
@@ -1004,10 +1012,8 @@ mod tests {
             "echo \"[$WINFER_PANE_ID $WINFER_WORKSPACE $TERM $PWD]\"",
         ]);
 
-        let pair = native_pty_system().openpty(size(80, 24)).unwrap();
-        let _child = pair.slave.spawn_command(cmd).unwrap();
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().unwrap();
+        // The pane's own spawn path (posix_spawn on macOS).
+        let ProcessIo { master: _master, child: _child, mut reader, .. } = spawn_io(cmd, false, size(80, 24)).unwrap();
 
         // Read on a thread: EOF on a PTY master isn't reliable across platforms.
         let (tx, rx) = std::sync::mpsc::channel();

@@ -74,7 +74,7 @@ pub fn native_input_available() -> bool {
 }
 
 fn xcrun() -> Command {
-    let mut cmd = Command::new("xcrun");
+    let mut cmd = Command::new(winfer_backend::env::program("xcrun"));
     no_window(&mut cmd).envs(login_env()).stdin(Stdio::null());
     cmd
 }

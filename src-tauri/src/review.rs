@@ -87,7 +87,7 @@ pub fn run_shell(dir: &Path, command: &str, env: &[(String, String)], timeout: D
     };
     #[cfg(not(windows))]
     let mut cmd = {
-        let mut c = Command::new("sh");
+        let mut c = Command::new("/bin/sh");
         c.args(["-c", &format!("{command} 2>&1")]);
         c
     };

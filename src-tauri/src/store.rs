@@ -407,7 +407,7 @@ pub fn state_save(store: State<'_, Store>, snapshot: Snapshot) -> Result<(), Str
 #[tauri::command]
 pub fn history_add(store: State<'_, Store>, mut merge: MergeRecord) -> Result<(), String> {
     if merge.commit_sha.is_none() {
-        merge.commit_sha = crate::env::no_window(&mut std::process::Command::new("git"))
+        merge.commit_sha = crate::env::no_window(&mut std::process::Command::new(crate::env::program("git")))
             .args(["-C", &merge.repo, "rev-parse", "--short=10", "HEAD"])
             .envs(crate::env::login_env())
             .output()

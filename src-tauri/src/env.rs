@@ -88,6 +88,14 @@ pub fn find_command(command: &str) -> Option<PathBuf> {
     which::which_in(command, Some(path_var()), cwd).ok()
 }
 
+/// `name` as its full path when it's on the login PATH, else as given. For commands that set
+/// PATH in their environment: std's `Command` searches a PATH it was given by forking instead of
+/// using posix_spawn, and on macOS a forked child crashes once the browser engine is loaded
+/// (see `spawn.rs`).
+pub fn program(name: &str) -> PathBuf {
+    find_command(name).unwrap_or_else(|| name.into())
+}
+
 /// How to start a CLI found on PATH.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Launcher {
@@ -256,21 +264,22 @@ pub fn shell_name(path: &str) -> String {
     if file.is_empty() { "shell".into() } else { file.to_string() }
 }
 
+/// A broken rc file must not hang app startup.
 #[cfg(unix)]
-fn resolve() -> Option<HashMap<String, String>> {
+const LOGIN_SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs `shell` with `args` in its own session and returns its stdout. An interactive shell
+/// turns on job control and takes over the controlling terminal; killed on the timeout, it
+/// never hands it back and the TUI it ran under can't read keys anymore. Its own session has no
+/// terminal to take.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn login_shell_output(shell: &str, args: [&str; 2]) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    const MARKER: &str = "__WINFER_ENV_START__";
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| default_shell());
-
-    let mut cmd = Command::new(&shell);
-    let flags = if NON_INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed) { "-lc" } else { "-ilc" };
-    cmd.args([flags, &format!("printf '{MARKER}'; env -0")]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    // An interactive shell turns on job control and takes over the controlling terminal; killed on
-    // the timeout below, it never hands it back and the TUI it ran under can't read keys anymore.
-    // Its own session has no terminal to take.
+    let mut cmd = Command::new(shell);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     // SAFETY: setsid is async-signal-safe.
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -281,8 +290,7 @@ fn resolve() -> Option<HashMap<String, String>> {
     }
     let mut child = cmd.spawn().ok()?;
 
-    // A broken rc file must not hang app startup.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + LOGIN_SHELL_TIMEOUT;
     loop {
         match child.try_wait().ok()? {
             Some(_) => break,
@@ -290,12 +298,62 @@ fn resolve() -> Option<HashMap<String, String>> {
                 let _ = child.kill();
                 return None;
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     }
 
     let mut out = Vec::new();
     child.stdout.take()?.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+/// The same with posix_spawn: std's Command can only setsid by forking, and on macOS a forked
+/// child of a process that loaded the browser engine can crash in the atfork handlers (spawn.rs).
+#[cfg(target_os = "macos")]
+fn login_shell_output(shell: &str, args: [&str; 2]) -> Option<Vec<u8>> {
+    use crate::spawn::{Spawn, Stdio};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::time::Instant;
+
+    let program = if shell.contains('/') { PathBuf::from(shell) } else { which::which(shell).ok()? };
+    let (mut reader, writer) = std::io::pipe().ok()?;
+    let child = Spawn {
+        program: &program,
+        argv: vec![shell.into(), args[0].into(), args[1].into()],
+        env: std::env::vars_os().collect(),
+        cwd: None,
+        stdio: [Stdio::Open("/dev/null".into(), libc::O_RDONLY), Stdio::Fd(writer.as_raw_fd()), Stdio::Open("/dev/null".into(), libc::O_WRONLY)],
+        setsid: true,
+    }
+    .spawn()
+    .ok()?;
+    drop(writer);
+
+    let deadline = Instant::now() + LOGIN_SHELL_TIMEOUT;
+    loop {
+        match child.try_wait().ok()? {
+            Some(_) => break,
+            None if Instant::now() > deadline => {
+                let _ = child.signal(libc::SIGKILL);
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+#[cfg(unix)]
+fn resolve() -> Option<HashMap<String, String>> {
+    const MARKER: &str = "__WINFER_ENV_START__";
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| default_shell());
+    let flags = if NON_INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed) { "-lc" } else { "-ilc" };
+    let out = login_shell_output(&shell, [flags, &format!("printf '{MARKER}'; env -0")])?;
     let out = String::from_utf8_lossy(&out);
     let (_, env) = out.split_once(MARKER)?;
 
@@ -432,6 +490,16 @@ fn merge_paths(primary: &str, extra: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{node_shim_script, shell_name};
+
+    /// The login shell runs in its own session without forking (see spawn.rs).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolves_the_login_env_without_forking() {
+        let mut env = None;
+        let forked = crate::spawn::tests::forks_in(|| env = super::resolve());
+        assert_eq!(forked, 0);
+        assert!(env.is_some_and(|env| env.contains_key("PATH")));
+    }
 
     #[cfg(unix)]
     #[test]

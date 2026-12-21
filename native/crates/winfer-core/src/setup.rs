@@ -712,7 +712,7 @@ pub fn run_setup_script(
     let (header, mut cmd) = match &spec {
         SetupScriptSpec::ScriptFile(path) => {
             let header = format!("$ sh {}", path.display());
-            let mut c = Command::new("sh");
+            let mut c = Command::new(winfer_backend::env::program("sh"));
             c.arg(path);
             (header, c)
         }
@@ -726,7 +726,7 @@ pub fn run_setup_script(
             };
             #[cfg(not(windows))]
             let c = {
-                let mut c = Command::new("sh");
+                let mut c = Command::new("/bin/sh");
                 c.args(["-c", script]);
                 c
             };
