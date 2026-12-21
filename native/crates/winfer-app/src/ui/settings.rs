@@ -1572,7 +1572,10 @@ impl Root {
             s.flash = None;
             s.search.update(cx, |i, cx| i.set_value("", window, cx));
         }
-        self.update_state(cx, |s| s.settings_page = page.to_string());
+        self.update_state(cx, |s| {
+            s.settings_open = true;
+            s.settings_page = page.to_string();
+        });
     }
 
     /// The shortcut recording in the shortcut sheet: true if the key went to it.
