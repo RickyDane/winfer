@@ -34,17 +34,18 @@ pub(super) fn estimate_task_log_header_h(has_task: bool, file: Option<&str>, she
     if !has_task && file.is_none() {
         return 0.0;
     }
-    // Bottom padding (`pb_2()` = 8px) + bottom divider (1px) when pinned.
-    let mut h = 9.0;
+    // Top and bottom padding (`py_2p5()` = 10px each) + bottom divider (1px) when pinned.
+    let mut h = 21.0;
     if has_task {
-        // Status row (15.5px) + `gap_0p5()` (2px) + meta row (14.5px).
-        h += 32.0;
+        // Status row (15.5px) + `gap_1()` (4px) + meta row (14.5px).
+        h += 34.0;
     }
     if let Some(path) = file {
         let inner_w = (sheet_w - 24.0).max(160.0);
         let chars_per_line = (inner_w / 6.2).floor().max(16.0);
         let lines = (path.chars().count().max(1) as f32 / chars_per_line).ceil();
-        h += lines * 14.0;
+        // `gap_0p5()` (2px) under the meta row.
+        h += lines * 14.0 + if has_task { 2.0 } else { 0.0 };
     }
     h
 }
@@ -232,8 +233,7 @@ impl CodeView {
                     div()
                         .flex_shrink_0()
                         .px_3()
-                        .pt_0()
-                        .pb_2()
+                        .py_2p5()
                         .border_b_1()
                         .border_color(c.border)
                         .debug_selector(|| "cw-task-log-header-fixed".into())
@@ -260,8 +260,7 @@ impl CodeView {
                 .min_h_0()
                 .overflow_y_scroll()
                 .px_3()
-                .when(pin_header, |d| d.pt_2())
-                .when(!pin_header, |d| d.pt_1())
+                .pt_2p5()
                 .pb_3()
                 .track_scroll(&self.task_log_scroll.handle)
                 .child(scroll_content);
@@ -646,9 +645,9 @@ impl CodeView {
             let mut hdr = div()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap_1()
                 .debug_selector(|| "cw-task-log-header".into());
-            let mut details = div().flex().flex_col();
+            let mut details = div().flex().flex_col().gap_0p5();
             if let Some(t) = task {
                 let is_board = t.is_swarm_board();
                 let (icon, color, label) = match t.ev.status.as_deref() {
