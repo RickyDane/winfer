@@ -178,7 +178,9 @@
         "update"
       ],
       "url": "https://cursor.com/install",
-      "after": "downloads.cursor.com/lab/"
+      "after": "downloads.cursor.com/lab/",
+      "installer": "https://cursor.com/install",
+      "installerWindows": "https://cursor.com/install?win32=true"
     }
   },
   {
