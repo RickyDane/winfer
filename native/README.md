@@ -135,6 +135,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_ACCENT=teal` (a preset or `#rrggbb`): starts with this accent; `WINFER_NATIVE_THEME_ACCENT=0`: every theme takes it
 - `WINFER_NATIVE_ON_TOP=1` (`park`: also off the screen's right edge but a sliver): the window stays above the others, so it keeps drawing while another app covers the screen
 - `WINFER_NATIVE_SNAPSHOT=<file.png>` (build with `--features snapshot`): draws the window off screen every 2s (`WINFER_NATIVE_SNAPSHOT_EVERY=<ms>`) and saves it there, for screenshots while the screen is locked
+- `WINFER_NATIVE_BG_DEMO=1` (`shell`: a single shell) with `WINFER_NATIVE_VIEW=home`: Home's background chip shows made-up agents, shells and a watcher, and its popover starts open with a shell's output expanded
 - `WINFER_NATIVE_KIT=1`: draws every control of the kit (buttons, fields, tabs, toggles, badges, rows) in each state, hover and pressed held, over the app
 - `WINFER_NATIVE_SIDEBAR_DENSITY=compact|comfortable`: starts with these sidebar thread rows
 - `WINFER_NATIVE_DEVICE_DEMO=1` (`menu`: with the start menu open): the Devices panel shows two made-up Android devices, one mirrored with a drawn screen; `WINFER_NATIVE_LAYER=devices` opens it

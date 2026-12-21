@@ -258,6 +258,43 @@ fn bg_log_last_line(path: &str) -> Option<String> {
     bg_log_tail(path, 1).pop()
 }
 
+/// `WINFER_NATIVE_BG_DEMO`: the value, when the development aid is on.
+#[cfg(debug_assertions)]
+fn bg_demo() -> Option<String> {
+    std::env::var("WINFER_NATIVE_BG_DEMO").ok()
+}
+
+/// Made-up running tasks for [`bg_demo`] (`shell`: only one shell).
+#[cfg(debug_assertions)]
+fn bg_demo_items() -> Vec<HeaderBgItem> {
+    let now = crate::code::state::now_ms();
+    let item = |id: &str, title: &str, ago_ms: u64| HeaderBgItem {
+        id: id.into(), title: title.into(), description: None, agent: None, model: None, last: None, recent_lines: Vec::new(),
+        started_at: now.saturating_sub(ago_ms), log_file: None, from_code: false, persistent: false, remote: None,
+    };
+    let mut out = Vec::new();
+    let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    out.push(HeaderBgItem {
+        recent_lines: lines(&["   Compiling winfer-core v0.9.0", "   Compiling winfer-app v0.9.0", "    Finished `dev` profile in 38.2s", "warning: 2 warnings emitted"]),
+        ..item("demo-shell-1", "cargo build -p winfer-app", 72_000)
+    });
+    if bg_demo().as_deref() == Some("shell") {
+        out[0].title = "cd \"/Users/rickyperlick/Coding/winfer\" && cargo build".into();
+        out[0].started_at = now.saturating_sub(8_000);
+        out[0].recent_lines = Vec::new();
+        return out;
+    }
+    out.push(HeaderBgItem { last: Some("ready in 412 ms".into()), ..item("demo-shell-2", "pnpm dev --port 5173", 843_000) });
+    out.push(HeaderBgItem {
+        agent: Some("claude".into()), model: Some("claude-sonnet-5-5".into()), from_code: true,
+        recent_lines: lines(&["Reading native/crates/winfer-app/src/ui/settings.rs"]),
+        ..item("demo-agent-1", "Explore settings page", 161_000)
+    });
+    out.push(HeaderBgItem { agent: Some("codex".into()), from_code: true, ..item("demo-agent-2", "Review diff", 4_000) });
+    out.push(HeaderBgItem { persistent: true, last: Some("gh run watch 1482".into()), ..item("demo-watch-1", "Nebula release run", 380_000) });
+    out
+}
+
 fn bg_clock(ms: u64) -> String {
     let s = ms / 1000;
     let h = s / 3600;
@@ -1921,7 +1958,22 @@ impl Root {
                 });
             }
         }
+        #[cfg(debug_assertions)]
+        if pane_id == crate::voice::CONDUCTOR && bg_demo().is_some() {
+            out.extend(bg_demo_items());
+        }
         out
+    }
+
+    /// Development aid (`WINFER_NATIVE_BG_DEMO=1`, `=shell` for a single shell): Home's chip shows
+    /// made-up running tasks and its popover starts open, a shell's output expanded.
+    #[cfg(debug_assertions)]
+    pub(super) fn bg_popover_demo(&mut self, window: &Window) {
+        if bg_demo().is_some() {
+            let w = window.viewport_size().width / px(1.0);
+            self.bg_popover = Some((crate::voice::CONDUCTOR.to_string(), point(px(w - 90.0), px(62.0))));
+            self.bg_expanded.insert("demo-shell-1".to_string());
+        }
     }
 
     /// Stops a running subagent (`winfer code` task) or background shell (MCP `bg` task) of a pane.
@@ -2159,7 +2211,7 @@ impl Root {
                 .child(Icon::new(icon).size(px(13.0))))
             .child(div().flex_1().min_w_0().flex().flex_col().child(title).child(sub))
             .when_some(kind_label, |d, l| d.child(div().flex_shrink_0().h(px(18.0)).flex().items_center().px_1p5().rounded(px(5.0)).border_1().border_color(c.border).text_size(px(10.5)).text_color(c.subtle).child(l)))
-            .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(elapsed))
+            .child(div().flex_shrink_0().min_w(px(38.0)).flex().justify_end().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(elapsed))
             .child(
                 kit::labeled(c, SharedString::from(format!("bg-stop-{key}")), Some(IconName::Square), "Stop", Look::Danger, Size::Sm, true)
                     .tooltip(|window, cx| Tooltip::new("Stop this background task").build(window, cx))
@@ -2239,7 +2291,7 @@ impl Root {
             head = head.child(pill(IconName::Eye, watchers.len(), c.warning));
         }
 
-        let mut body = div().id("bg-pop-list").flex().flex_col().pb_1p5().px_1p5().max_h(px(460.0)).overflow_y_scroll();
+        let mut body = div().id("bg-pop-list").flex().flex_col().pb_1p5().px_1p5().max_h(px(560.0)).overflow_y_scroll();
         let mut first = true;
         for (label, group) in [("SUB-AGENTS", agents), ("SHELLS", shells), ("PERSISTENT WATCHERS", watchers)] {
             if group.is_empty() {

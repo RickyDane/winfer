@@ -2515,6 +2515,7 @@ impl Render for Root {
             if let Some(d) = std::env::var("WINFER_NATIVE_SIDEBAR_DENSITY").ok().and_then(|d| crate::model::ThreadDensity::parse(&d)) {
                 self.update_state(cx, |s| d.write(s));
             }
+            self.bg_popover_demo(window);
             // Development aid: start with a group of panes (`WINFER_NATIVE_GROUP=3`).
             self.group_demo(window, cx);
             match std::env::var("WINFER_NATIVE_LAYER").as_deref() {
