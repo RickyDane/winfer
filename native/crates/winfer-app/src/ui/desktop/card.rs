@@ -337,7 +337,7 @@ impl CardView {
             return;
         }
         self.web.placed = Some((b, scale.to_bits()));
-        let _ = webview.set_bounds(crate::ui::live_html::wry_rect(b));
+        crate::ui::web_views::place(webview, crate::ui::live_html::wry_rect(b));
     }
 
     /// An HTML or live web card's body: transparent with zero chrome for `Html`, framed opaque surface for `Web`.

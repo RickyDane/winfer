@@ -6,6 +6,7 @@
 use crate::theme::{T_MD, T_SM};
 use super::commands::{Command, Direction, PaneRef, ViewTarget};
 use super::review::small_button;
+use crate::ui::web_views;
 use super::*;
 use crate::model::layout::{Preset, SplitDir};
 use crate::model::Overlay;
@@ -460,7 +461,7 @@ impl Root {
         if let Some(webview) = &self.plugins.webview {
             if show {
                 let b = self.plugins.page_bounds;
-                let _ = webview.set_bounds(crate::ui::live_html::wry_rect(b));
+                web_views::place(webview, crate::ui::live_html::wry_rect(b));
             }
             if self.plugins.shown != Some(show) {
                 if !show {
@@ -468,7 +469,7 @@ impl Root {
                     // responder: every key press then beeps and never reaches GPUI again.
                     let _ = webview.focus_parent();
                 }
-                let _ = webview.set_visible(show);
+                web_views::show(webview, show);
                 self.plugins.shown = Some(show);
             }
         }

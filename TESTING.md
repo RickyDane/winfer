@@ -288,6 +288,7 @@ Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it lin
 - [ ] Install Example: hello → asks first → it's under Installed, on: "Run tests", "Run lint", "Count agents by status" and "Recipe: Agent + tests" appear in ⌘K and work; Gemini CLI appears in the New menu (greyed out if not installed). Say "run the linter" → runs the plugin tool.
 - [ ] Turn it off → its palette entries, agent and recipe are gone. Uninstall → it's back in the store.
 - [ ] Copy a folder with a broken plugin.json into the plugins folder → Reload → it shows the error, marked "local".
+- [ ] A plugin page with a text field (winfer bench → New run → a contender's model): arrows, ⌥+arrows, Backspace and fn+Delete move and delete as in any field and type no boxes, ⌘A/⌘C/⌘V work, ⌘K still opens the palette. The cursor is a hand over buttons, a text cursor over fields, and winfer's own beside the page. The same in an HTML file in the viewer.
 
 ## Secrets plugin
 - [ ] Install Secrets → a "Secrets" tab appears in the title bar (and "Secrets: manage stored secrets" in ⌘K).

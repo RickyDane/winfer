@@ -19,6 +19,7 @@ mod home_events;
 pub mod viz;
 mod media;
 mod live_html;
+pub mod web_views;
 mod code_md;
 mod compaction;
 pub mod kit;

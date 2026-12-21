@@ -3,6 +3,7 @@
 //! showing its snapshot. The page keeps its own sandbox (the CSP in `media::page`, no navigation).
 //! A wheel the page can't scroll any further is handed to the transcript.
 
+use super::web_views;
 use gpui_kit::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -184,7 +185,8 @@ pub(crate) fn sweep(window: WindowId) {
 
 /// The chat view is gone: its pages' webviews are dropped (removed from the window).
 pub(crate) fn forget(pane: EntityId) {
-    PANES.with(|p| p.borrow_mut().remove(&pane));
+    let gone = PANES.with(|p| p.borrow_mut().remove(&pane));
+    gone.into_iter().flat_map(|p| p.pages.into_values()).for_each(|mut live| apply(&mut live, None));
 }
 
 fn apply(live: &mut Live, at: Option<(Bounds<Pixels>, f32)>) {
@@ -192,18 +194,18 @@ fn apply(live: &mut Live, at: Option<(Bounds<Pixels>, f32)>) {
         Some((b, scale)) => {
             if wry_placement_changed(live.placed, b, scale) {
                 live.placed = Some((b, scale.to_bits()));
-                let _ = live.webview.set_bounds(wry_rect(b));
+                web_views::place(&live.webview, wry_rect(b));
             }
             if !live.visible {
                 live.visible = true;
-                let _ = live.webview.set_visible(true);
+                web_views::show(&live.webview, true);
             }
         }
         None if live.visible => {
             live.visible = false;
             // A hidden webview that has the keys would swallow them.
             let _ = live.webview.focus_parent();
-            let _ = live.webview.set_visible(false);
+            web_views::show(&live.webview, false);
         }
         None => {}
     }

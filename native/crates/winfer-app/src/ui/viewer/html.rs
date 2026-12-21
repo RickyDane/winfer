@@ -5,6 +5,7 @@
 
 use super::{Content, ViewerPanel, expand, extension, percent_decode, video};
 use crate::theme::Colors;
+use crate::ui::web_views;
 use base64::Engine as _;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -347,7 +348,7 @@ impl ViewerPanel {
     pub fn release_html(&mut self, cx: &mut Context<Self>) {
         if let Some(webview) = self.html.webview.take() {
             let _ = webview.focus_parent();
-            let _ = webview.set_visible(false);
+            web_views::show(&webview, false);
         }
         // A webview still being built for the old window is dropped when it's done (`start_html`).
         self.html.host = None;
@@ -398,7 +399,7 @@ impl ViewerPanel {
         // would pull it back to the panel's size.
         if show && crate::ui::live_html::wry_placement_changed(self.html.placed, b, scale) {
             self.html.placed = Some((b, scale.to_bits()));
-            let _ = webview.set_bounds(crate::ui::live_html::wry_rect(b));
+            web_views::place(webview, crate::ui::live_html::wry_rect(b));
         }
         if self.html.visible != show {
             if !show {
@@ -406,7 +407,7 @@ impl ViewerPanel {
                 // Hiding the webview while it's first responder would leave keys going nowhere.
                 let _ = webview.focus_parent();
             }
-            let _ = webview.set_visible(show);
+            web_views::show(webview, show);
             self.html.visible = show;
         }
     }
