@@ -699,6 +699,18 @@ fn write_in_order(written: &Mutex<u64>, seq: u64, write: impl FnOnce()) {
     }
 }
 
+/// Closes modules' windows, remembering where each was; deferred, out of any update of theirs.
+fn close_windows(windows: impl IntoIterator<Item = (SidePanel, AnyWindowHandle)>, cx: &mut App) {
+    for (panel, handle) in windows {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| {
+                panel_bounds::save(panel, window);
+                window.remove_window();
+            });
+        });
+    }
+}
+
 fn store_snapshot(snapshot: serde_json::Value) {
     if let Ok(snapshot) = serde_json::from_value(snapshot) {
         let _ = store::state_save(backend::app().state(), snapshot);
@@ -716,7 +728,13 @@ impl Root {
             async {}
         })
         .detach();
-        cx.on_release(|this, cx| this.flush_save(cx)).detach();
+        cx.on_release(|this, cx| {
+            this.flush_save(cx);
+            // The main window closed without anyone closing the modules' windows first (no desktop
+            // mode on this platform): they'd stay open and blank. They open again on the next launch.
+            close_windows(this.panel_windows.drain(), cx);
+        })
+        .detach();
         // The system switching between light and dark re-renders, which re-checks the theme.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
         let (tx, rx) = async_channel::unbounded::<SessionEvent>();
@@ -1276,7 +1294,13 @@ impl Root {
                 SidePanel::Terminal => (820.0, 520.0),
                 SidePanel::Device => (460.0, 860.0),
             };
-            Bounds::centered(None, size(px(w), px(h)), cx)
+            // Leave room around it: on Windows the bounds are the client area, so a window as tall
+            // as the screen's free area would put its title bar above the top edge.
+            let mut wanted = size(px(w), px(h));
+            if let Some(free) = cx.primary_display().map(|d| d.visible_bounds().size) {
+                wanted = wanted.min(&size(free.width * 0.9, free.height * 0.9));
+            }
+            Bounds::centered(None, wanted, cx)
         });
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1371,14 +1395,7 @@ impl Root {
     /// Closes the popped-out modules' windows as the main window closes, leaving them popped out
     /// (`AppState::popped_panels`), so they open again with it on the next launch.
     pub(super) fn close_panel_windows(&mut self, cx: &mut Context<Self>) {
-        for (panel, handle) in self.panel_windows.drain() {
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, _| {
-                    panel_bounds::save(panel, window);
-                    window.remove_window();
-                });
-            });
-        }
+        close_windows(self.panel_windows.drain(), cx);
     }
 
     /// Remembers where each popped-out module's window is.
