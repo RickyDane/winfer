@@ -768,7 +768,7 @@ impl Root {
             }
             "reviews" => self.on_remote_reviews(&peer, msg, cx),
             // Another machine asking for one of this machine's worktree panes (a request carries no `diff`).
-            "review.diff" if msg.get("diff").is_none() && !msg["id"].is_null() => self.answer_pane_diff(&peer, msg, cx),
+            "review.diff" if is_diff_request(msg) => self.answer_pane_diff(&peer, msg, cx),
             "review.diff" => {
                 self.on_remote_diff_stats(&peer, msg, cx);
                 self.on_remote_diff(&peer, msg, cx);
@@ -2578,6 +2578,11 @@ impl Root {
 }
 
 /// What `sync_remote_threads` changes (legacy helper kept for tests).
+/// A `review.diff` another machine asks for (an id, no `diff` yet), not an answer to one of ours.
+fn is_diff_request(msg: &Value) -> bool {
+    msg["t"] == "review.diff" && msg.get("diff").is_none() && !msg["id"].is_null()
+}
+
 #[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ThreadPlan {
@@ -2883,9 +2888,22 @@ impl KeptView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, ThreadPlan, Value, View, no_spawn_workspace, parse_status, plan_remote_threads, show_exit, show_snapshot, spawn_workspace, terminal};
+    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, ThreadPlan, Value, View, is_diff_request, no_spawn_workspace, parse_status, plan_remote_threads, show_exit, show_snapshot, spawn_workspace, terminal};
     use crate::model::{AddPane, AppState};
     use gpui_kit::gpui;
+
+    #[test]
+    fn a_machines_diff_request_is_answered_and_its_answer_is_not() {
+        use serde_json::json;
+        // The ask from another machine's Changes dialog or header counts: this desktop answers it.
+        assert!(is_diff_request(&json!({"t": "review.diff", "paneId": "p1", "id": "c4"})));
+        assert!(is_diff_request(&json!({"t": "review.diff", "reviewId": "r1", "id": "c5"})));
+        // The answer (server or desktop) carries the diff and echoes the id: shown, never answered again.
+        assert!(!is_diff_request(&json!({"t": "review.diff", "paneId": "p1", "id": "c4", "diff": "", "untracked": []})));
+        // A pushed diff without an id isn't a request either.
+        assert!(!is_diff_request(&json!({"t": "review.diff", "paneId": "p1"})));
+        assert!(!is_diff_request(&json!({"t": "ack", "ok": false, "id": "c4"})));
+    }
 
     #[test]
     fn a_remote_spawn_uses_a_workspace_here_without_making_or_showing_one() {

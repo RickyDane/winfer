@@ -1750,6 +1750,21 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn remote_diff_keys_never_meet_local_paths() {
+        // The same worktree path on two machines (same user, same app folder) stays two entries.
+        let path = "/Users/me/Library/Application Support/dev.winfer.native/worktrees/w/b";
+        let (a, b) = (remote_diff_key("peer-a", "p1"), remote_diff_key("peer-b", "p1"));
+        assert_ne!(a, b);
+        assert_ne!(a, path);
+        let mut cache = HashMap::new();
+        cache.insert(path.to_string(), DiffStats { files: vec!["local.rs".into()], adds: 1, dels: 0, ahead: 0, dirty: true });
+        cache.insert(a.clone(), DiffStats { files: vec!["remote.rs".into()], adds: 7, dels: 3, ahead: 1, dirty: false });
+        let sum = aggregate_diff_stats([a.as_str()], &cache).unwrap();
+        assert_eq!((sum.adds, sum.dels, sum.files.len()), (7, 3, 1));
+        assert!(aggregate_diff_stats([b.as_str()], &cache).is_none());
+    }
+
+    #[::core::prelude::v1::test]
     fn aggregate_diff_stats_deduplicates_shared_worktree_paths() {
         let mut cache = HashMap::new();
         cache.insert("/wt/a".into(), DiffStats { files: vec!["a.rs".into(), "b.rs".into()], adds: 100, dels: 20, ahead: 1, dirty: false });
