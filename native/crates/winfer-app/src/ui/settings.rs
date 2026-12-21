@@ -1085,7 +1085,7 @@ impl Root {
         let changed: HashMap<&'static str, usize> = settings_pages().into_iter().map(|(p, _)| (p, super::settings_resets::changed_on(self.state.read(cx), p).len())).collect();
         let updating = self.updates.is_installing() || self.updates.is_checking();
         let update_waits = self.updates.available.is_some();
-        let counts: HashMap<&'static str, usize> = [("agents", self.agents_to_update(cx).len()), ("plugins", self.plugin_updates().len()), ("skills", self.outdated_skills().len()), ("updates", usize::from(update_waits))].into_iter().collect();
+        let counts: HashMap<&'static str, usize> = [("agents", self.agents_to_update(cx).len()), ("plugins", self.plugin_updates().len()), ("skills", self.outdated_skills().len()), ("updates", usize::from(update_waits) + self.machines_to_update().len())].into_iter().collect();
 
         // The sidebar: search, the pages (or the search's results), then winfer's version.
         let update_pill = self.updates.available.as_ref().map(|a| a.version.clone()).map(|v| {

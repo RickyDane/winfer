@@ -95,12 +95,14 @@ pub struct MachineInfo {
     pub arch: String,
     pub form: Option<String>,
     pub stats: Option<Stats>,
+    /// What it can do that an older winfer can't.
+    pub caps: Vec<String>,
 }
 
 impl MachineInfo {
     pub fn parse(v: &Value) -> MachineInfo {
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-        MachineInfo { version: s("version"), os: s("os"), os_name: s("osName"), arch: s("arch"), form: v["form"].as_str().map(str::to_string), stats: Stats::parse(&v["stats"]) }
+        MachineInfo { version: s("version"), os: s("os"), os_name: s("osName"), arch: s("arch"), form: v["form"].as_str().map(str::to_string), stats: Stats::parse(&v["stats"]), caps: v["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect() }
     }
 
     /// "macOS 26.1 · arm64".
@@ -489,7 +491,7 @@ impl Root {
         let mirror = self.connect.mirrors.get(&p.peer_id);
         let server = mirror.and_then(|m| m.server.as_ref());
         // What it said itself; a winferd from before `machine.get` says it in its mirror.
-        let info = live.and_then(|l| l.info.clone()).or_else(|| server.map(|s| MachineInfo { version: s.version.clone(), os: s.os.clone(), os_name: String::new(), arch: s.arch.clone(), form: None, stats: s.stats.clone() }));
+        let info = live.and_then(|l| l.info.clone()).or_else(|| server.map(|s| MachineInfo { version: s.version.clone(), os: s.os.clone(), os_name: String::new(), arch: s.arch.clone(), form: None, stats: s.stats.clone(), caps: Vec::new() }));
         let reach = match p.link.via {
             Some(_) => Reach::Up,
             None if p.link.relay_connected => Reach::Waiting,
@@ -509,7 +511,7 @@ impl Root {
             notify: p.notify,
             memory: p.memory,
             info,
-            update: server.and_then(|s| s.update.clone()),
+            update: self.updates_of(&p.peer_id).and_then(|r| r.winfer.latest),
             docker: server.is_some_and(|s| s.docker),
             up_since: live.and_then(|l| l.up_since),
         }
@@ -591,6 +593,7 @@ impl Root {
         for peer in ask {
             self.connect_request(&peer, json!({"t": "machine.get"}), None);
         }
+        self.machine_updates_tick();
         // This machine's own numbers, while its page shows them.
         let m = &mut self.connect.machines;
         if watched && !m.me_reading && m.me_read_at.is_none_or(|t| t.elapsed() >= ASK_WATCHED) {
@@ -652,6 +655,7 @@ impl Root {
     /// A machine's answer to `machine.get`.
     pub(super) fn on_machine_info(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
         let info = MachineInfo::parse(msg);
+        self.machine_runs(peer, &info.version, cx);
         let live = self.connect.machines.peers.entry(peer.to_string()).or_default();
         if let Some(cpu) = info.stats.as_ref().and_then(Stats::cpu_pct) {
             push(&mut live.cpu, cpu);
@@ -902,7 +906,7 @@ impl Render for MachineCard {
             .child({
                 let (root, peer) = (self.root.clone(), m.peer.clone());
                 let text = match (&m.update, m.info.as_ref().and_then(|i| i.stats.as_ref()).and_then(|s| s.uptime)) {
-                    (Some(v), _) => format!("winferd {v} is out"),
+                    (Some(v), _) => format!("{} {v} is out", if m.server { "winferd" } else { "winfer" }),
                     (None, Some(up)) if m.up() => format!("Up {}", uptime(up)),
                     _ => format!("Paired {}", super::settings_harness::ago(m.created_at as f64, now as f64)),
                 };

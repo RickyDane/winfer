@@ -7,11 +7,13 @@ use super::*;
 use crate::backend;
 use crate::updates::{self, Channel, Feed, Release, ReleaseChanges};
 use crate::voice::{CONDUCTOR, HomePane, home_pane};
+use gpui_kit::component::text::TextView;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use winfer_core::remote_updates::{self, Winfer};
 
 const FIRST_CHECK: Duration = Duration::from_secs(10);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -71,7 +73,7 @@ fn find_update(channel: Channel, current: &str) -> Result<Lookup, String> {
 }
 
 pub(super) fn update_app_tool() -> Value {
-    json!({ "name": UPDATE_APP, "description": "Update the winfer desktop app you run in (not a paired server: that's update_server). check: current version, channel, the newest version on offer and what changed. install: download, verify and install it, then restart winfer, which stops the agents in panes: ask the user to confirm first.", "inputSchema": { "type": "object", "properties": {
+    json!({ "name": UPDATE_APP, "description": "Update the winfer desktop app you run in (not a paired machine: that's update_machines). check: current version, channel, the newest version on offer and what changed. install: download, verify and install it, then restart winfer, which stops the agents in panes: ask the user to confirm first.", "inputSchema": { "type": "object", "properties": {
         "action": { "type": "string", "enum": ["check", "install"] },
         "confirmed": { "type": "boolean", "description": "install: true only after the user said yes to restarting winfer" },
     }, "required": ["action"] } })
@@ -120,6 +122,18 @@ fn check_text(found: &Lookup, current: &str, channel: Channel) -> String {
     }
 }
 
+/// What this machine tells a paired one about its own update (`updates.get`).
+fn told(found: &Result<Lookup, String>, current: &str, channel: Channel, dev: bool) -> Winfer {
+    let (latest, note) = match found {
+        Ok(Lookup::Available(a)) if dev => (Some(a.version.clone()), Some("It's a development build, and those don't update themselves.".to_string())),
+        Ok(Lookup::Available(a)) => (Some(a.version.clone()), cfg!(windows).then(|| "Windows asks for administrator permission on that machine.".to_string())),
+        Ok(Lookup::NoBuild(v)) => (Some(v.clone()), Some(format!("{v} has no build for its platform ({}).", updates::platform()))),
+        Ok(Lookup::UpToDate) => (None, None),
+        Err(e) => (None, Some(format!("It couldn't check for winfer updates: {e}"))),
+    };
+    Winfer { version: current.to_string(), channel: Some(channel.id().into()), latest, can_update: matches!(found, Ok(Lookup::Available(_))) && !dev, note }
+}
+
 /// The update an install goes ahead with, or why there's none.
 fn installable(found: Lookup, current: &str, channel: Channel) -> Result<Available, String> {
     match found {
@@ -152,7 +166,9 @@ fn restart_due(quiet: Duration, waited: Duration) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Notes {
-    Available,
+    /// The updates dialog: this machine's update with its notes, and the paired machines'.
+    Updates,
+    /// What's new, on the first launch after an update.
     Installed,
 }
 
@@ -186,6 +202,11 @@ impl UpdatesUi {
         channel_name(self.channel)
     }
 
+    /// The release channel, which the paired machines' winfer is updated from too.
+    pub(super) fn channel(&self) -> Channel {
+        self.channel
+    }
+
     pub(super) fn is_checking(&self) -> bool {
         self.checking
     }
@@ -208,8 +229,8 @@ impl UpdatesUi {
     /// Development aid: the dialog with made-up notes.
     #[cfg(debug_assertions)]
     pub(super) fn preview(&mut self) {
-        let release = |v: &str, c: &[&str]| ReleaseChanges { version: v.into(), changes: c.iter().map(|s| s.to_string()).collect() };
-        self.installed = Some((self.version.clone(), vec![release("0.2.0", &["Browser: phone view and page handles", "chat pane for winfer code", "fix crash on start"]), release("0.1.9", &["Viewer: PDFs"])]));
+        let release = |v: &str, notes: &str| ReleaseChanges::new(v.into(), Some(notes));
+        self.installed = Some((self.version.clone(), vec![release("0.2.0", "- Browser: phone view and page handles\n- chat pane for `winfer code`\n- fix **crash** on start, see [the notes](https://github.com)"), release("0.1.9", "- Viewer: PDFs")]));
         self.open = Some(Notes::Installed);
     }
 
@@ -229,16 +250,22 @@ impl UpdatesUi {
         let progress = Arc::new(Progress::default());
         progress.got.store(got, Ordering::Relaxed);
         progress.total.store(total, Ordering::Relaxed);
+        self.preview_available();
+        self.installing = Some(progress);
+        self.status_seq += 1;
+    }
+
+    /// Development aid: a made-up update waits.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview_available(&mut self) {
         self.checking = false;
         self.error = None;
         self.available = Some(Available {
             version: "0.2.0".into(),
             bundle: updates::Bundle { url: String::new(), signature: String::new() },
             page: String::new(),
-            notes: vec![ReleaseChanges { version: "0.2.0".into(), changes: vec!["Updates: smooth progress ring and shimmer while downloading".into()] }],
+            notes: vec![ReleaseChanges::new("0.2.0".into(), Some("- Updates: smooth progress ring and shimmer while downloading"))],
         });
-        self.installing = Some(progress);
-        self.status_seq += 1;
     }
 }
 
@@ -531,16 +558,31 @@ fn update_progress_bar(c: Colors, got: u64, total: u64) -> AnyElement {
     div().relative().h(px(6.0)).w_full().rounded_full().bg(c.active).overflow_hidden().child(inner).into_any_element()
 }
 
-/// One change of a release: a dot, its area (if it names one) and the text.
-fn change_row(c: Colors, change: &str, size: f32) -> Div {
-    let (area, text) = updates::split_area(change);
-    let mut cap = text.chars();
-    let text: String = cap.next().map_or(String::new(), |f| f.to_uppercase().chain(cap).collect());
-    div().flex().items_start().gap_2().text_size(px(size)).text_color(c.fg)
-        .child(div().mt(px(size * 0.5)).size(px(5.0)).flex_shrink_0().rounded_full().bg(Hsla { a: 0.7, ..c.accent }))
-        .child(div().flex_1().min_w_0().flex().flex_wrap().items_center().gap_1p5()
-            .when_some(area, |d, a| d.child(div().px_1p5().rounded_sm().bg(c.hover).text_size(px(size - 1.5)).text_color(c.muted).child(a)))
-            .child(div().min_w_0().max_w_full().whitespace_normal().child(text)))
+/// Every release's changes, under its version when there are several.
+fn release_changes(c: Colors, releases: &[ReleaseChanges]) -> Div {
+    let several = releases.len() > 1;
+    let shown: Vec<&ReleaseChanges> = releases.iter().filter(|r| !r.markdown.is_empty()).collect();
+    div().flex().flex_col().gap_4()
+        .when(shown.is_empty(), |d| d.child(div().text_size(T_MD).text_color(c.muted).child("No notes for this release.")))
+        .children(shown.into_iter().map(|r| {
+            div().flex().flex_col().gap_2()
+                .when(several, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child(r.version.to_uppercase())))
+                .child(release_markdown(c, format!("whats-new-{}", r.version), &r.markdown, 13.0))
+        }))
+}
+
+/// A release's notes, rendered from their Markdown. Only web links open: the notes are remote text.
+fn release_markdown(c: Colors, id: String, markdown: &str, size: f32) -> Div {
+    div().w_full().min_w_0().text_size(px(size)).line_height(relative(1.55)).text_color(c.fg).child(
+        TextView::markdown(SharedString::from(id), SharedString::from(markdown.to_string()))
+            .style(crate::ui::code_view::md_style(c))
+            .selectable(true)
+            .on_link_click(|href, _, _, cx| {
+                if href.starts_with("https://") || href.starts_with("http://") {
+                    cx.open_url(href);
+                }
+            }),
+    )
 }
 
 fn channel_name(channel: Channel) -> &'static str {
@@ -570,7 +612,7 @@ impl Root {
                 let current = version.clone();
                 let notes = backend::background(move || updates::fetch_releases().map(|r| updates::releases_between(&r, Some(&last), &current))).await.ok().and_then(Result::ok).unwrap_or_default();
                 let _ = this.update(cx, |this, cx| {
-                    if notes.iter().any(|r| !r.changes.is_empty()) {
+                    if notes.iter().any(|r| !r.markdown.is_empty()) {
                         this.updates.installed = Some((version, notes));
                         this.updates.open = Some(Notes::Installed);
                         cx.notify();
@@ -598,7 +640,10 @@ impl Root {
         self.updates.channel = channel;
         self.updates.available = None;
         self.set_rest("updates", "channel", json!(channel.id()), cx);
-        self.check_updates(false, cx);
+        self.machines_channel_changed();
+        // (A check under way is for the old channel: its result is dropped.)
+        self.updates.checking = false;
+        self.check_updates(self.updates.open.is_some(), cx);
     }
 
     /// Checks now; `quiet` (background checks) skips the "up to date" and error toasts.
@@ -636,12 +681,13 @@ impl Root {
                         let first = this.updates.offered.insert(a.version.clone());
                         let version = a.version.clone();
                         this.updates.available = Some(a);
-                        if (first || !quiet) && this.updates.installing.is_none() {
+                        // (The updates dialog shows it already.)
+                        if (first || !quiet) && this.updates.installing.is_none() && this.updates.open != Some(Notes::Updates) {
                             let text = format!("winfer {version} is available");
                             if count > 0 {
-                                this.toast_action(format!("{text} · {count} change{}", if count == 1 { "" } else { "s" }), "See what's new", Command::ShowReleaseNotes(true), cx);
+                                this.toast_action(format!("{text} · {count} change{}", if count == 1 { "" } else { "s" }), "See what's new", Command::ShowUpdates, cx);
                             } else {
-                                this.toast_action(format!("{text} · restarting stops the agents in your panes"), "Install and restart", Command::InstallUpdate, cx);
+                                this.toast_action(format!("{text} · restarting stops the agents in your panes"), "Show update", Command::ShowUpdates, cx);
                             }
                         }
                     }
@@ -664,14 +710,10 @@ impl Root {
         .detach();
     }
 
-    pub(super) fn show_release_notes(&mut self, available: bool, cx: &mut Context<Self>) {
-        let which = if available { Notes::Available } else { Notes::Installed };
-        if (available && self.updates.available.is_some()) || (!available && self.updates.installed.is_some()) {
-            self.updates.open = Some(which);
-            cx.notify();
-        } else {
-            self.toast("No release notes to show", cx);
-        }
+    /// Opens the updates dialog: this machine's update and the paired machines'.
+    pub(super) fn open_updates(&mut self, cx: &mut Context<Self>) {
+        self.updates.open = Some(Notes::Updates);
+        cx.notify();
     }
 
     /// Opens the update's release page, to install it by hand.
@@ -798,13 +840,7 @@ impl Root {
                     Err(e) => return super::agent_api::respond(&call, false, format!("Couldn't check for updates: {e}")),
                 };
                 // Settings → Updates shows the same.
-                if this.updates.channel == channel && !this.updates.is_installing() {
-                    this.updates.available = match &found {
-                        Lookup::Available(a) => Some(a.clone()),
-                        _ => None,
-                    };
-                    cx.notify();
-                }
+                this.show_found(channel, &found, cx);
                 if !install {
                     return super::agent_api::respond(&call, true, check_text(&found, &current, channel));
                 }
@@ -817,6 +853,97 @@ impl Root {
         })
         .detach();
         None
+    }
+
+    /// Settings → Updates shows what a check for someone else found.
+    fn show_found(&mut self, channel: Channel, found: &Lookup, cx: &mut Context<Self>) {
+        if self.updates.channel == channel && !self.updates.is_installing() {
+            self.updates.available = match found {
+                Lookup::Available(a) => Some(a.clone()),
+                _ => None,
+            };
+            cx.notify();
+        }
+    }
+
+    /// The channel a paired machine wants this one's update from: the one it names, else our own.
+    fn asked_channel(&self, msg: &Value) -> Channel {
+        msg["channel"].as_str().and_then(Channel::parse).unwrap_or(self.updates.channel)
+    }
+
+    /// `updates.get`: a paired machine asks what can be updated on this one.
+    pub(super) fn answer_updates_get(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
+        let (peer, id) = (peer.to_string(), msg["id"].clone());
+        let (channel, current) = (self.asked_channel(msg), self.updates.version.clone());
+        // "Local only": no checks but the ones someone asks for; what's known is still told.
+        let known = (crate::local_tier::on() && msg["fresh"] != true).then(|| {
+            if channel != self.updates.channel {
+                return Err("it's set to local only; Check asks it anyway".to_string());
+            }
+            Ok(self.updates.available.clone().map_or(Lookup::UpToDate, Lookup::Available))
+        });
+        cx.spawn(async move |this, cx| {
+            let version = current.clone();
+            let found = match known {
+                Some(known) => known,
+                None => backend::background(move || find_update(channel, &version)).await.map_err(|e| e.to_string()).and_then(|r| r),
+            };
+            let winfer = told(&found, &current, channel, cfg!(debug_assertions));
+            if let Ok(found) = &found {
+                let _ = this.update(cx, |this, cx| this.show_found(channel, found, cx));
+            }
+            let Ok(mut answer) = backend::background(move || remote_updates::report(&winfer)).await else { return };
+            answer["id"] = id;
+            crate::connect::send(&peer, answer);
+        })
+        .detach();
+    }
+
+    /// `server.update`: a paired machine updates this one. Answered once the update is in place,
+    /// right before the restart.
+    pub(super) fn answer_server_update(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
+        let (peer, id) = (peer.to_string(), msg["id"].clone());
+        let by = crate::connect::peer_name(&peer).unwrap_or_else(|| "Another machine".into());
+        let answer = move |result: Result<String, String>| {
+            crate::connect::send(&peer, match result {
+                Ok(v) => json!({ "t": "ack", "id": id, "ok": true, "version": v }),
+                Err(e) => json!({ "t": "ack", "id": id, "ok": false, "error": e }),
+            });
+        };
+        const BUSY: &str = "An update is already being installed there.";
+        if cfg!(debug_assertions) {
+            return answer(Err("That's a development build, and those don't update themselves.".into()));
+        }
+        if self.updates.is_installing() {
+            return answer(Err(BUSY.into()));
+        }
+        let (channel, current) = (self.asked_channel(msg), self.updates.version.clone());
+        cx.spawn(async move |this, cx| {
+            let version = current.clone();
+            let found = backend::background(move || find_update(channel, &version)).await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                let a = match found.and_then(|found| installable(found, &current, channel)) {
+                    Ok(_) if this.updates.is_installing() => return answer(Err(BUSY.into())),
+                    Ok(a) => a,
+                    Err(e) => return answer(Err(e)),
+                };
+                let version = a.version.clone();
+                this.toast(format!("{by} is updating winfer on this machine to {version}… it restarts once it's installed"), cx);
+                this.run_install(a, cx, move |_, result, cx| match result {
+                    Ok(exe) => cx.spawn(async move |this, cx| {
+                        // Not in the middle of an agent's update.
+                        let _ = backend::background(|| drop(remote_updates::exclusive())).await;
+                        answer(Ok(version.clone()));
+                        // Time for the answer to get out.
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let _ = this.update(cx, |this, cx| this.restart_into(&exe, &version, cx));
+                    })
+                    .detach(),
+                    Err(e) => answer(Err(e)),
+                });
+            });
+        })
+        .detach();
     }
 
     /// Installs for `update_app`: replies once it's in place, and restarts only after the reply
@@ -873,69 +1000,103 @@ impl Root {
         was
     }
 
-    /// The changes in every release between the current version and the new one: before
-    /// downloading an update, and once on the first launch after one.
+    /// The dialog that's open: the updates, or what's new after one.
     pub(super) fn render_whats_new(&mut self, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::ui::kit::{Look, Size, btn, kbd_key, modal_backdrop, modal_close, modal_foot, modal_frame, modal_head, modal_inset};
         let c = *c;
-        let which = self.updates.open?;
-        let upcoming = which == Notes::Available;
-        let (version, releases) = match (which, &self.updates.available, &self.updates.installed) {
-            (Notes::Available, Some(a), _) => (a.version.clone(), a.notes.clone()),
-            (Notes::Installed, _, Some((v, r))) => (v.clone(), r.clone()),
-            _ => return None,
-        };
-        let several = releases.len() > 1;
-        let shown: Vec<&ReleaseChanges> = releases.iter().filter(|r| !r.changes.is_empty()).collect();
-        let subtitle = format!(
-            "{}{}",
-            if upcoming { format!("You have {}. Restarting stops the agents running in your panes. ", self.updates.version) } else { "Here's what changed since your last version. ".to_string() },
-            if several { format!("{} releases.", releases.len()) } else { String::new() }
-        );
-        let mut body = div().id("whats-new-body").flex().flex_col().gap_4().overflow_y_scroll().px_5().py_4();
-        if shown.is_empty() {
-            body = body.child(div().text_size(T_MD).text_color(c.muted).child("No notes for this release."));
-        }
-        for r in shown {
-            let mut list = div().flex().flex_col().gap_2();
-            for change in &r.changes {
-                list = list.child(change_row(c, change, 13.0));
+        let close = |label: &'static str, look: Look, cx: &mut Context<Self>| btn(c, "notes-close", look, Size::Md, true).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child(label);
+        let (width, head, body, foot) = match self.updates.open? {
+            Notes::Updates => {
+                let checking = self.updates.checking || self.checking_machines();
+                let icon: AnyElement = if checking {
+                    spinning_icon(IconName::RefreshCw, 12.0, None, "updates-check-spin").into_any_element()
+                } else {
+                    Icon::new(IconName::RefreshCw).size(crate::theme::ICON_XS).into_any_element()
+                };
+                let check = btn(c, "updates-check", Look::Ghost, Size::Sm, !checking && !self.updates.is_installing())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.check_updates(true, cx);
+                        this.check_machines(cx);
+                    }))
+                    .child(icon)
+                    .child(if checking { "Checking…" } else { "Check" });
+                let stops = self.updates.available.is_some();
+                let foot = modal_foot()
+                    .child(div().flex_1().min_w_0().truncate().pl(px(10.0)).text_size(T_XS).text_color(c.subtle).when(stops, |d| d.child("Restarting stops the agents in your panes.")))
+                    .child(close(if stops { "Later" } else { "Done" }, Look::Ghost, cx))
+                    .children(self.update_all_button(c, cx));
+                let channels = self.seg_control("updates-channel", vec![(Channel::Stable, "Stable"), (Channel::Nebula, "Nebula")], self.updates.channel, c, cx, |this, channel, cx| {
+                    if this.updates.channel != channel && !this.updates.is_installing() {
+                        this.set_update_channel(channel, cx);
+                    }
+                });
+                (580.0, modal_head(c, Some(IconName::CircleArrowUp), "Updates").child(channels).child(check), self.updates_body(c, cx), foot)
             }
-            body = body.child(div().flex().flex_col().gap_2().when(several, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child(r.version.to_uppercase()))).child(list));
-        }
-        let installing = self.updates.is_installing();
-        let footer = if upcoming {
-            let install_btn = if installing {
-                crate::ui::kit::btn(c, "notes-install", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, false)
-                    .child(spinning_icon(IconName::LoaderCircle, 12.0, None, "notes-install-spin"))
-                    .child("Installing…")
-            } else {
-                crate::ui::kit::btn(c, "notes-install", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, true)
-                    .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
-                    .child(Icon::new(IconName::Download).size(crate::theme::ICON_SM))
-                    .child("Install and restart")
-            };
-            div().flex().items_center().justify_end().gap_2()
-                .child(crate::ui::kit::btn(c, "notes-later", crate::ui::kit::Look::Ghost, crate::ui::kit::Size::Md, true).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Later"))
-                .child(install_btn)
-        } else {
-            div().flex().items_center().justify_end()
-                .child(crate::ui::kit::btn(c, "notes-ok", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Md, true).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Got it"))
+            Notes::Installed => {
+                let (version, releases) = self.updates.installed.clone()?;
+                let subtitle = if releases.len() > 1 { format!("Here's what changed since your last version. {} releases.", releases.len()) } else { "Here's what changed since your last version.".to_string() };
+                let body = div().flex().flex_col().gap_4()
+                    .child(div().text_size(T_SM).text_color(c.muted).child(subtitle))
+                    .child(release_changes(c, &releases));
+                (478.0, modal_head(c, Some(IconName::Sparkles), format!("What's new in winfer {version}")), body, modal_foot().child(close("Got it", Look::Primary, cx)))
+            }
         };
         Some(
-            crate::ui::kit::modal_backdrop(c, "whats-new-backdrop")
+            modal_backdrop(c, "whats-new-backdrop")
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.close_release_notes(cx); }))
                 .child(
-                    crate::ui::kit::modal_frame(c, "whats-new").w(px(478.0)).max_h(relative(0.72))
-                        .child(crate::ui::kit::modal_head(c, Some(IconName::Sparkles), if upcoming { format!("winfer {version} is available") } else { format!("What's new in winfer {version}") })
-                            .child(crate::ui::kit::kbd_key(c, "esc"))
-                            .child(crate::ui::kit::modal_close(c, "notes-x").on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); }))))
-                        .child(crate::ui::kit::modal_inset(c)
-                            .child(div().flex_shrink_0().px_5().pt_4().text_size(T_SM).text_color(c.muted).child(subtitle))
-                            .child(div().flex_1().min_h_0().flex().flex_col().child(body)))
-                        .child(crate::ui::kit::modal_foot().child(footer)),
+                    modal_frame(c, "whats-new").w(px(width)).max_h(relative(0.72))
+                        .child(head
+                            .child(kbd_key(c, "esc"))
+                            .child(modal_close(c, "notes-x").on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); }))))
+                        .child(modal_inset(c).child(div().id("whats-new-body").flex_1().min_h_0().overflow_y_scroll().px_5().py_4().child(body)))
+                        .child(foot),
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The updates dialog's content: this machine, the paired ones, then what the update brings.
+    fn updates_body(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        use super::settings_kit::section_head;
+        let own = self.own_update_row(c, cx);
+        let machines = self.machines_updates_list(c, cx);
+        let notes = self.updates.available.as_ref().map(|a| {
+            let hint = (a.notes.len() > 1).then(|| format!("{} releases since yours", a.notes.len()));
+            div().flex().flex_col().gap_3()
+                .child(section_head(c, &format!("What's coming in {}", a.version), hint.as_deref(), Vec::new(), None))
+                .child(release_changes(c, &a.notes))
+        });
+        div().flex().flex_col().gap_5().child(own).children(machines).children(notes)
+    }
+
+    /// This machine in the updates dialog: its version, the newer one, and how its install stands.
+    fn own_update_row(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        use super::settings_kit::orow;
+        use super::settings_system::{Look, button};
+        let u = &self.updates;
+        let latest = u.available.as_ref().map(|a| a.version.as_str());
+        let row = orow(c, Some(Icon::new(IconName::Laptop).size(px(18.0)).into_any_element()), "This machine", None);
+        let row = match &u.error {
+            Some(e) if latest.is_none() && !u.checking => row.sub_el(div().text_color(c.danger).child(format!("Couldn't check for updates: {e}"))),
+            _ => row.sub_el(super::machine_updates::version_line(c, "winfer", &u.version, latest, u.checked_at.is_some() && !u.checking)),
+        };
+        if let Some(p) = &u.installing {
+            let (got, total) = (p.got.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed));
+            let text = match install_phase(got, total) {
+                InstallPhase::Finalizing => "Installing…".to_string(),
+                InstallPhase::Starting => "Downloading…".to_string(),
+                InstallPhase::Downloading => format!("Downloading… {}%", u.install_percent().unwrap_or(0)),
+            };
+            return row.extra(update_progress_bar(c, got, total)).right(div().flex().items_center().gap_2().text_size(T_SM).text_color(c.accent)
+                .child(spinning_icon(IconName::LoaderCircle, 12.0, None, "own-update-spin"))
+                .child(text)).into_any_element();
+        }
+        if latest.is_none() {
+            return row.into_any_element();
+        }
+        row.right(button(c, "own-update-install", Some(IconName::Download), "Install and restart", Look::Primary, true).h(crate::theme::H_BTN_SM)
+            .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))).into_any_element()
     }
 
     /// Settings → Updates: the status with its action, the release channel and the release notes.
@@ -974,6 +1135,7 @@ impl Root {
             _ => "winfer is up to date".to_string(),
         };
         let changes = |notes: &[ReleaseChanges]| notes.iter().map(|r| r.changes.len()).sum::<usize>();
+        let noted = |notes: &[ReleaseChanges]| notes.iter().any(|r| !r.markdown.is_empty());
         let subtitle = match (&available, &error, progress, checking) {
             (Some(_), _, Some((got, total)), _) => match install_phase(got, total) {
                 InstallPhase::Finalizing => "Verifying signature and replacing winfer — restarting shortly".to_string(),
@@ -1084,27 +1246,25 @@ impl Root {
         });
 
         let (notes_title, notes_note, notes) = match (&available, &installed) {
-            (Some(a), _) if changes(&a.notes) > 0 => (format!("What's coming in {}", a.version), (a.notes.len() > 1).then(|| format!("{} releases since yours", a.notes.len())), a.notes.clone()),
-            (_, Some((v, r))) if changes(r) > 0 => (format!("What's new in {v}"), (r.len() > 1).then(|| format!("{} releases since your last version", r.len())), r.clone()),
+            (Some(a), _) if noted(&a.notes) => (format!("What's coming in {}", a.version), (a.notes.len() > 1).then(|| format!("{} releases since yours", a.notes.len())), a.notes.clone()),
+            (_, Some((v, r))) if noted(r) => (format!("What's new in {v}"), (r.len() > 1).then(|| format!("{} releases since your last version", r.len())), r.clone()),
             _ => (String::new(), None, Vec::new()),
         };
+        let machines = self.machines_updates_entry(c, cx);
         // Each release: its version in a narrow column, its changes beside it.
         let notes_list = (!notes.is_empty()).then(|| {
             let mut list = div().flex().flex_col().gap(SP_6);
-            for r in notes.iter().filter(|r| !r.changes.is_empty()) {
-                let mut changes = div().flex_1().min_w_0().flex().flex_col().gap(SP_2);
-                for change in &r.changes {
-                    changes = changes.child(change_row(c, change, 12.5));
-                }
+            for r in notes.iter().filter(|r| !r.markdown.is_empty()) {
                 list = list.child(div().flex().items_start().gap(SP_6)
                     .child(div().w(px(RELEASE_COL_W)).flex_shrink_0().pt(SP_1).font_family(mono.clone()).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(r.version.clone()))
-                    .child(changes));
+                    .child(div().flex_1().min_w_0().child(release_markdown(c, format!("release-notes-{}", r.version), &r.markdown, 12.5))));
             }
             list
         });
 
         page_col()
             .child(hero)
+            .children(machines)
             .child(sect(c, "Release channel").child(channels).children(leaving_nebula))
             .when_some(notes_list, |d, list| {
                 let s = sect(c, &notes_title);
@@ -1177,6 +1337,15 @@ mod update_app_tests {
 
     fn found(version: &str, platform: &str, changes: usize) -> Lookup {
         look_up(Some(feed(version, platform)), "1.0.0", || releases(changes))
+    }
+
+    #[test]
+    fn tells_a_paired_machine_what_it_can_do() {
+        let none = super::told(&Ok(Lookup::NoBuild("9.0.0".into())), "0.1.0", Channel::Nebula, false);
+        assert!(none.latest.as_deref() == Some("9.0.0") && !none.can_update && none.note.is_some());
+        let current = super::told(&Ok(Lookup::UpToDate), "0.1.0", Channel::Nebula, false);
+        assert_eq!((current.version.as_str(), current.latest, current.can_update), ("0.1.0", None, false));
+        assert!(super::told(&Err("offline".into()), "0.1.0", Channel::Nebula, false).note.unwrap().contains("offline"));
     }
 
     #[test]

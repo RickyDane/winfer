@@ -94,6 +94,18 @@ class EffortTests(unittest.TestCase):
 
 
 @unittest.skipIf(bench.WINDOWS, "POSIX shell")
+class VariantTests(unittest.TestCase):
+    SPECS = {"codex": {"model": "a"}, "claude": {"model": "sonnet"}}
+
+    def test_one_harness_runs_on_every_model_given(self):
+        got = bench.variants(["codex", "claude"], self.SPECS, ["codex=b", "codex=c::high", "codex=b"], [])
+        self.assertEqual(got, [("codex", "b", ""), ("codex", "c", "high"), ("claude", "sonnet", "")])
+
+    def test_harness_effort_applies_unless_an_entry_names_its_own(self):
+        got = bench.variants(["codex"], self.SPECS, ["codex=b", "codex=c::default", "codex=::low"], ["codex=high"])
+        self.assertEqual(got, [("codex", "b", "high"), ("codex", "c", ""), ("codex", "a", "low")])
+
+
 class RunCappedTests(unittest.TestCase):
     # An agent that leaves a server running in the background (it inherits the output pipe)
     # used to hang the run forever, past its timeout.
@@ -112,11 +124,10 @@ class RunCappedTests(unittest.TestCase):
 
 
 class InstalledTests(unittest.TestCase):
-    def test_missing_cli_or_required_cli_counts_as_not_installed(self):
-        have = {"winfer", "codex"}
+    def test_a_missing_cli_counts_as_not_installed(self):
+        have = {"codex"}
         specs = {
-            "winfer-claude": {"argv": ["{winfer}"], "requires": ["claude"]},
-            "winfer-codex": {"argv": ["{winfer}"], "requires": ["codex"]},
+            "winfer": {"argv": ["{winfer}"]},
             "claude": {"argv": ["claude"]},
             "codex": {"argv": ["codex"]},
             "oracle": {"argv": []},
@@ -125,7 +136,38 @@ class InstalledTests(unittest.TestCase):
              patch.object(bench, "winfer_bin", return_value="/bin/winfer"), patch.object(bench, "all_tasks", return_value=[]), \
              patch.object(bench, "suite_names", return_value=[]):
             got = {h["id"]: h["installed"] for h in bench.listing(specs)["harnesses"]}
-        self.assertEqual(got, {"winfer-claude": False, "winfer-codex": True, "claude": False, "codex": True, "oracle": True})
+        self.assertEqual(got, {"winfer": True, "claude": False, "codex": True, "oracle": True})
+
+
+class ProviderTests(unittest.TestCase):
+    SPEC = {"list_models": ["lister"], "model": "a/one", "models": ["a/one", "b/two", "c/three"]}
+
+    def offered(self, code, spec=None):
+        spec = spec or {**self.SPEC, "list_models": [sys.executable, "-c", code]}
+        return bench.models_of(spec)
+
+    def test_listed_models_replace_the_suggestions_known_ones_first(self):
+        got = self.offered("print('b/new\\tB New\\nnoise\\nc/three\\tC Three\\nb/two\\tB Two')")
+        self.assertEqual(got["models"], ["b/two", "c/three", "b/new"])
+        self.assertEqual(got["model"], "b/two")  # a/one isn't available
+        self.assertEqual(got["labels"]["b/new"], "B New")
+
+    def test_suggestions_stay_when_nothing_is_listed(self):
+        for code in ("", "print('a/x\\tX'); raise SystemExit(1)"):
+            self.assertEqual(self.offered(code), {"model": "a/one", "models": self.SPEC["models"], "labels": {}})
+        self.assertEqual(self.offered("", {**self.SPEC, "list_models": ["no-such-program-here"]})["models"], self.SPEC["models"])
+
+    def test_providers_of_one_harness_run_side_by_side(self):
+        specs = {"winfer": {"providers": {"a": {}, "b": {}}}, "pi": {}}
+        lane = lambda name, model: bench.lane_of((name, model, ""), specs)
+        self.assertEqual(lane("winfer", "a/one"), lane("winfer", "a/two"))
+        self.assertNotEqual(lane("winfer", "a/one"), lane("winfer", "b/one"))
+        self.assertEqual(lane("pi", "a/one"), lane("pi", "b/one"))
+
+    def test_every_suggested_winfer_model_names_a_known_provider(self):
+        spec = bench.CATALOG["winfer"]
+        for m in [spec["model"], *spec["models"]]:
+            self.assertIn(m.split("/")[0], spec["providers"])
 
 
 class SuiteTests(unittest.TestCase):

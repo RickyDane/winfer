@@ -3,7 +3,6 @@
 
 use crate::theme::{H_BTN_SM, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_LG, T_MD, T_SM, T_XL, T_XS};
 use gpui_kit::component::tooltip::Tooltip;
-use serde_json::json;
 use super::settings_harness::ago;
 use super::machines::{self as mx, MachineView, Reach, Stats};
 use super::settings_kit::{alpha, badge, banner, card, empty_state, field, page_col, rows, sect, srow};
@@ -276,11 +275,12 @@ impl Root {
             .child(group("THIS MACHINE".into()).pt(SP_1))
             .child(item(ME.into(), sel == ME, mx::device_tile(c, me_icon, Some(if status.enabled { Reach::Up } else { Reach::Offline }), 32.0), status.name.clone(), me_sub.into_any_element(), None, cx));
         col = col.child(group(format!("PAIRED · {}", views.len())));
+        let outdated: Vec<String> = self.machines_to_update().into_iter().map(|(m, _)| m.peer).collect();
         for m in views {
             let (_, input, _, live) = self.machine_sessions(&m.peer);
             let sub = div().flex().items_center().gap(SP_2).min_w_0()
                 .child(div().truncate().text_color(if m.error.is_some() && !m.up() { c.danger } else { c.subtle }).child(if m.up() { m.link_text(0) } else { m.link_short() }))
-                .when(m.update.is_some() && m.up(), |d| d.child(Icon::new(IconName::CircleArrowUp).size(px(11.0)).text_color(c.accent)));
+                .when(outdated.contains(&m.peer), |d| d.child(Icon::new(IconName::CircleArrowUp).size(px(11.0)).text_color(c.accent)));
             let right = (live > 0).then(|| div().flex_shrink_0().min_w(px(18.0)).h(px(18.0)).px(SP_2).flex().items_center().justify_center().rounded_full()
                 .text_size(px(10.5)).font_weight(FontWeight::MEDIUM)
                 .bg(if input > 0 { alpha(c.warning, 0.16) } else { c.hover }).text_color(if input > 0 { c.warning } else { c.muted })
@@ -392,7 +392,7 @@ impl Root {
             out = out.child(cx.new(|_| card).into_any_element());
         }
 
-        // Why it can't be reached, or a newer winferd for it.
+        // Why it can't be reached, or what's newer for it.
         if !m.up() {
             let text = match (&m.error, m.reach) {
                 (Some(e), _) => format!("Can't reach {}: {e}", m.name),
@@ -401,21 +401,7 @@ impl Root {
             };
             out = out.child(banner(if m.error.is_some() { c.danger } else { c.muted }, if m.error.is_some() { IconName::TriangleAlert } else { IconName::CloudOff }, text));
         }
-        if let (Some(update), true) = (m.update.clone(), m.up()) {
-            let current = m.info.as_ref().map(|i| i.version.clone()).unwrap_or_default();
-            let (docker, name, p) = (m.docker, m.name.clone(), peer.clone());
-            out = out.child(banner(c.accent, IconName::CircleArrowUp, format!("winferd {update} is out (it runs {current}).{}", if docker { " It runs in Docker: pull the new image and recreate the container." } else { "" }))
-                .items_center()
-                .child(button(c, "connect-m-update", None, if docker { "Copy docker pull" } else { "Update now" }, Look::Primary, true).h(H_BTN_SM).on_click(cx.listener(move |this, _, _, cx| {
-                    if docker {
-                        cx.write_to_clipboard(ClipboardItem::new_string(format!("docker pull {IMAGE}")));
-                        this.toast("Copied: run it on the server, then recreate the container", cx);
-                    } else {
-                        this.connect_request(&p, json!({"t": "server.update"}), Some(format!("Couldn't update {name}")));
-                        this.toast(format!("Updating {name} to {update}…"), cx);
-                    }
-                }))));
-        }
+        out = out.children(self.updates_banner(m, c, cx));
 
         // How it's doing.
         match m.stats().filter(|_| m.up()) {

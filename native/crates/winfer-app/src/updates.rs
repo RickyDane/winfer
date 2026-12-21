@@ -28,42 +28,72 @@ pub const APPLY_ARG: &str = "apply-update";
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseChanges {
     pub version: String,
+    /// The change subjects, for counting and for the update tool.
     pub changes: Vec<String>,
+    /// The notes as Markdown, for the app to render.
+    pub markdown: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Channel {
-    Stable,
-    Nebula,
+impl ReleaseChanges {
+    pub fn new(version: String, body: Option<&str>) -> Self {
+        Self { version, changes: parse_changes(body), markdown: notes_markdown(body) }
+    }
 }
 
-impl Channel {
-    pub fn id(self) -> &'static str {
-        match self {
-            Channel::Stable => "stable",
-            Channel::Nebula => "nebula",
+/// A release body as the app renders it: without its "Changes" heading and install footer, each
+/// change's area in bold. Commit subjects are plain text to their authors, so a `<` outside code is
+/// escaped: the renderer would drop an "<app>" as an unknown HTML tag.
+pub fn notes_markdown(body: Option<&str>) -> String {
+    let heading = |line: &str, name: &str| line.starts_with('#') && line.trim_start_matches('#').trim().eq_ignore_ascii_case(name);
+    let mut out = String::new();
+    let mut fenced = false;
+    for line in body.unwrap_or_default().lines() {
+        let t = line.trim();
+        let fence = t.starts_with("```") || t.starts_with("~~~");
+        if fence || fenced {
+            fenced ^= fence;
+            out.push_str(line);
+        } else if t == "---" || heading(t, "install") {
+            break;
+        } else if heading(t, "changes") {
+            continue;
+        } else if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            out.push_str(&line[..line.len() - line.trim_start().len()]);
+            out.push_str("- ");
+            let (area, text) = split_area(item.trim());
+            if let Some(area) = area {
+                out.push_str(&format!("**{area}:** "));
+            }
+            let mut chars = text.chars();
+            let text: String = chars.next().map_or(String::new(), |f| f.to_uppercase().chain(chars).collect());
+            out.push_str(&escape_tags(&text));
+        } else {
+            out.push_str(&escape_tags(line));
         }
+        out.push('\n');
     }
+    out.trim().to_string()
+}
 
-    pub fn parse(id: &str) -> Option<Channel> {
-        match id {
-            "stable" => Some(Channel::Stable),
-            "nebula" => Some(Channel::Nebula),
-            _ => None,
+/// `<` → `\<` outside code spans, leaving `<https://…>` links alone.
+fn escape_tags(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut code = false;
+    for (i, ch) in line.char_indices() {
+        code ^= ch == '`';
+        if ch == '<' && !code && !line[i + 1..].starts_with("http") {
+            out.push('\\');
         }
+        out.push(ch);
     }
+    out
+}
 
-    /// The channel of a build, from its version (Nebula builds are versioned X.Y.Z-N).
-    pub fn of_version(version: &str) -> Channel {
-        if version.contains('-') { Channel::Nebula } else { Channel::Stable }
-    }
-
-    /// The feed on the latest (stable) release, or on the release each Nebula build replaces.
-    pub fn feed(self) -> String {
-        match self {
-            Channel::Stable => format!("https://github.com/{REPO}/releases/latest/download/{FEED_FILE}"),
-            Channel::Nebula => format!("https://github.com/{REPO}/releases/download/nebula-channel/{FEED_FILE}"),
-        }
+/// A channel's feed: on the latest (stable) release, or on the release each Nebula build replaces.
+pub fn feed_url(channel: Channel) -> String {
+    match channel {
+        Channel::Stable => format!("https://github.com/{REPO}/releases/latest/download/{FEED_FILE}"),
+        Channel::Nebula => format!("https://github.com/{REPO}/releases/download/nebula-channel/{FEED_FILE}"),
     }
 }
 
@@ -103,7 +133,7 @@ pub fn split_area(change: &str) -> (Option<String>, String) {
     (None, change.to_string())
 }
 
-pub use winfer_core::version::compare_versions;
+pub use winfer_core::version::{Channel, compare_versions};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Release {
@@ -136,7 +166,7 @@ pub fn releases_between(releases: &[Release], from: Option<&str>, to: &str) -> V
     let mut out: Vec<ReleaseChanges> = releases
         .iter()
         .filter(|r| !r.draft && (nebula || !r.prerelease))
-        .filter_map(|r| Some(ReleaseChanges { version: r.version()?, changes: parse_changes(r.body.as_deref()) }))
+        .filter_map(|r| Some(ReleaseChanges::new(r.version()?, r.body.as_deref())))
         .filter(|r| compare_versions(&r.version, to) != Greater && match from {
             Some(f) => compare_versions(&r.version, f) == Greater,
             None => compare_versions(&r.version, to) == Equal,
@@ -193,7 +223,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
 /// The channel's feed (blocking). None while there's none: the latest stable release predates
 /// native builds, or its native bundles are still building.
 pub fn fetch_feed(channel: Channel) -> Result<Option<Feed>, String> {
-    match agent(Duration::from_secs(15)).get(&channel.feed()).header("User-Agent", "winfer").call() {
+    match agent(Duration::from_secs(15)).get(&feed_url(channel)).header("User-Agent", "winfer").call() {
         Ok(mut res) => res.body_mut().read_json::<Feed>().map(Some).map_err(|e| e.to_string()),
         Err(ureq::Error::StatusCode(404)) => Ok(None),
         Err(e) => Err(format!("GitHub answered: {e}")),
@@ -480,6 +510,13 @@ mod tests {
     }
 
     #[test]
+    fn notes_render_as_markdown_without_the_footer() {
+        assert_eq!(notes_markdown(Some(BODY)), "- **Plugins:** Add Telegram, answer agents from your phone\n- **Settings:** Start agents in auto-approve mode");
+        assert_eq!(notes_markdown(Some("### Changes\n- show <app> and `<b>`\n### Fixes\nSee <https://x.dev>")), "- Show \\<app> and `<b>`\n### Fixes\nSee <https://x.dev>");
+        assert!(notes_markdown(None).is_empty());
+    }
+
+    #[test]
     fn reads_the_changes_list_and_stops_at_the_footer() {
         assert_eq!(parse_changes(Some(BODY)), ["Plugins: add Telegram, answer agents from your phone", "Settings: start agents in auto-approve mode"]);
         assert_eq!(parse_changes(Some("- one\n* two\n---\n- three")), ["one", "two"]);
@@ -507,8 +544,9 @@ mod tests {
     fn lists_what_changed_between_versions() {
         let releases = vec![rel("0.1.44", "- four"), rel("0.1.43", "- three"), rel("0.1.42", "- two"), rel("0.1.41", "- one"), Release { draft: true, ..rel("0.1.45", "- draft") }, Release { tag_name: "nebula-channel".into(), ..rel("0", "- feed") }];
         let got = releases_between(&releases, Some("0.1.41"), "0.1.43");
-        assert_eq!(got, [ReleaseChanges { version: "0.1.43".into(), changes: vec!["three".into()] }, ReleaseChanges { version: "0.1.42".into(), changes: vec!["two".into()] }]);
-        assert_eq!(releases_between(&releases, None, "0.1.44"), [ReleaseChanges { version: "0.1.44".into(), changes: vec!["four".into()] }]);
+        let release = |v: &str, c: &str| ReleaseChanges::new(v.into(), Some(&format!("- {c}")));
+        assert_eq!(got, [release("0.1.43", "three"), release("0.1.42", "two")]);
+        assert_eq!(releases_between(&releases, None, "0.1.44"), [release("0.1.44", "four")]);
         let mut with_nebula = releases.clone();
         with_nebula.push(rel("0.1.45-3", "- u3"));
         with_nebula.push(rel("0.1.45-2", "- u2"));
@@ -552,8 +590,8 @@ mod tests {
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             assert_eq!(platform(), "darwin-aarch64");
         }
-        assert!(Channel::Stable.feed().ends_with("/releases/latest/download/latest-native.json"));
-        assert!(Channel::Nebula.feed().ends_with("/releases/download/nebula-channel/latest-native.json"));
+        assert!(feed_url(Channel::Stable).ends_with("/releases/latest/download/latest-native.json"));
+        assert!(feed_url(Channel::Nebula).ends_with("/releases/download/nebula-channel/latest-native.json"));
     }
 
     #[test]

@@ -1,4 +1,32 @@
-//! Version order for updates (the desktop's and winferd's).
+//! Version order and release channels for updates (the desktop's and winferd's).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    Stable,
+    Nebula,
+}
+
+impl Channel {
+    pub fn id(self) -> &'static str {
+        match self {
+            Channel::Stable => "stable",
+            Channel::Nebula => "nebula",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Channel> {
+        match id {
+            "stable" => Some(Channel::Stable),
+            "nebula" => Some(Channel::Nebula),
+            _ => None,
+        }
+    }
+
+    /// The channel of a build, from its version (Nebula builds are versioned X.Y.Z-N).
+    pub fn of_version(version: &str) -> Channel {
+        if version.contains('-') { Channel::Nebula } else { Channel::Stable }
+    }
+}
 
 fn parts(v: &str) -> (Vec<u64>, Option<Vec<u64>>) {
     let v = v.trim_start_matches('v');

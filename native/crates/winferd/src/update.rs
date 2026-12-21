@@ -6,7 +6,7 @@ use sha2::Digest;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
-use winfer_core::version::compare_versions;
+use winfer_core::version::{Channel, compare_versions};
 
 const RELEASES: &str = "https://github.com/RickyDane/winfer/releases";
 const IMAGE: &str = "ghcr.io/rickydane/winferd";
@@ -14,8 +14,13 @@ const MAX_DOWNLOAD: u64 = 300 << 20;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The newest release, as last checked.
-static LATEST: Mutex<Option<String>> = Mutex::new(None);
+/// The newest stable release and Nebula build, as last checked.
+static LATEST: Mutex<[Option<String>; 2]> = Mutex::new([None, None]);
+
+/// The channel followed when nobody says which: the one this build is from.
+pub fn own_channel() -> Channel {
+    Channel::of_version(VERSION)
+}
 
 /// Where releases are (`WINFERD_UPDATE_BASE` for tests: a folder layout like GitHub's).
 fn base() -> String {
@@ -38,8 +43,9 @@ pub fn in_docker() -> bool {
 }
 
 /// How to update a container (it can't replace its own image).
-pub fn docker_hint() -> String {
-    format!("Pull the new image and recreate the container: docker pull {IMAGE} && docker rm -f winferd && docker run … (same volume)")
+pub fn docker_hint(channel: Channel) -> String {
+    let tag = if channel == Channel::Nebula { ":nebula" } else { "" };
+    format!("Pull the new image and recreate the container: docker pull {IMAGE}{tag} && docker rm -f winferd && docker run … (same volume)")
 }
 
 fn agent() -> ureq::Agent {
@@ -53,27 +59,57 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
 
 /// `check`'s error when the newest release has no winferd in it (none has yet, or test builds
 /// only come as pre-releases).
-pub const NO_RELEASE: &str = "The newest winfer release has no winferd yet. Test builds: winferd update --version <tag>";
+pub const NO_RELEASE: &str = "The newest winfer release has no winferd yet. Test builds: winferd update --channel nebula";
 
-/// The newest release's tag (`winferd-version.txt`, uploaded with every release).
-pub fn check() -> Result<String, String> {
-    let text = get(&format!("{}/latest/download/winferd-version.txt", base())).map_err(|e| if e.contains("404") { NO_RELEASE.to_string() } else { e })?;
-    let text = String::from_utf8(text).map_err(|e| e.to_string())?;
-    let tag = text.trim().to_string();
-    if !tag.starts_with('v') || tag.len() > 40 {
+/// The channel's newest release's tag: from `winferd-version.txt`, uploaded with every release, or
+/// for Nebula from the desktop builds' feed, which every build and stable release replaces.
+pub fn check(channel: Channel) -> Result<String, String> {
+    let tag = match channel {
+        Channel::Stable => {
+            let text = get(&format!("{}/latest/download/winferd-version.txt", base())).map_err(|e| if e.contains("404") { NO_RELEASE.to_string() } else { e })?;
+            String::from_utf8(text).map_err(|e| e.to_string())?.trim().to_string()
+        }
+        Channel::Nebula => feed_tag(&get(&format!("{}/download/nebula-channel/latest-native.json", base()))?)?,
+    };
+    if !tag.starts_with('v') || tag.len() > 40 || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) {
         return Err(format!("unexpected version {tag:?}"));
     }
-    *LATEST.lock().unwrap() = Some(tag.clone());
+    // That feed doesn't say whether winferd's own builds made it.
+    if channel == Channel::Nebula
+        && let Some(asset) = asset()
+    {
+        get(&format!("{}/download/{tag}/{asset}.tar.gz.sha256", base())).map_err(|e| if e.contains("404") { format!("Nebula {tag} has no winferd for this platform") } else { e })?;
+    }
+    LATEST.lock().unwrap()[channel as usize] = Some(tag.clone());
     Ok(tag)
 }
 
-/// A newer release than this one, if the last check found one.
-pub fn available() -> Option<String> {
-    LATEST.lock().unwrap().clone().filter(|tag| compare_versions(tag, VERSION) == std::cmp::Ordering::Greater)
+/// The tag an update feed (latest-native.json) names.
+fn feed_tag(feed: &[u8]) -> Result<String, String> {
+    let feed: serde_json::Value = serde_json::from_slice(feed).map_err(|e| format!("the Nebula feed can't be read: {e}"))?;
+    let version = feed["version"].as_str().ok_or("the Nebula feed names no version")?;
+    Ok(format!("v{}", version.trim_start_matches('v')))
 }
 
-pub fn latest_known() -> Option<String> {
-    LATEST.lock().unwrap().clone()
+/// A newer release than this one, if the last check of the channel found one.
+pub fn available(channel: Channel) -> Option<String> {
+    latest_known(channel).filter(|tag| compare_versions(tag, VERSION) == std::cmp::Ordering::Greater)
+}
+
+pub fn latest_known(channel: Channel) -> Option<String> {
+    LATEST.lock().unwrap()[channel as usize].clone()
+}
+
+/// This winferd in the answer to `updates.get`: asks for the channel's newest release. Blocking.
+pub fn told(channel: Channel) -> winfer_core::remote_updates::Winfer {
+    let checked = check(channel);
+    let (latest, docker) = (available(channel), in_docker());
+    let note = match checked {
+        _ if latest.is_some() => docker.then(|| docker_hint(channel)),
+        Err(e) => Some(format!("It couldn't check for winferd updates: {e}")),
+        Ok(_) => None,
+    };
+    winfer_core::remote_updates::Winfer { version: VERSION.into(), channel: Some(channel.id().into()), can_update: latest.is_some() && !docker, latest, note }
 }
 
 /// Checks now and then every 6 hours.
@@ -81,7 +117,7 @@ pub fn watch() {
     std::thread::spawn(|| {
         loop {
             // (Until a release carries winferd: nothing to say.)
-            if let Err(e) = check()
+            if let Err(e) = check(own_channel())
                 && e != NO_RELEASE
             {
                 eprintln!("update check: {e}");
@@ -98,7 +134,7 @@ fn hex(bytes: &[u8]) -> String {
 /// Downloads `tag` and puts it in place of `exe`. Returns the version installed.
 pub fn install(tag: &str, exe: &Path) -> Result<String, String> {
     if in_docker() {
-        return Err(docker_hint());
+        return Err(docker_hint(Channel::of_version(tag)));
     }
     let asset = asset().ok_or("no winferd release for this platform")?;
     let url = format!("{}/download/{tag}/{asset}.tar.gz", base());
@@ -161,6 +197,13 @@ pub fn restart(exe: &Path) -> ! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_the_nebula_feed() {
+        assert_eq!(super::feed_tag(br#"{"version": "0.1.114-309", "platforms": {}}"#).as_deref(), Ok("v0.1.114-309"));
+        assert!(super::feed_tag(b"{}").is_err());
+        assert!(super::feed_tag(b"Not Found").is_err());
+    }
+
     #[test]
     fn this_platform_has_an_asset() {
         if cfg!(any(target_os = "linux", target_os = "macos")) && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {

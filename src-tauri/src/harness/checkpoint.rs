@@ -37,7 +37,7 @@ impl Checkpoints {
         let git_dir = store.join(key);
         if !git_dir.join("HEAD").exists() {
             std::fs::create_dir_all(&git_dir).ok()?;
-            let ok = Command::new("git").args(["init", "--bare", "-q"]).arg(&git_dir).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.success();
+            let ok = crate::env::no_window(Command::new("git").args(["init", "--bare", "-q"]).arg(&git_dir).stdout(Stdio::null()).stderr(Stdio::null())).status().ok()?.success();
             if !ok {
                 return None;
             }

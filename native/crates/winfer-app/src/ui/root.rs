@@ -120,6 +120,8 @@ mod settings_connect;
 mod connect_ui;
 #[path = "machines.rs"]
 pub(crate) mod machines;
+#[path = "machine_updates.rs"]
+mod machine_updates;
 #[path = "connect_folder.rs"]
 mod connect_folder;
 #[path = "memory_ui.rs"]
@@ -2901,6 +2903,14 @@ impl Render for Root {
                     self.update_state(cx, |s| s.overlay = crate::model::Overlay::History);
                 }
                 Ok("whats-new") => self.updates.preview(),
+                // The updates dialog with a made-up update; `updates-settings` over Settings.
+                Ok(v @ ("updates" | "updates-settings")) => {
+                    self.updates.preview_available();
+                    if v == "updates-settings" {
+                        self.execute(Command::Settings(Some("updates".into())), window, cx);
+                    }
+                    self.execute(Command::ShowUpdates, window, cx);
+                }
                 Ok("updates-checking") => {
                     self.updates.preview_checking();
                     self.execute(Command::Settings(Some("updates".into())), window, cx);
