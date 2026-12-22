@@ -3,7 +3,7 @@ import catalog from "./bench/harnesses.json";
 import {
   variantOf, clock, TRADEOFFS, tradeoffMode, scoreRows, PRESETS, isLimitError, planOf, quoteArg, trackUsage, usageRows, suiteMatrix,
   suiteOf, suitesIn, summarize, taskName, withEstimatedCost, secs, timeStep, tickTime, withOneWinfer, laneOf, partsOf, findModels,
-  keyOf, sortKeys, colorSlots, contenderName, runTitle, verdict, estimateRun, quickTasks, runDate, dayGroup, runStamp,
+  coldStart, steadyInputs, keyOf, sortKeys, colorSlots, contenderName, runTitle, verdict, estimateRun, quickTasks, runDate, dayGroup, runStamp,
 } from "./index.js";
 
 const run = (patch = {}) => ({
@@ -158,6 +158,39 @@ describe("output tokens", () => {
     const none = summarize([run({ input: 0, cached: 0, output: 0 })])[0];
     expect(none.hasTokens).toBe(false);
     expect(scoreRows([none], { output: 1 })[0].parts.output).toBe(0);
+  });
+});
+
+describe("cold starts", () => {
+  const start = (model, first_cached, patch = {}) =>
+    run({ harness: "winfer", model, input: 60_000, cached: 47_000 + first_cached, first_input: 13_000, first_cached, ...patch });
+
+  it("tells them by the first request, and says nothing without one", () => {
+    expect(coldStart(start("codex/a", 0))).toBe(true);
+    expect(coldStart(start("codex/a", 10_000))).toBe(false);
+    expect(coldStart(run())).toBeNull();
+    expect(coldStart(run({ first_input: null, first_cached: null }))).toBeNull();
+  });
+
+  it("gives a cold run what warm ones found cached", () => {
+    const steady = (rs) => [...steadyInputs(rs).values()];
+    expect(steady([start("codex/a", 0), start("codex/a", 10_000)])).toEqual([3_000, 3_000]);
+    // All cold: the provider's other models tell; another provider's don't.
+    expect(steady([start("codex/a", 0), start("codex/b", 10_000)])).toEqual([3_000, 3_000]);
+    expect(steady([start("codex/a", 0), start("claude/b", 10_000)])).toEqual([13_000, 3_000]);
+    // A failed harness tells nothing, and never more than the first request is taken off.
+    expect(steady([start("codex/a", 0), start("codex/a", 10_000, { error: "429" })])[0]).toBe(13_000);
+    expect(steady([start("codex/a", 0), start("codex/a", 40_000, { first_input: 50_000, input: 90_000 })])[0]).toBe(0);
+  });
+
+  it("shows the real new input and hit rate but scores without cold starts", () => {
+    const rows = summarize([start("codex/a", 0), start("codex/a", 0), start("codex/a", 10_000), ...[1, 2, 3].map(() => start("codex/b", 10_000))]);
+    expect(rows[0]).toMatchObject({ uncached: 13_000, steadyInput: 3_000, cold: 2, starts: 3 });
+    expect(rows[0].cacheHit).toBeCloseTo(151 / 180);
+    const [a, b] = scoreRows(rows, PRESETS.balanced.weights);
+    expect(a.score).toBeCloseTo(b.score);
+    expect(summarize([run()])[0]).toMatchObject({ cacheHit: 0.5, cold: 0, starts: 0, uncached: 500_000, steadyInput: 500_000 });
+    expect(summarize([run({ input: 0, cached: 0 })])[0].cacheHit).toBeNull();
   });
 });
 

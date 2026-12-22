@@ -69,8 +69,34 @@ function costNote(estimated, partial) {
 /** What a run ran on: the model, plus the reasoning effort when one was picked ("sonnet · high"). */
 export const variantOf = (r) => [r.model ?? "", r.effort ?? ""].filter(Boolean).join(" · ");
 
+/** Whether a run's first request found (most of) its system prompt and tools in the provider's
+    cache: true if it didn't, null when the harness doesn't report single requests. */
+export const coldStart = (r) => (r.first_input > 0 && r.first_cached != null ? r.first_cached < r.first_input / 2 : null);
+
+/**
+ * Per run, the new input it would have had with a warm start. Whether a new session hits the
+ * provider's cache is luck of its routing, not the harness's doing, so a cold run is given the
+ * start that warm runs of the same contender found cached, or else (all were cold) those of the
+ * harness's other models on that provider. With no warm run to go by, it stays as it is.
+ */
+export function steadyInputs(results) {
+  const warm = new Map();
+  for (const r of results) {
+    if (r.error || coldStart(r) !== false) continue;
+    for (const key of [`${r.harness}|${variantOf(r)}`, `lane:${laneOf(r)}`]) warm.set(key, [...(warm.get(key) ?? []), r.first_cached]);
+  }
+  return new Map(
+    results.map((r) => {
+      const found = coldStart(r) ? (warm.get(`${r.harness}|${variantOf(r)}`) ?? warm.get(`lane:${laneOf(r)}`)) : null;
+      const missed = found ? Math.max(0, Math.min(median(found), r.first_input) - r.first_cached) : 0;
+      return [r, Math.max(0, r.input - r.cached - missed)];
+    }),
+  );
+}
+
 /** Per-run results → summary per harness+model+effort. */
 export function summarize(results, prices = {}) {
+  const steady = steadyInputs(results);
   const groups = new Map();
   for (const r of results) {
     const key = `${r.harness}|${variantOf(r)}`;
@@ -80,7 +106,10 @@ export function summarize(results, prices = {}) {
   return [...groups.entries()].map(([key, all]) => {
     const [harness, model] = key.split("|");
     // Runs where the harness itself errored (rate limit, crash) say nothing about the task.
-    const rs = all.filter((r) => !r.error).map((r) => withEstimatedCost(r, prices));
+    const counted = all.filter((r) => !r.error);
+    const rs = counted.map((r) => withEstimatedCost(r, prices));
+    const sum = (k) => rs.reduce((a, r) => a + (r[k] || 0), 0);
+    const starts = rs.map(coldStart).filter((x) => x != null);
     return {
       errors: all.length - rs.length,
       key,
@@ -97,6 +126,13 @@ export function summarize(results, prices = {}) {
       // there (null: the harness doesn't say, or the run predates it).
       uncached: median(rs.map((r) => r.input - r.cached)),
       cacheWrite: rs.some((r) => r.cache_write != null) ? median(rs.filter((r) => r.cache_write != null).map((r) => r.cache_write)) : null,
+      // The same with cold starts evened out: what the score counts.
+      steadyInput: median(counted.map((r) => steady.get(r))),
+      // The share of all input tokens that came from the cache.
+      cacheHit: sum("input") > 0 ? sum("cached") / sum("input") : null,
+      cold: starts.filter(Boolean).length,
+      // The runs whose first request is known (none: the harness doesn't say, or older results).
+      starts: starts.length,
       output: median(rs.map((r) => r.output)),
       clean: rs.length > 0 && rs.every((r) => r.clean),
       tools: median(rs.map((r) => r.tools)),
@@ -118,6 +154,8 @@ export function unevenSetup(rows) {
 
 const usd = (v) => `$${v >= 1 ? v.toFixed(2) : Number(v.toFixed(4))}`; // $0, $0.02, $0.0312, $1.50
 const pctOf = (v) => `${Math.round(v * 100)}%`;
+/** A cache hit rate; 100% only when nothing was new. */
+const hitOf = (v) => (v < 1 && v > 0.99 ? `${(Math.floor(v * 1000) / 10).toFixed(1)}%` : pctOf(v));
 
 /** The trade-off chart's modes: one dot per harness, `x` against `y` (medians), aiming for the
  * `corner` named in `hint`. `has` says whether a summary row can be plotted in that mode. */
@@ -299,10 +337,12 @@ export function scoreRows(rows, weights) {
   const counted = rows.filter((r) => r.runs > 0);
   const total = METRICS.reduce((a, m) => a + Math.max(0, weights[m.id] ?? 0), 0) || 1;
   const tokenMetric = (id) => id === "uncached" || id === "input" || id === "output";
+  // New input counts without the cold starts, which are the provider's luck.
+  const value = (r, id) => (id === "uncached" ? (r.steadyInput ?? r.uncached) : r[id]);
   const best = {};
   for (const m of METRICS) {
     if (m.id === "pass") continue;
-    const vals = counted.filter((r) => !tokenMetric(m.id) || r.hasTokens).map((r) => r[m.id]);
+    const vals = counted.filter((r) => !tokenMetric(m.id) || r.hasTokens).map((r) => value(r, m.id));
     best[m.id] = vals.length ? Math.min(...vals) : 0;
   }
   return counted
@@ -313,7 +353,7 @@ export function scoreRows(rows, weights) {
         let v;
         if (m.id === "pass") v = r.runs ? r.passed / r.runs : 0;
         else if (tokenMetric(m.id) && !r.hasTokens) v = 0;
-        else v = (best[m.id] + 1) / (r[m.id] + 1); // +1 keeps a 0 from dividing
+        else v = (best[m.id] + 1) / (value(r, m.id) + 1); // +1 keeps a 0 from dividing
         parts[m.id] = w * Math.min(1, v) * 100;
       }
       return { ...r, parts, score: Object.values(parts).reduce((a, b) => a + b, 0) };
@@ -456,8 +496,10 @@ export function verdict(ranked, name = (r) => r.harness, unit = "tasks") {
     return { leaders: [a.key], alone: true, tie: false, why: `It took ${listed(known)} per run.` };
   }
   const tie = a.score - b.score < 0.5;
+  // Like the score, leaves cold starts out where there were any.
+  const evened = [a, b].some((r) => r.steadyInput != null && r.steadyInput !== r.uncached);
   const measures = [
-    { key: "uncached", ok: a.hasTokens && b.hasTokens, win: (p) => `used ${p} fewer new input tokens` },
+    { key: evened ? "steadyInput" : "uncached", ok: a.hasTokens && b.hasTokens, win: (p) => `used ${p} fewer new input tokens${evened ? " (cold starts aside)" : ""}` },
     { key: "seconds", ok: true, win: (p) => `took ${p} less time` },
     { key: "runCost", ok: a.runCost != null && b.runCost != null, win: (p) => `cost ${p} less` },
   ];
@@ -697,15 +739,15 @@ const STYLE = `
 .hb-weights input { appearance: none; -webkit-appearance: none; display: block; width: 100%; height: 16px; margin: 0; background: linear-gradient(var(--color-fg), var(--color-fg)) 0 50% / calc(var(--v) * 1%) 3px no-repeat, linear-gradient(var(--color-border-strong), var(--color-border-strong)) 0 50% / 100% 3px no-repeat; cursor: pointer; }
 .hb-weights input::-webkit-slider-thumb { -webkit-appearance: none; width: 13px; height: 13px; border-radius: 50%; border: 0; background: var(--color-fg); }
 .hb-weights input::-webkit-slider-runnable-track { background: none; border: 0; }
-@container main (max-width: 860px) { .hb-stand .c-tools, .hb-stand .c-output, .hb-stand .c-writes { display: none; } }
+@container main (max-width: 860px) { .hb-stand .c-tools, .hb-stand .c-output, .hb-stand .c-cold { display: none; } }
 /* Narrow: one block per contender instead of a table that scrolls sideways. */
 @container main (max-width: 640px) {
   .hb-stand thead { display: none; }
   .hb-stand, .hb-stand tbody { display: block; }
-  .hb-stand tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px 16px; padding: 16px 0; border-bottom: 1px solid var(--color-border); }
+  .hb-stand tr { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--color-border); }
   .hb-stand tbody tr:last-child { border-bottom: 0; }
   .hb-stand td { padding: 0; border: 0; }
-  .hb-stand td.c-who { grid-column: 1 / 4; }
+  .hb-stand td.c-who { grid-column: 1 / 5; }
   .hb-stand td.c-score { text-align: right; align-self: center; }
   .hb-stand td[data-label]:not(.c-score)::before { content: attr(data-label); display: block; font-size: 11px; color: var(--color-fg-subtle); }
 }
@@ -1429,7 +1471,8 @@ export async function activate(api) {
     { id: "pass", label: "Passed", high: true, value: (r) => (r.runs ? r.passRate : null), text: (r) => `${r.passed}/${r.runs}`, max: 1 },
     { id: "seconds", label: "Time", value: (r) => (r.runs ? r.seconds : null), text: (r) => secs(r.seconds), title: "Median time of one run" },
     { id: "uncached", label: "New input", value: (r) => (r.runs && r.hasTokens ? r.uncached : null), text: (r) => tokens(r.uncached), title: "Input tokens that didn't come from the prompt cache, cache writes included; median per run" },
-    { id: "writes", label: "Cache writes", value: (r) => (r.runs && r.hasTokens ? r.cacheWrite : null), text: (r) => tokens(r.cacheWrite), title: "The part of the new input stored in the prompt cache, which Claude bills above plain input; median per run" },
+    { id: "cache", label: "Cache hit", high: true, value: (r) => (r.runs && r.hasTokens ? r.cacheHit : null), text: (r) => hitOf(r.cacheHit), title: "The share of all input tokens that came from the prompt cache. Runs with few requests have a lower one by nature", max: 1 },
+    { id: "cold", label: "Cold starts", value: (r) => (r.starts ? r.cold / r.starts : null), text: (r) => `${r.cold}/${r.starts}`, title: "Runs whose first request didn't find the system prompt in the provider's cache. Mostly luck, so the score leaves their extra input out", max: 1 },
     { id: "output", label: "Output", value: (r) => (r.runs && r.hasTokens ? r.output : null), text: (r) => tokens(r.output), title: "Output tokens, reasoning included; median per run" },
     { id: "tools", label: "Tool calls", value: (r) => (r.runs ? r.tools : null), text: (r) => String(Math.round(r.tools)), title: "Reads, edits and commands; median per run" },
     { id: "cost", label: "Cost", value: (r) => r.cost, text: (r) => `${money(r.cost, r.costEstimated)}${r.costPartial ? "*" : ""}`, title: "The whole run at API list prices" },
@@ -1450,8 +1493,8 @@ export async function activate(api) {
       return state.sort.up ? x - y : y - x;
     });
     const several = ranked.length > 1;
-    // Cache writes only get a column when someone made some.
-    const cols = COLUMNS.filter((x) => (several || x.id !== "score") && (x.id !== "writes" || full.some((r) => r.cacheWrite > 0)));
+    // Cold starts only get a column when some harness reports them.
+    const cols = COLUMNS.filter((x) => (several || x.id !== "score") && (x.id !== "cold" || full.some((r) => r.starts > 0)));
     const max = Object.fromEntries(cols.map((x) => [x.id, x.max ?? Math.max(...full.map((r) => x.value(r) ?? 0))]));
     const best = Object.fromEntries(
       cols.map((x) => {
@@ -1464,7 +1507,7 @@ export async function activate(api) {
       if (x.id === "score") return `<td class="c-score" data-label="Score" data-tip="${esc(scoreTip(r))}"><span class="score">${v == null ? "–" : v.toFixed(0)}</span></td>`;
       if (v == null) return `<td class="c-${x.id}" data-label="${x.label}"><span class="v sub">–</span></td>`;
       const bar = several || x.id === "pass" ? `<div class="hb-barline"><div style="--c:${c.color(r.key)};width:${max[x.id] ? Math.max(v ? 2 : 0, (v / max[x.id]) * 100).toFixed(1) : 0}%"></div></div>` : "";
-      const extra = x.id === "uncached" ? `\n${tokens(r.input)} in all; the rest came from the prompt cache` : x.id === "cost" ? `\n${costNote(r.costEstimated, r.costPartial)}` : "";
+      const extra = x.id === "uncached" ? `${r.cacheWrite > 0 ? `\n${tokens(r.cacheWrite)} of it was written to the cache` : ""}\n${tokens(r.input)} in all; the rest came from the prompt cache${r.steadyInput !== r.uncached ? `\nThe score counts ${tokens(r.steadyInput)}, without cold starts` : ""}` : x.id === "cost" ? `\n${costNote(r.costEstimated, r.costPartial)}` : "";
       return `<td class="c-${x.id} ${several && v === best[x.id] ? "best" : ""}" data-label="${x.label}" data-tip="${esc(`${nameOf(r.key, all)}: ${x.text(r)}\n${x.title ?? "Runs that passed their hidden check"}${extra}`)}"><span class="v">${x.text(r)}</span>${bar}</td>`;
     };
     const th = (x) => `<th class="c-${x.id}" ${several && state.sort.id === x.id ? `aria-sort="${state.sort.up ? "ascending" : "descending"}"` : ""}>${several ? `<button data-act="sort" data-arg="${x.id}" title="${esc(x.title ?? "")}">${x.label}${state.sort.id === x.id ? icon(state.sort.up ? "up" : "down", 11, 2.4) : ""}</button>` : `<span class="sub" style="font-size:11.5px">${x.label}</span>`}</th>`;
@@ -1487,7 +1530,7 @@ export async function activate(api) {
 
   function tune() {
     const w = weights();
-    return `<div class="hb-tune"><p class="hb-hint" style="max-width:74ch">The score adds up to 100. Passing counts as it is; everything else is measured against the best contender, so taking twice as long earns half the points. Harness errors don't count.</p>
+    return `<div class="hb-tune"><p class="hb-hint" style="max-width:74ch">The score adds up to 100. Passing counts as it is; everything else is measured against the best contender, so taking twice as long earns half the points. Harness errors don't count, nor does the extra input of cold starts.</p>
       <div class="hb-weights">${METRICS.map((m) => `<label><span>${esc(m.label)}<b class="num">${Math.round(w[m.id] ?? 0)}</b></span><input type="range" min="0" max="100" step="5" value="${w[m.id] ?? 0}" style="--v:${w[m.id] ?? 0}" data-set="weight" data-arg="${m.id}" /></label>`).join("")}</div></div>`;
   }
 
@@ -1581,7 +1624,7 @@ export async function activate(api) {
       const price = withEstimatedCost(r, state.catalog?.prices);
       const facts = [
         secs(r.seconds),
-        r.input > 0 ? `${tokens(r.input - r.cached)} new of ${tokens(r.input)} input tokens${r.cache_write > 0 ? ` (${tokens(r.cache_write)} cache writes)` : ""}` : "",
+        r.input > 0 ? `${tokens(r.input - r.cached)} new of ${tokens(r.input)} input tokens${r.cache_write > 0 ? ` (${tokens(r.cache_write)} cache writes)` : ""}, ${hitOf(r.cached / r.input)} cache hit${coldStart(r) ? ", cold start" : ""}` : "",
         r.output > 0 ? `${tokens(r.output)} output` : "",
         r.tools ? plural(r.tools, "tool call") : "",
         price.cost != null && price.cost > 0 ? `${price.cost_estimated ? "~" : ""}${usd(price.cost)}` : "",

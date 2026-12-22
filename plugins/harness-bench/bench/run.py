@@ -417,6 +417,60 @@ def parse_opencode(out):
 PARSERS = {"winfer": parse_winfer, "claude": parse_claude, "codex": parse_codex, "pi": parse_pi, "agy": parse_agy, "opencode": parse_opencode, "none": lambda out: (0, 0, 0, 0, None, None)}
 
 
+def first_request(parser, out, tools, codex_home=None):
+    """(input, cached) tokens of a run's first model request, which tell a cold start (the provider's
+    cache didn't have the system prompt and tools) from a warm one. (None, None): not reported."""
+    seen = []  # input and cached tokens so far, or per request; only the first and their number matter
+    if parser == "winfer":
+        for e in lines(out):
+            # Running totals, repeated while a request streams.
+            if e.get("type") == "usage" and (e.get("input") or 0) > (seen[-1][0] if seen else 0):
+                seen.append((e["input"], e.get("cached") or 0))
+    elif parser == "claude":
+        for e in lines(out):
+            u = (e.get("message") or {}).get("usage") if e.get("type") == "assistant" and not e.get("parent_tool_use_id") else None
+            if u:
+                c = u.get("cache_read_input_tokens") or 0
+                i = (u.get("input_tokens") or 0) + c + (u.get("cache_creation_input_tokens") or 0)
+                if i:
+                    return i, c
+    elif parser in ("pi", "opencode"):
+        kind = "message_end" if parser == "pi" else "step_finish"
+        for e in lines(out):
+            if e.get("type") == kind:
+                i, c = PARSERS[parser](json.dumps(e))[:2]
+                if i:
+                    return i, c
+    elif parser == "codex":
+        return codex_first_request(out, codex_home)
+    else:
+        i, c = PARSERS.get(parser, PARSERS["none"])(out)[:2]
+        if i:
+            seen.append((i, c))
+    # One count for a run that called tools is the sum of several requests (Cursor, Antigravity, ...).
+    if not seen or (len(seen) == 1 and tools):
+        return None, None
+    return seen[0]
+
+
+def codex_first_request(out, home=None):
+    """`codex exec` only prints a turn's total; the session it saves has each request."""
+    thread = next((e.get("thread_id") for e in lines(out) if e.get("type") == "thread.started"), None)
+    if not thread or not re.fullmatch(r"[\w-]+", thread):
+        return None, None
+    home = Path(home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    for p in home.glob(f"sessions/*/*/*/rollout-*{thread}.jsonl"):
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for e in lines(text):
+            u = ((e.get("payload") or {}).get("info") or {}).get("last_token_usage") if e.get("type") == "event_msg" else None
+            if u and u.get("input_tokens"):
+                return u["input_tokens"], u.get("cached_input_tokens") or 0
+    return None, None
+
+
 def estimate_cost(model, tokens_in, cached, tokens_out):
     """Standard API token estimate; aggregate usage cannot recover per-request surcharges."""
     price = PRICES.get(model) or PRICES.get(model.rsplit("/", 1)[-1])
@@ -699,6 +753,7 @@ def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", e
     if "was modified" in why:
         why += changed_files(work)
     i, c, o, tools, cost, w = PARSERS.get(spec["parser"], PARSERS["none"])(out)
+    first_input, first_cached = first_request(spec["parser"], out, tools, setup["home"] if setup else None)
     cost_estimated = False
     if cost is None:
         cost = estimate_cost(model or spec.get("model", ""), i, c, o)
@@ -721,6 +776,9 @@ def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", e
         "cached": c,
         # The part of input - cached that was written to the prompt cache; None: not reported.
         "cache_write": w,
+        # The first model request alone, to tell cold starts; None: not reported.
+        "first_input": first_input,
+        "first_cached": first_cached,
         "output": o,
         "tools": tools,
         "cost": cost,

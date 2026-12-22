@@ -68,6 +68,39 @@ class CacheTests(unittest.TestCase):
                 self.assertEqual((i, c, w), (100, 70, want))
         self.assertEqual({len(parse("")) for parse in bench.PARSERS.values()}, {6})
 
+    def test_first_request(self):
+        j = lambda *es: "\n".join(json.dumps(e) for e in es)
+        usage = lambda i, c: {"type": "usage", "input": i, "cached": c}
+        msg = lambda i, r, w, **kw: {"type": "assistant", "message": {"content": [], "usage": {"input_tokens": i, "cache_read_input_tokens": r, "cache_creation_input_tokens": w}}, **kw}
+        pi = lambda i, r: {"type": "message_end", "message": {"role": "assistant", "usage": {"input": i, "cacheRead": r}}}
+        step = lambda i, r: {"type": "step_finish", "part": {"tokens": {"input": i, "cache": {"read": r}}}}
+        agy = {"event": "result", "result": {"usage": {"input_tokens": 10, "cache_read_tokens": 90}}}
+        for parser, out, tools, want in (
+            ("winfer", j(usage(0, 0), usage(100, 80), usage(100, 80), usage(250, 200)), 1, (100, 80)),
+            ("winfer", j(usage(100, 80)), 0, (100, 80)),
+            ("winfer", j(usage(100, 80), usage(100, 80)), 3, (None, None)),  # a total of several requests
+            ("claude", j(msg(0, 0, 0), msg(9, 9, 9, parent_tool_use_id="t"), msg(2, 70, 28), msg(2, 98, 5)), 1, (100, 70)),
+            ("pi", j(pi(20, 80), pi(5, 100)), 1, (100, 80)),
+            ("opencode", j(step(100, 0), step(5, 100)), 1, (100, 0)),
+            ("agy", j(agy), 2, (None, None)),
+            ("agy", j(agy), 0, (100, 90)),
+            ("none", "", 0, (None, None)),
+        ):
+            with self.subTest(parser=parser, tools=tools):
+                self.assertEqual(bench.first_request(parser, out, tools), want)
+        self.assertEqual({bench.first_request(p, "", 0) for p in bench.PARSERS}, {(None, None)})
+
+    def test_codex_first_request_comes_from_its_session(self):
+        out = json.dumps({"type": "thread.started", "thread_id": "01a2-b3"})
+        count = lambda i, c: json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": i, "cached_input_tokens": c}}}})
+        with tempfile.TemporaryDirectory() as home:
+            self.assertEqual(bench.first_request("codex", out, 1, home), (None, None))
+            day = Path(home) / "sessions/2026/12/22"
+            day.mkdir(parents=True)
+            limits = json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": None}})
+            (day / "rollout-2026-12-22T10-00-00-01a2-b3.jsonl").write_text("\n".join([limits, count(13000, 10000), count(14000, 13000)]))
+            self.assertEqual(bench.first_request("codex", out, 1, home), (13000, 10000))
+
 
 class CleanTests(unittest.TestCase):
     def setUp(self):
