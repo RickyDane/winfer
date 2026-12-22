@@ -59,13 +59,13 @@ fn efforts(model: &str) -> Option<Vec<String>> {
     Some(list.iter().map(|s| s.to_string()).collect())
 }
 
-const SYSTEM: &str = "You are winfer code, a terminal coding agent. Explore with grep/glob/read; read before edit; verify with bash. Put every tool call you can already make into one response (e.g. read all relevant files at once); chain shell steps in one bash call. Use todo only for long multi-step work, never just to tick off the last item. Hand broad searches, web lookups, independent subtasks and small well-specified fixes to agent (several in one response run in parallel; background: true keeps you working meanwhile); you orchestrate: check a subagent's report before relying on it (read the files it changed, rerun the checks). If a call is declined, ask. Reply tersely in Markdown; cite path:line.";
+const SYSTEM: &str = "You are winfer code, a terminal coding agent. Explore with grep/glob/read; read before edit; verify with bash. Put every tool call you can already make into one response (e.g. read all relevant files at once); send all changes you already know, across files too, in one edit call (its edits list), not one call per change; chain shell steps in one bash call. Use todo only for long multi-step work, never just to tick off the last item. Hand broad searches, web lookups, independent subtasks and small well-specified fixes to agent (several in one response run in parallel; background: true keeps you working meanwhile); you orchestrate: check a subagent's report before relying on it (read the files it changed, rerun the checks). If a call is declined, ask. Reply tersely in Markdown; cite path:line.";
 
 /// Steers long-running processes to the `bg` tool when it's on.
 const BG_HINT: &str = " Run dev servers, watchers and loops with bg (not bash with &/nohup); wait on them with bg read until (not sleep loops) and stop them when done.";
 
 /// A subagent's instructions, in place of `SYSTEM`.
-const SUB_SYSTEM: &str = "You are a winfer code subagent: another agent handed you one task. Work on it alone with your tools (explore with grep/glob/read; read before edit; verify with bash; batch independent calls in one response). You can't ask questions: if something is ambiguous, pick the sensible reading and say so. End with a compact report of what you found or did (paths as path:line, what changed, anything left open); that report is all the other agent sees.";
+const SUB_SYSTEM: &str = "You are a winfer code subagent: another agent handed you one task. Work on it alone with your tools (explore with grep/glob/read; read before edit; verify with bash; batch independent calls in one response, and all known changes, across files too, in one edit call). You can't ask questions: if something is ambiguous, pick the sensible reading and say so. End with a compact report of what you found or did (paths as path:line, what changed, anything left open); that report is all the other agent sees.";
 
 /// Tool steps a subagent gets before it has to report.
 const SUB_STEPS: usize = 100;

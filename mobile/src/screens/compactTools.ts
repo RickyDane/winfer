@@ -32,6 +32,13 @@ function fileLabel(raw: string): string {
   return truncateChars(base, 36);
 }
 
+/** `fileLabel` for an edit's title, which lists every file of a batch: "server.js +1". */
+function editLabel(title: string): string {
+  const files = title.split(", ");
+  const first = fileLabel(files[0] ?? "");
+  return files.length > 1 ? `${first} +${files.length - 1}` : first;
+}
+
 function hostLabel(raw: string): string {
   const stripped = raw
     .trim()
@@ -73,7 +80,7 @@ function describeStepRaw(step: Message | null, thinking: boolean): string {
     case "edit":
     case "multiedit":
     case "notebookedit": {
-      const f = fileLabel(title);
+      const f = editLabel(title);
       return f ? `Editing ${f}` : "Editing file";
     }
     case "write": {

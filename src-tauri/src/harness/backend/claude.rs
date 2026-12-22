@@ -1343,7 +1343,10 @@ impl Bridge {
                     if ok && call.as_ref().is_some_and(|c| SCHEDULE_TOOLS.contains(&c.name.as_str())) {
                         self.scheduled = true;
                     }
-                    let diff = call.and_then(|c| ok.then(|| edit_diff(&c.name, &c.input)).flatten());
+                    let diff = call.filter(|_| ok).and_then(|c| {
+                        let real = if c.name == edits::CLAUDE_NAME { edits::take_diff(&self.bg_owner, &c.input) } else { None };
+                        real.or_else(|| edit_diff(&c.name, &c.input))
+                    });
                     self.emit(Ev::ToolEnd { id, ok, output, diff });
                 }
             }
@@ -1558,13 +1561,15 @@ impl Bridge {
                         .to_string();
                     self.pending.insert(id.clone(), (input.clone(), req["permission_suggestions"].clone()));
                     let plan_file = if name == "ExitPlanMode" { self.handed_plan(&input) } else { None };
+                    // From the files themselves, so with their line numbers.
+                    let planned = (name == edits::CLAUDE_NAME).then(|| crate::harness::tools::preview(&std::env::current_dir().unwrap_or_default(), "edit", &input)).flatten();
                     self.emit(Ev::Approval(Approval {
                         task: req["agent_id"].as_str().map(str::to_string),
                         id,
                         tool: display_name(name),
                         title: title(name, &input),
                         detail,
-                        diff: edit_diff(name, &input),
+                        diff: planned.or_else(|| edit_diff(name, &input)),
                         questions: if name == "AskUserQuestion" { Question::parse_all(&input) } else { Vec::new() },
                         plan_file,
                         input: Some(input.clone()),
@@ -2647,7 +2652,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("winfer-claude-batch-{}", new_uuid()));
         std::fs::create_dir_all(&d).unwrap();
         let file = d.join("a.txt");
-        std::fs::write(&file, "one\ntwo\n").unwrap();
+        std::fs::write(&file, "zero\n\n\n\n\none\ntwo\n").unwrap();
         let (mut b, rx) = bridge();
         b.bg_owner = format!("code-{}", new_uuid());
         b.checkpoints.push(Checkpoint::new("u1".into()));
@@ -2662,19 +2667,20 @@ mod tests {
         assert_eq!(ask(&mut b, Mode::YoloPlan).as_deref(), Some("deny"));
         assert_eq!(ask(&mut b, Mode::Yolo).as_deref(), Some("allow"));
         assert_eq!(ask(&mut b, Mode::AutoEdit), None);
-        assert!(rx.try_iter().any(|e| matches!(e, Ev::Approval(a) if a.tool == "Edit" && a.diff.as_deref().is_some_and(|d| d.contains("+1") && d.contains("+2")))));
-        // One Edit card with the whole diff.
+        assert!(rx.try_iter().any(|e| matches!(e, Ev::Approval(a) if a.tool == "Edit" && a.diff.as_deref().is_some_and(|d| d.contains("@@ -3,5 +3,5 @@") && d.contains("\n+1\n+2\n")))));
+        // One Edit card with the whole diff, at the file's own line numbers.
         b.on_line(&json!({ "type": "assistant", "message": { "id": "m", "content": [{ "type": "tool_use", "id": "t", "name": edits::CLAUDE_NAME, "input": input }] } }));
         assert!(edits::run(&input, &d, &b.bg_owner).ok);
         b.on_line(&json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "t", "content": "Updated" }] } }));
         let evs: Vec<Ev> = rx.try_iter().collect();
         assert!(evs.iter().any(|e| matches!(e, Ev::ToolStart { name, title, .. } if name == "Edit" && title.ends_with("a.txt"))));
-        assert!(evs.iter().any(|e| matches!(e, Ev::ToolEnd { diff: Some(d), .. } if diff::stat(d) == (2, 2) && !d.contains("No newline"))));
+        assert!(evs.iter().any(|e| matches!(e, Ev::ToolEnd { diff: Some(d), .. } if diff::stat(d) == (2, 2) && d.contains("@@ -3,5 +3,5 @@"))));
+        assert_eq!(edits::take_diff(&b.bg_owner, &input), None);
         // Undo takes them back, also after Claude Code rewound files of its own.
         assert!(!b.checkpoints[0].edited);
         b.undoing = Some(Vec::new());
         b.on_line(&json!({"type":"control_response","response":{"subtype":"success","request_id":"undofiles1","response":{"canRewind":true,"filesChanged":["/x/b"]}}}));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "zero\n\n\n\n\none\ntwo\n");
         assert!(b.undoing.as_ref().is_some_and(|n| n.len() == 2 && n.iter().any(|n| n.ends_with("a.txt"))));
     }
 

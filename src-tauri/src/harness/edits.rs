@@ -73,10 +73,32 @@ pub fn run(args: &Value, cwd: &Path, owner: &str) -> Outcome {
             let seq = NEXT.fetch_add(1, Ordering::SeqCst);
             let changes = files.into_iter().map(|f| Change { seq, after: hash(&f.new), path: f.path, before: f.old });
             journal.entry(owner.to_string()).or_default().extend(changes);
+            if let Some(diff) = &out.diff {
+                let mut diffs = diffs().lock().unwrap();
+                // Those never fetched (the turn was stopped) don't pile up.
+                if diffs.len() >= 64 {
+                    diffs.remove(0);
+                }
+                diffs.push((owner.to_string(), args.clone(), diff.clone()));
+            }
             out
         }
         Err(e) => Outcome::err(e),
     }
+}
+
+/// Diffs of finished calls (owner, arguments, diff) until their tool cards take them: Claude Code
+/// only passes the call's text on.
+fn diffs() -> &'static Mutex<Vec<(String, Value, String)>> {
+    static D: OnceLock<Mutex<Vec<(String, Value, String)>>> = OnceLock::new();
+    D.get_or_init(Mutex::default)
+}
+
+/// The diff of `owner`'s oldest finished call with these arguments, once.
+pub fn take_diff(owner: &str, args: &Value) -> Option<String> {
+    let mut diffs = diffs().lock().unwrap();
+    let at = diffs.iter().position(|(o, a, _)| o == owner && a == args)?;
+    Some(diffs.remove(at).2)
 }
 
 pub const PLAN_MODE: &str = "Plan mode is on: files can't be edited. Describe the change in the plan instead.";

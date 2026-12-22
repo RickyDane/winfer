@@ -723,6 +723,20 @@ fn file_label(raw: &str) -> String {
     truncate_chars(base, 36)
 }
 
+/// `file_label` for an edit's title, which lists every file of a batch: "server.js +1".
+fn edit_label(title: &str) -> String {
+    let mut files = title.split(", ");
+    let first = file_label(files.next().unwrap_or(""));
+    match files.count() {
+        0 => first,
+        more => format!("{first} +{more}"),
+    }
+}
+
+fn is_edit(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "edit" | "multiedit" | "notebookedit")
+}
+
 fn host_label(raw: &str) -> String {
     let s = raw.trim();
     let stripped = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(s);
@@ -760,7 +774,7 @@ fn describe_step_raw(step: Option<&Item>) -> String {
                     if f.is_empty() { "Reading file".into() } else { format!("Reading {f}") }
                 }
                 "edit" | "multiedit" | "notebookedit" => {
-                    let f = file_label(title);
+                    let f = edit_label(title);
                     if f.is_empty() { "Editing file".into() } else { format!("Editing {f}") }
                 }
                 "write" => {
@@ -2637,18 +2651,39 @@ fn link_seg(c: Colors, pad: f32) -> Div {
     div().absolute().left(px(5.5)).w(px(1.0)).h(px(pad + (ROW_H - 12.0) / 2.0 - 2.0)).bg(c.border_strong)
 }
 
+/// The file whose changes start at line `i` of a unified diff: its "---" and "+++" lines (a
+/// removed "-- comment" looks like the first of them on its own).
+fn diff_file<'a>(lines: &[&'a str], i: usize) -> Option<&'a str> {
+    let old = lines[i].strip_prefix("--- ")?;
+    let new = lines.get(i + 1)?.strip_prefix("+++ ")?;
+    let path = if new.starts_with("/dev/null") { old.strip_prefix("a/").unwrap_or(old) } else { new.strip_prefix("b/").unwrap_or(new) };
+    Some(path.split('\t').next().unwrap_or(path).trim_end())
+}
+
 fn diff_block(env: &Env, diff: &str, max: usize) -> Div {
     let c = env.c;
     let mut block = div().flex().flex_col().rounded_lg().border_1().border_color(c.edge).bg(c.app).overflow_hidden().py_1().font_family(env.mono.clone()).text_size(env.small());
     let (mut o, mut n) = (0usize, 0usize);
     let mut shown = 0;
     let lines: Vec<&str> = diff.split('\n').collect();
-    for line in &lines {
-        if line.starts_with("---") || line.starts_with("+++") {
+    // A diff of several files names each one above its changes.
+    let several = (0..lines.len()).filter_map(|i| diff_file(&lines, i)).collect::<std::collections::HashSet<_>>().len() > 1;
+    let mut file = "";
+    let mut skip = false;
+    for (i, line) in lines.iter().enumerate() {
+        if std::mem::take(&mut skip) {
             continue;
         }
         if shown >= max {
             break;
+        }
+        if let Some(path) = diff_file(&lines, i) {
+            skip = true;
+            if several && path != file {
+                block = block.child(div().w_full().px_3().py_1().when(!file.is_empty(), |d| d.mt_1().border_t_1().border_color(c.border)).text_color(c.fg).whitespace_nowrap().overflow_hidden().child(path.to_string()));
+            }
+            file = path;
+            continue;
         }
         let (bg, fg, sign, num) = if let Some(h) = line.strip_prefix("@@") {
             let nums: Vec<usize> = h.split(|ch: char| !ch.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
@@ -3412,7 +3447,7 @@ fn work_group_preview(slice: &[Item]) -> String {
         .filter_map(|it| match it {
             Item::Tool { name, title, input, .. } => {
                 let t = crate::code::tool_summary::display_title(name, input, title);
-                let f = if name.eq_ignore_ascii_case("bash") { String::new() } else { file_label(&t) };
+                let f = if name.eq_ignore_ascii_case("bash") { String::new() } else if is_edit(name) { edit_label(&t) } else { file_label(&t) };
                 let short = if f.is_empty() { t.chars().take(24).collect::<String>() } else { f };
                 let name = name.rsplit(" · ").next().unwrap_or(name);
                 Some(if short.is_empty() { name.to_string() } else { format!("{name} {short}") })
@@ -4857,6 +4892,16 @@ impl Render for CodeView {
 mod tests {
     use super::{attachment_from_clipboard_image, attachment_from_path, composer_layout, display_user_text, welcome_layout, ViewWidth};
     use gpui_kit::{Image, ImageFormat};
+
+    #[::core::prelude::v1::test]
+    fn edits_of_several_files_are_told_apart() {
+        assert_eq!(super::edit_label("src/server.js"), "server.js");
+        assert_eq!(super::edit_label("src/server.js, src/os.css, a.txt"), "server.js +2");
+        let diff = "--- a/x.sql\n+++ b/x.sql\n@@ -1,2 +1 @@\n--- a comment\n a\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-b\n";
+        let lines: Vec<&str> = diff.split('\n').collect();
+        let files: Vec<(usize, &str)> = (0..lines.len()).filter_map(|i| super::diff_file(&lines, i).map(|f| (i, f))).collect();
+        assert_eq!(files, [(0, "x.sql"), (5, "gone")]);
+    }
 
     #[::core::prelude::v1::test]
     fn view_width_parses_defaults_and_caps() {
