@@ -56,6 +56,25 @@ class CostTests(unittest.TestCase):
                 self.assertFalse(result["cost_estimated"])
 
 
+class CacheTests(unittest.TestCase):
+    def test_cache_writes_are_reported_apart(self):
+        claude = json.dumps({"type": "result", "usage": {"input_tokens": 2, "cache_read_input_tokens": 70, "cache_creation_input_tokens": 28, "output_tokens": 5}})
+        codex = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 70, "output_tokens": 5}})
+        winfer = json.dumps({"type": "usage", "input": 100, "cached": 70, "cache_write": 28, "output": 5})
+        for name, out, want in (("claude", claude, 28), ("codex", codex, None), ("winfer", winfer, 28)):
+            with self.subTest(parser=name):
+                i, c, _, _, _, w = bench.PARSERS[name](out)
+                self.assertEqual((i, c, w), (100, 70, want))
+        self.assertEqual({len(parse("")) for parse in bench.PARSERS.values()}, {6})
+
+    def test_clean_only_touches_claude(self):
+        on = {"CLAUDE_CODE_SAFE_MODE": "1"}
+        self.assertEqual(bench.clean_env(bench.CATALOG["claude"], "sonnet"), on)
+        self.assertEqual(bench.clean_env(bench.CATALOG["winfer"], "claude/sonnet"), on)
+        self.assertEqual(bench.clean_env(bench.CATALOG["winfer"], "codex/gpt-6.1-sol"), {})
+        self.assertEqual(bench.clean_env(bench.CATALOG["codex"], "gpt-6.1-sol"), {})
+
+
 class EffortTests(unittest.TestCase):
     def test_argv_goes_before_the_prompt(self):
         spec = bench.CATALOG["claude"]

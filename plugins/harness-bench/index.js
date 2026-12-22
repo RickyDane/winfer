@@ -93,7 +93,10 @@ export function summarize(results, prices = {}) {
       seconds: median(rs.map((r) => r.seconds)),
       input: median(rs.map((r) => r.input)),
       cached: median(rs.map((r) => r.cached)),
+      // Everything not read from the prompt cache; `cacheWrite` is the part of it that was stored
+      // there (null: the harness doesn't say, or the run predates it).
       uncached: median(rs.map((r) => r.input - r.cached)),
+      cacheWrite: rs.some((r) => r.cache_write != null) ? median(rs.filter((r) => r.cache_write != null).map((r) => r.cache_write)) : null,
       output: median(rs.map((r) => r.output)),
       tools: median(rs.map((r) => r.tools)),
       cost: rs.some((r) => r.cost != null) ? rs.reduce((a, r) => a + (r.cost || 0), 0) : null,
@@ -112,7 +115,7 @@ const pctOf = (v) => `${Math.round(v * 100)}%`;
 /** The trade-off chart's modes: one dot per harness, `x` against `y` (medians), aiming for the
  * `corner` named in `hint`. `has` says whether a summary row can be plotted in that mode. */
 export const TRADEOFFS = [
-  { id: "input", icon: '<path d="M12 17V3"/><path d="m6 11 6 6 6-6"/><path d="M19 21H5"/>', tab: "Input tokens", title: "Speed vs. input tokens", sub: "Bottom-left is best: fast and lean. Counts input paid at full price; prompt-cache hits are left out.", x: { key: "uncached", fmt: tokens, label: "uncached input tokens (median) →" }, y: { key: "seconds", fmt: secs, label: "↑ time (median)" }, hint: "↙ faster and leaner", has: (r) => r.hasTokens },
+  { id: "input", icon: '<path d="M12 17V3"/><path d="m6 11 6 6 6-6"/><path d="M19 21H5"/>', tab: "Input tokens", title: "Speed vs. input tokens", sub: "Bottom-left is best: fast and lean. Counts new input; what came from the prompt cache is left out.", x: { key: "uncached", fmt: tokens, label: "new input tokens (median) →" }, y: { key: "seconds", fmt: secs, label: "↑ time (median)" }, hint: "↙ faster and leaner", has: (r) => r.hasTokens },
   { id: "output", icon: '<path d="m18 9-6-6-6 6"/><path d="M12 3v14"/><path d="M5 21h14"/>', tab: "Output tokens", title: "Speed vs. output tokens", sub: "Bottom-left is best: fast and terse. Output includes reasoning and is billed at the output rate.", x: { key: "output", fmt: tokens, label: "output tokens (median) →" }, y: { key: "seconds", fmt: secs, label: "↑ time (median)" }, hint: "↙ faster and terser", has: (r) => r.hasTokens },
   { id: "tools", icon: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>', tab: "Tool calls", title: "Speed vs. tool calls", sub: "Bottom-left is best: fast, in few steps. Each tool call is one read, edit or command.", x: { key: "tools", fmt: (v) => String(Math.round(v)), label: "tool calls (median) →" }, y: { key: "seconds", fmt: secs, label: "↑ time (median)" }, hint: "↙ faster, fewer steps", has: () => true },
   { id: "cost", icon: '<circle cx="12" cy="12" r="10"/><path d="M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8"/><path d="M12 18V6"/>', tab: "Cost", title: "Speed vs. cost", sub: "Bottom-left is best: fast and cheap. Median cost of one run at API list prices.", x: { key: "runCost", fmt: usd, label: "cost per run (median) →" }, y: { key: "seconds", fmt: secs, label: "↑ time (median)" }, hint: "↙ faster and cheaper", has: (r) => r.runCost != null },
@@ -264,7 +267,7 @@ export function usageRows(record, results = []) {
 /** What the overall score weighs. Lower is better for all but the pass rate. */
 export const METRICS = [
   { id: "pass", label: "Pass rate", short: "pass" },
-  { id: "uncached", label: "Full-price tokens", short: "cost" },
+  { id: "uncached", label: "New input tokens", short: "cost" },
   { id: "seconds", label: "Time", short: "speed" },
   { id: "input", label: "Total input tokens", short: "volume" },
   { id: "output", label: "Output tokens", short: "output" },
@@ -442,12 +445,12 @@ export function verdict(ranked, name = (r) => r.harness, unit = "tasks") {
   const [a, b] = ranked;
   if (!a) return null;
   if (!b) {
-    const known = [`a median of ${secs(a.seconds)}`, a.hasTokens ? `${tokens(a.uncached)} full-price tokens` : "", a.runCost != null ? `${a.costEstimated ? "about " : ""}${usd(a.runCost)}` : ""].filter(Boolean);
+    const known = [`a median of ${secs(a.seconds)}`, a.hasTokens ? `${tokens(a.uncached)} new input tokens` : "", a.runCost != null ? `${a.costEstimated ? "about " : ""}${usd(a.runCost)}` : ""].filter(Boolean);
     return { leaders: [a.key], alone: true, tie: false, why: `It took ${listed(known)} per run.` };
   }
   const tie = a.score - b.score < 0.5;
   const measures = [
-    { key: "uncached", ok: a.hasTokens && b.hasTokens, win: (p) => `used ${p} fewer full-price tokens` },
+    { key: "uncached", ok: a.hasTokens && b.hasTokens, win: (p) => `used ${p} fewer new input tokens` },
     { key: "seconds", ok: true, win: (p) => `took ${p} less time` },
     { key: "runCost", ok: a.runCost != null && b.runCost != null, win: (p) => `cost ${p} less` },
   ];
@@ -687,7 +690,7 @@ const STYLE = `
 .hb-weights input { appearance: none; -webkit-appearance: none; display: block; width: 100%; height: 16px; margin: 0; background: linear-gradient(var(--color-fg), var(--color-fg)) 0 50% / calc(var(--v) * 1%) 3px no-repeat, linear-gradient(var(--color-border-strong), var(--color-border-strong)) 0 50% / 100% 3px no-repeat; cursor: pointer; }
 .hb-weights input::-webkit-slider-thumb { -webkit-appearance: none; width: 13px; height: 13px; border-radius: 50%; border: 0; background: var(--color-fg); }
 .hb-weights input::-webkit-slider-runnable-track { background: none; border: 0; }
-@container main (max-width: 860px) { .hb-stand .c-tools, .hb-stand .c-output { display: none; } }
+@container main (max-width: 860px) { .hb-stand .c-tools, .hb-stand .c-output, .hb-stand .c-writes { display: none; } }
 /* Narrow: one block per contender instead of a table that scrolls sideways. */
 @container main (max-width: 640px) {
   .hb-stand thead { display: none; }
@@ -1043,6 +1046,7 @@ export async function activate(api) {
   const setTasks = (on) => setPrefs({ tasks: Object.fromEntries((state.catalog?.tasks ?? []).map((t) => [t.id, !!on(t)])) });
   const runsPref = () => Math.max(1, Math.min(20, Math.round(Number(prefs().runs)) || 1));
   const timeoutPref = () => Math.max(60, Number(prefs().timeout) || 900);
+  const cleanPref = () => prefs().clean !== false;
   const orderPref = () => (["harness", "all", "none"].includes(prefs().parallel) ? prefs().parallel : "harness");
 
   // ---- loading ----
@@ -1157,7 +1161,7 @@ export async function activate(api) {
     const args = [
       "-H", ids.join(","), "-t", ts.map((t) => t.id).join(","), "-n", String(runs), "--timeout", String(timeoutPref()), "-p", selfTest ? "all" : orderPref(),
       ...(selfTest ? [] : who.flatMap((p) => ["-m", `${p.harness}=${p.model}${p.effort ? `::${p.effort}` : ""}`])),
-      ...(prefs().keep && !selfTest ? ["--keep"] : []), ...(await winferBin()),
+      ...(prefs().keep && !selfTest ? ["--keep"] : []), ...(cleanPref() && !selfTest ? ["--clean"] : []), ...(await winferBin()),
       "--log", log, "--status", status, "--detach", log.replace(/\.jsonl$/, ".out"),
     ];
     // The limits before the first run starts, for the harnesses' plans.
@@ -1389,7 +1393,7 @@ export async function activate(api) {
     const fact = (k, v, t = "") => `<div ${t ? `title="${esc(t)}"` : ""}><dt>${k}</dt><dd>${v}</dd></div>`;
     const ok = counted.filter(good).length;
     return `<header class="hb-hero">
-      <div class="hb-when">${esc(when(file))}${isSelfTest() ? " · Self-test" : ""}</div>
+      <div class="hb-when">${esc(when(file))}${isSelfTest() ? " · Self-test" : ""}${rs.some((r) => r.clean) ? " · Clean Claude setup" : ""}</div>
       <h2>${title}</h2>${why ? `<p class="why">${esc(why)}</p>` : ""}
       ${isLive() ? progress() : ""}
       ${
@@ -1410,7 +1414,8 @@ export async function activate(api) {
     { id: "score", label: "Score", high: true, value: (r) => r.score ?? null },
     { id: "pass", label: "Passed", high: true, value: (r) => (r.runs ? r.passRate : null), text: (r) => `${r.passed}/${r.runs}`, max: 1 },
     { id: "seconds", label: "Time", value: (r) => (r.runs ? r.seconds : null), text: (r) => secs(r.seconds), title: "Median time of one run" },
-    { id: "uncached", label: "Full-price tokens", value: (r) => (r.runs && r.hasTokens ? r.uncached : null), text: (r) => tokens(r.uncached), title: "Input tokens paid at full price, without prompt-cache hits; median per run" },
+    { id: "uncached", label: "New input", value: (r) => (r.runs && r.hasTokens ? r.uncached : null), text: (r) => tokens(r.uncached), title: "Input tokens that didn't come from the prompt cache, cache writes included; median per run" },
+    { id: "writes", label: "Cache writes", value: (r) => (r.runs && r.hasTokens ? r.cacheWrite : null), text: (r) => tokens(r.cacheWrite), title: "The part of the new input stored in the prompt cache, which Claude bills above plain input; median per run" },
     { id: "output", label: "Output", value: (r) => (r.runs && r.hasTokens ? r.output : null), text: (r) => tokens(r.output), title: "Output tokens, reasoning included; median per run" },
     { id: "tools", label: "Tool calls", value: (r) => (r.runs ? r.tools : null), text: (r) => String(Math.round(r.tools)), title: "Reads, edits and commands; median per run" },
     { id: "cost", label: "Cost", value: (r) => r.cost, text: (r) => `${money(r.cost, r.costEstimated)}${r.costPartial ? "*" : ""}`, title: "The whole run at API list prices" },
@@ -1431,7 +1436,8 @@ export async function activate(api) {
       return state.sort.up ? x - y : y - x;
     });
     const several = ranked.length > 1;
-    const cols = several ? COLUMNS : COLUMNS.slice(1);
+    // Cache writes only get a column when someone made some.
+    const cols = COLUMNS.filter((x) => (several || x.id !== "score") && (x.id !== "writes" || full.some((r) => r.cacheWrite > 0)));
     const max = Object.fromEntries(cols.map((x) => [x.id, x.max ?? Math.max(...full.map((r) => x.value(r) ?? 0))]));
     const best = Object.fromEntries(
       cols.map((x) => {
@@ -1561,7 +1567,7 @@ export async function activate(api) {
       const price = withEstimatedCost(r, state.catalog?.prices);
       const facts = [
         secs(r.seconds),
-        r.input > 0 ? `${tokens(r.input - r.cached)} full-price of ${tokens(r.input)} input tokens` : "",
+        r.input > 0 ? `${tokens(r.input - r.cached)} new of ${tokens(r.input)} input tokens${r.cache_write > 0 ? ` (${tokens(r.cache_write)} cache writes)` : ""}` : "",
         r.output > 0 ? `${tokens(r.output)} output` : "",
         r.tools ? plural(r.tools, "tool call") : "",
         price.cost != null && price.cost > 0 ? `${price.cost_estimated ? "~" : ""}${usd(price.cost)}` : "",
@@ -1757,6 +1763,7 @@ export async function activate(api) {
         ${opt("Repeat each task", "Models vary from run to run. Three or more gives a steadier result.", `<div class="hb-step"><button data-act="runs" data-arg="-1" ${runs <= 1 ? "disabled" : ""} aria-label="Fewer runs">${icon("minus", 13, 2.2)}</button><output aria-label="Runs per task">${runs}</output><button data-act="runs" data-arg="1" ${runs >= 20 ? "disabled" : ""} aria-label="More runs">${icon("plus", 13, 2.2)}</button></div>`)}
         ${opt("Order", orders[orderPref()][1], seg("parallel", orderPref(), Object.entries(orders).map(([id, [t]]) => [id, t]), "Order"))}
         ${opt("Give up after", "Stops a run that takes longer; it counts as failed.", `<select class="hb-field" data-set="timeout" aria-label="Time limit per run">${[...new Set([300, 600, 900, 1800, 3600, timeoutPref()])].sort((a, b) => a - b).map((s) => `<option value="${s}" ${s === timeoutPref() ? "selected" : ""}>${s % 60 ? `${s} seconds` : `${s / 60} minutes`}</option>`).join("")}</select>`)}
+        ${opt("Clean Claude setup", "Runs Claude without your own skills, MCP servers, plugins, hooks and CLAUDE.md, which otherwise add tokens to every run.", `<input type="checkbox" class="hb-switch" data-set="clean" aria-label="Clean Claude setup" ${cleanPref() ? "checked" : ""} />`)}
         ${opt("Keep work folders", "To look at the files each contender left behind.", `<input type="checkbox" class="hb-switch" data-set="keep" aria-label="Keep work folders" ${prefs().keep ? "checked" : ""} />`)}
         ${opt("Self-test", "Makes sure the checks can be trusted: reference solutions must pass and doing nothing must fail. No AI, no tokens.", `<button class="hb-btn" data-act="selftest">Run self-test</button>`)}</div></section>
       <div class="hb-launch"></div></div>`;
@@ -1856,7 +1863,7 @@ export async function activate(api) {
         const solid = r.live || good(r);
         const text = r.live
           ? `${names[i]} · ${taskName(r.task)}\nRunning for ${secs(now - r.started)}`
-          : `${names[i]} · ${taskName(r.task)}\n${r.error ? `Harness error after ${secs(r.seconds)}, not counted` : `${r.pass ? "Passed" : r.timed_out ? "Timed out" : "Failed"} in ${secs(r.seconds)}`}${r.input > 0 ? `\n${tokens(r.input - r.cached)} full-price tokens, ${tokens(r.output)} output` : ""}`;
+          : `${names[i]} · ${taskName(r.task)}\n${r.error ? `Harness error after ${secs(r.seconds)}, not counted` : `${r.pass ? "Passed" : r.timed_out ? "Timed out" : "Failed"} in ${secs(r.seconds)}`}${r.input > 0 ? `\n${tokens(r.input - r.cached)} new input tokens, ${tokens(r.output)} output` : ""}`;
         const look = solid ? `fill:${c.color(key)}` : r.error ? "fill:transparent;stroke:var(--color-warning);stroke-dasharray:3 2" : "fill:url(#hb-hatch);stroke:var(--color-danger)";
         svg += `<rect x="${x0}" y="${y}" width="${w}" height="${tall}" rx="4" style="${look}" ${r.live ? `class="hb-pulse"` : ""}/>`;
         if (solid && w > taskName(r.task).length * 5.7 + 14) svg += `<text x="${x0 + 7}" y="${y + tall / 2 + 4}" style="font-size:10.5px;fill:${c.ink(key)}">${esc(taskName(r.task))}</text>`;
@@ -2007,6 +2014,7 @@ export async function activate(api) {
     weight: (v, id) => setPrefs({ weights: { ...weights(), [id]: Number(v) } }),
     timeout: (v) => setPrefs({ timeout: Number(v) }),
     keep: (_, __, el) => setPrefs({ keep: el.checked }),
+    clean: (_, __, el) => setPrefs({ clean: el.checked }),
     "c-harness": (id, i) => editLineup(i, { harness: id, model: "", effort: "" }),
     // The default is kept as "none picked", so it follows what the harness offers.
     "c-model": (v, i) => editLineup(i, { model: v.trim() === harnessOf(lineup()[i]?.harness)?.model ? "" : v.trim() }),

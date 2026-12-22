@@ -152,11 +152,13 @@ struct Live {
     /// Totals of the session's finished turns.
     input: u64,
     cached: u64,
+    cache_write: u64,
     output: u64,
     /// The running turn: its input so far, its finished requests' output, and the streaming
     /// request's output.
     turn_input: u64,
     turn_cached: u64,
+    turn_write: u64,
     done: u64,
     msg: u64,
     turn: TurnTokens,
@@ -180,6 +182,7 @@ struct Live {
 struct Totals {
     input: u64,
     cached: u64,
+    cache_write: u64,
     output: u64,
     cost: f64,
 }
@@ -208,6 +211,7 @@ impl Totals {
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
             t.input += n("inputTokens") + n("cacheReadInputTokens") + n("cacheCreationInputTokens");
             t.cached += n("cacheReadInputTokens");
+            t.cache_write += n("cacheCreationInputTokens");
             t.output += n("outputTokens");
             t.cost += u["costUSD"].as_f64().unwrap_or(0.0);
         }
@@ -218,6 +222,7 @@ impl Totals {
         Self {
             input: self.input.saturating_sub(o.input),
             cached: self.cached.saturating_sub(o.cached),
+            cache_write: self.cache_write.saturating_sub(o.cache_write),
             output: self.output.saturating_sub(o.output),
             cost: (self.cost - o.cost).max(0.0),
         }
@@ -891,6 +896,7 @@ impl Bridge {
         let turn = l.turn.now();
         l.usage.input = l.input + l.turn_input;
         l.usage.cached = l.cached + l.turn_cached;
+        l.usage.cache_write = Some(l.cache_write + l.turn_write);
         l.usage.output = l.output + turn;
         l.usage.turn = turn;
         l.usage.turn_streamed = l.turn.streamed_total();
@@ -1350,6 +1356,7 @@ impl Bridge {
                 let main = Totals {
                     input: n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens"),
                     cached: n("cache_read_input_tokens"),
+                    cache_write: n("cache_creation_input_tokens"),
                     output: n("output_tokens"),
                     cost: 0.0,
                 };
@@ -1365,6 +1372,7 @@ impl Bridge {
                         let earlier = now.map_or_else(Totals::default, |t| t.minus(d));
                         l.input += earlier.input;
                         l.cached += earlier.cached;
+                        l.cache_write += earlier.cache_write;
                         l.output += earlier.output;
                         l.cost += earlier.cost;
                     }
@@ -1399,6 +1407,7 @@ impl Bridge {
                 let process = now.unwrap_or(l.process);
                 l.input += turn.input;
                 l.cached += turn.cached;
+                l.cache_write += turn.cache_write;
                 l.output += turn.output;
                 l.cost += turn.cost;
                 let context = if iterations_last.is_some() || !l.streamed_context {
@@ -1412,6 +1421,7 @@ impl Bridge {
                     input: l.input,
                     output: l.output,
                     cached: l.cached,
+                    cache_write: Some(l.cache_write),
                     cost: (v["total_cost_usd"].is_number() || since.is_some()).then_some(l.cost),
                     turn: turn.output,
                     turn_input: turn.input,
@@ -1423,6 +1433,7 @@ impl Bridge {
                     usage: u.clone(),
                     input: l.input,
                     cached: l.cached,
+                    cache_write: l.cache_write,
                     output: l.output,
                     process,
                     cost: l.cost,
@@ -1615,6 +1626,7 @@ impl Bridge {
                 l.turn.first_token(std::time::Instant::now());
                 l.turn_input += input;
                 l.turn_cached += n("cache_read_input_tokens");
+                l.turn_write += n("cache_creation_input_tokens");
                 l.msg = n("output_tokens");
                 l.turn.exact(l.done + l.msg);
                 if input > 0 || l.msg > 0 {
@@ -2374,6 +2386,7 @@ mod tests {
         ));
         let u = usages(&rx);
         assert_eq!((u.input, u.cached, u.output, u.turn, u.turn_input), (127_742, 49_208, 321, 321, 127_742));
+        assert_eq!(u.cache_write, Some(78_528));
         b.on_line(&result(
             json!({ "input_tokens": 4, "output_tokens": 48, "cache_read_input_tokens": 49822, "cache_creation_input_tokens": 672 }),
             json!({ "h": { "inputTokens": 10, "outputTokens": 369, "cacheReadInputTokens": 99030, "cacheCreationInputTokens": 79200 } }),

@@ -254,6 +254,7 @@ struct Child {
     input: u64,
     output: u64,
     cached: u64,
+    cache_write: u64,
 }
 
 /// `codex app-server` with winfer's MCP servers and the subagents' model.
@@ -1431,6 +1432,7 @@ impl Bridge {
                     input: n("total", "inputTokens"),
                     output: n("total", "outputTokens"),
                     cached: n("total", "cachedInputTokens"),
+                    cache_write: u["total"]["cacheWriteInputTokens"].as_u64(),
                     cost: None,
                     turn: 0,
                     turn_input: 0,
@@ -1460,6 +1462,9 @@ impl Bridge {
             u.input += c.input;
             u.output += c.output;
             u.cached += c.cached;
+            if let Some(w) = &mut u.cache_write {
+                *w += c.cache_write;
+            }
         }
         u.turn = self.turn_tokens.now();
         u.turn_streamed = self.turn_tokens.streamed_total();
@@ -1567,6 +1572,7 @@ impl Bridge {
                 child.input = u["inputTokens"].as_u64().unwrap_or(0);
                 child.output = u["outputTokens"].as_u64().unwrap_or(0);
                 child.cached = u["cachedInputTokens"].as_u64().unwrap_or(0);
+                child.cache_write = u["cacheWriteInputTokens"].as_u64().unwrap_or(0);
                 self.counted();
             }
             _ => {}
@@ -2535,6 +2541,7 @@ mod tests {
         }));
         let u = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
         assert_eq!((u.context, u.window, u.input, u.cached, u.output), (14_623, 258_400, 5_654_379, 5_492_992, 28_841));
+        assert_eq!(u.cache_write, None, "older Codex doesn't say");
     }
 
     #[test]
@@ -3065,7 +3072,7 @@ mod sleep_tests {
                 b.background.insert("sh1".into());
             }),
             ("subagent turn running", |b| {
-                b.children.insert("child".into(), Child { turn: Some("ct".into()), tools: 0, input: 0, output: 0, cached: 0 });
+                b.children.insert("child".into(), Child { turn: Some("ct".into()), tools: 0, input: 0, output: 0, cached: 0, cache_write: 0 });
             }),
             ("request in flight", |b| {
                 b.pending.insert(9, Pending::Turn);
@@ -3085,7 +3092,7 @@ mod sleep_tests {
         }
         // A subagent whose turn ended is no reason to stay up.
         let (mut b, _rx) = idle_bridge();
-        b.children.insert("child".into(), Child { turn: None, tools: 3, input: 0, output: 0, cached: 0 });
+        b.children.insert("child".into(), Child { turn: None, tools: 3, input: 0, output: 0, cached: 0, cache_write: 0 });
         assert!(b.can_sleep(false));
     }
 

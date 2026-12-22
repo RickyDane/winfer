@@ -299,7 +299,7 @@ describe("verdict", () => {
   });
 
   it("describes a lone contender, and nothing when nothing ran", () => {
-    expect(judge([run()])).toMatchObject({ alone: true, why: "It took a median of 10s and 500.0k full-price tokens per run." });
+    expect(judge([run()])).toMatchObject({ alone: true, why: "It took a median of 10s and 500.0k new input tokens per run." });
     expect(judge([])).toBeNull();
   });
 });

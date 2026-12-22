@@ -304,7 +304,8 @@ def prepare(task: Path, work: Path) -> None:
     git("-c", "user.name=bench", "-c", "user.email=bench@local", "commit", "-q", "--allow-empty", "-m", "start")
 
 
-# ---- output parsers: (input tokens, cached input tokens, output tokens, tool calls, cost) ----
+# ---- output parsers: (input tokens, cached input tokens, output tokens, tool calls, cost, cache writes) ----
+# Input counts everything sent. Cache writes are the part of it stored in the prompt cache; None: not reported.
 
 def lines(out: str):
     for line in out.splitlines():
@@ -324,22 +325,23 @@ def parse_winfer(out):
         elif e.get("type") == "tool_start":
             tools += 1
     # Bridges report totals; the ChatGPT backend reports running totals too.
-    return usage.get("input", 0), usage.get("cached", 0), usage.get("output", 0), tools, usage.get("cost")
+    return usage.get("input", 0), usage.get("cached", 0), usage.get("output", 0), tools, usage.get("cost"), usage.get("cache_write")
 
 
 def parse_claude(out):
     i = c = o = tools = 0
-    cost = None
+    cost = w = None
     for e in lines(out):
         if e.get("type") == "assistant":
             tools += sum(1 for b in e.get("message", {}).get("content", []) if b.get("type") == "tool_use")
         if e.get("type") == "result":
             u = e.get("usage", {})
             c = u.get("cache_read_input_tokens", 0)
-            i = u.get("input_tokens", 0) + c + u.get("cache_creation_input_tokens", 0)
+            w = u.get("cache_creation_input_tokens", 0)
+            i = u.get("input_tokens", 0) + c + w
             o = u.get("output_tokens", 0)
             cost = e.get("total_cost_usd")
-    return i, c, o, tools, cost
+    return i, c, o, tools, cost, w
 
 
 def parse_agy(out):
@@ -355,24 +357,27 @@ def parse_agy(out):
             c = u.get("cache_read_tokens", 0)
             i = u.get("input_tokens", 0) + c
             o = u.get("output_tokens", 0) + u.get("thinking_tokens", 0)
-    return i, c, o, tools, None
+    return i, c, o, tools, None, None
 
 
 def parse_codex(out):
     i = c = o = tools = 0
+    w = None
     for e in lines(out):
         if e.get("type") == "turn.completed":
             u = e.get("usage", {})
             i += u.get("input_tokens", 0)
             c += u.get("cached_input_tokens", 0)
+            if "cache_write_input_tokens" in u:
+                w = (w or 0) + u["cache_write_input_tokens"]
             o += u.get("output_tokens", 0)
         if e.get("type") == "item.completed" and e.get("item", {}).get("type") not in ("agent_message", "reasoning"):
             tools += 1
-    return i, c, o, tools, None
+    return i, c, o, tools, None, w
 
 
 def parse_pi(out):
-    i = c = o = tools = 0
+    i = c = o = w = tools = 0
     cost = 0.0
     for e in lines(out):
         m = e.get("message", {})
@@ -380,14 +385,15 @@ def parse_pi(out):
             u = m.get("usage", {})
             i += u.get("input", 0) + u.get("cacheRead", 0) + u.get("cacheWrite", 0)
             c += u.get("cacheRead", 0)
+            w += u.get("cacheWrite", 0)
             o += u.get("output", 0)
             cost += (u.get("cost") or {}).get("total", 0) or 0
             tools += sum(1 for b in m.get("content", []) if b.get("type") in ("toolCall", "tool_use"))
-    return i, c, o, tools, cost or None
+    return i, c, o, tools, cost or None, w
 
 
 def parse_opencode(out):
-    i = c = o = tools = 0
+    i = c = o = w = tools = 0
     cost = 0.0
     for e in lines(out):
         if e.get("type") == "tool_use":
@@ -399,12 +405,13 @@ def parse_opencode(out):
             # `input` excludes what came from the prompt cache.
             i += t.get("input", 0) + cache.get("read", 0) + cache.get("write", 0)
             c += cache.get("read", 0)
+            w += cache.get("write", 0)
             o += t.get("output", 0) + t.get("reasoning", 0)
             cost += p.get("cost") or 0
-    return i, c, o, tools, cost or None
+    return i, c, o, tools, cost or None, w
 
 
-PARSERS = {"winfer": parse_winfer, "claude": parse_claude, "codex": parse_codex, "pi": parse_pi, "agy": parse_agy, "opencode": parse_opencode, "none": lambda out: (0, 0, 0, 0, None)}
+PARSERS = {"winfer": parse_winfer, "claude": parse_claude, "codex": parse_codex, "pi": parse_pi, "agy": parse_agy, "opencode": parse_opencode, "none": lambda out: (0, 0, 0, 0, None, None)}
 
 
 def estimate_cost(model, tokens_in, cached, tokens_out):
@@ -468,6 +475,13 @@ def harness_argv(spec, model: str, effort: str, prompt: str):
     return [a.replace("{prompt}", prompt).replace("{model}", model_arg) for a in argv]
 
 
+def clean_env(spec, model: str) -> dict:
+    """What makes a harness ignore the user's own setup (skills, MCP servers, plugins, hooks and
+    instructions), from its `clean` entry in harnesses.json; empty where it has none for this model."""
+    how = spec.get("clean") or {}
+    return how.get("env", {}) if model.startswith(how.get("models", "")) else {}
+
+
 def changed_files(work: Path) -> str:
     """The tracked files that differ from the start commit, for a check's "was modified" message."""
     r = subprocess.run(["git", "-c", "core.quotepath=off", "diff", "--stat=80", "HEAD"], cwd=work,
@@ -528,13 +542,14 @@ def run_capped(argv, timeout, cwd=None, env=None) -> subprocess.CompletedProcess
     return subprocess.CompletedProcess(argv, p.returncode, text("out"), text("err"))
 
 
-def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", effort: str = ""):
+def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", effort: str = "", clean: bool = False):
     work = Path(tempfile.mkdtemp(prefix=f"bench-{task.name}-{name}-", dir=temp_dir()))
     prepare(task, work)
     server, site = serve_site(task)
     prompt = (task / "task.md").read_text(encoding="utf-8").strip().replace("{site}", site)
     started = time.time()
     out, err, code, timed_out = "", "", 0, False
+    own = clean_env(spec, model or spec.get("model", "")) if clean else {}
     if spec["parser"] == "oracle":
         if (task / "solution").exists():
             shutil.copytree(task / "solution", work, dirs_exist_ok=True)
@@ -546,7 +561,7 @@ def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", e
         argv = launcher([winfer_bin() if a == "{winfer}" else a for a in argv])
         try:
             # Some CLIs take their project folder from $PWD rather than the real working directory.
-            env = {**os.environ, **temp_env(), "PWD": str(work)}
+            env = {**os.environ, **temp_env(), **own, "PWD": str(work)}
             r = run_capped(argv, timeout, cwd=work, env=env)
             out, err, code = r.stdout, r.stderr, r.returncode
         except FileNotFoundError as e:
@@ -565,7 +580,7 @@ def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", e
     why = (check.stdout + check.stderr).strip()[-400:] if check.returncode else ""
     if "was modified" in why:
         why += changed_files(work)
-    i, c, o, tools, cost = PARSERS.get(spec["parser"], PARSERS["none"])(out)
+    i, c, o, tools, cost, w = PARSERS.get(spec["parser"], PARSERS["none"])(out)
     cost_estimated = False
     if cost is None:
         cost = estimate_cost(model or spec.get("model", ""), i, c, o)
@@ -577,6 +592,7 @@ def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", e
         "harness": name,
         "model": model or spec.get("model", ""),
         "effort": effort,
+        "clean": bool(own),
         "pass": check.returncode == 0 and not timed_out and not error,
         # The harness itself failed (crashed, rate-limited, not logged in) without doing the task.
         "error": error,
@@ -584,6 +600,8 @@ def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", e
         "seconds": round(seconds, 1),
         "input": i,
         "cached": c,
+        # The part of input - cached that was written to the prompt cache; None: not reported.
+        "cache_write": w,
         "output": o,
         "tools": tools,
         "cost": cost,
@@ -630,6 +648,7 @@ def main():
     p.add_argument("-n", "--runs", type=int, default=1)
     p.add_argument("--timeout", type=int, default=900)
     p.add_argument("--keep", action="store_true", help="keep work directories for inspection")
+    p.add_argument("--clean", action="store_true", help="run Claude Code without your own skills, MCP servers, plugins, hooks and CLAUDE.md")
     p.add_argument("--out", default=str(HERE / "results"))
     p.add_argument("-m", "--model", action="append", default=[], help="harness=model[::effort], repeat to run a harness on several models, e.g. -m codex=gpt-6-luna -m codex=gpt-6.1-sol::high")
     p.add_argument("-e", "--effort", action="append", default=[], help="harness=level, a reasoning/thinking effort, e.g. codex=high (levels in harnesses.json)")
@@ -743,7 +762,7 @@ def main():
             progress(running=list(running.values()))
             print(f"▸ {task.name} · {label(pick)} · run {k + 1}/{args.runs}", flush=True)
         for attempt in range(args.retries + 1):
-            r = run_one(name, harnesses[name], task, args.timeout, args.keep, model, effort)
+            r = run_one(name, harnesses[name], task, args.timeout, args.keep, model, effort, args.clean)
             r["attempts"] = attempt + 1
             with lock:
                 if fingerprint(SUITES) != original:
@@ -789,7 +808,7 @@ def main():
             list(pool.map(lambda lane: [job(*j) for j in lane], lanes.values()))
 
     # Summary per harness and model (medians over runs and tasks).
-    print("\n| harness | pass | median time | median input | median uncached input | median output | tools |")
+    print("\n| harness | pass | median time | median input | median new input | median output | tools |")
     print("|---|---|---|---|---|---|---|")
     of = lambda pick: [r for r in results if (r["harness"], r["model"], r["effort"]) == pick]
     for pick in picks:

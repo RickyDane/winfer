@@ -50,6 +50,16 @@ describe("harness bench", () => {
     expect(x.parts.uncached).toBe(0);
   });
 
+  it("splits cache writes from new input where the harness reports them", () => {
+    const [claude, old] = summarize([
+      { ...run("winfer", "claude/sonnet", true, 10, 100_000, 73_000), cache_write: 26_000 },
+      { ...run("winfer", "claude/sonnet", true, 10, 100_000, 73_000), cache_write: null }, // an older winfer
+      run("codex", "m", true, 10, 100_000, 98_000),
+    ]);
+    expect(claude).toMatchObject({ uncached: 27_000, cacheWrite: 26_000 });
+    expect(old).toMatchObject({ uncached: 2_000, cacheWrite: null });
+  });
+
   it("summarizes medians per harness and model", () => {
     const rows = summarize([
       run("codex", "gpt-6.1-sol", true, 10, 80_000, 70_000),

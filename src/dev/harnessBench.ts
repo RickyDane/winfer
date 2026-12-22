@@ -118,7 +118,7 @@ for (const [harness, p] of Object.entries(profiles)) {
 const big: object[] = [];
 const bigTasks = suites.flatMap((x, i) => tasks.filter((t) => t.suite === x.id).slice(0, [7, 4, 3, 4][i]));
 const field: [string, string, number, number, number, number[]][] = [
-  // harness, model, seconds, full-price tokens, share cached, tasks it fails
+  // harness, model, seconds, new input tokens, share cached, tasks it fails
   ["winfer", "chatgpt/gpt-6.1-sol", 44, 11800, 0.62, [13]],
   ["winfer", "claude/sonnet", 52, 12900, 0.78, [9]],
   ["codex", "gpt-6.1-sol", 38, 17900, 0.84, [9, 13]],
@@ -133,6 +133,7 @@ field.forEach(([harness, model, sec, full, cachedShare, fails]) => {
     const input = Math.round((full * wobble) / (1 - cachedShare));
     const at = (laneAt[lane] ??= t0 - 86400);
     const row = result(task.id, harness, model, !fails.includes(i), seconds, input, Math.round(input * cachedShare), Math.round(700 + sec * 14 * wobble), 4 + ((i * 3 + sec) % 9), at);
+    if (model.startsWith("claude/") || harness === "claude") Object.assign(row, { cache_write: Math.round((row.input - row.cached) * 0.98), clean: true });
     if (model === "gpt-6-luna" && i === 6) Object.assign(row, { timed_out: true, why: "" });
     if (model === "gpt-6-luna" && i === 15) Object.assign(row, { pass: false, error: "429 Too Many Requests: usage limit reached, try again in 12 minutes", seconds: 3 });
     if (model.endsWith("gpt-6.1-sol") && i === 13) row.why = "AssertionError: low_stock() must keep the strict comparison\n  expected ['bolt']\n  got      ['bolt', 'nut']\n1 file changed that shouldn't have: inventory/report.py";

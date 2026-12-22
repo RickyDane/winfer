@@ -118,7 +118,7 @@
     {
       "id": "harness-bench",
       "name": "winfer bench",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "description": "Benchmark coding-agent harnesses (WinferCode, Codex, Claude Code, pi, OpenCode) on the same tasks in four suites (coding, understanding, research, discipline): pass rate, time, tokens and tool calls, with the models you pick.",
       "author": "winfer",
       "tags": [
@@ -130,15 +130,15 @@
       "files": [
         {
           "path": "bench/README.md",
-          "sha256": "70cf7fdab1436aec9156adee883e4049ec3e0695525eb4ea95aa1828981ce20d"
+          "sha256": "9f4ea177ded7e69de9a5a17899cad7a6a10381555723c3f3645738c7f2f80684"
         },
         {
           "path": "bench/harnesses.json",
-          "sha256": "526c153c44bff0d1cb782672030068d791a6187cc5663c268eda6e1e184a20e8"
+          "sha256": "4bb887c9e8160f8cc39d994bc365214cdcaf84382caee8dc09f1a3127462356f"
         },
         {
           "path": "bench/run.py",
-          "sha256": "ee9f5d3c8fb1f129a1d3fcad1113bec7822f63c95507ea510ce3743976f4fdbc"
+          "sha256": "fec4adfd6a09ecd535aa2800c92e977821d5c686928defb9699ed15a9f17961f"
         },
         {
           "path": "bench/suites.tar.gz",
@@ -146,19 +146,19 @@
         },
         {
           "path": "bench/test_run.py",
-          "sha256": "6f3b82044cd66c4279d54ca317fa57f3d47055d44d9b582b593eefa9da4f1854"
+          "sha256": "f8afa072a4c3a1a966c266a8ccf55d7f757f54674a4817bfd7c09c2f7dd09182"
         },
         {
           "path": "index.js",
-          "sha256": "3eef61be77c829c695d7ded283d54a60a868b1481fcd6a75574b385642fcd560"
+          "sha256": "28abdf732cb313ed6354c8dab983628dde262bd83f0ddc2430698b5b8ad5554c"
         },
         {
           "path": "index.test.js",
-          "sha256": "1e071146cb23cdfe0e7aee5bbb8b2b00b03272d6e6489cd0095827a318d61456"
+          "sha256": "cd2b43a44da858248130eae392ad91e483aa9ef8b694eddbc94d4de8a02ef3d6"
         },
         {
           "path": "plugin.json",
-          "sha256": "7e32e3c0bc150a77b2e8fc249b908dbfc615743ad869c2a7f0611b8116081bf2"
+          "sha256": "351a7eb439b37a035f877b043d8961ff8b526b04d4c6305d9db4c971e8e302a1"
         }
       ]
     },

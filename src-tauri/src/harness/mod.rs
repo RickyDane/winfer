@@ -445,7 +445,7 @@ pub(crate) fn event_json(ev: &Ev) -> serde_json::Value {
         Ev::Sub { task, ev } => json!({ "type": "sub", "task": task, "event": event_json(ev) }),
         Ev::Todos(t) => json!({ "type": "todos", "todos": t }),
         Ev::Skills(s) => json!({ "type": "skills", "skills": s.iter().map(|k| &k.name).collect::<Vec<_>>() }),
-        Ev::Usage(u) => json!({ "type": "usage", "context": u.context, "window": u.window, "input": u.input, "cached": u.cached, "output": u.output, "cost": u.cost, "turn": u.turn, "turn_input": u.turn_input, "turn_cached": u.turn_cached, "turn_streamed": u.turn_streamed, "turn_active_ms": u.turn_active_ms }),
+        Ev::Usage(u) => json!({ "type": "usage", "context": u.context, "window": u.window, "input": u.input, "cached": u.cached, "cache_write": u.cache_write, "output": u.output, "cost": u.cost, "turn": u.turn, "turn_input": u.turn_input, "turn_cached": u.turn_cached, "turn_streamed": u.turn_streamed, "turn_active_ms": u.turn_active_ms }),
         Ev::Notice(n) => json!({ "type": "notice", "text": n }),
         Ev::Error(e) => json!({ "type": "error", "text": e }),
         Ev::TurnStart => json!({ "type": "turn_start" }),

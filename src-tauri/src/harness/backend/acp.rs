@@ -817,6 +817,9 @@ impl<A: Agent> Client<A> {
             let (input, cached, output) = usage_of(u);
             self.usage.input += input;
             self.usage.cached += cached;
+            if let Some(w) = u["cachedWriteTokens"].as_u64() {
+                *self.usage.cache_write.get_or_insert(0) += w;
+            }
             self.usage.output += output;
             self.usage.turn_input += input;
             self.usage.turn_cached += cached;

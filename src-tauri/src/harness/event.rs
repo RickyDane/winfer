@@ -179,6 +179,9 @@ pub struct Usage {
     /// Session totals.
     pub output: u64,
     pub cached: u64,
+    /// The part of `input` written to the prompt cache, which some providers bill above plain
+    /// input. None: the backend doesn't say.
+    pub cache_write: Option<u64>,
     pub cost: Option<f64>,
     /// Output tokens of the running turn (or the last one, between turns), partly estimated
     /// while it streams.

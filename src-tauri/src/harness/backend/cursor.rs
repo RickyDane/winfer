@@ -565,6 +565,7 @@ impl Bridge {
                 self.turn.turn_done_window(output, std::time::Instant::now());
                 self.usage.input += input;
                 self.usage.cached += n("cacheReadTokens");
+                *self.usage.cache_write.get_or_insert(0) += n("cacheWriteTokens");
                 self.usage.output += output;
                 self.usage.turn = output;
                 self.usage.turn_input = input;

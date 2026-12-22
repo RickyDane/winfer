@@ -207,6 +207,7 @@ impl Live {
         let output = n("output").max(n("reasoning")).max(n("reasoningTokens"));
         self.usage.input += input;
         self.usage.cached += n("cacheRead");
+        *self.usage.cache_write.get_or_insert(0) += n("cacheWrite");
         self.usage.output += output;
         self.usage.turn_input += input;
         self.usage.turn_cached += n("cacheRead");
@@ -509,6 +510,7 @@ impl Bridge {
                 let n = |k: &str| t[k].as_u64().unwrap_or(0);
                 let u = &mut self.live.usage;
                 (u.input, u.cached, u.output, u.cost) = (n("input") + n("cacheRead") + n("cacheWrite"), n("cacheRead"), n("output"), data["cost"].as_f64());
+                u.cache_write = Some(n("cacheWrite"));
                 if let Some(c) = data["contextUsage"]["tokens"].as_u64() {
                     u.context = c;
                 }
