@@ -374,6 +374,17 @@ impl Config {
     }
 }
 
+/// `--clean`: leave out what the user added to winfer code (MCP servers, global instructions).
+static CLEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_clean() {
+    CLEAN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn clean() -> bool {
+    CLEAN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The MCP servers every backend gets: winfer's own (set by the app on panes, like pi's
 /// `WINFER_PI_MCP`) plus the user's.
 pub fn mcp_servers(config: &Config) -> serde_json::Map<String, Value> {
@@ -389,8 +400,10 @@ pub fn mcp_servers(config: &Config) -> serde_json::Map<String, Value> {
         }
         return servers;
     }
-    for (k, v) in &config.mcp_servers {
-        servers.insert(k.clone(), v.clone());
+    if !clean() {
+        for (k, v) in &config.mcp_servers {
+            servers.insert(k.clone(), v.clone());
+        }
     }
     servers
 }
@@ -399,7 +412,7 @@ pub fn mcp_servers(config: &Config) -> serde_json::Map<String, Value> {
 /// user's global `~/.config/winfer/AGENTS.md`.
 pub fn project_instructions(cwd: &std::path::Path) -> String {
     let mut parts = Vec::new();
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = dirs::home_dir().filter(|_| !clean()) {
         if let Ok(text) = std::fs::read_to_string(home.join(".config/winfer/AGENTS.md")) {
             parts.push(text);
         }

@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { PRESETS, parseJsonl, runningJobs, scoreRows, summarize } from "../plugins/harness-bench/index.js";
+import { PRESETS, parseJsonl, runningJobs, scoreRows, summarize, unevenSetup } from "../plugins/harness-bench/index.js";
 
 const run = (harness, model, pass, seconds, input, cached, cost = null) => ({ task: "01", harness, model, pass, seconds, input, cached, output: 100, tools: 4, cost });
 
@@ -58,6 +58,14 @@ describe("harness bench", () => {
     ]);
     expect(claude).toMatchObject({ uncached: 27_000, cacheWrite: 26_000 });
     expect(old).toMatchObject({ uncached: 2_000, cacheWrite: null });
+  });
+
+  it("names who ran on the user's own setup only when others ran clean", () => {
+    const clean = { ...run("codex", "m", true, 10, 100, 0), clean: true };
+    const own = { ...run("opencode", "m", true, 10, 100, 0), clean: false };
+    expect(unevenSetup(summarize([clean, own]))).toEqual(["opencode|m"]);
+    expect(unevenSetup(summarize([clean, { ...clean, clean: false }, { ...clean, harness: "pi" }]))).toEqual(["codex|m"]);
+    expect(unevenSetup(summarize([own, { ...own, harness: "pi" }]))).toEqual([]);
   });
 
   it("summarizes medians per harness and model", () => {

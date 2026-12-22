@@ -98,6 +98,7 @@ export function summarize(results, prices = {}) {
       uncached: median(rs.map((r) => r.input - r.cached)),
       cacheWrite: rs.some((r) => r.cache_write != null) ? median(rs.filter((r) => r.cache_write != null).map((r) => r.cache_write)) : null,
       output: median(rs.map((r) => r.output)),
+      clean: rs.length > 0 && rs.every((r) => r.clean),
       tools: median(rs.map((r) => r.tools)),
       cost: rs.some((r) => r.cost != null) ? rs.reduce((a, r) => a + (r.cost || 0), 0) : null,
       // Median cost of one run, over the runs with a known cost.
@@ -107,6 +108,12 @@ export function summarize(results, prices = {}) {
       costPartial: rs.some((r) => r.cost == null),
     };
   });
+}
+
+/** The contenders that ran on the user's own setup (at least once) while others ran clean. */
+export function unevenSetup(rows) {
+  const ran = rows.filter((r) => r.runs > 0);
+  return ran.some((r) => r.clean) ? ran.filter((r) => !r.clean).map((r) => r.key) : [];
 }
 
 const usd = (v) => `$${v >= 1 ? v.toFixed(2) : Number(v.toFixed(4))}`; // $0, $0.02, $0.0312, $1.50
@@ -1329,6 +1336,11 @@ export async function activate(api) {
   }
 
   /** What the viewed run's plan limits did that matters: one ran out. */
+  function setupNote(rows, all) {
+    const own = isSelfTest() ? [] : unevenSetup(rows).map((k) => nameOf(k, all));
+    return own.length ? `<div class="hb-note">${icon("warning", 15)}<span>${esc(`${listed(own)} ran on your own setup, the others on a clean one. That can add tokens and cost to ${own.length > 1 ? "their" : "its"} runs.`)}</span></div>` : "";
+  }
+
   function limitNote() {
     const out = usageRows(state.usage, results()).filter((u) => u.outAt || u.outAtStart || u.limitErrorAt);
     if (!out.length) return "";
@@ -1393,7 +1405,7 @@ export async function activate(api) {
     const fact = (k, v, t = "") => `<div ${t ? `title="${esc(t)}"` : ""}><dt>${k}</dt><dd>${v}</dd></div>`;
     const ok = counted.filter(good).length;
     return `<header class="hb-hero">
-      <div class="hb-when">${esc(when(file))}${isSelfTest() ? " · Self-test" : ""}${rs.some((r) => r.clean) ? " · Clean Claude setup" : ""}</div>
+      <div class="hb-when">${esc(when(file))}${isSelfTest() ? " · Self-test" : ""}${rows.some((r) => r.clean) ? " · Clean setup" : ""}</div>
       <h2>${title}</h2>${why ? `<p class="why">${esc(why)}</p>` : ""}
       ${isLive() ? progress() : ""}
       ${
@@ -1402,6 +1414,7 @@ export async function activate(api) {
           : ""
       }
       ${limitNote()}
+      ${setupNote(rows, all)}
     </header>`;
   }
 
@@ -1763,7 +1776,7 @@ export async function activate(api) {
         ${opt("Repeat each task", "Models vary from run to run. Three or more gives a steadier result.", `<div class="hb-step"><button data-act="runs" data-arg="-1" ${runs <= 1 ? "disabled" : ""} aria-label="Fewer runs">${icon("minus", 13, 2.2)}</button><output aria-label="Runs per task">${runs}</output><button data-act="runs" data-arg="1" ${runs >= 20 ? "disabled" : ""} aria-label="More runs">${icon("plus", 13, 2.2)}</button></div>`)}
         ${opt("Order", orders[orderPref()][1], seg("parallel", orderPref(), Object.entries(orders).map(([id, [t]]) => [id, t]), "Order"))}
         ${opt("Give up after", "Stops a run that takes longer; it counts as failed.", `<select class="hb-field" data-set="timeout" aria-label="Time limit per run">${[...new Set([300, 600, 900, 1800, 3600, timeoutPref()])].sort((a, b) => a - b).map((s) => `<option value="${s}" ${s === timeoutPref() ? "selected" : ""}>${s % 60 ? `${s} seconds` : `${s / 60} minutes`}</option>`).join("")}</select>`)}
-        ${opt("Clean Claude setup", "Runs Claude without your own skills, MCP servers, plugins, hooks and CLAUDE.md, which otherwise add tokens to every run.", `<input type="checkbox" class="hb-switch" data-set="clean" aria-label="Clean Claude setup" ${cleanPref() ? "checked" : ""} />`)}
+        ${opt("Clean setup", "Leaves out your own skills, MCP servers, plugins, hooks and instructions, which add tokens to every run. Works with Claude Code, Codex, pi and WinferCode; the others run as they are.", `<input type="checkbox" class="hb-switch" data-set="clean" aria-label="Clean setup" ${cleanPref() ? "checked" : ""} />`)}
         ${opt("Keep work folders", "To look at the files each contender left behind.", `<input type="checkbox" class="hb-switch" data-set="keep" aria-label="Keep work folders" ${prefs().keep ? "checked" : ""} />`)}
         ${opt("Self-test", "Makes sure the checks can be trusted: reference solutions must pass and doing nothing must fail. No AI, no tokens.", `<button class="hb-btn" data-act="selftest">Run self-test</button>`)}</div></section>
       <div class="hb-launch"></div></div>`;

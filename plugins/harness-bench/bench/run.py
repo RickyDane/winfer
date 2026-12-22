@@ -21,10 +21,13 @@ The plugin drives everything through this script (so it works the same under cmd
 """
 
 import argparse
+import atexit
+import base64
 import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import statistics
@@ -459,7 +462,7 @@ def variants(names, specs, models, efforts):
     return out
 
 
-def harness_argv(spec, model: str, effort: str, prompt: str):
+def harness_argv(spec, model: str, effort: str, prompt: str, extra=()):
     """The harness command line: placeholders filled in, plus the effort when one is picked.
     Effort goes in before {prompt} (some CLIs stop reading options at the prompt), or into the
     model name when the spec has a model template (e.g. OpenCode's provider/model#variant)."""
@@ -472,14 +475,129 @@ def harness_argv(spec, model: str, effort: str, prompt: str):
         elif how.get("argv"):
             at = argv.index("{prompt}") if "{prompt}" in argv else len(argv)
             argv[at:at] = [a.replace("{effort}", effort) for a in how["argv"]]
+    at = argv.index("{prompt}") if "{prompt}" in argv else len(argv)
+    if at and argv[at - 1] == "-p":  # takes the prompt as its value
+        at -= 1
+    argv[at:at] = extra
     return [a.replace("{prompt}", prompt).replace("{model}", model_arg) for a in argv]
 
 
-def clean_env(spec, model: str) -> dict:
-    """What makes a harness ignore the user's own setup (skills, MCP servers, plugins, hooks and
-    instructions), from its `clean` entry in harnesses.json; empty where it has none for this model."""
-    how = spec.get("clean") or {}
-    return how.get("env", {}) if model.startswith(how.get("models", "")) else {}
+# ---- clean setup: a harness without the user's own skills, MCP servers, plugins, hooks and instructions ----
+
+def clean_setup(spec, model: str):
+    """How to run a harness clean, from its `clean` entry in harnesses.json: {"argv", "env", "home"}
+    (`home`: its Codex home, for `used_home`). None when it can't be: it then runs on the user's setup."""
+    how = spec.get("clean")
+    if how and "providers" in how:  # WinferCode: by the model's provider
+        how = how["providers"].get(model.split("/")[0])
+    if how is None:
+        return None
+    argv, env, home = how.get("argv", []), dict(how.get("env", {})), None
+    if argv and not has_options(tuple(spec["clean"]["help"]), tuple(argv)):
+        # An older version. WinferCode's own additions are few: without them there's nothing to leave out.
+        if spec["parser"] != "winfer" or winfer_extras():
+            return None
+        argv = []
+    if how.get("codex_home"):
+        home = clean_codex_home()
+        if not home:
+            return None
+        env["CODEX_HOME"] = str(home)
+    return {"argv": argv, "env": env, "home": home}
+
+
+@lru_cache(maxsize=None)
+def has_options(argv, options) -> bool:
+    """Whether a CLI's help lists all these options; one it doesn't know could end up in the prompt."""
+    try:
+        r = run_capped(launcher([winfer_bin() if a == "{winfer}" else a for a in argv]), 30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return all(o in r.stdout + r.stderr for o in options)
+
+
+def winfer_extras() -> bool:
+    """Whether the user gave WinferCode MCP servers or global instructions (what its --clean leaves out)."""
+    home = Path.home()
+    data = Path(os.environ.get("APPDATA") or home) if WINDOWS else home / "Library/Application Support" if sys.platform == "darwin" else Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+    try:
+        servers = json.loads((data / "dev.winfer.app/harness/config.json").read_text(encoding="utf-8")).get("mcp_servers")
+    except (OSError, ValueError):
+        servers = None
+    return bool(servers) or (home / ".config/winfer/AGENTS.md").exists()
+
+
+CODEX_HOMES = "bench-codex-home-"
+codex_lock = threading.Lock()
+
+
+def clean_codex_home():
+    """A Codex home with nothing of the user's but the sign-in, shared by this bench's runs. None
+    without a sign-in file to use (e.g. it's in the keychain) or with a model provider of the
+    user's own, which only their config.toml knows.
+
+    The sign-in is a copy without its refresh token: a refresh replaces that token, so one made
+    from the copy would sign the user out of the real one."""
+    real = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        config = (real / "config.toml").read_text(encoding="utf-8")
+    except OSError:
+        config = ""
+    if re.search(r"^\s*model_provider\s*=", config.split("\n[")[0], re.M):
+        return None
+    try:
+        auth = json.loads((real / "auth.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    tokens = auth.get("tokens")
+    if tokens:
+        if token_expiry(tokens.get("access_token", "")) < time.time() + 3600:
+            return None  # Codex renews it in the real home, on the run that follows.
+        tokens["refresh_token"] = ""
+        auth["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())  # else it may try to renew an old one
+    home = Path(tempfile.gettempdir()) / f"{CODEX_HOMES}{os.getpid()}"
+    with codex_lock:
+        if not home.exists():
+            home.mkdir(mode=0o700)
+            atexit.register(shutil.rmtree, home, ignore_errors=True)
+            # Skills in ~/.agents are read whatever the home; apps are the ChatGPT account's own.
+            skills = {str(p) for f in (Path.home() / ".agents/skills").glob("*/SKILL.md") for p in (f, f.resolve())}
+            off = "".join(f"[[skills.config]]\npath = {json.dumps(p)}\nenabled = false\n" for p in sorted(skills))
+            (home / "config.toml").write_text("[features]\napps = false\n" + off, encoding="utf-8")
+            if (real / "models_cache.json").exists():
+                shutil.copy(real / "models_cache.json", home)
+        # Written again for every run, as Codex may have renewed the real one meanwhile.
+        part = home / f"auth.{threading.get_ident()}"
+        with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            json.dump(auth, f)
+        os.replace(part, home / "auth.json")
+    return home
+
+
+def token_expiry(jwt: str) -> float:
+    try:
+        body = jwt.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))["exp"])
+    except (IndexError, KeyError, ValueError, TypeError):
+        return 0.0
+
+
+def used_home(home: Path, work: Path) -> bool:
+    """Whether Codex really ran in this home: it saves the session there, with the work folder in it.
+    WinferCode may have picked another of the user's Codex accounts, which has a home of its own."""
+    for p in home.glob("sessions/**/*.jsonl"):
+        with p.open(encoding="utf-8", errors="replace") as f:
+            if work.name in f.readline():
+                return True
+    return False
+
+
+def drop_codex_homes() -> None:
+    """Removes the homes of benches that were stopped before they could."""
+    for p in Path(tempfile.gettempdir()).glob(f"{CODEX_HOMES}*"):
+        pid = p.name[len(CODEX_HOMES):]
+        if pid.isdigit() and not alive(int(pid)):
+            shutil.rmtree(p, ignore_errors=True)
 
 
 def changed_files(work: Path) -> str:
@@ -549,7 +667,7 @@ def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", e
     prompt = (task / "task.md").read_text(encoding="utf-8").strip().replace("{site}", site)
     started = time.time()
     out, err, code, timed_out = "", "", 0, False
-    own = clean_env(spec, model or spec.get("model", "")) if clean else {}
+    setup = clean_setup(spec, model or spec.get("model", "")) if clean else None
     if spec["parser"] == "oracle":
         if (task / "solution").exists():
             shutil.copytree(task / "solution", work, dirs_exist_ok=True)
@@ -557,11 +675,11 @@ def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", e
             subprocess.run([posix_sh(), str(task / "solution.sh")], cwd=work, check=True, env=script_env())
     else:
         model = model or spec.get("model", "")
-        argv = harness_argv(spec, model, effort, prompt)
+        argv = harness_argv(spec, model, effort, prompt, setup["argv"] if setup else [])
         argv = launcher([winfer_bin() if a == "{winfer}" else a for a in argv])
         try:
             # Some CLIs take their project folder from $PWD rather than the real working directory.
-            env = {**os.environ, **temp_env(), **own, "PWD": str(work)}
+            env = {**os.environ, **temp_env(), **(setup["env"] if setup else {}), "PWD": str(work)}
             r = run_capped(argv, timeout, cwd=work, env=env)
             out, err, code = r.stdout, r.stderr, r.returncode
         except FileNotFoundError as e:
@@ -592,7 +710,8 @@ def run_one(name, spec, task: Path, timeout: int, keep: bool, model: str = "", e
         "harness": name,
         "model": model or spec.get("model", ""),
         "effort": effort,
-        "clean": bool(own),
+        # Asked for a clean setup and got it; else the harness ran on the user's own.
+        "clean": bool(setup) and (not setup["home"] or used_home(setup["home"], work)),
         "pass": check.returncode == 0 and not timed_out and not error,
         # The harness itself failed (crashed, rate-limited, not logged in) without doing the task.
         "error": error,
@@ -648,7 +767,7 @@ def main():
     p.add_argument("-n", "--runs", type=int, default=1)
     p.add_argument("--timeout", type=int, default=900)
     p.add_argument("--keep", action="store_true", help="keep work directories for inspection")
-    p.add_argument("--clean", action="store_true", help="run Claude Code without your own skills, MCP servers, plugins, hooks and CLAUDE.md")
+    p.add_argument("--clean", action="store_true", help="run harnesses without your own skills, MCP servers, plugins, hooks and instructions, where they can (Claude Code, Codex, pi, WinferCode on those and on its own backends)")
     p.add_argument("--out", default=str(HERE / "results"))
     p.add_argument("-m", "--model", action="append", default=[], help="harness=model[::effort], repeat to run a harness on several models, e.g. -m codex=gpt-6-luna -m codex=gpt-6.1-sol::high")
     p.add_argument("-e", "--effort", action="append", default=[], help="harness=level, a reasoning/thinking effort, e.g. codex=high (levels in harnesses.json)")
@@ -727,6 +846,7 @@ def main():
         for s in suites:
             if s not in suite_names():
                 sys.exit(f"unknown suite {s}; have {', '.join(suite_names())}")
+    drop_codex_homes()
     SUITES = suites_root()
     snapshot = Path(tempfile.mkdtemp(prefix="bench-tasks-"))
     shutil.copytree(SUITES, snapshot / "suites", ignore=shutil.ignore_patterns("__pycache__"))

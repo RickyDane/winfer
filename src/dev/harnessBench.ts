@@ -92,7 +92,7 @@ const tasks = [
 const suiteOf = (task: string) => tasks.find((t) => t.id === task)?.suite ?? "coding";
 
 const result = (task: string, harness: string, model: string, pass: boolean, seconds: number, input: number, cached: number, output: number, tools: number, started = 0, cost: number | null = null) => ({
-  task, suite: suiteOf(task), harness, model, pass, started, seconds, input, cached, output, tools, cost, timed_out: false, why: pass ? "" : "expected:\nE1001 2682\ngot:\nE5000 5935", dir: null,
+  task, suite: suiteOf(task), harness, model, pass, started, seconds, input, cached, output, tools, cost, timed_out: false, why: pass ? "" : "expected:\nE1001 2682\ngot:\nE5000 5935", dir: null, clean: false,
 });
 
 // A past run: two harnesses side by side on six tasks spread over the suites.
@@ -133,7 +133,8 @@ field.forEach(([harness, model, sec, full, cachedShare, fails]) => {
     const input = Math.round((full * wobble) / (1 - cachedShare));
     const at = (laneAt[lane] ??= t0 - 86400);
     const row = result(task.id, harness, model, !fails.includes(i), seconds, input, Math.round(input * cachedShare), Math.round(700 + sec * 14 * wobble), 4 + ((i * 3 + sec) % 9), at);
-    if (model.startsWith("claude/") || harness === "claude") Object.assign(row, { cache_write: Math.round((row.input - row.cached) * 0.98), clean: true });
+    if (model.startsWith("claude/")) Object.assign(row, { cache_write: Math.round((row.input - row.cached) * 0.98) });
+    row.clean = model !== "chatgpt/gpt-6.1-sol";
     if (model === "gpt-6-luna" && i === 6) Object.assign(row, { timed_out: true, why: "" });
     if (model === "gpt-6-luna" && i === 15) Object.assign(row, { pass: false, error: "429 Too Many Requests: usage limit reached, try again in 12 minutes", seconds: 3 });
     if (model.endsWith("gpt-6.1-sol") && i === 13) row.why = "AssertionError: low_stock() must keep the strict comparison\n  expected ['bolt']\n  got      ['bolt', 'nut']\n1 file changed that shouldn't have: inventory/report.py";

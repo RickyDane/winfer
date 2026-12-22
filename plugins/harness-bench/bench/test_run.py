@@ -1,5 +1,6 @@
 """Regression checks for cost fallback; no model calls or credentials required."""
 
+import base64
 import json
 import os
 import subprocess
@@ -67,12 +68,80 @@ class CacheTests(unittest.TestCase):
                 self.assertEqual((i, c, w), (100, 70, want))
         self.assertEqual({len(parse("")) for parse in bench.PARSERS.values()}, {6})
 
-    def test_clean_only_touches_claude(self):
-        on = {"CLAUDE_CODE_SAFE_MODE": "1"}
-        self.assertEqual(bench.clean_env(bench.CATALOG["claude"], "sonnet"), on)
-        self.assertEqual(bench.clean_env(bench.CATALOG["winfer"], "claude/sonnet"), on)
-        self.assertEqual(bench.clean_env(bench.CATALOG["winfer"], "codex/gpt-6.1-sol"), {})
-        self.assertEqual(bench.clean_env(bench.CATALOG["codex"], "gpt-6.1-sol"), {})
+
+class CleanTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.user, self.temp = Path(self.tmp.name) / "user", Path(self.tmp.name) / "temp"
+        (self.user / ".codex").mkdir(parents=True)
+        (self.user / ".agents/skills/mine").mkdir(parents=True)
+        (self.user / ".agents/skills/mine/SKILL.md").write_text("---\nname: mine\n---")
+        self.temp.mkdir()
+        for p in (patch.object(Path, "home", return_value=self.user), patch.object(tempfile, "gettempdir", return_value=str(self.temp)), patch.dict(os.environ)):
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ.pop("CODEX_HOME", None)
+
+    def sign_in(self, valid_for):
+        body = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + valid_for}).encode()).decode().rstrip("=")
+        auth = {"tokens": {"access_token": f"h.{body}.s", "refresh_token": "secret"}, "last_refresh": "2020-01-01T00:00:00Z"}
+        (self.user / ".codex/auth.json").write_text(json.dumps(auth))
+
+    def test_claude_and_harnesses_without_a_clean_setup(self):
+        on = {"argv": [], "env": {"CLAUDE_CODE_SAFE_MODE": "1"}, "home": None}
+        self.assertEqual(bench.clean_setup(bench.CATALOG["claude"], "sonnet"), on)
+        self.assertEqual(bench.clean_setup(bench.CATALOG["winfer"], "claude/sonnet"), on)
+        self.assertIsNone(bench.clean_setup(bench.CATALOG["winfer"], "agy/gemini-4-neon"))
+        self.assertIsNone(bench.clean_setup(bench.CATALOG["opencode"], "m"))
+
+    def test_codex_home_has_the_sign_in_without_its_refresh_token(self):
+        self.sign_in(86400)
+        (self.user / ".codex/AGENTS.md").write_text("mine")
+        before = (self.user / ".codex/auth.json").read_bytes()
+        home = bench.clean_setup(bench.CATALOG["codex"], "m")["home"]
+        self.assertEqual({p.name for p in home.iterdir()}, {"auth.json", "config.toml"})
+        copy = json.loads((home / "auth.json").read_text())
+        self.assertEqual(copy["tokens"]["refresh_token"], "")
+        self.assertNotIn("secret", (home / "auth.json").read_text())
+        self.assertGreater(copy["last_refresh"], "2026")
+        self.assertIn("mine", (home / "config.toml").read_text())
+        self.assertEqual((self.user / ".codex/auth.json").read_bytes(), before)
+        if not bench.WINDOWS:
+            self.assertEqual((home / "auth.json").stat().st_mode & 0o777, 0o600)
+
+    def test_codex_falls_back_to_the_users_setup(self):
+        self.assertIsNone(bench.clean_setup(bench.CATALOG["codex"], "m"))  # no sign-in file
+        self.sign_in(60)
+        self.assertIsNone(bench.clean_setup(bench.CATALOG["codex"], "m"))  # about to expire
+        self.sign_in(86400)
+        (self.user / ".codex/config.toml").write_text('model_provider = "mine"\n')
+        self.assertIsNone(bench.clean_setup(bench.CATALOG["codex"], "m"))
+        self.assertEqual(list(self.temp.iterdir()), [])
+
+    def test_a_run_counts_as_clean_only_if_codex_used_the_home(self):
+        home, work = self.temp / "h", self.temp / "bench-01-x"
+        (home / "sessions/2026").mkdir(parents=True)
+        self.assertFalse(bench.used_home(home, work))
+        (home / "sessions/2026/r.jsonl").write_text(json.dumps({"cwd": str(work)}) + "\n")
+        self.assertTrue(bench.used_home(home, work))
+
+    def test_options_an_older_version_lacks_are_not_passed(self):
+        with patch.object(bench, "has_options", return_value=False), patch.object(bench, "winfer_extras", return_value=False) as extras:
+            self.assertIsNone(bench.clean_setup(bench.CATALOG["pi"], "m"))
+            self.assertEqual(bench.clean_setup(bench.CATALOG["winfer"], "chatgpt/m")["argv"], [])
+            extras.return_value = True
+            self.assertIsNone(bench.clean_setup(bench.CATALOG["winfer"], "chatgpt/m"))
+
+    def test_options_go_before_the_prompt(self):
+        self.assertEqual(bench.harness_argv({"argv": ["x", "{prompt}"]}, "m", "", "hi", ["--clean"]), ["x", "--clean", "hi"])
+        self.assertEqual(bench.harness_argv({"argv": ["x", "-p", "{prompt}"]}, "m", "", "hi", ["--clean"]), ["x", "--clean", "-p", "hi"])
+
+    def test_leftover_homes_go(self):
+        old, own = self.temp / f"{bench.CODEX_HOMES}999999999", self.temp / f"{bench.CODEX_HOMES}{os.getpid()}"
+        old.mkdir(), own.mkdir()
+        bench.drop_codex_homes()
+        self.assertEqual((old.exists(), own.exists()), (False, True))
 
 
 class EffortTests(unittest.TestCase):

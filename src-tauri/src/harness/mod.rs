@@ -223,6 +223,7 @@ Options:
       --yolo                   Same as --mode yolo
       --effort <level>         Reasoning effort for this chat (a resumed one keeps its own)
       --append-system-prompt <text>
+      --clean                  Leave out your own MCP servers and global AGENTS.md
       --list-models            Print available models (id<TAB>label)
       --no-mouse               Don't capture the mouse (keeps terminal text selection)
   -h, --help";
@@ -249,6 +250,7 @@ pub fn run(args: &[String]) {
             "--effort" => launch.effort = it.next().cloned(),
             "--append-system-prompt" | "--system" => launch.system = it.next().cloned(),
             "--no-mouse" => mouse = false,
+            "--clean" => config::set_clean(),
             // Old scripts may still pass it; the full setup is the only one now.
             "--full-prompt" => {}
             "--list-models" => {

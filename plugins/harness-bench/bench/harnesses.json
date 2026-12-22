@@ -44,11 +44,20 @@
       "agy/gemini-4-argon", "agy/gemini-4-hydrogen"
     ],
     "effort": { "argv": ["--effort", "{effort}"], "levels": ["minimal", "low", "medium", "high", "xhigh", "max"] },
-    "clean": { "models": "claude/", "env": { "CLAUDE_CODE_SAFE_MODE": "1" } },
+    "clean": {
+      "help": ["{winfer}", "code", "--help"],
+      "providers": {
+        "claude": { "env": { "CLAUDE_CODE_SAFE_MODE": "1" } },
+        "codex": { "argv": ["--clean"], "codex_home": true },
+        "chatgpt": { "argv": ["--clean"] },
+        "local": { "argv": ["--clean"] }
+      }
+    },
     "parser": "winfer"
   },
   "codex": {
     "label": "Codex",
+    "clean": { "codex_home": true },
     "argv": [
       "codex",
       "exec",
@@ -148,6 +157,7 @@
   },
   "pi": {
     "label": "pi",
+    "clean": { "help": ["pi", "--help"], "argv": ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files"] },
     "argv": [
       "pi",
       "-p",
