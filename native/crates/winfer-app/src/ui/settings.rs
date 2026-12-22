@@ -18,7 +18,7 @@ type Page = (&'static str, &'static str, IconName, &'static str);
 /// The pages in the groups of the settings sidebar, in order. The first group shows no heading.
 const GROUPS: [(&str, &[Page]); 6] = [
     ("App", &[
-        ("general", "General", IconName::SlidersHorizontal, "Terminals, your code editor and keyboard shortcuts."),
+        ("general", "General", IconName::SlidersHorizontal, "Terminals, your code editor, idle threads and keyboard shortcuts."),
         ("theme", "Appearance", IconName::Palette, "Light or dark, and the theme for each."),
         ("browser", "Browser", IconName::Globe, "Stream quality, frame rate, resolution and GPU acceleration."),
     ]),
@@ -106,8 +106,8 @@ static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'stat
         ("theme", "Ring fill", "usage ring left used remaining drain fill"),
         ("theme", "Keep each theme's own accent", "accent color colour theme catppuccin nord dracula override"),
         ("theme", "Open sub-agents as panes", "headless sub-agents subagents sub-threads task agents tiles layout sidebar"),
-        ("theme", "Settle idle threads", "auto-settle automatic settled idle inactive stale old threads archive sidebar 24 hours"),
-        ("theme", "Settle after", "auto-settle duration hours days idle inactive threads settled 1h 6h 24h 3d 7d"),
+        ("general", "Settle idle threads", "auto-settle automatic settled idle inactive stale old threads archive sidebar 24 hours"),
+        ("general", "Settle after", "auto-settle duration hours days idle inactive threads settled 1h 6h 24h 3d 7d"),
         ("winfer-code", "Sub-agents", "sub-agent subagent subagents model delegate explore"),
         ("winfer-code", "Plan above the composer", "sub-agents subagents"),
     ] {
@@ -749,6 +749,19 @@ impl Root {
         let kbds = div().flex().flex_wrap().gap_x(px(22.0)).gap_y(SP_3).pt(SP_1).text_size(T_XS).text_color(c.subtle)
             .children(keys.into_iter().map(|(k, what)| div().flex().items_center().gap(SP_3).child(kbd_key(c, &k)).child(what)))
             .child(div().flex().items_center().gap(SP_3).child(kbd_key(c, "⌘F")).child("Search settings"));
+        // Threads nobody touches for a while settle on their own.
+        let (settle_on, settle_hours) = {
+            let s = self.state.read(cx);
+            (s.auto_settle, s.auto_settle_hours)
+        };
+        let settle_toggle = self.toggle("sidebar-auto-settle", settle_on, c, cx, |this, cx| {
+            this.update_state(cx, |s| s.auto_settle = !s.auto_settle);
+            this.auto_settle_sweep(cx);
+        });
+        let settle_after = self.seg_control("auto-settle", AUTO_SETTLE_PRESETS.to_vec(), settle_hours, c, cx, |this, hours, cx| {
+            this.update_state(cx, |s| s.auto_settle_hours = hours);
+            this.auto_settle_sweep(cx);
+        });
         page_col()
             .child(sect(c, "Terminals").child(rows(c).child(srow(c, "Text size").desc("Also ⌘= / ⌘- / ⌘0, or ⌘ + scroll over a terminal.").reset(self.reset_button("terminal.size", c, cx)).control(stepper))))
             .child(sect(c, "Code editor").child(rows(c).child(
@@ -757,6 +770,11 @@ impl Root {
                     .reset(self.reset_button("editor", c, cx))
                     .control(editor_select),
             )))
+            .child(sect(c, "Idle threads").child(
+                rows(c)
+                    .child(srow(c, "Settle idle threads").desc("A thread nobody touched for the time below (no message sent, no work by it or its sub-agents) moves to Settled, and its agents stop until it is used again. Anything working, asking, with a running sub-agent or background process, or open right now stays. Working in it again, or sending a message, brings it back.").reset(self.reset_button("sidebar.autoSettle", c, cx)).control(settle_toggle))
+                    .child(srow(c, "Settle after").desc("How long a thread sits untouched first.").reset(self.reset_button("sidebar.autoSettleHours", c, cx)).control(settle_after).disabled(!settle_on, "Turn on “Settle idle threads” to change this")),
+            ))
             .child(sect(c, "Keyboard")
                 .child(rows(c).child(srow(c, "Keyboard shortcuts").desc("See every shortcut and change any of them.").reset(self.reset_button("shortcuts", c, cx)).control(
                     plain_button(c, "edit-shortcuts", "Edit shortcuts").on_click(cx.listener(|this, _, _, cx| {
@@ -956,19 +974,6 @@ impl Root {
         let subthreads_toggle = self.toggle("sidebar-sub-threads-as-panes", open_as_panes, c, cx, |this, cx| {
             this.update_state(cx, |s| s.set_open_sub_threads_as_panes(!s.open_sub_threads_as_panes()));
         });
-        // Threads nobody touches for a while settle on their own.
-        let (settle_on, settle_hours) = {
-            let s = self.state.read(cx);
-            (s.auto_settle, s.auto_settle_hours)
-        };
-        let settle_toggle = self.toggle("sidebar-auto-settle", settle_on, c, cx, |this, cx| {
-            this.update_state(cx, |s| s.auto_settle = !s.auto_settle);
-            this.auto_settle_sweep(cx);
-        });
-        let settle_after = self.seg_control("auto-settle", AUTO_SETTLE_PRESETS.to_vec(), settle_hours, c, cx, |this, hours, cx| {
-            this.update_state(cx, |s| s.auto_settle_hours = hours);
-            this.auto_settle_sweep(cx);
-        });
         let accent = self.accent_section(c, cx);
         let icons = self.icon_set_section(c, cx);
         let ring = self.usage_ring_section(c, cx);
@@ -985,8 +990,6 @@ impl Root {
                     .child(srow(c, "Group threads by").desc("Lifecycle: Ready, Working and Settled sections with workspace filter chips. Workspace: threads grouped under each workspace, with Settled at the bottom.").reset(self.reset_button("sidebar.grouping", c, cx)).control(grouping_picker))
                     .child(srow(c, "Thread rows").desc("Comfortable: two lines per thread with its branch. Compact: one line each, so about twice as many fit. Also “Sidebar: Compact threads” in the command palette.").reset(self.reset_button("sidebar.threadDensity", c, cx)).control(density_picker))
                     .child(srow(c, "Open sub-agents as panes").desc("Off: task agents start as headless sub-agents inside their task instead of tiling into the workspace. On: open every task sub-agent as a workspace pane.").reset(self.reset_button("sidebar.subThreadsAsPanes", c, cx)).control(subthreads_toggle))
-                    .child(srow(c, "Settle idle threads").desc("A thread nobody touched for the time below (no message sent, no work by it or its sub-agents) moves to Settled, and its agents stop until it is used again. Anything working, asking, with a running sub-agent or background process, or open right now stays. Working in it again, or sending a message, brings it back.").reset(self.reset_button("sidebar.autoSettle", c, cx)).control(settle_toggle))
-                    .child(srow(c, "Settle after").desc("How long a thread sits untouched first.").reset(self.reset_button("sidebar.autoSettleHours", c, cx)).control(settle_after).disabled(!settle_on, "Turn on “Settle idle threads” to change this")),
             ))
     }
 
