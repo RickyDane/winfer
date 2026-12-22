@@ -64,7 +64,7 @@ Done:
 - [x] Mobile bridge: same wire protocol (mirror, threads, send, choose, approve, new pane). Chat panes (winfer code) stream their live thread to the phone and hand it their exact approvals and question forms, answered from the phone; plugin approvals show on the phone too
 - [x] Winfer Connect (`crates/winfer-connect`, docs/connect/protocol.md): pair winfer instances by pair link (relay)
   or on the LAN (mDNS + 6-digit code), end-to-end encrypted over the relay with a direct LAN path when possible;
-  Settings → Connect; the sidebar's Connected section with each machine's sessions, approve/decline/interrupt/close and
+  Settings → WinferConnect; the sidebar's Connected section with each machine's sessions, approve/decline/interrupt/close and
   new sessions there; remote panes as live tiles (terminals and winfer code chats) where opening one takes over its
   size; native notifications for remote sessions; agent tools for all of it (`list_machines`, `list_remote_panes`,
   `spawn_remote_agent`, `remote_pane_action`, `machine:N` panes in `read_pane`/`send_to_pane`, `add_workspace`/`remove_workspace`,
@@ -139,7 +139,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_KIT=1`: draws every control of the kit (buttons, fields, tabs, toggles, badges, rows) in each state, hover and pressed held, over the app
 - `WINFER_NATIVE_SIDEBAR_DENSITY=compact|comfortable`: starts with these sidebar thread rows
 - `WINFER_NATIVE_DEVICE_DEMO=1` (`menu`: with the start menu open): the Devices panel shows two made-up Android devices, one mirrored with a drawn screen; `WINFER_NATIVE_LAYER=devices` opens it
-- `WINFER_NATIVE_CONNECT_SELECT=first|<machine name>|@me|@pair` (with `WINFER_NATIVE_LAYER=settings:connect`): Settings → Connect opens on that machine; `WINFER_NATIVE_CONNECT_CARD=1` also draws its hover card there; `WINFER_NATIVE_MACHINE_FILTER=<machine name>`: the sidebar shows that machine's threads (and its strip)
+- `WINFER_NATIVE_CONNECT_SELECT=first|<machine name>|@me|@pair` (with `WINFER_NATIVE_LAYER=settings:connect`): Settings → WinferConnect opens on that machine; `WINFER_NATIVE_CONNECT_CARD=1` also draws its hover card there; `WINFER_NATIVE_MACHINE_FILTER=<machine name>`: the sidebar shows that machine's threads (and its strip)
 - `WINFER_NATIVE_WORKSPACE=<dir>`: opens a workspace for this folder at launch
 - `WINFER_NATIVE_VIEW=start|workspace|overview|home|branches`: starts in this view instead of the start page;
   `branches:remote`, `branches:prs` open that tab of the Branches page, `branches:select` picks two local branches

@@ -158,7 +158,7 @@ clients.
 ### Capabilities and Jarvis's memory
 
 After a link comes up, a desktop sends each paired **desktop** `hello {caps}`; `caps` holds `memory` when memory sync is
-switched on for that machine (Settings → Connect, on by default). A peer that sends no `hello`, or one without `memory`,
+switched on for that machine (Settings → WinferConnect, on by default). A peer that sends no `hello`, or one without `memory`,
 is skipped. Switching it sends `hello` again. `winferd` servers are never offered memory and send no `hello`.
 
 | t | from | fields |
@@ -170,7 +170,7 @@ is skipped. Switching it sends `hello` again. `winferd` servers are never offere
 
 The receiver applies tombstones first; a deletion beats any change and tombstones are kept for good. The same entry
 changed on both sides: a hand edit beats an automatic one, else the newer revision wins, and the other text is kept as a
-conflict until the user picks one (Settings → Connect). The suggestion buffer never leaves its machine. Messages are
+conflict until the user picks one (Settings → WinferConnect). The suggestion buffer never leaves its machine. Messages are
 sealed like all others. Code: `winfer-connect/src/caps.rs`, `winfer-core/src/memory/{sync,wire}.rs`.
 
 ### Agent tools

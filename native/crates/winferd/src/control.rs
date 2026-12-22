@@ -171,7 +171,7 @@ pub fn status() -> i32 {
     println!("relay: {}", field(c, "relayUrl", "relay_url"));
     let peers = c["peers"].as_array().cloned().unwrap_or_default();
     if peers.is_empty() {
-        println!("paired machines: none (run `winferd pair <link>` with a link from winfer: Settings → Connect)");
+        println!("paired machines: none (run `winferd pair <link>` with a link from winfer: Settings → WinferConnect)");
     }
     for p in peers {
         let link = &p["link"];

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs winferd (winfer for servers) for the current user, runs it as a service and pairs it.
 #
-#   curl -fsSL https://winfer.danehub.com/install.sh | sh -s -- --pair '<link from winfer: Settings → Connect>'
+#   curl -fsSL https://winfer.danehub.com/install.sh | sh -s -- --pair '<link from winfer: Settings → WinferConnect>'
 #
 # Options:
 #   --pair <link>     pair with the winfer that made the link (prints the 6-digit code)

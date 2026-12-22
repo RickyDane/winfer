@@ -715,7 +715,7 @@ impl Root {
                         }))))))
             .child(sect(c, "Task agent").hint("What tasks start.").child(self.home_task_agent(c, cx)))
             .child(sect(c, "Memory").hint("What Jarvis remembers.").child(rows(c)
-                .child(srow(c, "Memory files").desc("Plain Markdown you can edit; your edits win. Say \"forget that\" to delete. Which machines it syncs with is set in Settings → Connect.")
+                .child(srow(c, "Memory files").desc("Plain Markdown you can edit; your edits win. Say \"forget that\" to delete. Which machines it syncs with is set in Settings → WinferConnect.")
                     .control(btn(c, "home-memory", Some(IconName::FileText), "Open memory", Btn::Plain, true).on_click(cx.listener(|this, _, _, cx| this.open_memory(cx)))))))
             // No "Open on Home": winfer always starts on the start page (thread-first).
             .child(sect(c, "Launch").child(rows(c)

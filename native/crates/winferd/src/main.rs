@@ -20,7 +20,7 @@ const HELP: &str = "winferd: winfer for servers
 
 usage:
   winferd run [--lan] [--name <name>] [--pair <link>]   run in the foreground (systemd, launchd, Docker)
-  winferd pair <link>                                    pair with a winfer desktop (Settings → Connect)
+  winferd pair <link>                                    pair with a winfer desktop (Settings → WinferConnect)
   winferd status                                         paired machines, links and panes
   winferd unpair <name>                                  forget a paired machine
   winferd mobile pair|list|revoke <name>                 pair a phone with this server (QR code), list or forget phones

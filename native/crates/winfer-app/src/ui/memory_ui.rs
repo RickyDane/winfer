@@ -211,7 +211,7 @@ impl Root {
         }
     }
 
-    /// The per-machine switch in Settings → Connect.
+    /// The per-machine switch in Settings → WinferConnect.
     pub(super) fn memory_switch(&mut self, peer: &str, on: bool, cx: &mut Context<Self>) {
         let Some(connect) = crate::connect::get() else { return };
         connect.set_memory(peer, on);
@@ -265,7 +265,7 @@ impl Root {
         open(self, me, false, cx);
     }
 
-    /// Settings → Connect: entries changed on two machines, until the user picks one.
+    /// Settings → WinferConnect: entries changed on two machines, until the user picks one.
     pub(super) fn memory_conflicts(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
         if self.memory.store.is_none() {
             if !dir().exists() {

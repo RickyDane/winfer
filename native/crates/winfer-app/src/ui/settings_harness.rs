@@ -792,7 +792,7 @@ impl Root {
         let servers = match self.server_phones(c, now, cx) {
             Some(list) => list.into_element(),
             None => empty_full(c, IconName::Server, Some("No servers yet".into()), "Pair a server under Connect; a phone paired with it follows its agents with this machine off.",
-                Some(button(c, "mobile-open-connect", None, "Open Connect", Look::Plain, true).on_click(cx.listener(|this, _, window, cx| this.open_settings_page("connect", window, cx))).into_any_element())),
+                Some(button(c, "mobile-open-connect", None, "Open WinferConnect", Look::Plain, true).on_click(cx.listener(|this, _, window, cx| this.open_settings_page("connect", window, cx))).into_any_element())),
         };
 
         page_col()

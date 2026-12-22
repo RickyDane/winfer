@@ -147,7 +147,7 @@ Get them from [**Releases**](https://github.com/RickyDane/winfer/releases/latest
 agent CLIs you already have (`claude`, `codex`, `opencode`, …) — install and log in to them first.
 
 **On a server**, `winferd` runs agents headless and pairs with your desktop. Make a pair link in
-Settings → Connect, then:
+Settings → WinferConnect, then:
 
 ```sh
 curl -fsSL https://winfer.danehub.com/install.sh | sh -s -- --pair '<pair link>'

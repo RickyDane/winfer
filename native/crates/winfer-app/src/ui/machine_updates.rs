@@ -1,6 +1,6 @@
 //! Updating the paired machines from here: their winfer or winferd and their agent CLIs
 //! (docs/connect/protocol.md, "Updates"). What each can update is asked for in the background;
-//! the updates dialog (updates_ui.rs) lists them all, Settings → Connect and the machine's menu one
+//! the updates dialog (updates_ui.rs) lists them all, Settings → WinferConnect and the machine's menu one
 //! of them.
 
 use super::machines::MachineView;
@@ -504,7 +504,7 @@ impl Root {
             .on_click(cx.listener(move |this, _, window, cx| this.update_machine(&peer, window, cx))).into_any_element())
     }
 
-    /// Settings → Connect: a machine's updates in a line, with the button; None when it's up to date.
+    /// Settings → WinferConnect: a machine's updates in a line, with the button; None when it's up to date.
     pub(super) fn updates_banner(&mut self, m: &MachineView, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.ask_updates(FRESH_SHOWN, false);
         let r = self.updates_of(&m.peer).filter(|_| m.up())?;

@@ -1,4 +1,4 @@
-//! Settings → Connect: pair with other winfer instances (desktops and servers), see their links,
+//! Settings → WinferConnect: pair with other winfer instances (desktops and servers), see their links,
 //! unpair, and this instance's name and relay (docs/plans/winfer-connect.md).
 
 use crate::theme::{H_BTN_SM, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_LG, T_MD, T_SM, T_XL, T_XS};
@@ -662,7 +662,7 @@ impl Root {
                 };
                 div().flex().flex_col().gap(px(14.0))
                     .child(super::settings_kit::card_grid(3, SP_5)
-                        .child(method("connect-m-link", IconName::Link, "Create a pair link", "Paste it into Settings → Connect on the other machine.", cx))
+                        .child(method("connect-m-link", IconName::Link, "Create a pair link", "Paste it into Settings → WinferConnect on the other machine.", cx))
                         .child(method("connect-m-paste", IconName::ClipboardPaste, "Use a link or address", "Got a link from another machine, or its host:port?", cx))
                         .child(method("connect-m-server", IconName::Server, "Add a server", "One command installs winferd over SSH or in Docker and pairs it.", cx)))
                     .child(div().flex().flex_col().gap(SP_3)
@@ -735,7 +735,7 @@ impl Root {
                 } else if side == "host" {
                     card(c).gap(px(14.0)).p(SP_7)
                         .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Paste this link on the other machine"))
-                        .child(div().text_size(T_SM).text_color(c.subtle).child("Settings → Connect → Pair a machine → Use a link, or on a server: winferd pair '<link>'. Both screens then show a code to compare."))
+                        .child(div().text_size(T_SM).text_color(c.subtle).child("Settings → WinferConnect → Pair a machine → Use a link, or on a server: winferd pair '<link>'. Both screens then show a code to compare."))
                         .child(copy_box(link.unwrap_or_default(), "connect-copy", "Pair link copied", cx))
                         .child(div().flex().items_center().gap_2().child(waiting("Waiting for the other machine…")).child(countdown).child(cancel))
                         .child(div().flex().items_center().gap(SP_3).text_size(T_XS).text_color(c.warning).child(Icon::new(IconName::TriangleAlert).size(ICON_XS)).child("Whoever has this link can pair with full control: only paste it on your own machines."))

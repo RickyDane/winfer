@@ -748,7 +748,7 @@ impl Root {
         (w, n, d, live.len())
     }
 
-    /// Opens Settings → Connect on a machine.
+    /// Opens Settings → WinferConnect on a machine.
     pub(super) fn open_machine(&mut self, peer: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.connect_page.selected = Some(peer.to_string());
         self.open_settings_page("connect", window, cx);

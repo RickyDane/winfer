@@ -40,7 +40,7 @@ const GROUPS: [(&str, &[Page]); 6] = [
     ]),
     ("Devices", &[
         ("mobile", "Mobile", IconName::Smartphone, "Watch and steer agents from your phone."),
-        ("connect", "Connect", IconName::Network, "Pair your other machines and servers."),
+        ("connect", "WinferConnect", IconName::Network, "Pair your other machines and servers."),
     ]),
     ("System", &[
         ("updates", "Updates", IconName::Download, "winfer's release channel and updates."),

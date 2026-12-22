@@ -1987,7 +1987,7 @@ impl Root {
     fn pair_tool(&mut self, a: &Value) -> Result<String, String> {
         let connect = crate::connect::get().ok_or("Winfer Connect isn't running.")?;
         if !connect.status().enabled {
-            return Err("Winfer Connect is off (Settings → Connect).".into());
+            return Err("Winfer Connect is off (Settings → WinferConnect).".into());
         }
         match a["mode"].as_str().unwrap_or_default() {
             "link" => {
@@ -1998,7 +1998,7 @@ impl Root {
                     None => cmd,
                 };
                 Ok(format!(
-                    "Pair link (one-time, 10 minutes):\n{link}\n\nTo add a server, run on it either\n  {}\nor with Docker\n  {}\nAnother winfer desktop joins with pair_machine mode \"join\" or Settings → Connect. list_machines shows it once paired.",
+                    "Pair link (one-time, 10 minutes):\n{link}\n\nTo add a server, run on it either\n  {}\nor with Docker\n  {}\nAnother winfer desktop joins with pair_machine mode \"join\" or Settings → WinferConnect. list_machines shows it once paired.",
                     named(super::settings_connect::server_command(&link, false)),
                     named(super::settings_connect::server_command(&link, true)),
                 ))
@@ -2013,11 +2013,11 @@ impl Root {
                 let nearby = connect.status().nearby;
                 let n = nearby.iter().find(|n| n.name.eq_ignore_ascii_case(wanted.trim()) || n.id == wanted).ok_or_else(|| format!("No unpaired machine called “{wanted}” on this network. Nearby: {}.", if nearby.is_empty() { "none".into() } else { nearby.iter().map(|n| n.name.clone()).collect::<Vec<_>>().join(", ") }))?;
                 connect.pair_nearby(&n.id)?;
-                Ok(format!("Asked {} to pair. Both screens now show a code: the user compares and confirms them in Settings → Connect (agents can't confirm a nearby pairing).", n.name))
+                Ok(format!("Asked {} to pair. Both screens now show a code: the user compares and confirms them in Settings → WinferConnect (agents can't confirm a nearby pairing).", n.name))
             }
             "address" => {
                 connect.pair_address(a["address"].as_str().unwrap_or_default())?;
-                Ok("Asked it to pair. Both screens show a code that the user compares and confirms in Settings → Connect.".into())
+                Ok("Asked it to pair. Both screens show a code that the user compares and confirms in Settings → WinferConnect.".into())
             }
             other => Err(format!("Unknown mode “{other}”: link, join, nearby or address.")),
         }
@@ -3289,7 +3289,7 @@ fn pairing_text(p: &winfer_connect::PairStatus) -> String {
     match p {
         PairStatus::Waiting { side: "host", .. } => "waiting for the other machine to use the pair link".into(),
         PairStatus::Waiting { .. } => "joining".into(),
-        PairStatus::Code { code, peer_name, confirmed, .. } => format!("with {peer_name}, code {code}{}", if *confirmed { " (confirmed here, waiting for the other side)" } else { ": waiting for the user to confirm in Settings → Connect" }),
+        PairStatus::Code { code, peer_name, confirmed, .. } => format!("with {peer_name}, code {code}{}", if *confirmed { " (confirmed here, waiting for the other side)" } else { ": waiting for the user to confirm in Settings → WinferConnect" }),
         PairStatus::Done { peer_name } => format!("paired with {peer_name}"),
         PairStatus::Failed { error } => format!("failed: {error}"),
     }

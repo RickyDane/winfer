@@ -2421,7 +2421,7 @@ impl Root {
     }
 
     /// Quiet utility strip (Sessions · Review · History · Add workspace) above logo, version,
-    /// update button, theme toggle and settings.
+    /// update button, theme toggle, WinferConnect and settings.
     fn render_sidebar_footer(&self, rail: bool, review_count: usize, settings_tip: &str, c: Colors, cx: &mut Context<Self>) -> Div {
         let s = self.state.read(cx);
         let keys = |cmd: Command| commands::keys_for(&cmd, s);
@@ -2484,10 +2484,14 @@ impl Root {
             .tooltip(move |window, cx| Tooltip::new(settings_tip.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(None), window, cx)))
             .child(Icon::new(crate::assets::AppIcon::Gear).size(crate::theme::ICON_SM));
+        let connect_button = icon_button("connect-button")
+            .tooltip(move |window, cx| Tooltip::new("WinferConnect").build(window, cx))
+            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(Some("connect".into())), window, cx)))
+            .child(Icon::new(IconName::Network).size(ICON_SM));
         let logo = img(LOGO.clone()).size(H_BTN).flex_shrink_0().rounded(R_MD).object_fit(ObjectFit::Cover);
         if rail {
             return div().flex().flex_col().items_center().gap_1().py_2()
-                .child(logo).children(update_button).child(settings_button);
+                .child(logo).children(update_button).child(connect_button).child(settings_button);
         }
         // Three equal-width icon buttons (mockup `.foot .icons`).
         let strip_button = move |id: &'static str| icon_button(id).flex_1().w_auto();
@@ -2534,6 +2538,7 @@ impl Root {
                     .children(update_button.map(|b| b.ml(SP_3)))
                     .child(div().flex_1())
                     .child(theme_button)
+                    .child(connect_button)
                     .child(settings_button),
             )
     }
