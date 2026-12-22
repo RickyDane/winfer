@@ -728,7 +728,7 @@ impl Root {
         let sessions = self.machine_sessions(&m.peer);
         let providers = self.connect.mirrors.get(&m.peer).map(|mi| mi.providers.iter().map(|(id, _)| id.clone()).collect()).unwrap_or_default();
         let rtt: Vec<f32> = self.connect.machines.peers.get(&m.peer).map(|l| l.rtt.iter().rev().take(40).rev().cloned().collect()).unwrap_or_default();
-        MachineCard { root: cx.entity().downgrade(), m: m.clone(), c, sessions, providers, rtt }
+        MachineCard { root: cx.entity().downgrade(), m: m.clone(), c, sessions, providers, rtt, closed: false }
     }
 
     /// A machine's sessions: (working, needing you, done, all of them).
@@ -771,9 +771,16 @@ pub struct MachineCard {
     sessions: (usize, usize, usize, usize),
     providers: Vec<String>,
     rtt: Vec<f32>,
+    /// Something on it was clicked: it draws nothing until the tooltip goes with the pointer.
+    closed: bool,
 }
 
 impl MachineCard {
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.closed = true;
+        cx.notify();
+    }
+
     /// The card as a hover popover's view, kept current while it's up.
     pub(super) fn open(&self, cx: &mut App) -> AnyView {
         let card = self.clone();
@@ -791,6 +798,9 @@ impl MachineCard {
 
     /// Takes the machine as it's known now, and has its numbers asked for often.
     fn reread(&mut self, cx: &mut Context<Self>) {
+        if self.closed {
+            return;
+        }
         let (peer, c) = (self.m.peer.clone(), self.c);
         let fresh = self.root.update(cx, |root, cx| {
             root.watch_machines(cx);
@@ -880,6 +890,9 @@ pub(super) fn with_card(el: Stateful<Div>, name: &str, c: Colors) -> Stateful<Di
 
 impl Render for MachineCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.closed {
+            return div().into_any_element();
+        }
         let (c, m) = (self.c, &self.m);
         let now = now_ms();
         let stats = m.stats().cloned();
@@ -903,7 +916,8 @@ impl Render for MachineCard {
                 .hover(move |d| d.bg(c.active).text_color(c.fg))
                 .child(Icon::new(icon).size(px(15.0)))
                 .child(label)
-                .on_click(cx.listener(move |_, _, window, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close(cx);
                     let peer = peer.clone();
                     let _ = root.update(cx, |root, cx| root.machine_card_action(id, &peer, window, cx));
                 }))
@@ -939,12 +953,14 @@ impl Render for MachineCard {
                 div().flex().items_center().gap(SP_3).px(SP_6).py(SP_4).border_t_1().border_color(c.border).text_size(T_XS).text_color(c.subtle)
                     .child(Icon::new(if m.update.is_some() { IconName::CircleArrowUp } else { IconName::Clock }).size(px(12.0)))
                     .child(div().flex_1().child(text))
-                    .child(div().id("card-details").cursor_pointer().text_color(c.accent).hover(|d| d.opacity(0.8)).child("Details →")
-                        .on_click(cx.listener(move |_, _, window, cx| {
+                    .child(div().id("card-details").debug_selector(|| "card-details".into()).cursor_pointer().text_color(c.accent).hover(|d| d.opacity(0.8)).child("Details →")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close(cx);
                             let peer = peer.clone();
                             let _ = root.update(cx, |root, cx| root.open_machine(&peer, window, cx));
                         })))
             })
+            .into_any_element()
     }
 }
 
@@ -974,8 +990,59 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{MachineInfo, Stats, battery_text, uptime};
+    use super::{MachineCard, MachineInfo, MachineView, Reach, Stats, battery_text, uptime};
     use serde_json::{Value, json};
+    use std::time::Duration;
+
+    struct Chip(MachineCard);
+
+    impl gpui_kit::Render for Chip {
+        fn render(&mut self, _: &mut gpui_kit::Window, _: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
+            use gpui_kit::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, px};
+            let card = self.0.clone();
+            div().size_full().child(div().id("chip").debug_selector(|| "chip".into()).w(px(80.0)).h(px(20.0)).hoverable_tooltip(move |_, cx| card.open(cx)))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_the_card_puts_it_away(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Modifiers, VisualTestContext, point, px};
+        cx.update(gpui_kit::component::init);
+        let m = MachineView {
+            peer: "p".into(), name: "Laptop".into(), server: false, reach: Reach::Up, via: Some("LAN"), rtt: Some(4), last_seen: None, error: None,
+            relay_connected: true, created_at: 0, notify: false, memory: false, info: None, update: None, docker: false, up_since: None,
+        };
+        let card = MachineCard { root: gpui_kit::WeakEntity::new_invalid(), m, c: crate::theme::colors("dark"), sessions: (0, 0, 0, 0), providers: Vec::new(), rtt: Vec::new(), closed: false };
+        let (_, vcx) = cx.add_window_view(|_, _| Chip(card));
+        // Lets the tooltip's delays pass, then draws.
+        fn settle(vcx: &mut VisualTestContext) {
+            vcx.executor().advance_clock(Duration::from_secs(2));
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        fn hover_chip(vcx: &mut VisualTestContext) {
+            let chip = vcx.debug_bounds("chip").expect("chip drawn");
+            vcx.simulate_mouse_move(chip.center(), None, Modifiers::none());
+            settle(vcx);
+        }
+        settle(vcx);
+        hover_chip(vcx);
+        let details = vcx.debug_bounds("card-details").expect("card opens on hover");
+        vcx.simulate_mouse_move(details.center(), None, Modifiers::none());
+        settle(vcx);
+        assert!(vcx.debug_bounds("card-details").is_some(), "the card stays under the pointer");
+
+        vcx.simulate_click(details.center(), Modifiers::none());
+        settle(vcx);
+        assert!(vcx.debug_bounds("card-details").is_none(), "the card goes with the click");
+
+        vcx.simulate_mouse_move(point(px(900.0), px(700.0)), None, Modifiers::none());
+        settle(vcx);
+        hover_chip(vcx);
+        assert!(vcx.debug_bounds("card-details").is_some(), "the next hover opens it again");
+    }
 
     #[test]
     fn parses_what_a_machine_says() {
