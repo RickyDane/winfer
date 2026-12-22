@@ -36,6 +36,15 @@ pub fn cut(window: &Window, hole: Hole) {
     HOLES.with_borrow_mut(|h| h.insert(window.window_handle().window_id(), hole));
 }
 
+/// The view that [`cut`]s the hole, to draw in a window with a [`root_background`]. GPUI Fast
+/// (Windows) draws a view that didn't change again without visiting it: the frame would end up without
+/// a hole, and the page out of the window until the view next changed. Updated while the window's
+/// own view renders, it's visited whenever that is, and the other way round.
+pub fn cutter<V: 'static>(view: &Entity<V>, cx: &mut App) -> Entity<V> {
+    view.update(cx, |_, _| {});
+    view.clone()
+}
+
 /// A window's outermost background, its first child: every frame starts without a hole, and the
 /// page is put in (or away from) the one the frame ended up with.
 pub fn root_background(color: Hsla) -> impl IntoElement {
@@ -113,8 +122,38 @@ fn round(hole: &Hole, color: Hsla, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's `test` attribute would stand in for the plain one.
-    use super::around;
-    use gpui_kit::{Bounds, Edges, Pixels, point, px, size};
+    use super::{HOLES, Hole, around, cut, cutter, root_background};
+    use gpui_kit::{AppContext as _, Bounds, Context, Edges, Entity, IntoElement, ParentElement as _, Pixels, Render, Styled as _, TestAppContext, Window, black, canvas, div, point, px, size};
+
+    struct Page;
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            canvas(|bounds, window, _| cut(window, Hole { target: "tab".into(), bounds, radius: px(0.0) }), |_, _, _, _| {}).size_full()
+        }
+    }
+
+    struct Around(Entity<Page>);
+
+    impl Render for Around {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(root_background(black())).child(cutter(&self.0, cx))
+        }
+    }
+
+    /// GPUI Fast (Windows) skips views that didn't change.
+    #[gpui_kit::test]
+    fn the_hole_stays_when_only_the_window_around_the_page_draws_again(cx: &mut TestAppContext) {
+        let (around, cx) = cx.add_window_view(|_, cx| Around(cx.new(|_| Page)));
+        let holes = || HOLES.with_borrow(|h| h.len());
+        cx.run_until_parked();
+        assert_eq!(holes(), 1);
+        for _ in 0..2 {
+            around.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert_eq!(holes(), 1);
+        }
+    }
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))

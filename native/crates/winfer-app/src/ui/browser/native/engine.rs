@@ -20,7 +20,7 @@ mod guard;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{cover, paints_still, toasts_at};
+pub use windows::{cover, paints_still, shielded, toasts_at};
 
 #[cfg(target_os = "macos")]
 const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
@@ -258,6 +258,10 @@ pub fn settle(window: &Window, hole: Option<Hole>) {
     if before == next {
         return;
     }
+    #[cfg(windows)]
+    if before.as_ref().map(|b| &b.target) != next.as_ref().map(|n| &n.target) {
+        windows::swapped(id, next.is_none());
+    }
     // Another window may show it by now.
     let gone = before.filter(|b| next.as_ref().is_none_or(|n| n.target != b.target) && !PLACED.with_borrow(|p| p.values().any(|o| o.target == b.target)));
     winfer_cef::on_main(move || {
@@ -330,6 +334,10 @@ pub fn watch(window: &mut Window) {
     #[cfg(not(windows))]
     let _ = window;
 }
+
+/// Whether the window has something unseen over all of it, for a resize (Windows).
+#[cfg(not(windows))]
+pub fn shielded(_: &Window, _: bool) {}
 
 /// Whether the window is composed for a page, so one can show in it.
 #[cfg(windows)]

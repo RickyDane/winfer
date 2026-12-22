@@ -28,6 +28,7 @@ pub fn backdrop(_: &Window, _: Hsla) {}
 pub fn settle(_: &Window, _: Option<Hole>) {}
 pub fn mouse(_: &mut Window, _: Hitbox, _: bool) {}
 pub fn watch(_: &mut Window) {}
+pub fn shielded(_: &Window, _: bool) {}
 pub fn page_on_top(_: &Window) -> bool {
     false
 }

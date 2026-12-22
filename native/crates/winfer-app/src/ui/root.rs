@@ -1465,7 +1465,7 @@ impl Root {
         let c = theme::colors(&self.state.read(cx).theme);
         let sans = crate::fonts::sans(cx);
         if panel == SidePanel::Browser {
-            return div().size_full().child(super::hole::root_background(c.panel)).text_color(c.fg).font_family(sans).child(self.browser.clone()).into_any_element();
+            return div().size_full().child(super::hole::root_background(c.panel)).text_color(c.fg).font_family(sans).child(super::hole::cutter(&self.browser, cx)).into_any_element();
         }
         let body: AnyElement = match panel {
             SidePanel::Viewer => {
@@ -1809,7 +1809,7 @@ impl Root {
                     .child(div().id("dock-panel-back").rounded_md().border_1().border_color(c.edge).px_3().py_1().cursor_pointer().text_color(c.fg).hover(move |d| d.bg(c.hover))
                         .on_click(cx.listener(move |this, _, _, cx| this.dock_panel(panel, cx))).child("Dock it back")))
                 .into_any_element(),
-            SidePanel::Browser => self.browser.clone().into_any_element(),
+            SidePanel::Browser => super::hole::cutter(&self.browser, cx).into_any_element(),
             SidePanel::Viewer => self.viewer.clone().into_any_element(),
             SidePanel::Terminal => self.render_side_terminal(&c, cx),
             SidePanel::Device => self.android.clone().into_any_element(),
@@ -3154,6 +3154,8 @@ impl Render for Root {
         let toasts = self.render_toasts(&c, shadow, cx);
         #[cfg(windows)]
         self.browser.update(cx, |b, cx| b.show_toasts(toasts.is_some().then(|| window.viewport_size()), window, cx));
+        // Nothing to see, so the page stays live under it (a dragged pane shows over the page).
+        super::browser::native::shielded(window, matches!(self.drag, Some(Drag::Sidebar | Drag::SidePanel | Drag::Gutter(_))));
         let drag_shield = match &self.drag {
             Some(Drag::Pane { active: true, .. }) => Some(CursorStyle::ClosedHand),
             Some(Drag::Sidebar | Drag::SidePanel) => Some(CursorStyle::ResizeLeftRight),

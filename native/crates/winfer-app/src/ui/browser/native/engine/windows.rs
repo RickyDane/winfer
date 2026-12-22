@@ -45,12 +45,16 @@ struct Still {
     live: bool,
     /// The capture asked for last.
     asked: u64,
+    /// Another page shows than when it was asked for: one is due of this one ([`swapped`]).
+    stale: bool,
     /// A look at the next frame is due.
     checking: bool,
     /// A timer looks again while the page is covered.
     polling: bool,
-    /// The page's hitbox and place, as last painted.
+    /// The page's hitbox and place, as last painted; None once the window shows no page.
     page: Option<(Hitbox, Bounds<Pixels>)>,
+    /// The window has something unseen over all of it ([`shielded`]).
+    shielded: bool,
 }
 
 thread_local! {
@@ -140,6 +144,27 @@ pub fn toasts_at(window: WindowId, bounds: Option<Bounds<Pixels>>) {
     WINDOWS.with_borrow_mut(|w| _ = w.get_mut(&window).map(|c| c.toasts = bounds));
 }
 
+/// Whether `window` has something unseen over all of it, which keeps the mouse for a resize: what it
+/// hides from [`covered`] stays as it was, or the page would turn into a still for every resize.
+pub fn shielded(window: &Window, shielded: bool) {
+    WINDOWS.with_borrow_mut(|w| _ = w.get_mut(&window.window_handle().window_id()).map(|c| c.still.shielded = shielded));
+}
+
+/// The window shows another page, or none (`gone`): the still is of the one before.
+pub fn swapped(id: WindowId, gone: bool) {
+    WINDOWS.with_borrow_mut(|w| {
+        let Some(s) = w.get_mut(&id).map(|c| &mut c.still) else { return };
+        s.image = None;
+        s.painted = false;
+        // A capture under way is of the page before, too.
+        s.asked += 1;
+        s.stale = s.covered && !gone;
+        if gone {
+            s.page = None;
+        }
+    });
+}
+
 /// The frame `window` draws has the still of its page, which then makes way.
 pub fn paints_still(window: &Window) -> bool {
     WINDOWS.with_borrow(|w| w.get(&window.window_handle().window_id()).is_some_and(|c| c.still.covered && c.still.image.is_some()))
@@ -170,7 +195,7 @@ fn compose(window: &mut Window) -> anyhow::Result<Composed> {
         _page: page,
         content: content.id(),
         base: composition.base_surface(),
-        still: Still { covered: false, image: None, painted: false, live: true, asked: 0, checking: false, polling: false, page: None },
+        still: Still { covered: false, image: None, painted: false, live: true, asked: 0, stale: false, checking: false, polling: false, page: None, shielded: false },
         toasts: None,
     })
 }
@@ -236,13 +261,17 @@ pub fn watch(window: &mut Window) {
 }
 
 fn check(id: WindowId, window: &mut Window, cx: &mut App) {
-    let page = WINDOWS.with_borrow(|w| w.get(&id).and_then(|c| Some((c.still.page.clone()?, c.toasts))));
-    let covered = page.as_ref().is_some_and(|((hitbox, rect), toasts)| covered(window, hitbox, *rect, *toasts));
+    let page = WINDOWS.with_borrow(|w| w.get(&id).and_then(|c| Some((c.still.page.clone()?, c.toasts, c.still.shielded.then_some(c.still.covered)))));
+    let covered = page.as_ref().is_some_and(|((hitbox, rect), toasts, before)| before.unwrap_or_else(|| covered(window, hitbox, *rect, *toasts)));
     let mut capture = None;
     let changed = WINDOWS.with_borrow_mut(|w| {
         let Some(c) = w.get_mut(&id) else { return false };
         let s = &mut c.still;
         s.checking = false;
+        if covered && std::mem::take(&mut s.stale) {
+            s.asked += 1;
+            capture = Some((c.layer.host() as usize, s.asked));
+        }
         if covered == s.covered {
             // The still is on screen now: the page makes way.
             if covered && s.painted && s.live {
@@ -261,6 +290,7 @@ fn check(id: WindowId, window: &mut Window, cx: &mut App) {
             }
         }
         s.covered = covered;
+        s.stale = false;
         if covered {
             if !std::mem::replace(&mut s.polling, true) {
                 poll(id, window, cx);
