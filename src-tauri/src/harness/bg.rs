@@ -95,7 +95,7 @@ pub fn mcp_tool(read_only: bool) -> Value {
             "description": { "type": "string", "description": "start: always give one: what it's for, in a sentence (not the command)" },
             "id": { "type": "string", "description": "read/stop: the task id start returned" },
             "until": { "type": "string", "description": "read (or start): wait until the output has this text; a|b for either" },
-            "wait": { "type": "integer", "description": "read (or start): wait up to this many ms for output (max 290000)" }
+            "wait": { "type": "integer", "description": "read (or start): wait up to this many ms (max 290000) for until or the exit; without until, only until output pauses" }
         }, "required": ["action"] }
     })
 }
@@ -352,6 +352,9 @@ const READ_MAX: usize = 4_000;
 const READ_LINES: usize = 40;
 /// Longest a read may wait.
 const WAIT_MAX: u64 = 600_000;
+/// A read without a marker returns once there's output and nothing was added for this long: long
+/// enough that a server's lines while it starts come in one read.
+const SETTLED: Duration = Duration::from_millis(1500);
 
 /// Tasks the app keeps itself (the native app's persistent watchers), as `(action, id, owner)`:
 /// asked first about a `read` or `stop`, and for more lines of a `list`. None: not one of theirs.
@@ -474,6 +477,8 @@ fn read(id: &str, args: &Value, stop: &AtomicBool) -> Outcome {
     // A marker without a wait still waits a while for it.
     let wait = if !until.is_empty() && wait.is_zero() { Duration::from_secs(120) } else { wait };
     let started = Instant::now();
+    // The unread output, read again only when the log grew, and when it last did.
+    let (mut new, mut size, mut grew) = (String::new(), 0, started);
     loop {
         let (log, seen, done) = {
             let mut all = tasks().lock().unwrap();
@@ -481,10 +486,15 @@ fn read(id: &str, args: &Value, stop: &AtomicBool) -> Outcome {
             poll(task);
             (task.log.clone(), task.seen, task.exit.is_some())
         };
-        let new = read_from(&log, seen);
+        let now = std::fs::metadata(&log).map_or(0, |m| m.len());
+        if now != size {
+            (new, size, grew) = (read_from(&log, seen), now, Instant::now());
+        }
         let hit = until.iter().any(|u| new.contains(u));
+        // Without a marker, output that has come to rest is what there is to see.
+        let settled = until.is_empty() && !new.trim().is_empty() && grew.elapsed() >= SETTLED;
         let out_of_time = started.elapsed() >= wait || stop.load(Ordering::Relaxed);
-        if hit || done || out_of_time || (until.is_empty() && !new.is_empty() && wait.is_zero()) {
+        if hit || done || settled || out_of_time {
             let mut all = tasks().lock().unwrap();
             let Some(task) = all.get_mut(id) else { return Outcome::err(format!("{id} was stopped")) };
             task.seen = seen + new.len() as u64;
@@ -650,6 +660,23 @@ mod tests {
         let st = call(json!({ "action": "stop", "id": id }));
         assert!(st.ok && st.output.contains("stopped"), "{}", st.output);
         assert!(!call(json!({ "action": "list" })).output.contains(&format!("{id} ")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_without_a_marker_ends_once_the_output_pauses() {
+        let t = Instant::now();
+        let s = call(json!({ "action": "start", "cmd": "echo one; sleep 0.5; echo two; sleep 30; echo late", "wait": 20000 }));
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(s.output.contains("one\ntwo") && s.output.contains("running"), "{}", s.output);
+        let id = id_of(&s);
+        // No output at all: the whole wait; and a marker is waited for however quiet it is.
+        for args in [json!({ "action": "read", "id": id, "wait": 2000 }), json!({ "action": "read", "id": id, "wait": 2000, "until": "late" })] {
+            let t = Instant::now();
+            assert!(call(args).output.contains("(no new output)"));
+            assert!(t.elapsed() >= Duration::from_secs(2));
+        }
+        call(json!({ "action": "stop", "id": id }));
     }
 
     #[test]

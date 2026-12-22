@@ -1789,9 +1789,15 @@ pub fn kill_orphans(app: &AppHandle) {
     }
 }
 
+/// The Playwright MCP server agents get. A fixed version: its tool list is in
+/// `playwright-tools.json`, so agents know the tools without it running (`mcp_filter.rs`), and
+/// npx needn't ask the registry for the latest one at every start. After changing it, run the
+/// ignored test `playwright_lists_the_tools_we_say` and update the list.
+pub const PLAYWRIGHT: &str = "@playwright/mcp@0.0.88";
+
 /// Playwright MCP server attached to the workspace browser.
 pub fn playwright_server(cdp_url: &str) -> crate::mcp::Server {
-    let npx_args = ["-y", "@playwright/mcp@latest", "--cdp-endpoint", cdp_url].map(String::from);
+    let npx_args = ["-y", PLAYWRIGHT, "--cdp-endpoint", cdp_url].map(String::from);
     // npx is a .cmd shim on Windows, which agents can only start through cmd.
     let (command, args) = if cfg!(windows) {
         ("cmd", [vec!["/c".into(), "npx".into()], npx_args.to_vec()].concat())

@@ -118,9 +118,22 @@ pub fn args(opts: &Opts) -> Vec<String> {
         args.extend(["--append-system-prompt".into(), system]);
     }
     if !opts.mcp.is_empty() {
-        args.extend(["--mcp-config".into(), json!({ "mcpServers": opts.mcp }).to_string()]);
+        args.extend(["--mcp-config".into(), json!({ "mcpServers": on_demand(opts.mcp.clone()) }).to_string()]);
     }
     args
+}
+
+/// Claude Code puts only the names of MCP tools in the context and loads one when it's needed
+/// (its tool search): winfer's servers are told, so the tools agents use most come loaded.
+fn on_demand(mut servers: serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let ours = |s: &Value| s["args"].as_array().is_some_and(|a| a.first().is_some_and(|x| x == "mcp-stdio" || x == "mcp-filter"));
+    for s in servers.values_mut().filter(|s| ours(s)) {
+        if !s["env"].is_object() {
+            s["env"] = json!({});
+        }
+        s["env"][crate::mcp::ON_DEMAND_ENV] = json!("1");
+    }
+    servers
 }
 
 /// AskUserQuestion's input with the user's answers, which it takes as `answers`: question → answer.
@@ -397,8 +410,6 @@ const ENV: &[(&str, &str)] = &[
     ("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true"),
     // Headless Claude Code has no plan tool unless asked for one (TaskCreate/TaskUpdate).
     ("CLAUDE_CODE_ENABLE_TODO_TOOLS", "true"),
-    // MCP tools load directly with their descriptions, not deferred behind ToolSearch.
-    ("ENABLE_TOOL_SEARCH", "false"),
 ];
 
 /// [`ENV`] plus the subagents' model: Claude Code's default for subagents a spawn (or an agent
@@ -2160,9 +2171,14 @@ mod tests {
         };
         // winfer's MCP server (computer_screenshot's pictures come through it) reaches Claude Code.
         opts.mcp.insert("winfer".into(), json!({ "command": "/app/winfer", "args": ["mcp-stdio"] }));
+        opts.mcp.insert("theirs".into(), json!({ "command": "npx", "args": ["some-server"] }));
         let cfg = args(&opts);
         let at = cfg.iter().position(|a| a == "--mcp-config").unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&cfg[at + 1]).unwrap()["mcpServers"]["winfer"]["args"], json!(["mcp-stdio"]));
+        let servers = serde_json::from_str::<Value>(&cfg[at + 1]).unwrap()["mcpServers"].clone();
+        assert_eq!(servers["winfer"]["args"], json!(["mcp-stdio"]));
+        // winfer's marks its core tools; the user's own servers are left as they are.
+        assert_eq!(servers["winfer"]["env"], json!({ crate::mcp::ON_DEMAND_ENV: "1" }));
+        assert!(servers["theirs"].get("env").is_none());
         // Nothing trims its tools, prompt, settings or MCP servers.
         for flag in ["--tools", "--system-prompt", "--setting-sources", "--strict-mcp-config", "--disable-slash-commands", "--add-dir"] {
             assert!(!cfg.iter().any(|a| a == flag), "{flag}");

@@ -63,6 +63,27 @@ describe("agent MCP tools", () => {
     await expect(call("read_pane", { pane: 7 })).rejects.toThrow("No pane 7");
   });
 
+  it("waits for a pane's agent to stop working", async () => {
+    vi.useFakeTimers();
+    try {
+      const setStatus = (status: "working" | "done") =>
+        useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, panes: w.panes.map((p) => (p.id === "p-2" ? { ...p, status } : p)) })) }));
+      setStatus("working");
+      const read = call("read_pane", { pane: 2, wait: 60_000 });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(terminal.readTerminal).not.toHaveBeenCalled();
+      setStatus("done");
+      await vi.advanceTimersByTimeAsync(250);
+      expect(await read).toBe("[done after 10s]\n$ npm test\n12 passing");
+      setStatus("working");
+      const long = call("read_pane", { pane: 2, wait: 3000 });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(await long).toMatch(/^\[still working after 3s\]/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("sends messages but not to itself", async () => {
     await call("send_to_pane", { pane: "2", text: "run the tests" });
     expect(terminal.sendText).toHaveBeenCalledWith("p-2", "run the tests");

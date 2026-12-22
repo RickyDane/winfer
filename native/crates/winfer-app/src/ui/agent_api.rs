@@ -78,7 +78,15 @@ pub fn answers_text(questions: &[Ask], answers: &[String]) -> String {
 
 pub const DISMISSED: &str = "The user dismissed the questions without answering. Don't ask again; go on with your best judgement or ask in plain text.";
 
+/// Lines to put above a call's reply, by call: how a `read_pane` that waited ended.
+static NOTES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
 pub(super) fn respond(id: &str, ok: bool, text: String) {
+    let note = {
+        let mut notes = NOTES.lock().unwrap();
+        notes.iter().position(|(call, _)| call == id).map(|i| notes.swap_remove(i).1)
+    };
+    let text = note.map_or(text.clone(), |note| format!("{note}\n{text}"));
     if let Ok(reply) = serde_json::from_value(json!({ "ok": ok, "text": text })) {
         mcp::mcp_respond(id.to_string(), reply);
     }
@@ -132,6 +140,13 @@ pub(super) fn resolve_any(s: &AppState, ws: &Workspace, reference: &Value) -> Re
 fn describe(state: &AppState, ws: &Workspace, pane: &Pane) -> String {
     let index = order(ws).iter().position(|p| p.id == pane.id).unwrap_or(0) + 1;
     format!("pane {index} ({})", state.provider_name(&pane.provider))
+}
+
+/// The pane a waiting `read_pane` reads, by its id: here, or on a paired machine.
+#[derive(Debug, PartialEq)]
+enum ReadTarget {
+    Here(String),
+    There { peer: String, name: String, id: String },
 }
 
 /// The reply a tool gave, or a call that finishes later (`open_url`, `ask_user`).
@@ -209,6 +224,7 @@ impl Root {
                 if super::split_threads::offered(self.split_caller(pane_id, cx)) {
                     tools.push(super::split_threads::tool());
                 }
+                let everyones = tools.len();
                 // Home's orchestrators also get Home's task tools and winfer's UI actions.
                 if home.is_some() {
                     tools.push(winfer_core::question::tool());
@@ -219,6 +235,11 @@ impl Root {
                     tools.extend(super::desktop_ui::agent_tools());
                     tools.extend(super::proactive_ui::agent_tools());
                     tools.extend(super::observe_ui::agent_tools());
+                }
+                // An orchestrator works with these all the time, and answers by voice: none of
+                // them waits behind a tool search.
+                tools[everyones..].iter_mut().for_each(mcp::always_load);
+                if home == Some(HomePane::Conductor) {
                     // "Local only": the rest isn't offered at all.
                     if crate::local_tier::on() {
                         winfer_core::jarvis_policy::CapabilityProfile::local(false).retain_offered(tools);
@@ -251,6 +272,13 @@ impl Root {
             }
             Err(reply) => return Outcome::Done(reply),
         };
+        if tool == "read_pane"
+            && let Some(wait) = mcp::PaneWait::of(a)
+            && let Some(target) = self.read_target(pane_id, a, cx)
+        {
+            self.read_later(call, pane_id, a, target, wait, window, cx);
+            return Outcome::Later;
+        }
         if super::memory_ui::is_tool(tool) {
             return Outcome::Done(self.memory_tool(pane_id, tool, a, cx));
         }
@@ -462,7 +490,7 @@ impl Root {
                 cx.notify();
                 Outcome::Later
             }
-            t if self.run_plugin_agent_tool(call, t, a.clone(), pane_id, cx) => Outcome::Later,
+            t if self.run_plugin_agent_tool(call, t, a.clone(), &ws, &me, &who) => Outcome::Later,
             _ => Outcome::Done(self.run_sync_tool(tool, &ws, &me, a, &who, cx)),
         }
     }
@@ -503,6 +531,79 @@ impl Root {
                 .map(|ws| (ws.clone(), ws.panes.iter().find(|p| p.id == pane_id).cloned().unwrap()))
                 .ok_or_else(|| "The calling pane isn't open in winfer anymore.".to_string()),
         }
+    }
+
+    /// The pane a `read_pane` call means; None when there's none (the read says why).
+    fn read_target(&self, pane_id: &str, a: &Value, cx: &App) -> Option<ReadTarget> {
+        let a = self.normalize_pane_ref(a);
+        if let Some(remote) = self.remote_ref(&a["pane"]) {
+            let (peer, n, name) = remote.ok()?;
+            let id = self.remote_order(&peer).get(n.parse::<usize>().ok()?.checked_sub(1)?)?.id.clone();
+            return Some(ReadTarget::There { peer, name, id });
+        }
+        let (ws, _) = self.caller(pane_id, &a, cx).ok()?;
+        resolve_any(self.state.read(cx), &ws, &a["pane"]).ok().map(|(_, p)| ReadTarget::Here(p.id))
+    }
+
+    /// Where `target` is now (numbers move as panes open and close) and its status; None once
+    /// it's closed.
+    fn find_target(&self, target: &ReadTarget, cx: &App) -> Option<(String, AgentStatus)> {
+        match target {
+            ReadTarget::Here(id) => {
+                let ws = self.state.read(cx).workspaces.iter().find(|w| w.panes.iter().any(|p| p.id == *id))?;
+                let order = order(ws);
+                let i = order.iter().position(|p| p.id == *id)?;
+                Some((format!("{}/{}", ws.name, i + 1), order[i].status))
+            }
+            ReadTarget::There { peer, name, id } => {
+                let order = self.remote_order(peer);
+                let i = order.iter().position(|p| p.id == *id)?;
+                Some((format!("{name}:{}", i + 1), order[i].status))
+            }
+        }
+    }
+
+    /// `read_pane` with `wait`: reads once the pane's agent stops working. The status is this
+    /// machine's, or what the pane's machine last said (it tells us of every change).
+    #[allow(clippy::too_many_arguments)]
+    fn read_later(&mut self, call: &str, pane_id: &str, a: &Value, target: ReadTarget, mut wait: mcp::PaneWait, window: &mut Window, cx: &mut Context<Self>) {
+        let (call, pane_id, mut a) = (call.to_string(), pane_id.to_string(), a.clone());
+        if let Some(a) = a.as_object_mut() {
+            a.remove("wait");
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let read = this.update_in(cx, |this, window, cx| {
+                    let Some((at, status)) = this.find_target(&target, cx) else {
+                        respond(&call, false, "That pane was closed.".to_string());
+                        return true;
+                    };
+                    if !wait.poll(status_name(status)) {
+                        return false;
+                    }
+                    // Its own workspace may share its name with another: the number as given is
+                    // used while it still means this pane.
+                    if this.read_target(&pane_id, &a, cx).as_ref() != Some(&target) {
+                        a["pane"] = json!(at);
+                        if this.read_target(&pane_id, &a, cx).as_ref() != Some(&target) {
+                            respond(&call, false, "That pane moved while waiting. list_panes shows where it is now.".to_string());
+                            return true;
+                        }
+                    }
+                    NOTES.lock().unwrap().push((call.clone(), wait.note(status_name(status))));
+                    match this.run_tool(&call, "read_pane", &pane_id, &a, window, cx) {
+                        Outcome::Done(result) => respond(&call, result.is_ok(), result.unwrap_or_else(|e| e)),
+                        Outcome::Later => {}
+                    }
+                    true
+                });
+                if !matches!(read, Ok(false)) {
+                    return;
+                }
+                cx.background_executor().timer(mcp::PANE_POLL).await;
+            }
+        })
+        .detach();
     }
 
     /// `pane` given as "machine/workspace/N" → "machine:N" in that machine's numbering.

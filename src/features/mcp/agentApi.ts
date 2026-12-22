@@ -77,6 +77,28 @@ const findPane = (id: string) => useWorkspaces.getState().workspaces.flatMap((w)
 const VOICE = "Live voice";
 const who = (ws: Workspace, self: Pane | null) => (self ? describe(ws, self) : VOICE);
 
+/**
+ * `read_pane` with `wait` (ms): resolves once the pane's agent stops working, with a line saying
+ * so. The same rules as `PaneWait` in src-tauri/src/mcp.rs.
+ */
+async function untilStopped(paneId: string, wait: number): Promise<string> {
+  const max = Math.min(wait, 290_000);
+  const started = Date.now();
+  let worked = false;
+  for (;;) {
+    const status = findPane(paneId)?.status;
+    if (!status) throw new ToolError("That pane was closed.");
+    worked ||= status === "working";
+    const waited = Date.now() - started;
+    // An agent that was just started or messaged takes a moment to report that it's working.
+    if (waited >= max || (status !== "working" && (worked || waited >= 5000))) {
+      const secs = Math.floor(waited / 1000);
+      return status === "working" ? `[still working after ${secs}s]` : `[${status} after ${secs}s]`;
+    }
+    await new Promise((done) => setTimeout(done, 250));
+  }
+}
+
 /** `self` is the calling pane, or null for live voice. */
 async function runWorkspaceTool(ws: Workspace, self: Pane | null, tool: string, a: Record<string, unknown>): Promise<string> {
   const s = useWorkspaces.getState();
@@ -101,9 +123,10 @@ async function runWorkspaceTool(ws: Workspace, self: Pane | null, tool: string, 
     case "read_pane": {
       const pane = resolve(ws, a.pane);
       const lines = Math.min(400, Math.max(1, Number(a.lines ?? 80)));
+      const note = Number(a.wait) > 0 ? `${await untilStopped(pane.id, Number(a.wait))}\n` : "";
       const text = readTerminal(pane.id, lines);
       if (text === null) throw new ToolError(`${describe(ws, pane)} hasn't started yet.`);
-      return text || "(no output yet)";
+      return note + (text || "(no output yet)");
     }
     case "send_to_pane": {
       const pane = resolve(ws, a.pane);

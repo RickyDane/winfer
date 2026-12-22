@@ -1631,7 +1631,15 @@ impl Host {
                     ws.and_then(|w| n.and_then(|n| ordered(w).get((n as usize).wrapping_sub(1)).map(|p| p.id.clone())))
                 };
                 match id {
-                    Some(id) => self.remote_tool("", tool, &json!({"pane": id, "lines": a["lines"], "text": a["text"], "answers": a["answers"]})),
+                    Some(id) => {
+                        let args = json!({"pane": id, "lines": a["lines"], "text": a["text"], "answers": a["answers"]});
+                        if tool == "read_pane"
+                            && let Some(wait) = mcp::PaneWait::of(a)
+                        {
+                            return read_later(call, id, args, wait);
+                        }
+                        self.remote_tool("", tool, &args)
+                    }
                     None => Err("No such pane. list_panes shows them.".into()),
                 }
             }
@@ -1889,6 +1897,24 @@ fn status_name(status: AgentStatus) -> &'static str {
 
 fn cut(text: &str, n: usize) -> String {
     if text.chars().count() > n { format!("{}…", text.chars().take(n).collect::<String>()) } else { text.to_string() }
+}
+
+/// `read_pane` with `wait`: answers once the pane's agent stops working.
+fn read_later(call: String, id: String, args: Value, mut wait: mcp::PaneWait) {
+    std::thread::spawn(move || {
+        let Some(host) = HOST.get() else { return };
+        loop {
+            let status = host.state.lock().pane(&id).map(|p| status_name(p.status));
+            let Some(status) = status else { return mcp_reply(&call, false, "That pane was closed.") };
+            if wait.poll(status) {
+                return match host.remote_tool("", "read_pane", &args) {
+                    Ok(text) => mcp_reply(&call, true, &format!("{}\n{text}", wait.note(status))),
+                    Err(why) => mcp_reply(&call, false, &why),
+                };
+            }
+            std::thread::sleep(mcp::PANE_POLL);
+        }
+    });
 }
 
 fn mcp_reply(call: &str, ok: bool, text: &str) {

@@ -52,8 +52,12 @@ fn tools() -> Value {
         },
         {
             "name": "read_pane",
-            "description": "Read the most recent output of another pane (its terminal screen and scrollback), e.g. to check what another agent did.",
-            "inputSchema": { "type": "object", "properties": { "pane": pane, "lines": { "type": "integer", "description": "How many lines from the end (default 80, max 400)" } }, "required": ["pane"] }
+            "description": "Read the most recent output of another pane (its terminal screen and scrollback), e.g. to check what another agent did. To wait for an agent, pass wait instead of sleeping and reading again.",
+            "inputSchema": { "type": "object", "properties": {
+                "pane": pane,
+                "lines": { "type": "integer", "description": "How many lines from the end (default 80, max 400)" },
+                "wait": { "type": "integer", "description": "First wait up to this many ms (max 290000) until its agent stops working: done, needs input or failed" }
+            }, "required": ["pane"] }
         },
         {
             "name": "send_to_pane",
@@ -139,7 +143,7 @@ fn ask_user_tool() -> Value {
     // Claude Code defers MCP tools behind a tool search, and an agent told to ask with this one
     // would ask in plain text rather than search for it.
     if prefers_ask_user() {
-        tool["_meta"] = json!({ "anthropic/alwaysLoad": true });
+        always_load(&mut tool);
     }
     tool
 }
@@ -155,6 +159,43 @@ fn pending() -> &'static Mutex<HashMap<String, mpsc::Sender<Reply>>> {
 
 /// Longest a `bg` read waits through MCP: `forward` gives up after 330 s.
 const BG_WAIT_MAX: u64 = 290_000;
+
+/// `read_pane`'s `wait`: how long to hold the read back until the pane's agent stops working.
+/// The apps poll [`PaneWait::poll`] with the pane's status and read once it says so.
+#[derive(Debug, Clone)]
+pub struct PaneWait {
+    started: std::time::Instant,
+    max: Duration,
+    worked: bool,
+}
+
+/// How often the apps look at the pane's status.
+#[allow(dead_code)]
+pub const PANE_POLL: Duration = Duration::from_millis(250);
+/// An agent that was just started or messaged takes a moment to report that it's working.
+const PANE_SETTLE: Duration = Duration::from_secs(5);
+
+#[allow(dead_code)]
+impl PaneWait {
+    /// None when the call doesn't wait.
+    pub fn of(args: &Value) -> Option<Self> {
+        let ms = args["wait"].as_f64().filter(|w| *w > 0.0)? as u64;
+        Some(Self { started: std::time::Instant::now(), max: Duration::from_millis(ms.min(BG_WAIT_MAX)), worked: false })
+    }
+
+    /// Whether to read now. `status`: the pane's, as `list_panes` names it.
+    pub fn poll(&mut self, status: &str) -> bool {
+        self.worked |= status == "working";
+        let waited = self.started.elapsed();
+        waited >= self.max || (status != "working" && (self.worked || waited >= PANE_SETTLE))
+    }
+
+    /// The line put above what was read.
+    pub fn note(&self, status: &str) -> String {
+        let secs = self.started.elapsed().as_secs();
+        if status == "working" { format!("[still working after {secs}s]") } else { format!("[{status} after {secs}s]") }
+    }
+}
 
 /// Runs a `bg` call in the app, which owns the processes: they outlive the agent's CLI
 /// restarting its MCP server, and end with the calling pane.
@@ -293,10 +334,7 @@ pub fn dispatch(app: &AppHandle, mut call: Call) -> Reply {
             text: "winfer isn't ready".into(),
         };
     }
-    // Long enough for the user to answer an approval dialog a plugin tool shows, or (`ask_user`)
-    // to come back to winfer and answer an agent's questions.
-    let wait = if call.tool == crate::harness::tools::ASK_USER { ASK_WAIT } else { Duration::from_secs(300) };
-    let reply = rx.recv_timeout(wait).unwrap_or(Reply {
+    let reply = rx.recv_timeout(reply_wait(&call)).unwrap_or(Reply {
         ok: false,
         text: "winfer didn't answer in time".into(),
     });
@@ -306,6 +344,24 @@ pub fn dispatch(app: &AppHandle, mut call: Call) -> Reply {
 
 /// How long an `ask_user` call waits for the answers.
 const ASK_WAIT: Duration = Duration::from_secs(3600);
+/// How long a call waits for the user to approve the use of a secret.
+const APPROVE_WAIT: Duration = Duration::from_secs(600);
+
+/// How long the app may take to answer `call`: long enough for the user to come back to winfer
+/// and answer (`ask_user`) or approve, and then for the command to run as long as it may.
+fn reply_wait(call: &Call) -> Duration {
+    match call.tool.as_str() {
+        crate::harness::tools::ASK_USER => ASK_WAIT,
+        // Its own limit (see `vault_exec`) starts once the user approved it.
+        "run_with_secrets" => {
+            let t = &call.args["timeout_sec"];
+            let secs = t.as_f64().or_else(|| t.as_str()?.trim().parse().ok()).filter(|s| *s > 0.0).unwrap_or(120.0);
+            APPROVE_WAIT + Duration::from_secs(secs.clamp(1.0, 1800.0) as u64)
+        }
+        "fill_secret_in_browser" => APPROVE_WAIT,
+        _ => Duration::from_secs(300),
+    }
+}
 
 /// Starts the picture at the end of a `computer_screenshot` (or `desktop_marked_picture`) reply (`[winfer-image:MIME;base64,DATA]`):
 /// the MCP bridge sends it as an image, not as text. The picture travels only in memory.
@@ -346,7 +402,8 @@ pub fn mcp_respond(id: String, reply: Reply) {
 
 fn forward(hook: &str, token: &str, call: &Call) -> Reply {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(if call.tool == crate::harness::tools::ASK_USER { ASK_WAIT + Duration::from_secs(30) } else { Duration::from_secs(330) }))
+        // The app gives up first, so its answer says why.
+        .timeout_global(Some(reply_wait(call) + Duration::from_secs(30)))
         .http_status_as_error(false)
         .build()
         .into();
@@ -501,6 +558,9 @@ pub fn run_stdio() {
     let respond = |message: &Value, shared: &(_, Vec<String>)| {
         if let Some(mut response) = handle(message, &shared.0) {
             hide_tools(&mut response, &shared.1);
+            if on_demand() {
+                mark_core(&mut response);
+            }
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{response}");
             let _ = out.flush();
@@ -611,6 +671,53 @@ pub fn codegraph_server(dir: &std::path::Path) -> Option<Server> {
 // reads them from its environment; other servers (the browser's Playwright MCP, which can't
 // leave tools out itself) run behind `winfer mcp-filter`, which drops them from the replies.
 
+/// Set on winfer's MCP servers for a client that finds tools when it needs them (Claude Code's
+/// tool search, see `claude.rs`): [`CORE_TOOLS`] are marked to be at hand from the start.
+pub const ON_DEMAND_ENV: &str = "WINFER_MCP_ON_DEMAND";
+
+/// The tools agents use most, and those winfer's instructions tell them to reach for.
+const CORE_TOOLS: &[&str] = &[
+    "bg",
+    "watch",
+    "remind",
+    "list_panes",
+    "read_pane",
+    "send_to_pane",
+    "spawn_agent",
+    "start_thread",
+    "open_url",
+    "open_file",
+    "show_image",
+    "visualize",
+    "usage_status",
+    crate::harness::tools::ASK_USER,
+    "browser_tabs",
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+];
+
+/// Marks `tool` to be in the agent's context from the start (Claude Code).
+pub fn always_load(tool: &mut Value) {
+    if !tool["_meta"].is_object() {
+        tool["_meta"] = json!({});
+    }
+    tool["_meta"]["anthropic/alwaysLoad"] = json!(true);
+}
+
+/// Marks the core tools of a `tools/list` reply; whether it was one.
+fn mark_core(message: &mut Value) -> bool {
+    let Some(tools) = message.pointer_mut("/result/tools").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    tools.iter_mut().filter(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n))).for_each(always_load);
+    true
+}
+
+fn on_demand() -> bool {
+    std::env::var(ON_DEMAND_ENV).is_ok_and(|v| !v.is_empty())
+}
+
 /// Tool names to hide, comma-separated, for `winfer mcp-stdio`.
 pub const HIDE_ENV: &str = "WINFER_MCP_HIDE";
 
@@ -628,9 +735,11 @@ fn hide_tools(message: &mut Value, hidden: &[String]) -> bool {
     tools.len() != before
 }
 
-/// `server` started through `winfer mcp-filter`, which hides the `hidden` tools of it.
+/// `server` started through `winfer mcp-filter`, which hides the `hidden` tools of it and starts
+/// Playwright's only once it's used.
 pub fn filtered(server: Server, hidden: &[String]) -> Server {
-    let Some(exe) = std::env::current_exe().ok().filter(|_| !hidden.is_empty()) else {
+    let late = server.args.iter().any(|a| a == crate::browser::PLAYWRIGHT);
+    let Some(exe) = std::env::current_exe().ok().filter(|_| late || !hidden.is_empty()) else {
         return server;
     };
     let mut args = vec!["mcp-filter".to_string(), hidden.join(","), "--".into(), server.command];
@@ -638,89 +747,9 @@ pub fn filtered(server: Server, hidden: &[String]) -> Server {
     Server { name: server.name, command: exe.to_string_lossy().into_owned(), args, env: server.env }
 }
 
-/// Entry point for `winfer mcp-filter <tools> -- <command> [args]`: runs the MCP server
-/// `command` with stdin passed through and its `tools/list` replies without `tools`
-/// (comma-separated). With [`GATE_ENV`] set it is also the browser gate: every `tools/call` is
-/// asked of winfer first (see [`BrowserGate`]). Exits with the server's exit code.
-pub fn run_filter(args: &[String]) -> i32 {
-    let (Some(hidden), Some("--"), Some(command)) = (args.first(), args.get(1).map(String::as_str), args.get(2)) else {
-        eprintln!("usage: winfer mcp-filter <tools> -- <command> [args]");
-        return 2;
-    };
-    let hidden: Vec<String> = hidden.split(',').filter(|t| !t.is_empty()).map(String::from).collect();
-    let gate = gate_env();
-    let mut cmd = std::process::Command::new(command);
-    cmd.args(&args[3..]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
-    // The browser server doesn't get winfer's channel.
-    for k in [GATE_ENV, "WINFER_HOOK", "WINFER_TOKEN", "WINFER_PANE_ID"] {
-        cmd.env_remove(k);
-    }
-    // From the GUI binary on Windows, a console program (`cmd /c npx`) would open a window.
-    let mut child = match crate::env::no_window(&mut cmd).spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            eprintln!("winfer mcp-filter: couldn't start {command}: {err}");
-            return 1;
-        }
-    };
-    // `None` once the agent closed its end: the server's stdin closes with it.
-    let to_child = std::sync::Arc::new(Mutex::new(Some(child.stdin.take().expect("piped stdin"))));
-    let send = |to: &Mutex<Option<std::process::ChildStdin>>, line: &str| {
-        if let Some(w) = to.lock().unwrap().as_mut() {
-            let _ = writeln!(w, "{line}");
-        }
-    };
-    let seen = std::sync::Arc::new(Mutex::new(BrowserGate::default()));
-    let out = std::sync::Arc::new(Mutex::new(()));
-    {
-        let (to_child, seen, out) = (to_child.clone(), seen.clone(), out.clone());
-        // The agent's requests go through as they are (calls only once winfer allows them); when
-        // it closes stdin, so does the server's.
-        std::thread::spawn(move || {
-            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-                let Some(env) = gate.clone() else {
-                    send(&to_child, &line);
-                    continue;
-                };
-                let Some((id, tool, args)) = serde_json::from_str::<Value>(&line).ok().as_ref().and_then(BrowserGate::call_of) else {
-                    send(&to_child, &line);
-                    continue;
-                };
-                let question = seen.lock().unwrap().question(&tool, &args);
-                let (to_child, out) = (to_child.clone(), out.clone());
-                // A call may wait for the user's answer: the others go on meanwhile.
-                std::thread::spawn(move || {
-                    let call = Call { id: String::new(), tool: BROWSER_GATE_TOOL.into(), args: question, pane_id: env.2.clone(), cwd: None };
-                    let reply = forward(&env.0, &env.1, &call);
-                    match BrowserGate::verdict(&reply) {
-                        Ok(()) => send(&to_child, &line),
-                        Err(why) => {
-                            let _guard = out.lock().unwrap();
-                            let mut o = std::io::stdout().lock();
-                            let _ = writeln!(o, "{}", BrowserGate::refusal(&id, &why));
-                            let _ = o.flush();
-                        }
-                    }
-                });
-            }
-            to_child.lock().unwrap().take();
-        });
-    }
-    let from_child = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
-    for line in from_child.lines().map_while(Result::ok) {
-        let parsed = (line.contains("\"tools\"") || line.contains("Page URL") || line.contains("[ref=")).then(|| serde_json::from_str::<Value>(&line).ok()).flatten();
-        if let Some(v) = &parsed {
-            seen.lock().unwrap().observe(v);
-        }
-        // Only a reply that lists tools is rewritten; everything else is passed on byte for byte.
-        let rewritten = parsed.and_then(|mut v| hide_tools(&mut v, &hidden).then(|| v.to_string()));
-        let _guard = out.lock().unwrap();
-        let mut o = std::io::stdout().lock();
-        let _ = writeln!(o, "{}", rewritten.as_deref().unwrap_or(&line));
-        let _ = o.flush();
-    }
-    child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
-}
+#[path = "mcp_filter.rs"]
+mod filter;
+pub use filter::run_filter;
 
 // ---------------------------------------------------------------------------------------------
 // The browser gate (docs/plans/jarvis-desktop.md 4.1/4.2): Jarvis's check of the browser tools at
@@ -862,13 +891,57 @@ mod browser_gate_tests {
     }
 
     #[test]
+    fn core_tools_are_marked_for_clients_that_load_on_demand() {
+        let mut list = json!({ "result": { "tools": [{ "name": "bg" }, { "name": "pair_machine" }, { "name": "browser_click", "_meta": { "x": 1 } }] } });
+        assert!(mark_core(&mut list));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], true);
+        assert!(tools[1].get("_meta").is_none());
+        assert_eq!(tools[2]["_meta"], json!({ "x": 1, "anthropic/alwaysLoad": true }));
+        assert!(!mark_core(&mut json!({ "result": { "content": [] } })));
+    }
+
+    #[test]
+    fn a_secret_command_gets_its_time_after_the_approval() {
+        let wait = |tool: &str, args: Value| reply_wait(&Call { id: String::new(), tool: tool.into(), args, pane_id: String::new(), cwd: None }).as_secs();
+        let approve = APPROVE_WAIT.as_secs();
+        assert_eq!(wait("run_with_secrets", json!({ "timeout_sec": 600 })), approve + 600);
+        assert_eq!(wait("run_with_secrets", json!({ "timeout_sec": "90" })), approve + 90);
+        assert_eq!(wait("run_with_secrets", json!({})), approve + 120);
+        assert_eq!(wait("run_with_secrets", json!({ "timeout_sec": 99999 })), approve + 1800);
+        assert_eq!(wait("list_panes", json!({})), 300);
+        // Agents' own limits on a tool call are set to a little over an `ask_user`'s.
+        assert!(approve + 1800 < ASK_WAIT.as_secs());
+    }
+
+    #[test]
+    fn a_read_waits_for_the_agent_to_stop_working() {
+        assert!(PaneWait::of(&json!({})).is_none() && PaneWait::of(&json!({ "wait": 0 })).is_none());
+        let mut w = PaneWait::of(&json!({ "wait": 60000 })).unwrap();
+        // Just messaged: it hasn't said yet that it works.
+        assert!(!w.poll("idle") && !w.poll("working"));
+        assert!(w.poll("done"));
+        assert!(w.note("done").starts_with("[done after "));
+        // Just answered: it still says it needs input. Read once it had time to go on.
+        let mut w = PaneWait::of(&json!({ "wait": 60000 })).unwrap();
+        assert!(!w.poll("needs-input"));
+        w.started -= PANE_SETTLE;
+        assert!(w.poll("needs-input") && w.poll("idle"));
+        let mut w = PaneWait::of(&json!({ "wait": 1 })).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(w.poll("working") && w.note("working").starts_with("[still working"));
+        assert_eq!(PaneWait::of(&json!({ "wait": 9e9 })).unwrap().max.as_millis() as u64, BG_WAIT_MAX);
+    }
+
+    #[test]
     fn only_the_conductor_is_gated() {
-        let pw = || Server { name: "winfer-browser", command: "npx".into(), args: vec!["-y".into(), "@playwright/mcp@latest".into()], env: Vec::new() };
+        let pw = || crate::browser::playwright_server("http://127.0.0.1:9");
         let gated = browser_server(pw(), &[], "home-orch");
         assert_eq!(gated.args[..3], ["mcp-filter".to_string(), String::new(), "--".to_string()]);
         assert!(gated.env.iter().any(|(k, v)| *k == GATE_ENV && v == "home-orch"));
+        // Everyone's starts late, behind the filter too.
         let task = browser_server(pw(), &[], "p-123");
-        assert_eq!(task.command, "npx");
+        assert_eq!(task.args[0], "mcp-filter");
         assert!(!task.env.iter().any(|(k, _)| *k == GATE_ENV));
     }
 }

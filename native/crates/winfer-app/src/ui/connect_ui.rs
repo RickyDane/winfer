@@ -1472,7 +1472,7 @@ impl Root {
 
     /// `machine:N` → (peer, N, machine name); None when `reference` isn't one. The machine
     /// resolves N itself (its order, as its list_panes_all shows), so it's never stale here.
-    fn remote_ref(&self, reference: &Value) -> Option<Result<(String, String, String), String>> {
+    pub(super) fn remote_ref(&self, reference: &Value) -> Option<Result<(String, String, String), String>> {
         let text = reference.as_str()?;
         let (machine, n) = text.rsplit_once(':')?;
         let n: usize = n.trim().parse().ok()?;

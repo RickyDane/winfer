@@ -859,27 +859,15 @@ impl Root {
         Value::Array(self.plugins.agent_tools.iter().map(|t| json!({ "name": t.name, "description": t.description, "inputSchema": t.input_schema })).collect())
     }
 
-    /// Runs an agent's call of a plugin tool; false if no plugin offers `name`.
-    pub(super) fn run_plugin_agent_tool(&mut self, call: &str, name: &str, args: Value, pane_id: &str, cx: &App) -> bool {
+    /// Runs an agent's call of a plugin tool; false if no plugin offers `name`. `ws`, `me` and
+    /// `who`: the caller, which Home's orchestrators are too though they're in no workspace.
+    pub(super) fn run_plugin_agent_tool(&mut self, call: &str, name: &str, args: Value, ws: &crate::model::Workspace, me: &crate::model::Pane, who: &str) -> bool {
         if !self.plugins.agent_tools.iter().any(|t| t.name == name) {
             return false;
         }
-        let caller = self.describe_caller(pane_id, cx);
+        let caller = plugin_caller(ws, me, who);
         self.ask_host(json!({ "type": "agentTool", "name": name, "args": args, "caller": caller }), Waiting::Mcp(call.to_string()));
         true
-    }
-
-    fn describe_caller(&self, pane_id: &str, cx: &App) -> Value {
-        let s = self.state.read(cx);
-        let Some(ws) = s.workspaces.iter().find(|w| w.panes.iter().any(|p| p.id == pane_id)) else { return Value::Null };
-        let pane = ws.panes.iter().find(|p| p.id == pane_id).unwrap();
-        let position = ws.ordered_pane_ids().iter().position(|id| id == pane_id).map_or(0, |i| i + 1);
-        let at = if position > 0 { format!("pane {position}") } else { "a pane".into() };
-        json!({
-            "paneId": pane_id, "workspaceId": ws.id, "workspaceName": ws.name,
-            "cwd": pane.worktree.as_ref().map_or(&pane.cwd, |t| &t.path), "provider": pane.provider,
-            "label": format!("{at} ({})", s.provider_name(&pane.provider)),
-        })
     }
 
     /// Gives the host a fresh snapshot of workspaces and feeds pane events to plugins.
@@ -1180,6 +1168,14 @@ impl Root {
 
 fn to_json_result<T: serde::Serialize>(r: Result<T, String>) -> Result<Value, String> {
     r.and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+}
+
+/// The calling pane as plugins get it.
+fn plugin_caller(ws: &crate::model::Workspace, me: &crate::model::Pane, who: &str) -> Value {
+    json!({
+        "paneId": me.id, "workspaceId": ws.id, "workspaceName": ws.name,
+        "cwd": me.worktree.as_ref().map_or(&me.cwd, |t| &t.path), "provider": me.provider, "label": who,
+    })
 }
 
 pub(super) fn reveal(path: &std::path::Path) -> Result<(), String> {
