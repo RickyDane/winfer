@@ -975,11 +975,11 @@ impl Root {
         page_col()
             .child(sect(c, "Mode").child(rows(c).child(srow(c, "Light or dark").desc(mode_desc).hint("Also the sun/moon button in the sidebar.").reset(self.reset_button("theme", c, cx)).control(mode))))
             .child(accent)
-            .child(ring)
-            .child(icons)
             // Only the themes of the selected mode; System shows both, one for each.
             .when(system || dark, |d| d.child(sect(c, if system { "Dark theme" } else { "Dark themes" }).hint(if system { "Used while your Mac is dark." } else { "The theme winfer uses." }).child(div().pt(SP_4).border_t_1().border_color(c.border).child(dark_grid))))
             .when(system || !dark, |d| d.child(sect(c, if system { "Light theme" } else { "Light themes" }).hint("Also from the command palette (⌘K, “Theme:”).").child(div().pt(SP_4).border_t_1().border_color(c.border).child(light_grid))))
+            .child(ring)
+            .child(icons)
             .child(sect(c, "Sidebar").child(
                 rows(c)
                     .child(srow(c, "Group threads by").desc("Lifecycle: Ready, Working and Settled sections with workspace filter chips. Workspace: threads grouped under each workspace, with Settled at the bottom.").reset(self.reset_button("sidebar.grouping", c, cx)).control(grouping_picker))
