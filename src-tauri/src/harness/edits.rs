@@ -25,7 +25,9 @@ pub const PROMPT: &str = "Edit files with the `mcp__winfer__edit` tool: collect 
 /// all the time.
 pub fn mcp_tool() -> Value {
     let mut properties = tools::edit_properties();
-    properties["path"]["description"] = json!("absolute path");
+    // Not "absolute": agents then look the folder up with `$PWD` or loops in the shell, which
+    // Claude Code asks the user about.
+    properties["path"]["description"] = json!("as grep prints it: relative to the session's working folder, or absolute");
     json!({
         "name": "edit",
         "description": tools::EDIT_DESCRIPTION,
