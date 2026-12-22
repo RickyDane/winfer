@@ -320,8 +320,9 @@ describe("run estimate", () => {
     expect(estimateRun(past, [codex, winfer("claude/x")], ["a"], { parallel: "none" }).seconds).toBe(60);
   });
 
-  it("counts WinferCode's providers side by side", () => {
-    expect(estimateRun(past, [winfer("claude/x"), winfer("chatgpt/y")], ["a"]).seconds).toBe(50);
+  it("counts contenders on one provider side by side", () => {
+    const other = run({ harness: "winfer", model: "claude/y", task: "a", seconds: 30 });
+    expect(estimateRun([...past, other], [winfer("claude/x"), winfer("claude/y")], ["a"]).seconds).toBe(50);
   });
 
   it("falls back to a contender's usual time, and gives up without past results", () => {

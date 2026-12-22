@@ -452,13 +452,6 @@ def variants(names, specs, models, efforts):
     return out
 
 
-def lane_of(pick, specs):
-    """Runs of one lane take turns, so they don't compete for the same rate limit: a harness's
-    runs, or for a harness with several providers (WinferCode) those on the same one."""
-    name, model, _ = pick
-    return (name, model.split("/", 1)[0] if specs[name].get("providers") else "")
-
-
 def harness_argv(spec, model: str, effort: str, prompt: str):
     """The harness command line: placeholders filled in, plus the effort when one is picked.
     Effort goes in before {prompt} (some CLIs stop reading options at the prompt), or into the
@@ -658,7 +651,7 @@ def main():
         "--parallel",
         choices=["harness", "all", "none"],
         default="harness",
-        help="harness: every harness at once, each running its tasks in turn (default); all: every run at once; none: one at a time",
+        help="harness: every harness and model at once, each running its tasks in turn (default); all: every run at once; none: one at a time",
     )
     args = p.parse_args()
 
@@ -787,10 +780,11 @@ def main():
         with ThreadPoolExecutor(max_workers=len(jobs) or 1) as pool:
             list(pool.map(lambda j: job(*j), jobs))
     else:
-        # Lanes run side by side, each works through its tasks in turn.
+        # Every contender (harness, model, effort) has its own lane: it works through its tasks in
+        # turn and starts the next as soon as it's done, without waiting for the others.
         lanes = {}
         for j in jobs:
-            lanes.setdefault(lane_of(j[1], harnesses), []).append(j)
+            lanes.setdefault(j[1], []).append(j)
         with ThreadPoolExecutor(max_workers=len(lanes) or 1) as pool:
             list(pool.map(lambda lane: [job(*j) for j in lane], lanes.values()))
 

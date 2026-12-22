@@ -125,10 +125,8 @@ const field: [string, string, number, number, number, number[]][] = [
   ["codex", "gpt-6-luna", 21, 22600, 0.8, [3, 6, 9, 12, 13]],
 ];
 const laneAt: Record<string, number> = {};
-/** As in run.py: WinferCode's providers side by side, every other harness one run at a time. */
-const laneOf = (harness: string, model: string) => (harness === "winfer" ? `winfer/${model.split("/")[0]}` : harness);
 field.forEach(([harness, model, sec, full, cachedShare, fails]) => {
-  const lane = laneOf(harness, model);
+  const lane = `${harness}|${model}`; // as in run.py: every contender side by side
   bigTasks.forEach((task, i) => {
     const wobble = 0.55 + ((i * 7 + sec) % 11) / 10;
     const seconds = Math.round(sec * wobble);
@@ -159,15 +157,16 @@ const history: Record<string, object[]> = Object.fromEntries([run(big, 0, "00:05
 let fake: { started: number; log: string; plan: { task: string; harness: string; model: string; effort: string; run: number }[] } | null = null;
 const STEP_MS = 2500;
 
-/** Lanes run in parallel; each works through its tasks in turn. */
+/** Contenders run in parallel; each works through its tasks in turn. */
 function fakeProgress() {
   if (!fake) return null;
   const elapsed = Date.now() - fake.started;
-  const lanes = [...new Set(fake.plan.map((p) => laneOf(p.harness, p.model)))];
+  const keyOf = (p: { harness: string; model: string; effort: string }) => `${p.harness}|${p.model}|${p.effort}`;
+  const lanes = [...new Set(fake.plan.map(keyOf))];
   const rows: object[] = [];
   const running: object[] = [];
   lanes.forEach((lane, li) => {
-    const jobs = fake!.plan.filter((p) => laneOf(p.harness, p.model) === lane);
+    const jobs = fake!.plan.filter((p) => keyOf(p) === lane);
     const step = STEP_MS * (1 + li * 0.35); // some harnesses are slower
     const done = Math.min(jobs.length, Math.floor(elapsed / step));
     jobs.slice(0, done).forEach((p, i) => {

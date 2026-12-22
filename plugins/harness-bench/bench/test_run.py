@@ -157,13 +157,6 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(self.offered(code), {"model": "a/one", "models": self.SPEC["models"], "labels": {}})
         self.assertEqual(self.offered("", {**self.SPEC, "list_models": ["no-such-program-here"]})["models"], self.SPEC["models"])
 
-    def test_providers_of_one_harness_run_side_by_side(self):
-        specs = {"winfer": {"providers": {"a": {}, "b": {}}}, "pi": {}}
-        lane = lambda name, model: bench.lane_of((name, model, ""), specs)
-        self.assertEqual(lane("winfer", "a/one"), lane("winfer", "a/two"))
-        self.assertNotEqual(lane("winfer", "a/one"), lane("winfer", "b/one"))
-        self.assertEqual(lane("pi", "a/one"), lane("pi", "b/one"))
-
     def test_every_suggested_winfer_model_names_a_known_provider(self):
         spec = bench.CATALOG["winfer"]
         for m in [spec["model"], *spec["models"]]:

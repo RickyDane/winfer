@@ -118,7 +118,7 @@
     {
       "id": "harness-bench",
       "name": "winfer bench",
-      "version": "0.11.0",
+      "version": "0.11.1",
       "description": "Benchmark coding-agent harnesses (WinferCode, Codex, Claude Code, pi, OpenCode) on the same tasks in four suites (coding, understanding, research, discipline): pass rate, time, tokens and tool calls, with the models you pick.",
       "author": "winfer",
       "tags": [
@@ -130,7 +130,7 @@
       "files": [
         {
           "path": "bench/README.md",
-          "sha256": "c878a077d52c41e0e69602e0d5450de7bf32eca29154fcdeb2a018cc5d185ac7"
+          "sha256": "70cf7fdab1436aec9156adee883e4049ec3e0695525eb4ea95aa1828981ce20d"
         },
         {
           "path": "bench/harnesses.json",
@@ -138,7 +138,7 @@
         },
         {
           "path": "bench/run.py",
-          "sha256": "ae74d75e84fbce085907f5eab02d67b4301f6082ba508cf21bf541562faa5471"
+          "sha256": "ee9f5d3c8fb1f129a1d3fcad1113bec7822f63c95507ea510ce3743976f4fdbc"
         },
         {
           "path": "bench/suites.tar.gz",
@@ -146,19 +146,19 @@
         },
         {
           "path": "bench/test_run.py",
-          "sha256": "b3ed76bc8bed5848ea574efdc6c6eae30a1187211b075c3147836b88e3e8681e"
+          "sha256": "6f3b82044cd66c4279d54ca317fa57f3d47055d44d9b582b593eefa9da4f1854"
         },
         {
           "path": "index.js",
-          "sha256": "de7f729d14116c18cdcef561a79b50a7c4e13c243669b2979df7b17fd6398e49"
+          "sha256": "3eef61be77c829c695d7ded283d54a60a868b1481fcd6a75574b385642fcd560"
         },
         {
           "path": "index.test.js",
-          "sha256": "f48439166d637b210bac28160934730469b872d9cb69f3e3355a5844a14d2382"
+          "sha256": "1e071146cb23cdfe0e7aee5bbb8b2b00b03272d6e6489cd0095827a318d61456"
         },
         {
           "path": "plugin.json",
-          "sha256": "1865fb3385448b236b0f89c9f5cea44b04e6ecce8daf6bc8cfb9a0368c11c27e"
+          "sha256": "7e32e3c0bc150a77b2e8fc249b908dbfc615743ad869c2a7f0611b8116081bf2"
         }
       ]
     },

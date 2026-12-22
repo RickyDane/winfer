@@ -490,7 +490,7 @@ export function estimateRun(past, picks, tasks, { runs = 1, parallel = "harness"
     for (const task of tasks) {
       const same = own.filter((r) => r.task === task);
       const s = median((same.length ? same : own).map((r) => r.seconds));
-      lanes[laneOf(p)] = (lanes[laneOf(p)] ?? 0) + s * runs;
+      lanes[keyOf(p)] = (lanes[keyOf(p)] ?? 0) + s * runs;
       longest = Math.max(longest, s);
       if (cost != null) cost += median(price(same).length ? price(same) : price(own)) * runs;
     }
@@ -1744,7 +1744,7 @@ export async function activate(api) {
     const chips = state.picking
       ? `<div class="hb-chips"><p class="hb-hint">${esc(suiteLabel(state.picking))} tasks</p>${c.tasks.filter((t) => taskSuite(t) === state.picking).map((t) => `<button class="hb-chip" data-act="task" data-arg="${esc(t.id)}" aria-pressed="${taskOn(t)}" title="${esc(t.prompt)}">${esc(taskName(t.id))}</button>`).join("")}</div>`
       : "";
-    const orders = { harness: ["Side by side", "Harnesses and WinferCode's providers run at the same time, each doing its tasks in turn."], none: ["One at a time", "Slowest, but nothing competes for your computer or rate limits."], all: ["All at once", "Every run starts immediately. Expect rate limits."] };
+    const orders = { harness: ["Side by side", "Every contender runs at the same time, each starting its next task as soon as its last one is done."], none: ["One at a time", "Slowest, but nothing competes for your computer or rate limits."], all: ["All at once", "Every run starts immediately. Expect rate limits."] };
     const opt = (title, desc, control) => `<div class="hb-opt"><div><b>${title}</b><span class="hb-hint">${desc}</span></div>${control}</div>`;
     const runs = runsPref();
     return `${bar()}<div class="hb-new"><h2>New run</h2><p>Put harnesses and models head to head on the same tasks.</p>
