@@ -2,7 +2,7 @@
 
 use crate::theme::{H_BTN, H_NAV, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, alpha, SP_2, SP_3, SP_4, SP_5, T_MD, T_SM, T_XL, T_XS};
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
-use super::settings_kit::{CONTENT_MAX_W, anchor_key, begin_frame, card_grid, flash_level, frame_count, take_anchor, grid_cols, kbd_key, page_col, rows, sect, seg_item, seg_track, srow, switch};
+use super::settings_kit::{CONTENT_MAX_W, anchor_key, begin_frame, card_grid, flash_level, frame_count, take_anchor, grid_cols, kbd_key, page_col, rows, sect, Sect, seg_item, seg_track, srow, switch};
 use super::*;
 use crate::model::{
     BROWSER_QUALITY_STEP, BROWSER_SETTINGS_GROUP, MAX_BROWSER_QUALITY, MIN_BROWSER_QUALITY,
@@ -100,6 +100,7 @@ static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'stat
         ("browser", "Remote quality", "paired server connect relay lan stream quality adaptive browser"),
         ("browser", "Hardware acceleration", "gpu graphics disable-gpu software rendering chromium engine restart browser"),
         ("theme", "Accent colour", "accent color colour highlight tint focus selection blue teal lime magenta mono violet custom hex"),
+        ("theme", "Icons", "icon set style glyphs solar linear duotone phosphor fill hugeicons tabler iconoir lucide"),
         ("theme", "Keep each theme's own accent", "accent color colour theme catppuccin nord dracula override"),
         ("theme", "Open sub-agents as panes", "headless sub-agents subagents sub-threads task agents tiles layout sidebar"),
         ("theme", "Settle idle threads", "auto-settle automatic settled idle inactive stale old threads archive sidebar 24 hours"),
@@ -966,9 +967,11 @@ impl Root {
             this.auto_settle_sweep(cx);
         });
         let accent = self.accent_section(c, cx);
+        let icons = self.icon_set_section(c, cx);
         page_col()
             .child(sect(c, "Mode").child(rows(c).child(srow(c, "Light or dark").desc(mode_desc).hint("Also the sun/moon button in the sidebar.").reset(self.reset_button("theme", c, cx)).control(mode))))
             .child(accent)
+            .child(icons)
             // Only the themes of the selected mode; System shows both, one for each.
             .when(system || dark, |d| d.child(sect(c, if system { "Dark theme" } else { "Dark themes" }).hint(if system { "Used while your Mac is dark." } else { "The theme winfer uses." }).child(div().pt(SP_4).border_t_1().border_color(c.border).child(dark_grid))))
             .when(system || !dark, |d| d.child(sect(c, if system { "Light theme" } else { "Light themes" }).hint("Also from the command palette (⌘K, “Theme:”).").child(div().pt(SP_4).border_t_1().border_color(c.border).child(light_grid))))
@@ -980,6 +983,30 @@ impl Root {
                     .child(srow(c, "Settle idle threads").desc("A thread nobody touched for the time below (no message sent, no work by it or its sub-agents) moves to Settled, and its agents stop until it is used again. Anything working, asking, with a running sub-agent or background process, or open right now stays. Working in it again, or sending a message, brings it back.").reset(self.reset_button("sidebar.autoSettle", c, cx)).control(settle_toggle))
                     .child(srow(c, "Settle after").desc("How long a thread sits untouched first.").reset(self.reset_button("sidebar.autoSettleHours", c, cx)).control(settle_after).disabled(!settle_on, "Turn on “Settle idle threads” to change this")),
             ))
+    }
+
+    /// Appearance → Icons: each set with a sample of its glyphs; a click picks it.
+    fn icon_set_section(&mut self, c: Colors, cx: &mut Context<Self>) -> Sect {
+        const SAMPLE: [&str; 8] = ["house", "square-terminal", "bot", "folder-open", "git-branch", "search", "settings", "trash"];
+        let picked = crate::icons::index_of(&self.state.read(cx).icon_set);
+        let mut list = rows(c);
+        for (i, set) in crate::icons::SETS.iter().enumerate() {
+            let selected = i == picked;
+            // Drawn straight from the set's own paths, whichever set is in use.
+            let mut sample = div().flex().items_center().gap(px(11.0));
+            for name in SAMPLE {
+                let path = crate::icons::path_in(set.id, &format!("icons/{name}.svg"));
+                sample = sample.child(svg().path(path).size(px(16.0)).flex_shrink_0().text_color(if selected { c.fg } else { c.muted }));
+            }
+            let check = div().w(ICON_SM).flex_shrink_0().when(selected, |d| d.child(Icon::new(IconName::Check).size(ICON_SM).text_color(c.accent)));
+            let reset = if selected { self.reset_button("iconSet", c, cx) } else { None };
+            list = list.child(
+                div().id(SharedString::from(format!("icon-set-{}", set.id))).cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| s.icon_set = set.id.into())))
+                    .child(srow(c, set.name).desc(set.about).reset(reset).control(div().flex().items_center().gap(SP_5).child(sample).child(check))),
+            );
+        }
+        sect(c, "Icons").hint("The icons across the app. Brand logos stay as they are.").child(list)
     }
 
     /// Appearance → Accent: the presets and a custom colour, and whether other themes keep theirs.

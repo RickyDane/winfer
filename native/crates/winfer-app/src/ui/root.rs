@@ -2647,6 +2647,10 @@ impl Root {
                 });
             }
         }
+        // Another icon set draws from other asset paths: every window repaints.
+        if crate::icons::select(&self.state.read(cx).icon_set) {
+            cx.defer(|cx| cx.refresh_windows());
+        }
         let (id, accent, theme_accent) = {
             let s = self.state.read(cx);
             (s.theme.clone(), s.accent.clone(), s.theme_accent)

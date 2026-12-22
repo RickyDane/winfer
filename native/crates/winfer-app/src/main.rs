@@ -17,6 +17,7 @@ mod connect_term {
 mod desktop;
 mod dictation;
 mod fonts;
+mod icons;
 mod listen;
 mod local_tier;
 mod local_voice;
@@ -117,6 +118,7 @@ fn main() {
     let hidden = ui::root::starts_hidden();
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
+        icons::init(cx);
         ui::root::bind_keys(cx);
         ui::web_views::prepare();
         ui::browser::native::setup(cx);

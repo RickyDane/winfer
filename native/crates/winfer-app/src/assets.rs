@@ -1,5 +1,5 @@
 //! The app's assets: gpui-kit's icon set plus the providers' brand marks (`assets/providers`),
-//! filled glyphs (`assets/solid`), the UI's own line icons (`assets/line`, see [`AppIcon`]) and the computers Lucide has no icon for (`assets/devices`).
+//! the other icon sets (`assets/sets`, see [`crate::icons`]), filled glyphs (`assets/solid`), the UI's own line icons (`assets/line`, see [`AppIcon`]) and the computers Lucide has no icon for (`assets/devices`).
 
 use gpui_kit::{AssetSource, SharedString};
 use std::borrow::Cow;
@@ -94,11 +94,15 @@ impl AssetSource for AppAssets {
         if let Some((_, bytes)) = MARKS.iter().chain(SOLID).chain(LINE).chain(DEVICES).find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
+        if let Some(bytes) = crate::icons::load(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         gpui_kit::assets::AllAssets.load(path)
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
         let mut out: Vec<SharedString> = MARKS.iter().chain(SOLID).chain(LINE).chain(DEVICES).filter(|(p, _)| p.starts_with(path)).map(|(p, _)| SharedString::from(*p)).collect();
+        out.extend(crate::icons::list(path));
         out.extend(gpui_kit::assets::AllAssets.list(path)?);
         Ok(out)
     }

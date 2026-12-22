@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    embed_icon_sets();
     println!("cargo:rerun-if-changed=../../../src-tauri/icons/icon.ico");
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
@@ -28,6 +29,24 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         build_swift_dictation();
     }
+}
+
+/// The alternative icon sets (`assets/sets/<set>/<name>.svg`, written by `scripts/icon-sets.py`)
+/// as a table of asset paths and bytes, for `src/icons.rs`.
+fn embed_icon_sets() {
+    println!("cargo:rerun-if-changed=assets/sets");
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("assets/sets");
+    let mut files = Vec::new();
+    for set in std::fs::read_dir(&root).expect("assets/sets").flatten() {
+        for file in std::fs::read_dir(set.path()).expect("an icon set folder").flatten() {
+            let path = format!("sets/{}/{}", set.file_name().to_string_lossy(), file.file_name().to_string_lossy());
+            files.push((path, file.path()));
+        }
+    }
+    files.sort();
+    let rows: String = files.iter().map(|(path, file)| format!("    ({path:?}, include_bytes!({:?})),\n", file.display().to_string())).collect();
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("icon_sets.rs");
+    std::fs::write(out, format!("static FILES: &[(&str, &[u8])] = &[\n{rows}];\n")).expect("write icon_sets.rs");
 }
 
 fn xcrun(args: &[&str]) -> String {
