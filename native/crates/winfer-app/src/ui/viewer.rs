@@ -2,7 +2,7 @@
 //! text files with line numbers, with live reload, editing and review comments
 //! (port of `src/features/viewer/ViewerPanel.tsx`, `viewer.ts`, `projects.ts` and `comments.ts`).
 
-use crate::theme::{R_MD, R_SM, SP_2, SP_3, SP_4, SP_6, T_SM, T_XS};
+use crate::theme::{ICON_SM, R_LG, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_6, T_SM, T_XS};
 use crate::backend;
 use crate::ui::kit;
 use crate::model::{AppState, Workspace};
@@ -588,7 +588,20 @@ pub struct ViewerPanel {
     /// The file tree beside the viewer.
     tree: tree_view::TreeUi,
     download_seq: u64,
+    /// In a window of its own: the header then has the button that docks it back.
+    pub popped: bool,
+    /// The open file's "⋯" menu, and when a click outside closed it.
+    more: bool,
+    more_closed: Option<std::time::Instant>,
+    /// The header's tabs, and the file and tab area width they were last scrolled for.
+    tabs_scroll: ScrollHandle,
+    tabs_at: Option<(String, Pixels)>,
 }
+
+/// The header's dock button was pressed (in the viewer's own window).
+pub struct DockViewer;
+
+impl EventEmitter<DockViewer> for ViewerPanel {}
 
 /// Which page of a PDF shows, how far in, and the rendered result.
 struct PdfView {
@@ -631,7 +644,7 @@ impl ViewerPanel {
             diff.on = true;
             diff.split = mode == "split";
         }
-        Self { state, image_path: None, shown: None, content: Content::Loading, source: false, editor: None, editor_synced: None, editing: false, edit_base: 0, conflict: false, composing: None, comment_line: 0, jump: None, send_open: false, poll: None, pdf: PdfView::default(), mermaid_cache: HashMap::new(), mermaid_source: HashSet::new(), mermaid_zoom: HashMap::new(), html: Default::default(), diff, remote_browser: None, browser_opts: Default::default(), downloads: Vec::new(), download_seq: 0, tree: tree_view::TreeUi::new() }
+        Self { state, image_path: None, shown: None, content: Content::Loading, source: false, editor: None, editor_synced: None, editing: false, edit_base: 0, conflict: false, composing: None, comment_line: 0, jump: None, send_open: false, poll: None, pdf: PdfView::default(), mermaid_cache: HashMap::new(), mermaid_source: HashSet::new(), mermaid_zoom: HashMap::new(), html: Default::default(), diff, remote_browser: None, browser_opts: Default::default(), downloads: Vec::new(), download_seq: 0, tree: tree_view::TreeUi::new(), popped: false, more: false, more_closed: None, tabs_scroll: ScrollHandle::new(), tabs_at: None }
     }
 
     /// Shows `path` (absolute local path or `remote:<peer>:<path>`), opening its tab;
@@ -692,6 +705,8 @@ impl ViewerPanel {
             self.conflict = false;
             self.source = false;
             self.send_open = false;
+            self.more = false;
+            self.tree.menu = false;
             self.mermaid_source.clear();
             self.mermaid_zoom.clear();
             self.load(cx);
@@ -1639,25 +1654,18 @@ impl ViewerPanel {
             .into_any_element()
     }
 
-    fn render_header(&self, path: &str, is_markdown: bool, has_source_toggle: bool, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let _ = window;
+    /// The open file's actions, added to the header's right end.
+    #[allow(clippy::too_many_arguments)]
+    fn file_actions(&mut self, row: Div, path: &str, is_markdown: bool, has_source_toggle: bool, narrow: bool, c: Colors, cx: &mut Context<Self>) -> Div {
         let button = move |id: &'static str, icon: IconName, active: bool| {
-            div().id(id).rounded_sm().p_1().cursor_pointer().text_color(if active { c.accent } else { c.subtle }).when(active, |d| d.bg(Hsla { a: 0.15, ..c.accent })).hover(move |d| d.bg(c.hover).text_color(c.fg)).child(Icon::new(icon).size(px(13.0)))
+            kit::icon_button(c, id, true).when(active, |d| d.bg(c.active).text_color(c.accent)).child(Icon::new(icon).size(ICON_SM))
         };
-        let editing = self.editing;
         let comments = if let Content::Text { comments, .. } = &self.content { comments.iter().filter(|c| c.author == "user").count() } else { 0 };
-        let (remote_peer, actual_path) = connect_files::split_doc(path);
-        let remote_label = remote_peer.map(|p| crate::connect::peer_name(p).unwrap_or_else(|| "Remote".to_string()));
-        let shown = actual_path.to_string();
-        let copy = actual_path.to_string();
-        let reveal = actual_path.to_string();
-        let open_in = actual_path.to_string();
-        let is_remote = remote_peer.is_some();
-        let row = div().flex().items_center().gap(SP_2).px(SP_4).h(px(42.0)).flex_shrink_0().bg(c.raised).border_b_1().border_color(c.edge)
-            .when_some(remote_label, |d, machine| d.child(crate::ui::root::machines::named_pill("viewer-machine", &machine, c)))
-            .child(div().flex_1().min_w_0().truncate().mx_1().text_size(T_XS).text_color(c.muted).child(shown));
-        let row = if editing {
-            row.when(self.conflict, |d| d.child(div().text_xs().text_color(c.warning).child("Changed on disk")))
+        let remote_label = connect_files::split_doc(path).0.map(|p| crate::connect::peer_name(p).unwrap_or_else(|| "Remote".to_string()));
+        let row = row.when_some(remote_label, |d, machine| d.child(crate::ui::root::machines::named_pill("viewer-machine", &machine, c)));
+        if self.editing {
+            return row
+                .when(self.conflict, |d| d.child(div().text_xs().text_color(c.warning).child("Changed on disk")))
                 .child(
                     crate::ui::kit::btn(c, "viewer-save", crate::ui::kit::Look::Primary, crate::ui::kit::Size::Sm, true)
                         .on_click(cx.listener(|this, _, _, cx| { let overwrite = this.conflict; this.save_draft(overwrite, cx); }))
@@ -1667,54 +1675,123 @@ impl ViewerPanel {
                     div().id("viewer-cancel").rounded_md().px_2().py_1().text_xs().text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover))
                         .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)))
                         .child("Cancel"),
+                );
+        }
+        let diffing = self.diff_shown();
+        let split = self.diff.split;
+        let text = matches!(self.content, Content::Text { .. });
+        let more = self.more.then(|| self.render_more(path, is_markdown, has_source_toggle, narrow, c, cx));
+        row.when_some(self.diff.counts().filter(|_| diffing), |d, (added, removed)| {
+                d.child(div().flex().gap_1().mr_1().text_size(T_XS).child(div().text_color(c.success).child(format!("+{added}"))).child(div().text_color(c.danger).child(format!("−{removed}"))))
+            })
+            .when(diffing, |d| {
+                d.child(
+                    div().flex().items_center().rounded_md().border_1().border_color(c.edge).mr_1()
+                        .child(button("viewer-diff-inline", IconName::Rows2, !split).tooltip(kit::tip("Inline")).on_click(cx.listener(|this, _, _, cx| this.set_diff_split(false, cx))))
+                        .child(button("viewer-diff-split", IconName::Columns2, split).tooltip(kit::tip("Side by side")).on_click(cx.listener(|this, _, _, cx| this.set_diff_split(true, cx)))),
                 )
-        } else {
-            let diffing = self.diff_shown();
-            let split = self.diff.split;
-            let tip = |id: &'static str, icon: IconName, active: bool, text: &'static str| button(id, icon, active).tooltip(move |window, cx| Tooltip::new(text).build(window, cx));
-            row.when_some(self.diff.counts().filter(|_| diffing), |d, (added, removed)| {
-                    d.child(div().flex().gap_1().mr_1().text_size(T_XS).child(div().text_color(c.success).child(format!("+{added}"))).child(div().text_color(c.danger).child(format!("−{removed}"))))
-                })
-                .when(diffing, |d| {
-                    d.child(
-                        div().flex().items_center().rounded_md().border_1().border_color(c.edge).mr_1()
-                            .child(tip("viewer-diff-inline", IconName::Rows2, !split, "Inline").on_click(cx.listener(|this, _, _, cx| this.set_diff_split(false, cx))))
-                            .child(tip("viewer-diff-split", IconName::Columns2, split, "Side by side").on_click(cx.listener(|this, _, _, cx| this.set_diff_split(true, cx)))),
-                    )
-                })
-                .when(matches!(self.content, Content::Text { .. }), |d| d.child(tip("viewer-diff", IconName::GitCompare, self.diff.on, "Changes since the last commit").on_click(cx.listener(|this, _, _, cx| this.toggle_diff(cx)))))
-                .when(has_source_toggle && !diffing, |d| d.child(button("viewer-source", IconName::Code, self.source).on_click(cx.listener(|this, _, _, cx| { this.source = !this.source; cx.notify(); }))))
-                .when(matches!(self.content, Content::Text { .. }), |d| d.child(button("viewer-edit", IconName::Pencil, false).on_click(cx.listener(|this, _, window, cx| this.begin_edit(window, cx)))))
-                .when(is_markdown, |d| d.child(button("viewer-comment", IconName::MessageSquarePlus, false).on_click(cx.listener(|this, _, window, cx| {
-                    let last = if let Content::Text { line_count, .. } = &this.content { *line_count } else { 0 };
-                    this.begin_comment(last, window, cx);
-                }))))
-                .when(comments > 0, |d| d.child(button("viewer-send", IconName::Send, self.send_open).on_click(cx.listener(|this, _, _, cx| { this.send_open = !this.send_open; cx.notify(); }))))
-                .child(button("viewer-reload", IconName::RotateCw, false).on_click(cx.listener(|this, _, _, cx| { this.html.loaded = None; this.refresh_diff(); this.load(cx); })))
+            })
+            // While diffing the button stays, to get back.
+            .when(text && (!narrow || diffing), |d| d.child(button("viewer-diff", IconName::GitCompare, self.diff.on).tooltip(kit::tip("Changes since the last commit")).on_click(cx.listener(|this, _, _, cx| this.toggle_diff(cx)))))
+            .when(has_source_toggle && !diffing && !narrow, |d| d.child(button("viewer-source", IconName::Code, self.source).tooltip(kit::tip("Source")).on_click(cx.listener(|this, _, _, cx| { this.source = !this.source; cx.notify(); }))))
+            .when(text && !narrow, |d| d.child(button("viewer-edit", IconName::Pencil, false).tooltip(kit::tip("Edit")).on_click(cx.listener(|this, _, window, cx| this.begin_edit(window, cx)))))
+            .when(comments > 0, |d| d.child(button("viewer-send", IconName::Send, self.send_open).tooltip(kit::tip("Send comments to an agent")).on_click(cx.listener(|this, _, _, cx| { this.send_open = !this.send_open; cx.notify(); }))))
+            .child(div().relative().flex_shrink_0()
+                .child(button("viewer-more", IconName::Ellipsis, self.more).on_click(cx.listener(|this, _, _, cx| {
+                    if this.more_closed.take().is_some_and(|at| at.elapsed().as_millis() < 300) {
+                        return;
+                    }
+                    this.more = !this.more;
+                    cx.notify();
+                })))
+                .children(more))
+    }
+
+    /// The "⋯" menu: the file's path, and what has no button of its own at this width.
+    fn render_more(&self, path: &str, is_markdown: bool, has_source_toggle: bool, narrow: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let (remote_peer, actual_path) = connect_files::split_doc(path);
+        let text = matches!(self.content, Content::Text { .. });
+        let diffing = self.diff_shown();
+        let item = |id: &'static str, icon: IconName, label: &'static str, run: fn(&mut Self, &mut Window, &mut Context<Self>), cx: &mut Context<Self>| {
+            div().id(id).flex().items_center().gap(SP_4).h(px(28.0)).px(SP_4).rounded(R_SM).text_size(T_SM).text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.more = false;
+                    run(this, window, cx);
+                    cx.notify();
+                }))
+                .child(Icon::new(icon).size(ICON_SM).flex_shrink_0().text_color(c.subtle))
+                .child(label)
         };
-        let download = remote_peer.map(|p| (p.to_string(), actual_path.to_string()));
-        row.when_some(download, |d, (peer, path)| {
-                d.child(button("viewer-download", IconName::Download, false).tooltip(|window, cx| Tooltip::new("Download to this machine").build(window, cx)).on_click(cx.listener(move |this, _, _, cx| this.download_remote_file(peer.clone(), path.clone(), cx))))
-            })
-            .child(button("viewer-copy", IconName::Copy, false).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))))
-            .when(!is_remote, |d| {
-                d.child(button("viewer-reveal", IconName::FolderOpen, false).on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&reveal))))
-                    .child(button("viewer-open", IconName::ExternalLink, false).on_click(cx.listener(move |this, _, _, cx| {
-                        let (path, editor) = (open_in.clone(), this.state.read(cx).editor.clone());
-                        tauri::async_runtime::spawn(async move {
-                            let list = serde_json::to_value(winfer_backend::editors::editors_list().await).unwrap_or_default();
-                            if let Some(id) = editor.or_else(|| list.as_array()?.first()?["id"].as_str().map(str::to_string)) {
-                                let _ = winfer_backend::editors::editor_open(id, path).await;
-                            }
-                        });
-                        let _ = cx;
-                    })))
-            })
+        let reveal_label = if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in folder" };
+        let mut list = div().flex().flex_col().p(SP_2)
+            .child(div().px(SP_4).py(SP_2).text_size(T_XS).text_color(c.subtle).child(actual_path.to_string()))
+            .child(div().h(px(1.0)).my(SP_1).bg(c.border));
+        if narrow && text {
+            list = list.child(item("more-edit", IconName::Pencil, "Edit", |this, window, cx| this.begin_edit(window, cx), cx));
+            if has_source_toggle && !diffing {
+                list = list.child(item("more-source", IconName::Code, if self.source { "Show preview" } else { "Show source" }, |this, _, _| this.source = !this.source, cx));
+            }
+            if !diffing {
+                list = list.child(item("more-diff", IconName::GitCompare, "Changes since the last commit", |this, _, cx| this.toggle_diff(cx), cx));
+            }
+        }
+        if is_markdown && !diffing {
+            list = list.child(item("more-comment", IconName::MessageSquarePlus, "Add a comment", |this, window, cx| {
+                let last = if let Content::Text { line_count, .. } = &this.content { *line_count } else { 0 };
+                this.begin_comment(last, window, cx);
+            }, cx));
+        }
+        list = list.child(item("more-copy", IconName::Copy, "Copy path", |this, _, cx| {
+            if let Some(path) = this.shown.as_deref() {
+                cx.write_to_clipboard(ClipboardItem::new_string(connect_files::split_doc(path).1.to_string()));
+            }
+        }, cx));
+        if remote_peer.is_some() {
+            list = list.child(item("more-download", IconName::Download, "Download to this machine", |this, _, cx| {
+                if let Some((Some(peer), path)) = this.shown.clone().as_deref().map(connect_files::split_doc) {
+                    this.download_remote_file(peer.to_string(), path.to_string(), cx);
+                }
+            }, cx));
+        } else {
+            list = list
+                .child(item("more-reveal", IconName::FolderOpen, reveal_label, |this, _, cx| {
+                    if let Some(path) = this.shown.as_deref() {
+                        cx.reveal_path(std::path::Path::new(connect_files::split_doc(path).1));
+                    }
+                }, cx))
+                .child(item("more-open", IconName::ExternalLink, "Open in editor", |this, _, cx| {
+                    let Some(path) = this.shown.as_deref().map(|p| connect_files::split_doc(p).1.to_string()) else { return };
+                    let editor = this.state.read(cx).editor.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let list = serde_json::to_value(winfer_backend::editors::editors_list().await).unwrap_or_default();
+                        if let Some(id) = editor.or_else(|| list.as_array()?.first()?["id"].as_str().map(str::to_string)) {
+                            let _ = winfer_backend::editors::editor_open(id, path).await;
+                        }
+                    });
+                }, cx));
+        }
+        list = list.child(item("more-reload", IconName::RotateCw, "Reload", |this, _, cx| {
+            this.html.loaded = None;
+            this.refresh_diff();
+            this.load(cx);
+        }, cx));
+        let panel = div().w(px(260.0)).rounded(R_LG).border_1().border_color(c.border_strong).bg(c.float).shadow_lg().occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.more = false;
+                this.more_closed = Some(std::time::Instant::now());
+                cx.notify();
+            }))
+            .child(list);
+        div().absolute().top_full().left_0().child(deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt(SP_2).child(panel))).with_priority(10)).into_any_element()
     }
 }
 
 impl Render for ViewerPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Before the header, which shows the folder the tree is rooted in.
+        self.sync_tree(cx);
         let main = self.render_main(window, cx);
         let c = theme::colors(&self.state.read(cx).theme);
         self.with_tree(main, c, cx)
@@ -1732,35 +1809,22 @@ impl ViewerPanel {
         let current = groups.iter().find(|g| active.as_ref().is_some_and(|a| g.docs.contains(a))).cloned();
         let machines = remote_browser::online_machines();
         let browsing = self.remote_browser.is_some();
-        let mut top = div().flex().flex_col();
-        if groups.len() > 1 {
-            let mut projects = div().flex().items_center().gap_1().px_2().pt_1();
-            for g in &groups {
-                let id = g.id.clone();
-                let is_current = current.as_ref().is_some_and(|x| x.id == g.id);
-                projects = projects.child(
-                    div().id(SharedString::from(format!("project-{}", g.id))).flex().items_center().gap_1().rounded_md().px_2().py_0p5().text_size(T_XS).cursor_pointer()
-                        .text_color(if is_current { c.fg } else { c.muted }).when(is_current, |d| d.bg(c.active))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remote_browser = None;
-                            this.select_project(&id, cx);
-                        }))
-                        .when(g.peer.is_some(), |d| d.child(Icon::new(IconName::Server).size(px(10.5)).text_color(if is_current { c.accent } else { c.subtle })))
-                        .child(g.name.clone()),
-                );
-            }
-            top = top.child(projects);
-        }
         // The browser's tab strip: the active file's tab merges into the bar below it.
-        let mut tabs = div().flex().items_end().h(tree_view::STRIP_H).flex_shrink_0().px(SP_4);
+        let mut tabs = div().id("viewer-tabs").flex().items_end().h_full().min_w_0().overflow_x_scroll().track_scroll(&self.tabs_scroll).px(SP_4);
+        let in_tabs = current.as_ref().and_then(|g| g.docs.iter().position(|d| active.as_ref() == Some(d)));
+        let at = active.clone().map(|a| (a, self.tabs_scroll.bounds().size.width));
+        if self.tabs_at != at && let Some(i) = in_tabs {
+            self.tabs_scroll.scroll_to_item(i);
+            self.tabs_at = at;
+        }
         for path in current.as_ref().map_or_else(Vec::new, |g| g.docs.clone()) {
             let is_active = !browsing && active.as_ref() == Some(&path);
             let label = tab_label(&path, &docs);
             let (select, close, middle) = (path.clone(), path.clone(), path.clone());
             tabs = tabs.child(
-                div().id(SharedString::from(format!("doc-{path}"))).flex().items_center().gap(SP_4).max_w(px(200.0)).h(px(32.0)).rounded_tl(R_MD).rounded_tr(R_MD).pl(SP_6).pr(SP_4).text_size(T_SM).cursor_pointer()
-                    .text_color(if is_active { c.fg } else { c.muted }).when(is_active, |d| d.bg(c.raised)).when(!is_active, |d| d.hover(move |d| d.bg(c.hover)))
-                    .relative().when(is_active, |d| d.child(super::browser::tab_foot(c.raised, true)).child(super::browser::tab_foot(c.raised, false)))
+                div().id(SharedString::from(format!("doc-{path}"))).flex().items_center().gap(SP_4).min_w(px(110.0)).max_w(px(200.0)).h(px(32.0)).rounded_tl(R_MD).rounded_tr(R_MD).pl(SP_6).pr(SP_4).text_size(T_SM).cursor_pointer()
+                    .text_color(if is_active { c.fg } else { c.muted }).when(is_active, |d| d.bg(c.app)).when(!is_active, |d| d.hover(move |d| d.bg(c.hover)))
+                    .relative().when(is_active, |d| d.child(super::browser::tab_foot(c.app, true)).child(super::browser::tab_foot(c.app, false)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.remote_browser = None;
                         let path = select.clone();
@@ -1771,7 +1835,11 @@ impl ViewerPanel {
                         cx.stop_propagation();
                         this.close(&middle, cx);
                     }))
-                    .child(div().flex_1().truncate().child(label))
+                    .tooltip({
+                        let full = SharedString::from(doc_path(&path).to_string());
+                        move |window, cx| Tooltip::new(full.clone()).build(window, cx)
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(label))
                     .child(
                         div().id(SharedString::from(format!("doc-close-{path}"))).cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.close(&close, cx); }))
@@ -1779,23 +1847,52 @@ impl ViewerPanel {
                     ),
             );
         }
-        tabs = tabs.child(div().flex_1())
-            .child(
-                div().id("viewer-tree").mb(SP_3).rounded(R_SM).p_1().cursor_pointer()
-                    .text_color(if self.tree_shown() { c.fg } else { c.subtle })
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                    .tooltip(if self.tree_shown() { kit::tip("Hide file tree") } else { kit::tip("Show file tree") })
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_tree(cx)))
-                    .child(Icon::new(IconName::PanelLeft).size(px(13.0))),
-            )
-            // The tree's header has this too.
-            .when(!self.tree_shown(), |d| d.child(
-                div().id("viewer-pick").mb(SP_3).rounded(R_SM).p_1().cursor_pointer().hover(move |d| d.bg(c.hover))
-                    .tooltip(|window, cx| Tooltip::new("Open local file").build(window, cx))
-                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
-                    .child(Icon::new(IconName::FolderOpen).size(px(13.0)).text_color(c.subtle)),
-            ));
+        let ext = active.as_deref().map(extension).unwrap_or_default();
+        let is_markdown = matches!(ext.as_str(), "md" | "markdown" | "mdx");
+        let is_mermaid = matches!(ext.as_str(), "mmd" | "mermaid");
+        let is_html = active.as_deref().is_some_and(html::is_html);
+        let tree_shown = self.tree_shown();
+        let beside = if tree_shown && self.tree_wide() { self.tree_col_width(cx) } else { px(0.0) };
+        let narrow = self.tree.width - beside < px(560.0);
+        let toggle = kit::icon_button(c, "viewer-tree", true)
+            .tooltip(if tree_shown { kit::tip("Hide file tree") } else { kit::tip("Show file tree") })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_tree(cx)))
+            .when(tree_shown, |d| d.bg(c.active).text_color(c.fg))
+            .child(Icon::new(IconName::PanelLeft).size(ICON_SM));
+        let mut right = div().flex().flex_shrink_0().items_center().gap(SP_1).px(SP_3);
+        let file = active.as_deref().filter(|_| !browsing);
+        if let Some(path) = file {
+            right = self.file_actions(right, path, is_markdown, is_markdown || is_mermaid || is_html, narrow, c, cx);
+            if tree_shown || self.popped {
+                right = right.child(div().h(px(16.0)).w(px(1.0)).mx(SP_2).bg(c.edge));
+            }
+        }
+        // The line under the header is drawn first, so the active tab covers it and runs into the file.
+        let mut top = div().relative().flex().flex_shrink_0().items_center().h(tree_view::STRIP_H).bg(c.panel)
+            .child(div().absolute().left_0().right_0().bottom_0().h(px(1.0)).bg(c.border));
+        let toggle = if tree_shown {
+            Some(toggle)
+        } else {
+            // With the tree hidden its toggle and folder menu lead the header.
+            let folder = self.tree_root_button(!narrow, false, c, cx);
+            top = top.child(div().flex().flex_shrink_0().items_center().gap(SP_2).pl(SP_3).child(toggle).children(folder));
+            None
+        };
         top = top.child(tabs);
+        if !tree_shown {
+            // The tree's header has this too.
+            top = top.child(
+                kit::icon_button(c, "viewer-pick", true).tooltip(kit::tip("Open local file"))
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
+                    .child(Icon::new(IconName::Plus).size(ICON_SM)),
+            );
+        }
+        right = right.children(toggle).when(self.popped, |d| d.child(
+            kit::icon_button(c, "viewer-dock", true).tooltip(kit::tip("Dock back into the side panel"))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(DockViewer)))
+                .child(Icon::new(IconName::PanelRight).size(ICON_SM)),
+        ));
+        top = top.child(div().flex_1()).child(right);
 
         if browsing {
             self.sync_html(window, cx);
@@ -1833,11 +1930,6 @@ impl ViewerPanel {
             let downloads = self.render_downloads(c, cx);
             return div().size_full().flex().flex_col().child(top).child(empty).children(downloads).into_any_element();
         };
-        let ext = extension(&path);
-        let is_markdown = matches!(ext.as_str(), "md" | "markdown" | "mdx");
-        let is_mermaid = matches!(ext.as_str(), "mmd" | "mermaid");
-        let is_html = html::is_html(&path);
-        let header = self.render_header(&path, is_markdown, is_markdown || is_mermaid || is_html, c, window, cx);
         self.sync_html(window, cx);
         let scale_factor = window.scale_factor();
         let body: AnyElement = match &self.content {
@@ -1903,7 +1995,6 @@ impl ViewerPanel {
             .flex()
             .flex_col()
             .child(top)
-            .child(header)
             .when(self.send_open, |d| d.child(div().p_1().child(div().px_2().text_size(px(10.0)).text_color(c.subtle).child("Ask an agent to address your comments")).child(send_list)))
             .child(div().flex_1().min_h_0().child(body))
             .when(!comments.is_empty() && self.source, |d| d.child(div().id("viewer-notes").max_h(px(180.0)).overflow_y_scroll().p_2().child(notes)))

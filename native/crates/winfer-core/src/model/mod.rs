@@ -13,6 +13,7 @@ use winfer_backend::providers::Provider;
 
 pub const DEFAULT_BROWSER_WIDTH: f64 = 420.0;
 pub const DEFAULT_SIDEBAR_WIDTH: f64 = 256.0;
+pub const DEFAULT_VIEWER_TREE_WIDTH: f64 = 220.0;
 pub const DEFAULT_TERMINAL_FONT_SIZE: f64 = 12.5;
 /// The accent colour new installs start with (see `AppState::accent`).
 pub const DEFAULT_ACCENT: &str = "blue";
@@ -621,6 +622,8 @@ pub struct AppState {
     pub shortcuts: HashMap<String, String>,
     pub browser_width: f64,
     pub sidebar_width: f64,
+    /// The file tree column beside the file viewer.
+    pub viewer_tree_width: f64,
     /// The diff view lists changed files as a folder tree.
     pub diff_tree: bool,
     /// The Git page shows branches and pull requests as a grid of cards, not a list.
@@ -780,6 +783,7 @@ impl AppState {
             settings_page: "general".into(),
             browser_width: DEFAULT_BROWSER_WIDTH,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            viewer_tree_width: DEFAULT_VIEWER_TREE_WIDTH,
             diff_tree: false,
             git_grid: true,
             auto_settle: true,
@@ -930,6 +934,7 @@ impl AppState {
         self.shortcuts = map_of("shortcuts");
         self.browser_width = num_of("browserWidth", DEFAULT_BROWSER_WIDTH);
         self.sidebar_width = num_of("sidebarWidth", DEFAULT_SIDEBAR_WIDTH);
+        self.viewer_tree_width = num_of("viewerTreeWidth", DEFAULT_VIEWER_TREE_WIDTH);
         self.side_panel = Some(SidePanel::parse(&str_of("sidePanel").unwrap_or_default()));
         self.popped_panels = Vec::new();
         for p in list_of("poppedPanels").iter().filter_map(|n| SidePanel::from_name(n)) {
@@ -1034,7 +1039,7 @@ impl AppState {
             "agentModels": self.agent_models, "paneNotes": self.pane_notes.iter().filter(|(id, _)| open.contains(&id.as_str())).collect::<HashMap<_, _>>(), "autoApprove": self.auto_approve,
             "systemPrompt": self.system_prompt, "enabledTools": self.enabled_tools,
             "defaultProvider": self.default_provider, "editor": self.editor, "shortcuts": self.shortcuts,
-            "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width, "diffTree": self.diff_tree, "gitGrid": self.git_grid, "autoSettle": self.auto_settle, "autoSettleHours": self.auto_settle_hours, "threadMarks": self.thread_marks,
+            "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width, "viewerTreeWidth": self.viewer_tree_width, "diffTree": self.diff_tree, "gitGrid": self.git_grid, "autoSettle": self.auto_settle, "autoSettleHours": self.auto_settle_hours, "threadMarks": self.thread_marks,
             "sidePanel": self.side_panel().name(), "poppedPanels": self.popped_panels.iter().map(|p| p.name()).collect::<Vec<_>>(), "viewer": self.viewer, "theme": self.theme, "themeMode": self.theme_mode, "themePicks": self.theme_picks, "accent": self.accent, "themeAccent": self.theme_accent, "iconSet": self.icon_set, "view": self.view().name(),
             "terminalFontSize": self.terminal_font_size, "overviewLayout": self.overview.layout,
             "showPaneCost": self.show_pane_cost,

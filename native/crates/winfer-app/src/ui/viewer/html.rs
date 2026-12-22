@@ -394,7 +394,8 @@ impl ViewerPanel {
         let Some(webview) = &self.html.webview else { return };
         let b = self.html.bounds;
         let scale = self.html.scale_factor;
-        let show = self.html.allowed && self.wanted_html().is_some() && b.size.width > px(1.0) && b.size.height > px(1.0);
+        // The page is a native view over GPUI's: it would cover an open menu.
+        let show = self.html.allowed && !self.more && !self.tree.menu && self.wanted_html().is_some() && b.size.width > px(1.0) && b.size.height > px(1.0);
         // Only when they change: this runs every frame, and moving a video that plays full screen
         // would pull it back to the panel's size.
         if show && crate::ui::live_html::wry_placement_changed(self.html.placed, b, scale) {

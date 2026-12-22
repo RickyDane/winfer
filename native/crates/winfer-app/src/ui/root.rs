@@ -923,6 +923,7 @@ impl Root {
         cx.subscribe_in(&browser, window, |this, _, _: &ToggleWindow, window, cx| this.toggle_browser_window(window, cx)).detach();
         let viewer_state = state.clone();
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
+        cx.subscribe(&viewer, |this, _, _: &crate::ui::viewer::DockViewer, cx| this.dock_panel(SidePanel::Viewer, cx)).detach();
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
         Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), branches_page: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), panel_windows: HashMap::new(), panels_restored: false, main_window: Some(window.window_handle()), panels_opening: Default::default(), hovered_header: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
@@ -1472,13 +1473,17 @@ impl Root {
         let body: AnyElement = match panel {
             SidePanel::Viewer => {
                 // This window has nothing drawn over the viewer: its HTML pages may show (here).
-                self.viewer.update(cx, |v, cx| v.set_html_allowed(true, window, cx));
+                self.viewer.update(cx, |v, cx| {
+                    v.popped = true;
+                    v.set_html_allowed(true, window, cx);
+                });
                 self.viewer.clone().into_any_element()
             }
             SidePanel::Terminal => self.render_side_terminal(&c, cx),
             SidePanel::Device | SidePanel::Browser => self.android.clone().into_any_element(),
         };
-        let header = div().flex().items_center().gap(theme::SP_1).h(theme::H_HEADER).flex_shrink_0().px(theme::SP_4).border_b_1().border_color(c.edge)
+        // The files have a header of their own, with the dock button in it; the window's title names them.
+        let header = (panel != SidePanel::Viewer).then(|| div().flex().items_center().gap(theme::SP_1).h(theme::H_HEADER).flex_shrink_0().px(theme::SP_4).border_b_1().border_color(c.edge)
             .child(Icon::new(panel_icon(panel)).size(theme::ICON_SM).text_color(c.muted))
             .child(div().pl(theme::SP_1).text_size(theme::T_SM).text_color(c.fg).child(panel_title(panel)))
             .child(div().flex_1())
@@ -1488,7 +1493,7 @@ impl Root {
                     .tooltip(crate::ui::code_view::tip("Dock back into the side panel"))
                     .on_click(cx.listener(move |this, _, _, cx| this.dock_panel(panel, cx)))
                     .child(Icon::new(IconName::PanelRight).size(theme::ICON_SM)),
-            );
+            ));
         div()
             .size_full()
             .flex()
@@ -1496,7 +1501,7 @@ impl Root {
             .child(super::hole::root_background(c.panel))
             .text_color(c.fg)
             .font_family(sans)
-            .child(header)
+            .children(header)
             .child(div().relative().flex_1().min_h_0().overflow_hidden().child(super::hole::background(c.app, Corners::default())).child(body))
             .into_any_element()
     }
@@ -3120,7 +3125,10 @@ impl Render for Root {
         // In its own window the viewer's HTML pages are placed by that window's render.
         if !self.panel_windows.contains_key(&SidePanel::Viewer) {
             let viewer_on = side_open && self.state.read(cx).side_panel() == SidePanel::Viewer && !self.modal_layer_open(cx);
-            self.viewer.update(cx, |v, cx| v.set_html_allowed(viewer_on, window, cx));
+            self.viewer.update(cx, |v, cx| {
+                v.popped = false;
+                v.set_html_allowed(viewer_on, window, cx);
+            });
         }
         let mut side_panel = side_open.then(|| self.render_side_panel(&c, window, cx));
         let palette = self.render_palette(&c, cx);

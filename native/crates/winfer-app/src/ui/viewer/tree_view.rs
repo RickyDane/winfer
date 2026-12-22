@@ -17,12 +17,18 @@ use serde_json::json;
 use std::ops::Range;
 use winfer_core::connect_files;
 
-/// The tree's width beside the viewer (mockup 220px).
-const TREE_W: Pixels = px(220.0);
+/// How narrow and wide the tree column can be dragged, and the room it leaves the viewer.
+const TREE_MIN_W: f32 = 160.0;
+const TREE_MAX_W: f32 = 520.0;
+const VIEWER_MIN_W: f32 = 240.0;
 /// Below this panel width the tree hides, so the viewer keeps its room.
 const TREE_AUTO_W: Pixels = px(600.0);
 /// Height of the tree's header, level with the viewer's tab strip.
-pub(super) const STRIP_H: Pixels = px(38.0);
+pub(super) const STRIP_H: Pixels = px(40.0);
+
+/// Dragging the tree column's right edge.
+#[derive(Clone)]
+struct TreeResize;
 
 /// Where the tree is rooted: whose files, which folder, and the name its header shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,8 +55,10 @@ pub(super) struct TreeUi {
     pick: Option<Target>,
     /// Shown or hidden by the user; None: by the panel's width.
     shown: Option<bool>,
-    width: Pixels,
-    menu: bool,
+    pub(super) width: Pixels,
+    pub(super) menu: bool,
+    /// When a click outside closed the menu, so that the same click doesn't open it again.
+    menu_closed: Option<std::time::Instant>,
     rows: Vec<Row>,
     scroll: UniformListScrollHandle,
 }
@@ -271,6 +279,23 @@ impl ViewerPanel {
         self.tree.state.is_some() && self.tree.shown.unwrap_or(self.tree_wide())
     }
 
+    /// The tree column's width: the dragged one, as far as this panel has room for it.
+    pub(super) fn tree_col_width(&self, cx: &App) -> Pixels {
+        let max = (self.tree.width / px(1.0) - VIEWER_MIN_W).clamp(TREE_MIN_W, TREE_MAX_W);
+        px((self.state.read(cx).viewer_tree_width as f32).clamp(TREE_MIN_W, max))
+    }
+
+    fn resize_tree(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        let width = (width / px(1.0)).clamp(TREE_MIN_W, TREE_MAX_W).round() as f64;
+        self.state.update(cx, |s, cx| {
+            if s.viewer_tree_width != width {
+                s.viewer_tree_width = width;
+                cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
     pub(super) fn toggle_tree(&mut self, cx: &mut Context<Self>) {
         let shown = !self.tree_shown();
         self.tree.shown = Some(shown);
@@ -287,7 +312,8 @@ impl ViewerPanel {
         }), |_, _, _, _| {}).absolute().size_full();
         let (shown, wide) = (self.tree_shown(), self.tree_wide());
         let tree = shown.then(|| self.render_tree(c, !wide, cx));
-        let mut out = div().relative().size_full().flex().overflow_hidden().child(measure);
+        let mut out = div().relative().size_full().flex().overflow_hidden().child(measure)
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<TreeResize>, _, cx| this.resize_tree(e.event.position.x - e.bounds.left(), cx)));
         match tree {
             Some(tree) if wide => out = out.child(tree).child(div().flex_1().min_w_0().h_full().child(main)),
             Some(tree) => {
@@ -320,20 +346,9 @@ impl ViewerPanel {
         }
         let git = t.git.clone();
         let small = |id: &'static str, icon: IconName, text: &'static str| kit::icon_button(c, id, true).tooltip(tip(text)).child(Icon::new(icon).size(ICON_SM));
-        let initial = target.name.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_default();
         let browse_target = target.clone();
-        let menu = self.tree.menu.then(|| self.render_tree_menu(&target, c, cx));
-        let header = div().flex().flex_shrink_0().items_center().gap(SP_3).h(STRIP_H).pl(SP_5).pr(SP_2).text_size(T_SM)
-            .child(div().id("tree-root").relative().flex_1().min_w_0().flex().items_center().gap(SP_3).h(H_BTN_SM).pr(SP_2).rounded(R_SM).cursor_pointer().hover(move |d| d.bg(c.hover))
-                .tooltip(tip("Choose a folder"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.tree.menu = !this.tree.menu;
-                    cx.notify();
-                }))
-                .child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(c.active).text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(initial))
-                .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(target.name.clone()))
-                .child(Icon::new(IconName::ChevronDown).size(ICON_XS).flex_shrink_0().text_color(c.subtle))
-                .children(menu))
+        let header = div().flex().flex_shrink_0().items_center().gap(SP_3).h(STRIP_H).pl(SP_5).pr(SP_2).text_size(T_SM).bg(c.panel).border_b_1().border_color(c.border)
+            .children(self.tree_root_button(true, true, c, cx))
             .child(small("tree-search", IconName::Search, "Find files…").on_click(cx.listener(move |this, _, window, cx| {
                 // The browser opens on the open file's folder when it's in this tree, else on the root.
                 let t = browse_target.clone();
@@ -366,11 +381,15 @@ impl ViewerPanel {
                     .child(div().min_w_0().truncate().child(winfer_core::folders::display(std::path::Path::new(&target.root)))),
             }
         };
-        div().id("file-tree-col").w(TREE_W).h_full().flex_shrink_0().flex().flex_col().bg(c.app).border_r_1().border_color(c.border)
+        let handle = div().id("tree-resize").absolute().top_0().bottom_0().right_0().w(px(6.0)).cursor(CursorStyle::ResizeLeftRight).occlude()
+            .hover(move |d| d.bg(c.border_strong))
+            .on_drag(TreeResize, |_, _, _, cx| cx.new(|_| Empty));
+        div().id("file-tree-col").relative().w(self.tree_col_width(cx)).h_full().flex_shrink_0().flex().flex_col().bg(c.app).border_r_1().border_color(c.border)
             .when(over, |d| d.shadow_lg().occlude())
             .child(header)
             .child(list)
             .child(footer)
+            .child(handle)
             .into_any_element()
     }
 
@@ -412,6 +431,29 @@ impl ViewerPanel {
         }
     }
 
+    /// The folder the tree is rooted in, opening the folder menu. `label` shows its name.
+    pub(super) fn tree_root_button(&self, label: bool, grow: bool, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let target = self.tree.state.as_ref()?.target.clone();
+        let initial = target.name.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_default();
+        let menu = self.tree.menu.then(|| self.render_tree_menu(&target, c, cx));
+        Some(div().id("tree-root").relative().min_w_0().flex().items_center().gap(SP_3).h(H_BTN_SM).px(SP_2).rounded(R_SM).text_size(T_SM).cursor_pointer().hover(move |d| d.bg(c.hover))
+            .when(grow, |d| d.flex_1())
+            .when(!grow, |d| d.flex_shrink_0().max_w(px(160.0)))
+            .when(menu.is_none(), |d| d.tooltip(tip("Choose a folder")))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.tree.menu_closed.take().is_some_and(|at| at.elapsed().as_millis() < 300) {
+                    return;
+                }
+                this.tree.menu = !this.tree.menu;
+                cx.notify();
+            }))
+            .child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(c.active).text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(initial))
+            .when(label, |d| d.child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(target.name.clone())))
+            .child(Icon::new(IconName::ChevronDown).size(ICON_XS).flex_shrink_0().text_color(c.subtle))
+            .children(menu)
+            .into_any_element())
+    }
+
     /// The header's folder menu: this machine's workspaces and home, then each paired machine's.
     fn render_tree_menu(&self, current: &Target, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let mut groups: Vec<(String, Vec<Target>)> = Vec::new();
@@ -426,6 +468,32 @@ impl ViewerPanel {
         }
         let mut list = div().id("tree-menu-list").max_h(px(320.0)).overflow_y_scroll().flex().flex_col().gap(SP_1).p(SP_2);
         let mut n = 0usize;
+        // Open files are grouped by project; the tabs show one group at a time.
+        let (projects, active) = {
+            let s = self.state.read(cx);
+            (super::viewer_projects(&s.viewer.docs, &s.workspaces), s.viewer.active.clone())
+        };
+        if projects.len() > 1 {
+            list = list.child(div().px(SP_4).pt(SP_3).pb(SP_1).text_size(T_XS).text_color(c.subtle).child("Open files"));
+            for (i, g) in projects.into_iter().enumerate() {
+                let on = active.as_ref().is_some_and(|a| g.docs.contains(a));
+                let id = g.id.clone();
+                let icon = if g.peer.is_some() { IconName::Server } else { IconName::FileText };
+                list = list.child(div().id(("tree-menu-project", i)).flex().items_center().gap(SP_4).px(SP_4).py(SP_2).rounded(R_SM).cursor_pointer().hover(move |d| d.bg(c.hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.tree.menu = false;
+                        this.tree.pick = None;
+                        this.remote_browser = None;
+                        this.select_project(&id, cx);
+                        cx.notify();
+                    }))
+                    .child(Icon::new(icon).size(ICON_SM).flex_shrink_0().text_color(if on { c.accent } else { c.subtle }))
+                    .child(div().flex_1().min_w_0().truncate().text_size(T_SM).text_color(c.fg).child(g.name.clone()))
+                    .child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(g.docs.len().to_string()))
+                    .when(on, |d| d.child(Icon::new(IconName::Check).size(ICON_SM).flex_shrink_0().text_color(c.accent))));
+            }
+        }
         for (title, targets) in groups {
             list = list.child(div().px(SP_4).pt(SP_3).pb(SP_1).text_size(T_XS).text_color(c.subtle).child(title));
             for target in targets {
@@ -449,6 +517,7 @@ impl ViewerPanel {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.tree.menu = false;
+                this.tree.menu_closed = Some(std::time::Instant::now());
                 cx.notify();
             }))
             .child(list);
