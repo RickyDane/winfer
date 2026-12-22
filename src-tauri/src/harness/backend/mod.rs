@@ -594,6 +594,7 @@ pub fn start(kind: Kind, mut opts: Opts, events: Events) -> Handle {
             }
             crate::harness::bg::stop_owner(&owner);
             crate::harness::bg::remove_asker(&owner);
+            crate::harness::edits::forget(&owner, 0);
         }
         }
     });

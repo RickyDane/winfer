@@ -191,11 +191,27 @@ fn trim_output(out: &mut Value, as_parts: bool) -> bool {
 
 /// Replaces file contents in a tool call's input (writes, edits, patches).
 fn trim_inputs(input: &mut Value) -> bool {
+    trim_contents(input, MIN_LEN)
+}
+
+/// Replaces file contents longer than `min` bytes in a tool call's input; a batch of edits counts
+/// as one.
+pub(super) fn trim_contents(input: &mut Value, min: usize) -> bool {
     let mut changed = false;
     for k in ["content", "old", "new", "old_string", "new_string", "new_source", "patch", "input"] {
-        if input[k].as_str().is_some_and(|s| s.len() > MIN_LEN) {
+        if input[k].as_str().is_some_and(|s| s.len() > min) {
             input[k] = json!("[trimmed]");
             changed = true;
+        }
+    }
+    if input["edits"].is_array() && input["edits"].to_string().len() > min {
+        for edit in input["edits"].as_array_mut().into_iter().flatten() {
+            for k in ["old", "new", "old_string", "new_string"] {
+                if edit[k].is_string() && edit[k] != "[trimmed]" {
+                    edit[k] = json!("[trimmed]");
+                    changed = true;
+                }
+            }
         }
     }
     changed

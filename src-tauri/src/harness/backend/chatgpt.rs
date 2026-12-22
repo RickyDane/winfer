@@ -2188,14 +2188,7 @@ fn trim_before(items: &mut Vec<Value>, cut: usize, min: usize) -> usize {
                 }
                 Some("function_call") => {
                     if let Ok(mut args) = serde_json::from_str::<Value>(item["arguments"].as_str().unwrap_or("")) {
-                        let mut changed = false;
-                        for k in ["content", "old", "new", "old_string", "new_string"] {
-                            if args[k].as_str().is_some_and(|v| v.len() > min) {
-                                args[k] = json!("[trimmed]");
-                                changed = true;
-                            }
-                        }
-                        if changed {
+                        if super::microcompact::trim_contents(&mut args, min) {
                             item["arguments"] = json!(args.to_string());
                         }
                     }
