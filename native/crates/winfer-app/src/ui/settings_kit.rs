@@ -612,6 +612,8 @@ fn row_icon(label: &str) -> Option<IconName> {
         "Remote quality" => I::Wifi,
         "Hardware acceleration" => I::Cpu,
         "Light or dark" => I::SunMoon,
+        "Ring size" => I::Ruler,
+        "Ring fill" => I::Gauge,
         "Group threads by" => I::LayoutList,
         "Thread rows" => I::Rows3,
         "Open sub-agents as panes" => I::Columns2,

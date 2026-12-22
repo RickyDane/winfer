@@ -1,6 +1,7 @@
 //! Plan usage: live numbers, title-bar rings, and the agent tools `usage_status` and
 //! `wait_for_usage_reset` (port of `features/usage/usage.ts`, `agentUsage.ts`, `accounts.ts`).
 
+use super::usage_rings::{Reading, RingPrefs, limit_lines, limits, mark_size, usage_ring};
 use crate::theme::{H_TITLEBAR, ICON_SM, ICON_XS, R_LG, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_SM, T_XS};
 use super::*;
 use crate::ui::kit;
@@ -808,6 +809,7 @@ impl Root {
         use crate::theme::{H_BTN, R_SM, SP_2, SP_3};
         let now = now_ms();
         let open = self.usage.popover.is_some();
+        let prefs = RingPrefs::read(self.state.read(cx));
         let mut row = div().h(H_BTN).flex().items_center().gap(SP_2).px(SP_3).rounded(R_SM).when(open, |d| d.bg(c.hover)).hover(move |d| d.bg(c.hover));
         let mut any = false;
         for provider in ["claude", "codex", "agy"] {
@@ -822,15 +824,22 @@ impl Root {
             };
             let on = self.shared_note(&pool_keys(provider, &self.usage.accounts));
             let several = (accounts > 1).then(|| format!(" · {accounts} accounts")).unwrap_or_default() + &on;
-            let (left, color, alert, tip) = match meter {
+            let (reading, alert, tip) = match meter {
                 MeterState::Reading { left, has_error } => {
-                    let color = if left <= 10.0 { c.danger } else if left < 30.0 { c.warning } else { crate::theme::alpha(c.fg, 0.75) };
                     let warn = if has_error { " · couldn't refresh" } else { "" };
-                    (left, color, has_error, format!("{name}: {:.0}% left{several}{warn}", left.round()))
+                    let both = pooled(provider, &self.usage.snapshots, &self.usage.accounts, now).map_or((None, None), |(s, _)| limits(&s, now));
+                    let reading = Reading::new(left, both, prefs.style);
+                    // Both limits by name; an agent without the pair, its one number.
+                    let tip = match (both.0.is_some(), both.1.is_some()) {
+                        (true, true) => format!("{name}{several}{warn}{}", limit_lines(both.0, both.1, prefs.used, now)),
+                        _ if prefs.used => format!("{name}: {:.0}% used{several}{warn}", (100.0 - left).round()),
+                        _ => format!("{name}: {:.0}% left{several}{warn}", left.round()),
+                    };
+                    (reading, has_error, tip)
                 }
                 MeterState::Unavailable { error_kind } => {
                     let why = error_kind.map(error_short_label).unwrap_or("usage expired — click to refresh");
-                    (0.0, c.warning, true, format!("{name}: {why}"))
+                    (Reading::Unknown, true, format!("{name}: {why}"))
                 }
             };
             let badge = if alert {
@@ -856,7 +865,7 @@ impl Root {
                         }
                         cx.notify();
                     }))
-                    .child(meter_ring(provider, left, color, c))
+                    .child(usage_ring(crate::ui::code_pickers::mark(c, provider, mark_size(prefs, reading), 1.0), crate::ui::code_pickers::backend_color(c, provider), reading, prefs, c))
                     .children(badge.map(|b| div().absolute().right(px(-3.0)).bottom(px(-3.0)).child(b))),
             );
         }
@@ -1238,39 +1247,6 @@ impl Root {
     pub(super) fn account_for_start(&self, provider: &str) -> Option<String> {
         start_account(provider, &self.usage.accounts, now_ms())
     }
-}
-
-/// A ring that drains as the limit is used up, with the provider's mark inside.
-/// A title bar ring (mockup `.ring`): 24 px, a quiet track and the part left in `color` (a red
-/// track once it's empty), the agent's mark inside.
-fn meter_ring(provider: &str, left: f64, color: Hsla, c: Colors) -> Div {
-    let fraction = (left / 100.0).clamp(0.0, 1.0) as f32;
-    let (size, stroke) = (24.0, 2.0);
-    let track = if fraction == 0.0 { crate::theme::alpha(color, 0.35) } else { c.active };
-    let ring = canvas(|_, _, _| {}, move |bounds, _, window, _| {
-        let center = bounds.center();
-        let radius = (bounds.size.width.min(bounds.size.height) - px(stroke)) / 2.0;
-        let mut arc = |from: f32, to: f32, color: Hsla| {
-            let steps = (((to - from).abs() * 64.0).ceil() as usize).max(2);
-            let mut path = PathBuilder::stroke(px(stroke));
-            for i in 0..=steps {
-                let t = from + (to - from) * i as f32 / steps as f32;
-                let angle = t * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                let p = point(center.x + radius * angle.cos(), center.y + radius * angle.sin());
-                if i == 0 { path.move_to(p) } else { path.line_to(p) }
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        };
-        arc(0.0, 1.0, track);
-        if fraction > 0.0 {
-            arc(0.0, fraction, color);
-        }
-    }).absolute().size_full();
-    div().relative().size(px(size)).flex_shrink_0().flex().items_center().justify_center()
-        .child(ring)
-        .child(crate::ui::code_pickers::mark(c, provider, 12.0, 1.0))
 }
 
 #[cfg(test)]

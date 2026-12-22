@@ -100,6 +100,8 @@ mod accounts;
 mod failover;
 #[path = "usage_page.rs"]
 mod usage_page;
+#[path = "usage_rings.rs"]
+mod usage_rings;
 #[path = "settings_more.rs"]
 mod settings_more;
 #[path = "local_tier_ui.rs"]

@@ -101,6 +101,9 @@ static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'stat
         ("browser", "Hardware acceleration", "gpu graphics disable-gpu software rendering chromium engine restart browser"),
         ("theme", "Accent colour", "accent color colour highlight tint focus selection blue teal lime magenta mono violet custom hex"),
         ("theme", "Icons", "icon set style glyphs solar linear duotone phosphor fill hugeicons tabler iconoir lucide"),
+        ("theme", "Usage ring", "usage limit rings title bar 5-hour weekly double gauge segments activity core single style"),
+        ("theme", "Ring size", "usage ring size small medium large title bar"),
+        ("theme", "Ring fill", "usage ring left used remaining drain fill"),
         ("theme", "Keep each theme's own accent", "accent color colour theme catppuccin nord dracula override"),
         ("theme", "Open sub-agents as panes", "headless sub-agents subagents sub-threads task agents tiles layout sidebar"),
         ("theme", "Settle idle threads", "auto-settle automatic settled idle inactive stale old threads archive sidebar 24 hours"),
@@ -968,9 +971,11 @@ impl Root {
         });
         let accent = self.accent_section(c, cx);
         let icons = self.icon_set_section(c, cx);
+        let ring = self.usage_ring_section(c, cx);
         page_col()
             .child(sect(c, "Mode").child(rows(c).child(srow(c, "Light or dark").desc(mode_desc).hint("Also the sun/moon button in the sidebar.").reset(self.reset_button("theme", c, cx)).control(mode))))
             .child(accent)
+            .child(ring)
             .child(icons)
             // Only the themes of the selected mode; System shows both, one for each.
             .when(system || dark, |d| d.child(sect(c, if system { "Dark theme" } else { "Dark themes" }).hint(if system { "Used while your Mac is dark." } else { "The theme winfer uses." }).child(div().pt(SP_4).border_t_1().border_color(c.border).child(dark_grid))))
