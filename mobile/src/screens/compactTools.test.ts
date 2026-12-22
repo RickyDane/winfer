@@ -95,6 +95,7 @@ describe("describeStep", () => {
     expect(describeStep(tool("t2", "Bash", "cargo test", { desc: "list project files" }))).toBe("List project files");
     expect(describeStep(tool("t3", "WebFetch", "https://docs.rs/gpui"))).toBe("Fetching docs.rs");
     expect(describeStep(tool("t4", "Write", ""))).toBe("Writing file");
+    expect(describeStep(tool("t6", "Edit", "src/server.js, src/os.css"))).toBe("Editing server.js +1");
     expect(describeStep(tool("t5", "winfer · bg", "start web-os static server"))).toBe("Start web-os static server");
   });
 });

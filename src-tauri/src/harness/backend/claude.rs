@@ -14,6 +14,7 @@ use super::screenshots;
 use super::{In, LineProcess, Opts};
 use crate::harness::claude_skills;
 use crate::harness::diff;
+use crate::harness::edits;
 use crate::harness::event::{Approval, Cmd, Compacted, Compaction, Decision, Ev, Events, Mode, ModelInfo, Question, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
 
 pub fn models() -> Vec<ModelInfo> {
@@ -84,6 +85,20 @@ fn mode_of(mode: &str) -> Option<Mode> {
 }
 
 
+/// Has winfer's MCP server offer its batch `edit` (see `edits.rs`), when that server reaches this
+/// process and the user has no rules or hooks for Claude Code's own file tools.
+fn offer_batch_edit(opts: &mut Opts) {
+    let config = crate::accounts::config_dir("claude", opts.account.as_deref());
+    let Some(env) = opts.mcp.get_mut("winfer").and_then(|s| s["env"].as_object_mut()) else { return };
+    if env.contains_key(crate::harness::bg::CODE_BG_ENV) && !edits::guarded(&opts.cwd, config.as_deref()) {
+        env.insert(edits::CODE_EDIT_ENV.into(), json!("1"));
+    }
+}
+
+fn offers_batch_edit(opts: &Opts) -> bool {
+    opts.mcp.get("winfer").is_some_and(|s| s["env"][edits::CODE_EDIT_ENV].is_string())
+}
+
 pub fn args(opts: &Opts) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
@@ -114,8 +129,10 @@ pub fn args(opts: &Opts) -> Vec<String> {
     if let Some(session) = &opts.resume {
         args.extend(["--resume".into(), session.clone()]);
     }
-    if let Some(system) = super::extra_system(opts) {
-        args.extend(["--append-system-prompt".into(), system]);
+    let batch = offers_batch_edit(opts).then(|| edits::PROMPT.to_string());
+    let system: Vec<String> = super::extra_system(opts).into_iter().chain(batch).collect();
+    if !system.is_empty() {
+        args.extend(["--append-system-prompt".into(), system.join("\n\n")]);
     }
     if !opts.mcp.is_empty() {
         args.extend(["--mcp-config".into(), json!({ "mcpServers": on_demand(opts.mcp.clone()) }).to_string()]);
@@ -350,6 +367,14 @@ struct Checkpoint {
     uuid: String,
     /// Whether the turn ran an edit tool (else there are no file changes to rewind).
     edited: bool,
+    /// Batch edits from here on are the turn's (`edits::undo`).
+    batch: u64,
+}
+
+impl Checkpoint {
+    fn new(uuid: String) -> Self {
+        Checkpoint { uuid, edited: false, batch: edits::mark() }
+    }
 }
 
 /// The plan Claude Code keeps with its TaskCreate/TaskUpdate tools, mirrored as todos.
@@ -522,6 +547,7 @@ fn wake_claude(b: &mut Bridge, proc: &mut Option<LineProcess>, opts: &mut Opts, 
 
 pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     let mut opts = opts;
+    offer_batch_edit(&mut opts);
     // Declared before `proc`, so it drops after the process has been killed and reaped.
     let session_slot = Arc::new(Mutex::new(None));
     let _exit_sweep = screenshots::ExitSweep::new(opts.account.clone(), session_slot.clone());
@@ -1073,7 +1099,7 @@ impl Bridge {
                 self.emit(Ev::TurnStart);
                 self.live.turn.request_started(std::time::Instant::now());
                 let uuid = new_uuid();
-                self.checkpoints.push(Checkpoint { uuid: uuid.clone(), edited: false });
+                self.checkpoints.push(Checkpoint::new(uuid.clone()));
                 let mut line = user_message(&msg);
                 line["uuid"] = json!(uuid);
                 if let Err(e) = proc.write(&line) {
@@ -1150,11 +1176,12 @@ impl Bridge {
                 if self.busy || self.undoing.is_some() {
                     self.emit(Ev::Undone(Err("Wait for the turn to finish (or press Esc) before /undo.".into())));
                 } else if let Some(cp) = self.checkpoints.last() {
-                    let uuid = cp.uuid.clone();
-                    self.undoing = Some(Vec::new());
+                    let (uuid, native) = (cp.uuid.clone(), files && cp.edited);
+                    // With edits of Claude Code's own too, the batch ones follow in `on_rewind_files`.
+                    self.undoing = Some(if files && !native { self.undo_batch_edits(&[]) } else { Vec::new() });
                     self.seq += 1;
                     // Files first (rewinding the conversation forgets the message's file snapshot).
-                    let (id, request) = if files && cp.edited {
+                    let (id, request) = if native {
                         ("undofiles", json!({ "subtype": "rewind_files", "user_message_id": uuid }))
                     } else {
                         ("undoconv", rewind_conversation(&uuid))
@@ -1327,7 +1354,10 @@ impl Bridge {
                     if ok && call.as_ref().is_some_and(|c| SCHEDULE_TOOLS.contains(&c.name.as_str())) {
                         self.scheduled = true;
                     }
-                    let diff = call.and_then(|c| ok.then(|| edit_diff(&c.name, &c.input)).flatten());
+                    let diff = call.filter(|_| ok).and_then(|c| {
+                        let real = if c.name == edits::CLAUDE_NAME { edits::take_diff(&self.bg_owner, &c.input) } else { None };
+                        real.or_else(|| edit_diff(&c.name, &c.input))
+                    });
                     self.emit(Ev::ToolEnd { id, ok, output, diff });
                 }
             }
@@ -1509,6 +1539,21 @@ impl Bridge {
                         self.outbox.push(json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": { "behavior": "allow", "updatedInput": input } } }));
                         return;
                     }
+                    // The batch edit follows the modes as Claude Code's own edits do.
+                    if name == edits::CLAUDE_NAME {
+                        let cwd = std::env::current_dir().unwrap_or_default();
+                        let response = if self.mode.plans() {
+                            Some(json!({ "behavior": "deny", "message": edits::PLAN_MODE }))
+                        } else if self.mode == Mode::Yolo || self.mode == Mode::AutoEdit && edits::in_workspace(&cwd, &input) {
+                            Some(json!({ "behavior": "allow", "updatedInput": input }))
+                        } else {
+                            None
+                        };
+                        if let Some(response) = response {
+                            self.outbox.push(json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": response } }));
+                            return;
+                        }
+                    }
                     // Yolo-plan answers on its own: edits are refused, the rest runs. Handing
                     // over the plan and questions still go to the user.
                     if self.mode == Mode::YoloPlan && !matches!(name, "ExitPlanMode" | "AskUserQuestion") {
@@ -1527,13 +1572,15 @@ impl Bridge {
                         .to_string();
                     self.pending.insert(id.clone(), (input.clone(), req["permission_suggestions"].clone()));
                     let plan_file = if name == "ExitPlanMode" { self.handed_plan(&input) } else { None };
+                    // From the files themselves, so with their line numbers.
+                    let planned = (name == edits::CLAUDE_NAME).then(|| crate::harness::tools::preview(&std::env::current_dir().unwrap_or_default(), "edit", &input)).flatten();
                     self.emit(Ev::Approval(Approval {
                         task: req["agent_id"].as_str().map(str::to_string),
                         id,
                         tool: display_name(name),
                         title: title(name, &input),
                         detail,
-                        diff: edit_diff(name, &input),
+                        diff: planned.or_else(|| edit_diff(name, &input)),
                         questions: if name == "AskUserQuestion" { Question::parse_all(&input) } else { Vec::new() },
                         plan_file,
                         input: Some(input.clone()),
@@ -1582,6 +1629,18 @@ impl Bridge {
         Some(path)
     }
 
+    /// Takes back the last turn's batch edits, which Claude Code's checkpoints don't cover.
+    /// Returns the files' names.
+    fn undo_batch_edits(&self, rewound: &[PathBuf]) -> Vec<String> {
+        let Some(cp) = self.checkpoints.last() else { return Vec::new() };
+        let short = |paths: Vec<PathBuf>| -> Vec<String> { paths.iter().map(|p| crate::harness::tools::short_path(&p.to_string_lossy())).collect() };
+        let undone = edits::undo(&self.bg_owner, cp.batch, rewound);
+        if !undone.kept.is_empty() {
+            self.emit(Ev::Notice(format!("Not reverted, changed again since: {}", short(undone.kept).join(", "))));
+        }
+        short(undone.restored)
+    }
+
     /// Claude Code put back the turn's files; now drop the turn from the conversation.
     fn on_rewind_files(&mut self, r: &Value) {
         let res = &r["response"];
@@ -1592,14 +1651,11 @@ impl Bridge {
             self.emit(Ev::Undone(Err(format!("Couldn't revert the files: {why}"))));
             return;
         }
-        let mut names: Vec<String> = res["filesChanged"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|f| f.as_str())
-            .map(crate::harness::tools::short_path)
-            .collect();
+        let rewound: Vec<PathBuf> = res["filesChanged"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).map(PathBuf::from).collect();
+        let mut names: Vec<String> = rewound.iter().map(|p| crate::harness::tools::short_path(&p.to_string_lossy())).collect();
+        names.extend(self.undo_batch_edits(&rewound));
         names.sort();
+        names.dedup();
         self.undoing = Some(names);
         let Some(cp) = self.checkpoints.last() else { return };
         self.seq += 1;
@@ -1610,7 +1666,9 @@ impl Bridge {
         let files = self.undoing.take().unwrap_or_default();
         let res = &r["response"];
         if r["subtype"] == "success" && res["rewound"] == true {
-            self.checkpoints.pop();
+            if let Some(cp) = self.checkpoints.pop() {
+                edits::forget(&self.bg_owner, cp.batch);
+            }
             self.emit(Ev::Undone(Ok(files)));
             return;
         }
@@ -1863,6 +1921,7 @@ fn content_text(content: &Value) -> String {
 
 fn display_name(name: &str) -> String {
     match name.strip_prefix("mcp__") {
+        Some(_) if name == edits::CLAUDE_NAME => "Edit".into(),
         Some(rest) => rest.replacen("__", " · ", 1),
         None => name.to_string(),
     }
@@ -1917,6 +1976,7 @@ pub fn title(name: &str, input: &Value) -> String {
         "Skill" => format!("{} {}", s("skill"), s("args")).trim_end().to_string(),
         "TodoWrite" => "update todos".into(),
         n if n.starts_with("mcp__winfer") && n.ends_with("__bg") => crate::harness::tools::title("bg", input),
+        edits::CLAUDE_NAME => crate::harness::tools::title("edit", input),
         "ExitPlanMode" => "approve the plan and start working".into(),
         "AskUserQuestion" => input["questions"][0]["question"].as_str().unwrap_or("").to_string(),
         "TaskCreate" => s("subject"),
@@ -1935,6 +1995,9 @@ pub fn title(name: &str, input: &Value) -> String {
 
 /// The diff an edit tool makes, from its input.
 fn edit_diff(name: &str, input: &Value) -> Option<String> {
+    if name == edits::CLAUDE_NAME {
+        return crate::harness::tools::edit_snippets(input);
+    }
     let path = input["file_path"].as_str()?;
     let short = crate::harness::tools::short_path(path);
     match name {
@@ -2601,13 +2664,50 @@ mod tests {
     }
 
     #[test]
+    fn batch_edits_act_like_claudes_own() {
+        let d = std::env::temp_dir().join(format!("winfer-claude-batch-{}", new_uuid()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("a.txt");
+        std::fs::write(&file, "zero\n\n\n\n\none\ntwo\n").unwrap();
+        let (mut b, rx) = bridge();
+        b.bg_owner = format!("code-{}", new_uuid());
+        b.checkpoints.push(Checkpoint::new("u1".into()));
+        let input = json!({ "path": file, "edits": [{ "old": "one", "new": "1" }, { "old": "two", "new": "2" }] });
+        // Refused in plan modes, asked about (with its diff) outside the working folder.
+        let ask = |b: &mut Bridge, mode: Mode| {
+            b.mode = mode;
+            b.on_line(&json!({ "type": "control_request", "request_id": "r", "request": { "subtype": "can_use_tool", "tool_name": edits::CLAUDE_NAME, "input": input } }));
+            b.outbox.pop().map(|o| o["response"]["response"]["behavior"].as_str().unwrap().to_string())
+        };
+        assert_eq!(ask(&mut b, Mode::Plan).as_deref(), Some("deny"));
+        assert_eq!(ask(&mut b, Mode::YoloPlan).as_deref(), Some("deny"));
+        assert_eq!(ask(&mut b, Mode::Yolo).as_deref(), Some("allow"));
+        assert_eq!(ask(&mut b, Mode::AutoEdit), None);
+        assert!(rx.try_iter().any(|e| matches!(e, Ev::Approval(a) if a.tool == "Edit" && a.diff.as_deref().is_some_and(|d| d.contains("@@ -3,5 +3,5 @@") && d.contains("\n+1\n+2\n")))));
+        // One Edit card with the whole diff, at the file's own line numbers.
+        b.on_line(&json!({ "type": "assistant", "message": { "id": "m", "content": [{ "type": "tool_use", "id": "t", "name": edits::CLAUDE_NAME, "input": input }] } }));
+        assert!(edits::run(&input, &d, &b.bg_owner).ok);
+        b.on_line(&json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "t", "content": "Updated" }] } }));
+        let evs: Vec<Ev> = rx.try_iter().collect();
+        assert!(evs.iter().any(|e| matches!(e, Ev::ToolStart { name, title, .. } if name == "Edit" && title.ends_with("a.txt"))));
+        assert!(evs.iter().any(|e| matches!(e, Ev::ToolEnd { diff: Some(d), .. } if diff::stat(d) == (2, 2) && d.contains("@@ -3,5 +3,5 @@"))));
+        assert_eq!(edits::take_diff(&b.bg_owner, &input), None);
+        // Undo takes them back, also after Claude Code rewound files of its own.
+        assert!(!b.checkpoints[0].edited);
+        b.undoing = Some(Vec::new());
+        b.on_line(&json!({"type":"control_response","response":{"subtype":"success","request_id":"undofiles1","response":{"canRewind":true,"filesChanged":["/x/b"]}}}));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "zero\n\n\n\n\none\ntwo\n");
+        assert!(b.undoing.as_ref().is_some_and(|n| n.len() == 2 && n.iter().any(|n| n.ends_with("a.txt"))));
+    }
+
+    #[test]
     fn undo_rewinds_files_then_the_conversation() {
         let (mut b, rx) = bridge();
         let result = r#"{"type":"result","is_error":false,"usage":{}}"#;
-        b.checkpoints.push(Checkpoint { uuid: "u1".into(), edited: false });
+        b.checkpoints.push(Checkpoint::new("u1".into()));
         b.on_line(&serde_json::from_str(r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"Write","input":{"file_path":"/x/a","content":""}}]}}"#).unwrap());
         b.on_line(&serde_json::from_str(result).unwrap());
-        b.checkpoints.push(Checkpoint { uuid: "u2".into(), edited: false });
+        b.checkpoints.push(Checkpoint::new("u2".into()));
         b.on_line(&serde_json::from_str(result).unwrap());
         // Every user turn stays undoable; only edits mark it.
         assert_eq!(b.checkpoints.iter().map(|c| (c.uuid.as_str(), c.edited)).collect::<Vec<_>>(), [("u1", true), ("u2", false)]);

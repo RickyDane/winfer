@@ -12,6 +12,7 @@ pub mod compaction;
 pub mod subagents;
 pub mod config;
 pub mod diff;
+pub mod edits;
 pub mod event;
 pub mod handoff;
 pub mod mcp_client;
