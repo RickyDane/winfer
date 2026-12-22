@@ -55,7 +55,7 @@ fn fields(input: &Value, skip: &[&str]) -> Vec<(String, String)> {
 /// One line of tool output that only confirms what the row already says.
 fn trivial(output: &str) -> bool {
     let o = output.trim();
-    o.is_empty() || (o.lines().count() == 1 && o.len() < 160 && (o.starts_with("File ") || o.contains("successfully") || o.starts_with("The file ")))
+    o.is_empty() || (o.lines().count() == 1 && o.len() < 160 && (o.starts_with("File ") || o.contains("successfully") || o.starts_with("The file ") || o.starts_with("Updated ")))
 }
 
 pub fn sections(name: &str, input: &Value, output: &str, diff: Option<&str>) -> Vec<Section> {
@@ -79,13 +79,14 @@ pub fn sections(name: &str, input: &Value, output: &str, diff: Option<&str>) -> 
                     out.push(Section::Code(c));
                 }
             }
-            "Edit" => {
-                if let (Some(o), Some(n)) = (text(input, "old_string"), input.get("new_string").and_then(Value::as_str)) {
-                    out.push(Section::Diff(edit_diff(&o, n)));
-                }
-            }
-            "MultiEdit" => {
-                let edits: Vec<String> = input.get("edits").and_then(Value::as_array).map(|a| a.iter().filter_map(|e| Some(edit_diff(&text(e, "old_string")?, e.get("new_string")?.as_str()?))).collect()).unwrap_or_default();
+            // One replacement, or a batch of them (winfer's own `edit` says `old` and `new`).
+            "Edit" | "MultiEdit" => {
+                let diff = |e: &Value| {
+                    let old = text(e, "old_string").or_else(|| text(e, "old"))?;
+                    Some(edit_diff(&old, e.get("new_string").or_else(|| e.get("new"))?.as_str()?))
+                };
+                let batch = input.get("edits").and_then(Value::as_array).into_iter().flatten();
+                let edits: Vec<String> = std::iter::once(input).chain(batch).filter_map(diff).collect();
                 if !edits.is_empty() {
                     out.push(Section::Diff(edits.join("\n")));
                 }
@@ -119,6 +120,8 @@ mod tests {
     fn edit_becomes_a_diff() {
         let s = sections("Edit", &json!({ "file_path": "a", "old_string": "x\ny", "new_string": "z" }), "", None);
         assert_eq!(s, vec![Section::Diff("@@ -1,2 +1,1 @@\n-x\n-y\n+z".into())]);
+        let s = sections("Edit", &json!({ "path": "a", "edits": [{ "old": "x", "new": "y" }, { "old": "z", "new": "" }] }), "Updated a (+1 -2)", None);
+        assert_eq!(s, vec![Section::Diff("@@ -1,1 +1,1 @@\n-x\n+y\n@@ -1,1 +1,0 @@\n-z".into())]);
     }
 
     #[test]

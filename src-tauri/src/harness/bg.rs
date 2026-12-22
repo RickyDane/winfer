@@ -170,7 +170,8 @@ pub fn mention(id: &str, name: &str, cmd: &str) -> String {
 pub const CODE_BG_ENV: &str = "WINFER_CODE_BG";
 
 /// Starts (once) this process's `bg` server for MCP calls and returns `CODE_BG_ENV`'s value for
-/// `owner`. Calls are `POST /bg` with `{ "args", "cwd" }` and the token in `X-Winfer-Token`.
+/// `owner`. Calls are `POST /bg` (or `/edit`, see `edits.rs`) with `{ "args", "cwd" }` and the
+/// token in `X-Winfer-Token`.
 pub fn serve(owner: &str) -> Option<String> {
     static SERVER: OnceLock<Option<(String, String)>> = OnceLock::new();
     let (addr, token) = SERVER
@@ -183,13 +184,14 @@ pub fn serve(owner: &str) -> Option<String> {
                 for mut req in http.incoming_requests() {
                     let ok = req.headers().iter().any(|h| h.field.equiv("X-Winfer-Token") && h.value.as_str() == secret);
                     let asking = req.url() == "/ask";
-                    if !ok || (req.url() != "/bg" && !asking) {
+                    let editing = req.url() == "/edit";
+                    if !ok || (req.url() != "/bg" && !asking && !editing) {
                         let _ = req.respond(tiny_http::Response::empty(401));
                         continue;
                     }
                     std::thread::spawn(move || {
                         let mut body = String::new();
-                        let _ = req.as_reader().take(1024 * 1024).read_to_string(&mut body);
+                        let _ = req.as_reader().take(16 * 1024 * 1024).read_to_string(&mut body);
                         let v: Value = serde_json::from_str(&body).unwrap_or_default();
                         if asking {
                             let asker = askers().lock().unwrap().get(v["owner"].as_str().unwrap_or("")).cloned();
@@ -204,7 +206,8 @@ pub fn serve(owner: &str) -> Option<String> {
                             return;
                         }
                         let cwd = v["cwd"].as_str().map(PathBuf::from).filter(|p| p.is_dir()).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
-                        let out = run(&v["args"], &cwd, &AtomicBool::new(false), "", v["owner"].as_str().unwrap_or(""));
+                        let owner = v["owner"].as_str().unwrap_or("");
+                        let out = if editing { super::edits::run(&v["args"], &cwd, owner) } else { run(&v["args"], &cwd, &AtomicBool::new(false), "", owner) };
                         let reply = serde_json::json!({ "ok": out.ok, "text": out.output }).to_string();
                         let _ = req.respond(tiny_http::Response::from_string(reply));
                     });
@@ -216,15 +219,16 @@ pub fn serve(owner: &str) -> Option<String> {
     Some(format!("{addr} {token} {owner}"))
 }
 
-/// Runs a `bg` call on the server `env` (`CODE_BG_ENV`'s value) names; for `winfer mcp-stdio`.
-pub fn call_server(env: &str, args: &Value, cwd: &Path) -> (bool, String) {
+/// Runs a call of `tool` (`bg` or `edit`) on the server `env` (`CODE_BG_ENV`'s value) names; for
+/// `winfer mcp-stdio`.
+pub fn call_server(env: &str, tool: &str, args: &Value, cwd: &Path) -> (bool, String) {
     let mut parts = env.splitn(3, ' ');
     let (Some(addr), Some(token), owner) = (parts.next(), parts.next(), parts.next().unwrap_or("")) else {
         return (false, "bad WINFER_CODE_BG".into());
     };
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(WAIT_MAX / 1000 + 30))).http_status_as_error(false).build().into();
     let body = serde_json::json!({ "args": args, "cwd": cwd, "owner": owner });
-    match agent.post(&format!("http://{addr}/bg")).header("X-Winfer-Token", token).send_json(&body) {
+    match agent.post(&format!("http://{addr}/{tool}")).header("X-Winfer-Token", token).send_json(&body) {
         Ok(mut r) => match r.body_mut().read_json::<Value>() {
             Ok(v) => (v["ok"].as_bool().unwrap_or(false), v["text"].as_str().unwrap_or("").to_string()),
             Err(e) => (false, format!("couldn't read winfer code's reply: {e}")),
@@ -419,8 +423,13 @@ pub fn set_mode(owner: &str, mode: super::event::Mode) {
     }
 }
 
+/// Whether `owner`'s agent is in a plan mode.
+pub(super) fn read_only(owner: &str) -> bool {
+    read_only_owners().lock().unwrap().contains(owner)
+}
+
 fn start(cmd: &str, cwd: &Path, args: &Value, stop: &AtomicBool, call_id: &str, owner: &str) -> Outcome {
-    if read_only_owners().lock().unwrap().contains(owner) {
+    if read_only(owner) {
         return Outcome::err("plan mode is on: bg can't start anything now. Describe the command in the plan instead.");
     }
     let id = format!("bg{}", NEXT.fetch_add(1, Ordering::Relaxed));
@@ -668,7 +677,7 @@ mod tests {
         route_mcp(&mut none, "code-y");
         assert_eq!(none["winfer"]["args"], json!(["mcp-stdio"]));
         // The server runs calls for that owner.
-        let (ok, text) = call_server(&env, &json!({ "action": "start", "cmd": "echo hi", "until": "hi" }), &std::env::temp_dir());
+        let (ok, text) = call_server(&env, "bg", &json!({ "action": "start", "cmd": "echo hi", "until": "hi" }), &std::env::temp_dir());
         assert!(ok && text.contains("hi"), "{text}");
         let id = text.split_whitespace().nth(1).unwrap().to_string();
         assert!(list("code-x").output.contains(&id) && !list("").output.contains(&id));

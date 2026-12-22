@@ -441,17 +441,27 @@ fn handle(message: &Value, env: &(String, String, String)) -> Option<Value> {
             if code_ask() {
                 tools.push(ask_user_tool());
             }
+            if code_edit() {
+                tools.push(crate::harness::edits::mcp_tool());
+            }
             json!({ "tools": tools })
         }
-        "tools/list" => json!({ "tools": all_tools(env) }),
+        "tools/list" => {
+            let mut tools = all_tools(env);
+            if let Some(list) = tools.as_array_mut().filter(|_| code_edit()) {
+                list.push(crate::harness::edits::mcp_tool());
+            }
+            json!({ "tools": tools })
+        }
         // winfer code asks in its own picker (Antigravity); without one the app's dialog does.
         "tools/call" if asked.is_some() => {
             let (ok, text) = asked.unwrap_or_default();
             json!({ "content": [{ "type": "text", "text": text }], "isError": !ok })
         }
-        "tools/call" if message["params"]["name"] == "bg" && code_bg().is_some() => {
+        "tools/call" if message["params"]["name"] == "bg" && code_bg().is_some() || message["params"]["name"] == "edit" && code_edit() => {
             let cwd = std::env::current_dir().unwrap_or_default();
-            let (ok, text) = crate::harness::bg::call_server(&code_bg().unwrap(), &message["params"]["arguments"], &cwd);
+            let tool = message["params"]["name"].as_str().unwrap_or_default();
+            let (ok, text) = crate::harness::bg::call_server(&code_bg().unwrap_or_default(), tool, &message["params"]["arguments"], &cwd);
             json!({ "content": [{ "type": "text", "text": text }], "isError": !ok })
         }
         "tools/call" => {
@@ -482,6 +492,11 @@ fn handle(message: &Value, env: &(String, String, String)) -> Option<Value> {
 /// Codex (see `bg::route_mcp`).
 fn code_bg() -> Option<String> {
     std::env::var(crate::harness::bg::CODE_BG_ENV).ok().filter(|v| !v.is_empty())
+}
+
+/// Whether winfer code asked this MCP server to offer its batch `edit` (Claude Code).
+fn code_edit() -> bool {
+    code_bg().is_some() && std::env::var(crate::harness::edits::CODE_EDIT_ENV).is_ok_and(|v| !v.is_empty())
 }
 
 /// Whether winfer code asked this MCP server to send `ask_user` to its own picker (Antigravity).

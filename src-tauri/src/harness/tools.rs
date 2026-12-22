@@ -46,7 +46,7 @@ fn canonical(name: &str) -> &str {
 fn normalize(args: &Value) -> Value {
     let mut args = args.clone();
     if let Some(o) = args.as_object_mut() {
-        for (old, new) in [("old_string", "old"), ("new_string", "new"), ("replace_all", "all"), ("command", "cmd"), ("timeout_ms", "timeout"), ("ignore_case", "i"), ("todos", "items")] {
+        for (old, new) in [("file_path", "path"), ("old_string", "old"), ("new_string", "new"), ("replace_all", "all"), ("command", "cmd"), ("timeout_ms", "timeout"), ("ignore_case", "i"), ("todos", "items")] {
             if let Some(v) = o.remove(old) {
                 o.entry(new).or_insert(v);
             }
@@ -72,6 +72,22 @@ fn offered_in(name: &str, locked: bool, conductor: bool) -> bool {
     !(locked && matches!(name, "fetch" | "web_search"))
 }
 
+/// `edit`'s description (winfer code's tool and winfer's MCP server share it).
+pub const EDIT_DESCRIPTION: &str = "Replace exact text in files. Put all changes in one call: applied in order, all or none. old must be unique (all: every match).";
+
+/// `edit`'s parameters: any number of replacements, in `path` or in a file of their own.
+pub fn edit_properties() -> Value {
+    let s = json!({ "type": "string" });
+    json!({
+        "path": s,
+        "edits": { "type": "array", "items": {
+            "type": "object",
+            "properties": { "old": s, "new": s, "all": { "type": "boolean" }, "path": { "type": "string", "description": "if another file" } },
+            "required": ["old", "new"],
+        } },
+    })
+}
+
 /// Function tool definitions for the Responses API: deliberately terse (they're sent with
 /// every request).
 pub fn definitions() -> Vec<Value> {
@@ -89,7 +105,7 @@ pub fn definitions() -> Vec<Value> {
     let mut tools = vec![
         f("read", "Read file (numbered lines) or list dir.", json!({ "path": s, "offset": n, "limit": n }), &["path"]),
         f("write", "Create/overwrite file.", json!({ "path": s, "content": s }), &["path", "content"]),
-        f("edit", "Replace exact unique text in file (all: every match).", json!({ "path": s, "old": s, "new": s, "all": b }), &["path", "old", "new"]),
+        f("edit", EDIT_DESCRIPTION, edit_properties(), &["path", "edits"]),
         f("bash", shell_description(), json!({ "cmd": s, "timeout": n }), &["cmd"]),
         f(
             "bg",
@@ -237,7 +253,16 @@ pub fn title(name: &str, args: &Value) -> String {
     let args = &normalize(args);
     let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
     let t = match canonical(name) {
-        "read" | "write" | "edit" => short_path(&s("path")),
+        "read" | "write" => short_path(&s("path")),
+        "edit" => {
+            let mut paths: Vec<String> = Vec::new();
+            for p in edit_items(args).iter().filter_map(|e| e["path"].as_str()).map(short_path) {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+            paths.join(", ")
+        }
         "bash" => s("cmd"),
         "bg" => match args["cmd"].as_str() {
             // A start shows the task's name when the agent gave one.
@@ -259,17 +284,126 @@ pub fn title(name: &str, args: &Value) -> String {
 /// The diff an edit would make, for its approval prompt.
 pub fn preview(cwd: &Path, name: &str, args: &Value) -> Option<String> {
     let args = &normalize(args);
-    let path = resolve(cwd, args["path"].as_str()?);
-    let short = short_path(&path.to_string_lossy());
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
     match canonical(name) {
-        "write" => Some(diff::unified(&short, &old, args["content"].as_str()?)),
-        "edit" => {
-            let new = apply_edit(&old, args).ok()?;
-            Some(diff::unified(&short, &old, &new))
+        "write" => {
+            let path = resolve(cwd, args["path"].as_str()?);
+            let old = std::fs::read_to_string(&path).unwrap_or_default();
+            Some(diff::unified(&short_path(&path.to_string_lossy()), &old, args["content"].as_str()?))
         }
+        "edit" => Some(plan_edits(cwd, args).ok()?.iter().map(FileEdit::diff).collect()),
         _ => None,
     }
+}
+
+/// The replacements of an `edit` call (normalized `args`), each with its `path`: those in
+/// `edits`, and one given at the top level (the tool's older form).
+pub(super) fn edit_items(args: &Value) -> Vec<Value> {
+    // Some models send the list as a JSON string.
+    let parsed = args["edits"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let list = parsed.as_ref().unwrap_or(&args["edits"]).as_array().cloned().unwrap_or_default();
+    let mut items: Vec<Value> = Vec::new();
+    if list.is_empty() || args["old"].is_string() {
+        items.push(json!({ "path": args["path"], "old": args["old"], "new": args["new"], "all": args["all"] }));
+    }
+    for e in list {
+        let mut e = normalize(&e);
+        if e["path"].as_str().is_none_or(str::is_empty) && e.is_object() {
+            e["path"] = args["path"].clone();
+        }
+        items.push(e);
+    }
+    items
+}
+
+/// The files an `edit` call names; none when it's malformed.
+pub(super) fn edit_paths(cwd: &Path, args: &Value) -> Vec<PathBuf> {
+    edit_items(&normalize(args)).iter().map(|e| e["path"].as_str().map(|p| resolve(cwd, p))).collect::<Option<_>>().unwrap_or_default()
+}
+
+/// The replacements of an `edit` call as a diff, without its files (they may have changed since).
+pub(super) fn edit_snippets(args: &Value) -> Option<String> {
+    let mut out = String::new();
+    // Snippets rarely end in a newline; the diff would remark on each.
+    let whole = |s: &str| if s.is_empty() || s.ends_with('\n') { s.to_string() } else { format!("{s}\n") };
+    for e in edit_items(&normalize(args)) {
+        out.push_str(&diff::unified(&short_path(e["path"].as_str()?), &whole(e["old"].as_str()?), &whole(e["new"].as_str()?)));
+    }
+    Some(out)
+}
+
+/// A file as an `edit` call changes it.
+pub(super) struct FileEdit {
+    pub path: PathBuf,
+    pub old: String,
+    pub new: String,
+}
+
+impl FileEdit {
+    pub fn diff(&self) -> String {
+        diff::unified(&short_path(&self.path.to_string_lossy()), &self.old, &self.new)
+    }
+}
+
+/// What an `edit` call makes of its files, nothing written yet. Each replacement sees the ones
+/// before it. When any fails, the error names every one that does, so one retry can fix them all.
+fn plan_edits(cwd: &Path, args: &Value) -> Result<Vec<FileEdit>, String> {
+    let items = edit_items(args);
+    let mut files: Vec<(PathBuf, FileEdit)> = Vec::new();
+    let mut errors = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let mut apply = || -> Result<(), String> {
+            let path = resolve(cwd, item["path"].as_str().filter(|p| !p.is_empty()).ok_or("path is required")?);
+            // One file may be spelled in several ways; its edits must build on each other.
+            let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let at = match files.iter().position(|(k, _)| *k == key) {
+                Some(at) => at,
+                None => {
+                    let old = std::fs::read_to_string(&path).map_err(|e| match e.kind() {
+                        std::io::ErrorKind::NotFound => format!("{} doesn't exist", path.display()),
+                        _ => format!("couldn't read {}: {e}", path.display()),
+                    })?;
+                    files.push((key, FileEdit { path, new: old.clone(), old }));
+                    files.len() - 1
+                }
+            };
+            let file = &mut files[at].1;
+            file.new = apply_edit(&file.new, item)?;
+            Ok(())
+        };
+        if let Err(e) = apply() {
+            errors.push(if items.len() == 1 { e } else { format!("edit {} ({}): {e}", i + 1, short_path(item["path"].as_str().unwrap_or("no path"))) });
+        }
+    }
+    match errors.len() {
+        0 => Ok(files.into_iter().map(|(_, f)| f).collect()),
+        _ if items.len() == 1 => Err(errors.remove(0)),
+        n => Err(format!("Nothing was changed: {n} of {} edits failed. Fix them and send all edits again.\n{}", items.len(), errors.join("\n"))),
+    }
+}
+
+/// Runs an `edit` call: every file it names is changed, or none. Returns the changed files and
+/// the reply.
+pub(super) fn edit_files(cwd: &Path, args: &Value) -> Result<(Vec<FileEdit>, Outcome), String> {
+    let files = plan_edits(cwd, &normalize(args))?;
+    for (i, f) in files.iter().enumerate() {
+        if let Err(e) = std::fs::write(&f.path, &f.new) {
+            for done in &files[..=i] {
+                let _ = std::fs::write(&done.path, &done.old);
+            }
+            return Err(format!("Nothing was changed: couldn't write {}: {e}", f.path.display()));
+        }
+    }
+    let diffs: Vec<String> = files.iter().map(FileEdit::diff).collect();
+    let said: Vec<String> = files
+        .iter()
+        .zip(&diffs)
+        .map(|(f, d)| {
+            let (add, del) = diff::stat(d);
+            format!("{} (+{add} -{del})", short_path(&f.path.to_string_lossy()))
+        })
+        .collect();
+    let out = Outcome { ok: true, output: format!("Updated {}", said.join(", ")), diff: Some(diffs.concat()), todos: None };
+    Ok((files, out))
 }
 
 fn apply_edit(old: &str, args: &Value) -> Result<String, String> {
@@ -279,7 +413,12 @@ fn apply_edit(old: &str, args: &Value) -> Result<String, String> {
         return Err("old is empty; use write to create files".into());
     }
     let count = old.matches(from).count();
-    match (count, args["all"].as_bool().unwrap_or(false)) {
+    // Text copied from `read` has plain newlines, whatever the file uses.
+    if count == 0 && from.contains('\n') && !from.contains('\r') && old.contains("\r\n") {
+        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+        return apply_edit(old, &json!({ "old": crlf(from), "new": crlf(to), "all": args["all"] }));
+    }
+    match (count,args["all"].as_bool().unwrap_or(false)) {
         (0, _) => Err("old not found; copy the text exactly from read.".into()),
         (1, _) | (_, true) => Ok(old.replace(from, to)),
         (n, false) => Err(format!("old matches {n} times; add context or set all")),
@@ -290,7 +429,17 @@ pub fn run(name: &str, args: &Value, ctx: &mut Ctx) -> Outcome {
     let args = &normalize(args);
     match canonical(name) {
         "read" => read(ctx, args),
-        n @ ("write" | "edit") => write(n, args, ctx),
+        "write" => write(args, ctx),
+        "edit" => match edit_files(ctx.cwd, args) {
+            Ok((files, out)) => {
+                for f in files {
+                    ctx.reads.lock().unwrap().retain(|(p, _, _), _| *p != f.path);
+                    ctx.snapshots.entry(f.path).or_insert(Some(f.old));
+                }
+                out
+            }
+            Err(e) => Outcome::err(e),
+        },
         "bash" => bash(args, ctx),
         "bg" => super::bg::run(args, ctx.cwd, &ctx.stop, ctx.call_id, ctx.bg_owner),
         "grep" => grep(ctx.cwd, args),
@@ -347,32 +496,21 @@ fn read(ctx: &Ctx, args: &Value) -> Outcome {
     Outcome::ok(out)
 }
 
-fn write(name: &str, args: &Value, ctx: &mut Ctx) -> Outcome {
+fn write(args: &Value, ctx: &mut Ctx) -> Outcome {
     let Some(p) = args["path"].as_str() else { return Outcome::err("path is required") };
+    let Some(new) = args["content"].as_str() else { return Outcome::err("content is required") };
     let path = resolve(ctx.cwd, p);
     let old = std::fs::read_to_string(&path).ok();
-    let new = if name == "write" {
-        match args["content"].as_str() {
-            Some(c) => c.to_string(),
-            None => return Outcome::err("content is required"),
-        }
-    } else {
-        let Some(old) = &old else { return Outcome::err(format!("{} doesn't exist", path.display())) };
-        match apply_edit(old, args) {
-            Ok(new) => new,
-            Err(e) => return Outcome::err(e),
-        }
-    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     ctx.snapshots.entry(path.clone()).or_insert_with(|| old.clone());
     ctx.reads.lock().unwrap().retain(|(p, _, _), _| *p != path);
-    if let Err(e) = std::fs::write(&path, &new) {
+    if let Err(e) = std::fs::write(&path, new) {
         return Outcome::err(format!("couldn't write {}: {e}", path.display()));
     }
     let short = short_path(&path.to_string_lossy());
-    let d = diff::unified(&short, old.as_deref().unwrap_or(""), &new);
+    let d = diff::unified(&short, old.as_deref().unwrap_or(""), new);
     let (add, del) = diff::stat(&d);
     let verb = if old.is_none() { "Created" } else { "Updated" };
     Outcome { ok: true, output: format!("{verb} {short} (+{add} -{del})"), diff: Some(d), todos: None }
@@ -861,9 +999,10 @@ mod tests {
     #[test]
     fn tool_definitions_stay_lean() {
         let size = serde_json::to_string(&definitions()).unwrap().len();
-        // ~2.37 KB with bg (its name/description args; ~1.87 KB without; was ~3.5 KB), ~2.41 KB
-        // with Windows' longer shell description; most of it is JSON schema boilerplate.
-        assert!(size < 2450, "tool definitions grew to {size} bytes");
+        // ~2.63 KB with bg (its name/description args; ~2.13 KB without; was ~3.5 KB), ~2.67 KB
+        // with Windows' longer shell description; most of it is JSON schema boilerplate. `edit`'s
+        // list of replacements takes ~0.25 KB of it and saves a whole request per extra change.
+        assert!(size < 2700,"tool definitions grew to {size} bytes");
     }
 
     #[test]
@@ -913,6 +1052,44 @@ mod tests {
         assert!(!o.ok);
         let (o, _) = ctx_run("read", json!({ "path": "a.txt" }), &d);
         assert_eq!(o.output, "1\tone\n2\t2\n");
+    }
+
+    #[test]
+    fn one_edit_call_changes_many_places_and_files() {
+        let d = tempdir("batch");
+        std::fs::write(d.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(d.join("b.txt"), "x x\r\ny\r\n").unwrap();
+        // The second edit builds on the first, "./a.txt" is the same file, CRLF files keep theirs.
+        let args = json!({ "path": "a.txt", "edits": [
+            { "old": "one", "new": "1" },
+            { "old": "1\ntwo", "new": "1\n2", "path": "" },
+            { "path": "b.txt", "old": "x", "new": "z", "all": true },
+            { "path": "./a.txt", "old": "three", "new": "3" },
+            { "file_path": "b.txt", "old_string": "z\ny", "new_string": "z\nY\n!" },
+        ] });
+        assert!(preview(&d, "edit", &args).unwrap().contains("+Y"));
+        let (o, snaps) = ctx_run("edit", args.clone(), &d);
+        assert!(o.ok, "{}", o.output);
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "1\n2\n3\n");
+        assert_eq!(std::fs::read_to_string(d.join("b.txt")).unwrap(), "z z\r\nY\r\n!\r\n");
+        assert!(o.output.contains("a.txt (+3 -3), ") && o.output.contains("b.txt (+3 -2)"), "{}", o.output);
+        assert_eq!(snaps.get(&d.join("a.txt")), Some(&Some("one\ntwo\nthree\n".into())));
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(title("edit", &json!({ "path": "a.txt", "edits": [{ "old": "a" }, { "path": "b.txt" }, {}] })), "a.txt, b.txt");
+        // The list as a string.
+        let (o, _) = ctx_run("edit", json!({ "path": "a.txt", "edits": "[{\"old\":\"1\",\"new\":\"one\"}]" }), &d);
+        assert!(o.ok, "{}", o.output);
+    }
+
+    #[test]
+    fn a_failing_edit_leaves_every_file_alone_and_names_all_failures() {
+        let d = tempdir("atomic");
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        let (o, snaps) = ctx_run("edit", json!({ "path": "a.txt", "edits": [{ "old": "one", "new": "1" }, { "old": "nope", "new": "" }, { "path": "c.txt", "old": "x", "new": "y" }] }), &d);
+        assert!(!o.ok && snaps.is_empty());
+        assert!(o.output.contains("2 of 3") && o.output.contains("edit 2 (a.txt): old not found") && o.output.contains("edit 3 (c.txt)"), "{}", o.output);
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "one\n");
+        assert!(!ctx_run("edit", json!({ "path": "a.txt", "edits": [] }), &d).0.ok);
     }
 
     #[test]
