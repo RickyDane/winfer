@@ -20,6 +20,7 @@ pub struct IconSet {
 
 /// In the order the settings list them; the default first.
 pub const SETS: &[IconSet] = &[
+    IconSet { id: "lucide", name: "Lucide", about: "winfer's classic icons. By Lucide Contributors, ISC." },
     IconSet { id: "solar-linear", name: "Solar Linear", about: "Soft rounded lines. By 480 Design, CC BY 4.0." },
     IconSet { id: "solar-duotone", name: "Solar Duotone", about: "Rounded two-tone shapes. By 480 Design, CC BY 4.0." },
     IconSet { id: "phosphor", name: "Phosphor", about: "Even, rounded lines. By Phosphor Icons, MIT." },
@@ -28,7 +29,6 @@ pub const SETS: &[IconSet] = &[
     IconSet { id: "hugeicons", name: "Hugeicons", about: "Friendly rounded strokes. By Hugeicons, MIT." },
     IconSet { id: "tabler", name: "Tabler", about: "Crisp 2px lines. By Paweł Kuna, MIT." },
     IconSet { id: "iconoir", name: "Iconoir", about: "Airy, geometric lines. By Luca Burgio, MIT." },
-    IconSet { id: "lucide", name: "Lucide", about: "winfer's classic icons. By Lucide Contributors, ISC." },
 ];
 
 /// Index into [`SETS`] of the set drawn now.

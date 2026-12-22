@@ -18,7 +18,7 @@ pub const DEFAULT_TERMINAL_FONT_SIZE: f64 = 12.5;
 /// The accent colour new installs start with (see `AppState::accent`).
 pub const DEFAULT_ACCENT: &str = "blue";
 /// The icon set new installs start with (see `AppState::icon_set`).
-pub const DEFAULT_ICON_SET: &str = "solar-linear";
+pub const DEFAULT_ICON_SET: &str = "lucide";
 pub const MIN_TERMINAL_FONT_SIZE: f64 = 8.0;
 pub const MAX_TERMINAL_FONT_SIZE: f64 = 28.0;
 const MAX_RECENT_SESSIONS: usize = 200;
