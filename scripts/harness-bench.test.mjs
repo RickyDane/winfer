@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { describe, expect, it } from "vitest";
-import { PRESETS, parseJsonl, runningJobs, scoreRows, summarize, unevenSetup } from "../plugins/harness-bench/index.js";
+import { describe, expect, it, vi } from "vitest";
+import { PRESETS, activate, parseJsonl, runningJobs, scoreRows, summarize, unevenSetup } from "../plugins/harness-bench/index.js";
 
 const run = (harness, model, pass, seconds, input, cached, cost = null) => ({ task: "01", harness, model, pass, seconds, input, cached, output: 100, tools: 4, cost });
 
@@ -114,5 +114,45 @@ describe("harness bench packaging", () => {
       const shipped = files(join("plugins", id)).filter((f) => !/\/bench\/(results|suites)\//.test(f.split("\\").join("/")));
       expect(shipped.length, id).toBeLessThanOrEqual(500);
     }
+  });
+});
+
+describe("harness bench page", () => {
+  it("keeps following a run after the page was left and opened again", async () => {
+    const node = () => ({ classList: { toggle() {} }, style: {}, querySelector: node, querySelectorAll: () => [], contains: () => false, addEventListener() {}, removeEventListener() {}, setAttribute() {}, appendChild() {}, remove() {} });
+    vi.useFakeTimers();
+    vi.stubGlobal("document", { createElement: node, body: node() });
+    vi.stubGlobal("window", { addEventListener() {}, removeEventListener() {} });
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    let page;
+    let polls = 0;
+    const api = {
+      id: "harness-bench",
+      dir: "/plugins/harness-bench",
+      toast() {},
+      registerPage: (spec) => ((page = spec), () => {}),
+      vault: { exec: async ({ command }) => ({ code: 0, output: command.includes("--alive") ? "yes" : "3" }) },
+      writeFile: async () => {},
+      readFile: async (path) => {
+        if (!path.endsWith("status.json")) return "";
+        polls++;
+        return JSON.stringify({ total: 2, done: 0, pid: 7, log: "/data/run.jsonl", running: [{ task: "01", since: Date.now() / 1000 }] });
+      },
+    };
+    const dispose = await activate(api);
+    const close = page.mount(node());
+    await vi.advanceTimersByTimeAsync(5000);
+    close();
+    const again = page.mount(node());
+    const before = polls;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(polls).toBeGreaterThan(before + 1);
+    again();
+    dispose();
+    const after = polls;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(polls).toBe(after);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 });

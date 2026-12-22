@@ -1219,6 +1219,7 @@ export async function activate(api) {
     if (state.running !== run) return; // stopped meanwhile
     if (finished || !alive) {
       await sampleUsage(true);
+      if (state.running !== run) return;
       const rs = resultsOf(file);
       api.toast(`Bench finished: ${rs.filter(good).length} of ${rs.length} ${isSelfTest(file) ? "checks as expected" : "passed"}`, "success");
       state.running = null;
@@ -2124,7 +2125,7 @@ export async function activate(api) {
     poll();
   }
 
-  return api.registerPage({
+  const unregister = api.registerPage({
     id: "bench",
     title: "winfer bench",
     icon: "gauge",
@@ -2149,8 +2150,8 @@ export async function activate(api) {
       loadCatalog();
       loadHistory();
       reattach().catch(() => {});
+      // A run is followed with the page closed too (usage readings, the finish toast).
       return () => {
-        clearTimeout(timer);
         resize.disconnect();
         closePicker();
         window.removeEventListener("pointerup", onRelease);
@@ -2161,4 +2162,9 @@ export async function activate(api) {
       };
     },
   });
+  return () => {
+    clearTimeout(timer);
+    state.running = null; // ends a poll under way; the next start takes the run up again
+    unregister();
+  };
 }
