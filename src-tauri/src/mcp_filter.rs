@@ -134,6 +134,15 @@ impl Filter {
             "notifications/initialized" => return true,
             // Nothing runs yet that it could be about.
             m if m.starts_with("notifications/") => return !self.running.load(Ordering::SeqCst),
+            // Only a tool call is worth starting the server for. Codex asks `server/discover`
+            // before `initialize`: started for that, the server is introduced with no
+            // parameters, never answers, and every call waits behind it.
+            m if !m.is_empty() && m != "tools/call" && !self.running.load(Ordering::SeqCst) => {
+                if !message["id"].is_null() {
+                    say(&json!({ "jsonrpc": "2.0", "id": message["id"], "error": { "code": -32601, "message": "Method not found" } }).to_string());
+                }
+                return true;
+            }
             _ => return false,
         };
         let mut reply = json!({ "jsonrpc": "2.0", "id": message["id"], "result": result });
@@ -271,6 +280,15 @@ mod tests {
             assert!(t["name"].as_str().is_some_and(|n| n.starts_with("browser_")) && t["description"].is_string() && t["inputSchema"]["type"] == "object", "{t}");
         }
         assert!(["browser_tabs", "browser_navigate", "browser_snapshot", "browser_click"].iter().all(|n| tools.iter().any(|t| t["name"] == *n)));
+    }
+
+    #[test]
+    fn only_a_tool_call_starts_the_server() {
+        let filter = Filter { command: Vec::new(), hidden: Vec::new(), seen: Mutex::default(), hello: Mutex::default(), running: AtomicBool::new(false) };
+        for method in ["server/discover", "initialize", "tools/list", "resources/list"] {
+            assert!(filter.answer(&json!({ "id": 0, "method": method })), "{method}");
+        }
+        assert!(!filter.answer(&json!({ "id": 1, "method": "tools/call" })));
     }
 
     #[test]
