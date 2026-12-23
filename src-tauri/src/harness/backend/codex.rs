@@ -103,17 +103,27 @@ fn plan_todos(args: &Value) -> Vec<Todo> {
 }
 
 /// winfer code's dynamic tools for Codex: `ask_user` and `update_plan`.
+///
+/// Both are deferred (Codex then asks for a namespace): tools sent up front change the start of
+/// the prompt, so a new session missed OpenAI's cache of Codex's standard one. The model loads
+/// them when it wants one, and calls them by the same names.
 fn dynamic_tools() -> Value {
     use crate::harness::tools;
-    json!([
-        { "type": "function", "name": tools::ASK_USER, "description": tools::ASK_USER_DESCRIPTION, "inputSchema": tools::ask_user_schema() },
-        {
-            "type": "function",
-            "name": UPDATE_PLAN,
-            "description": "Keep a short plan for multi-step work: send the whole list of steps each time, with at most one in_progress, and mark steps completed as you finish them. The user sees it live.",
-            "inputSchema": update_plan_schema(),
-        },
-    ])
+    json!([{
+        "type": "namespace",
+        "name": "winfer",
+        "description": "winfer code's own tools",
+        "tools": [
+            { "type": "function", "name": tools::ASK_USER, "description": tools::ASK_USER_DESCRIPTION, "inputSchema": tools::ask_user_schema(), "deferLoading": true },
+            {
+                "type": "function",
+                "name": UPDATE_PLAN,
+                "description": "Keep a short plan for multi-step work: send the whole list of steps each time, with at most one in_progress, and mark steps completed as you finish them. The user sees it live.",
+                "inputSchema": update_plan_schema(),
+                "deferLoading": true,
+            },
+        ],
+    }])
 }
 
 /// Codex's `request_user_input` questions (`{ id, header, question, options: [{ label, description }] }`).
@@ -2122,7 +2132,7 @@ mod tests {
         let custom = "Project instructions\n\nOrchestration instructions";
         assert_eq!(developer_instructions(Some(custom.into())), format!("{custom}\n\n{ASK_USER_INSTRUCTIONS}"));
         let tools = dynamic_tools();
-        let ask = tools.as_array().unwrap().iter().find(|t| t["name"] == crate::harness::tools::ASK_USER).unwrap();
+        let ask = tools[0]["tools"].as_array().unwrap().iter().find(|t| t["name"] == crate::harness::tools::ASK_USER).unwrap();
         assert_eq!(ask["description"], crate::harness::tools::ASK_USER_DESCRIPTION);
         assert!(ask["description"].as_str().unwrap().contains("manual action"));
     }
@@ -2133,7 +2143,11 @@ mod tests {
         let todos = plan_todos(&args);
         assert_eq!(todos.len(), 2);
         assert_eq!((todos[1].content.as_str(), todos[1].status.as_str()), ("Fix it", "in_progress"));
-        assert!(dynamic_tools().as_array().unwrap().iter().any(|t| t["name"] == UPDATE_PLAN));
+        let tools = dynamic_tools();
+        let tools = tools[0]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == UPDATE_PLAN));
+        // Up front, they would cost every new session its prompt cache.
+        assert!(tools.iter().all(|t| t["deferLoading"] == true));
     }
 
     #[test]
