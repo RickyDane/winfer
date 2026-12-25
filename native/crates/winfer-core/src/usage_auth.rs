@@ -61,7 +61,7 @@ pub(crate) fn parse_timestamp_ms(v: &Value, now: i64) -> Option<i64> {
 }
 
 /// Minimal RFC 3339 parser (matching `src-tauri/src/usage.rs`, UTC or numeric offset) -> unix ms.
-pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let s = s.trim();
     let (date, rest) = s.split_once('T').or_else(|| s.split_once('t')).or_else(|| s.split_once(' '))?;
     let mut dp = date.split('-');
