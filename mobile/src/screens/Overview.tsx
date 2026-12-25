@@ -17,6 +17,7 @@ import { shortWindow, useUsage, windowName } from "../ui/usage";
 import { linkState } from "./common";
 import { call, usePoll } from "./panelKit";
 import { BgSheet } from "./Thread";
+import { transcriptMachines } from "./Transcripts";
 import { ThreadRows } from "./Threads";
 
 /** A pane's workspace (older desktops send only its name). */
@@ -130,6 +131,14 @@ export function Overview({ client }: { client: DesktopClient }) {
               );
             })}
           </div>
+        )}
+        {transcriptMachines(all).length > 0 && (
+          <>
+            <Sec t="Transcripts" />
+            <div className="rows">
+              <Row i="mic" l="Transcripts" d="Record, sum up, ask about what was said" onClick={() => go("/transcripts")} />
+            </div>
+          </>
         )}
         <Sec t="Machines" />
         <div className="rows">

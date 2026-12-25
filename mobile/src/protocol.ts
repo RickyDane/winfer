@@ -32,7 +32,40 @@ export interface FormQuestion {
 }
 
 /** Protocol extensions a machine answers (`welcome.features`); see "Features" in docs/mobile/protocol.md. */
-export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs";
+export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs" | "transcripts";
+
+/** Feature `transcripts`: something said, `at` ms after the start. */
+export interface TranscriptSegment {
+  at: number;
+  text: string;
+}
+export type SummaryStyle = "smart" | "minutes" | "actions" | "brief";
+export interface TranscriptItem {
+  tid: string;
+  name: string;
+  started: number;
+  durationMs: number;
+  /** The computer is recording it. */
+  live: boolean;
+  /** Its summary is being written. */
+  making: boolean;
+  summarized: boolean;
+}
+/** `transcripts.call` `list` (and `start`, `stop`). `cant`: why the computer can't record. */
+export interface TranscriptList {
+  items: TranscriptItem[];
+  recording: { tid: string; stopping: boolean; held?: string | null } | null;
+  cant?: string | null;
+}
+/** `transcripts.call` `get`: paragraphs from number `from` on; `next`: where the rest starts. */
+export interface TranscriptData extends TranscriptItem {
+  from: number;
+  paragraphs: TranscriptSegment[];
+  next: number | null;
+  summary: { style: SummaryStyle; text: string } | null;
+  actions: string[];
+  failed?: string | null;
+}
 
 /** Feature `pr`: the pull request of the thread's branch. */
 export interface PullRequest {
@@ -384,6 +417,7 @@ export type PhoneMsg =
   | { t: "changes.diff"; paneId: string; path: string }
   | { t: "usage.set"; autoSwitch: boolean }
   | { t: "push.prefs"; prefs: Record<string, boolean> }
+  | ({ t: "transcripts.call"; op: "list" | "get" | "start" | "stop" | "summarize" | "rename" | "delete" | "thread" | "add" } & Record<string, unknown>)
   | { t: "pane.archive"; paneId: string; restore?: boolean }
   | { t: "pane.close"; paneId: string }
   | { t: "bg.stop"; paneId: string; taskId: string }
@@ -524,6 +558,8 @@ export type DesktopMsg =
   | { t: "diff"; id?: string; paneId: string; path: string; diff: string; cut?: boolean }
   | { t: "ack"; id: string; ok: boolean; error?: string; paneId?: string; value?: unknown; received?: number }
   | { t: "error"; id?: string; error: string }
+  // Something about the transcripts changed (`tid`: the one being recorded).
+  | { t: "transcripts"; tid: string | null }
   | StreamMsg;
 
 export interface Presence {

@@ -21,8 +21,12 @@ import { Browser } from "./screens/Browser";
 import { Files } from "./screens/Files";
 import { Changes } from "./screens/Changes";
 import { Overview, Project } from "./screens/Overview";
+import { RecordingStrip, Transcripts, onlyMachine } from "./screens/Transcripts";
+import { recorder, setOnlyMachine, useRecorder } from "./recorder";
 // xterm is big: only loaded when a terminal opens.
 const Term = lazy(() => import("./screens/Term").then((m) => ({ default: m.Term })));
+
+setOnlyMachine(onlyMachine);
 
 const MOCK = new URLSearchParams(location.search).has("mock");
 /** `?mock=2`: two fake machines, to try the combined view. */
@@ -84,6 +88,7 @@ export function App() {
   const client = useMemo<DesktopClient | null>(makeClient, [version]);
   // Close a client only once it's been replaced: StrictMode's rehearsal cleanup must not close the live one.
   const live = useRef(client);
+  useEffect(() => void (client && recorder.attach(client)), [client]);
   useEffect(() => {
     live.current = client;
     return () => void setTimeout(() => live.current !== client && client?.close());
@@ -121,6 +126,7 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
         })()
       : null);
   const tab = tabOf(route);
+  const rec = useRecorder();
   const revoked = state.machines.length <= 1 && !!state.error && REVOKED.test(state.error);
   const others = loadPairings().filter((p) => p.deviceId !== activePairing()?.deviceId);
   const screen = revoked ? (
@@ -138,6 +144,8 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
       <Settings client={client} mock={mock} onChanged={onChanged} route={route} />
     ) : route.name === "usage" ? (
       <Usage client={client} />
+    ) : route.name === "transcripts" ? (
+      <Transcripts client={client} machine={route.machine} id={route.id} />
     ) : route.name === "overview" ? (
       <Overview client={client} />
     ) : route.name === "project" ? (
@@ -165,6 +173,7 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
     );
   return (
     <div className="app">
+      {rec.active && route.name !== "transcripts" && <RecordingStrip rec={rec} />}
       <div className="view">{screen}</div>
       {tab && !revoked && <Nav client={client} active={tab} />}
       <Island client={client} openPaneId={openPaneId} />

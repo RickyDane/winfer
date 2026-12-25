@@ -124,6 +124,13 @@ fn send(device: Option<String>, msg: Value) {
     });
 }
 
+/// To every phone, not to paired machines.
+pub(super) fn tell_phones(msg: Value) {
+    backend::background(move || {
+        let _ = mobile::mobile_send(None, msg);
+    });
+}
+
 /// A workspace's panes in stable order: tiles in layout order, then headless sub-threads, then archived.
 /// Other machines' panes shown here (Winfer Connect tiles) aren't this desktop's to offer.
 pub(super) fn ordered(ws: &Workspace) -> Vec<&Pane> {
@@ -835,6 +842,9 @@ impl Root {
             if matches!(kind.as_str(), "panel.get" | "panel.frameDone" | "browser.call" | "android.call" | "files.call") {
                 return self.on_phone_panel(&device, &kind, &req, reply, cx);
             }
+            if kind == "transcripts.call" {
+                return reply(self.on_phone_transcripts(&req, window, cx));
+            }
         }
         // A phone's attached file, a chunk at a time (machines send theirs with `file.call`).
         if kind == "upload" {
@@ -1314,7 +1324,7 @@ impl Root {
         .detach();
     }
 
-    fn mobile_new_pane(&mut self, req: &Value, cx: &mut Context<Self>) -> Value {
+    pub(super) fn mobile_new_pane(&mut self, req: &Value, cx: &mut Context<Self>) -> Value {
         let s = self.state.read(cx);
         let Some(ws) = s.workspaces.iter().find(|w| Some(w.id.as_str()) == req["workspaceId"].as_str()).map(|w| w.id.clone()) else {
             return json!({ "t": "ack", "ok": false, "error": "That workspace is gone." });

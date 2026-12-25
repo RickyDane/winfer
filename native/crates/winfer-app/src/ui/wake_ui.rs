@@ -70,7 +70,7 @@ impl Root {
         let mode = self.listen_mode(cx);
         // Muted always wins; a call or screen sharing holds it back too, unless the user has it
         // transcribed.
-        let on = !muted && wake::supported() && (recording || (mode != Mode::Push && self.listen_held().is_none()));
+        let on = !muted && if recording { wake::can_record() } else { wake::supported() && mode != Mode::Push && self.listen_held().is_none() };
         let input_device = self.state.read(cx).rest.get("voice").and_then(|v| v["inputDevice"].as_str()).map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
         let wanted = Wanted { phrase: self.wake_phrase(cx), language: self.speech_language(cx), input_device, pause: if recording { super::transcripts_ui::PAUSE } else { self.end_pause(cx) }, continuous: recording || mode == Mode::Continuous, recording };
         if !on || self.wake.failed.as_ref().is_some_and(|f| *f != wanted) {

@@ -1,0 +1,4 @@
+# The sherpa-onnx libraries (speech recognition for transcripts) come with the static C runtime on
+# Windows, and one program can't mix the two.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -2304,7 +2304,7 @@ impl Root {
                             .on_click(cx.listener(|this, _, window, cx| this.execute(Command::View(commands::ViewTarget::Set(View::Branches)), window, cx))),
                     )
                     // What was transcribed in the background; only where that works.
-                    .when(crate::wake::supported(), |d| {
+                    .when(crate::wake::can_record(), |d| {
                         d.child(
                             tab("tab-transcripts", IconName::Captions, "Transcripts".into(), workspace_tab::lit_tab(&view, in_group) == Some(workspace_tab::TitleTab::Transcripts))
                                 .tooltip(crate::ui::code_view::tip("Transcribe in the background, then summarize it or ask about it"))

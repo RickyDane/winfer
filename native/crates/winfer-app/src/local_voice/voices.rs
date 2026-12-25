@@ -185,7 +185,7 @@ pub fn download(asset: &Asset, dest: &Path, fetch: &Fetch, progress: &mut dyn Fn
             return Err("the server resumed at the wrong place".into());
         }
         let resumed = body.from == have && have > 0;
-        let mut file = OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(&part).map_err(|e| format!("couldn't write the voice: {e}"))?;
+        let mut file = OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(&part).map_err(|e| format!("couldn't write the download: {e}"))?;
         let mut done = if resumed { have } else { 0 };
         let mut read = body.read;
         let mut buf = vec![0; 128 * 1024];
@@ -200,7 +200,7 @@ pub fn download(asset: &Asset, dest: &Path, fetch: &Fetch, progress: &mut dyn Fn
                 let _ = fs::remove_file(&part);
                 return Err(format!("{}: more data than expected", asset.file));
             }
-            file.write_all(&buf[..n]).map_err(|e| format!("couldn't write the voice: {e}"))?;
+            file.write_all(&buf[..n]).map_err(|e| format!("couldn't write the download: {e}"))?;
             progress(done);
         }
         if done < asset.size {
@@ -392,8 +392,8 @@ fn set_state(voice: &'static Voice, state: Option<State>) {
     }
 }
 
-pub(super) fn http_fetch(url: &str, from: u64) -> Result<Body, String> {
-    winfer_backend::net_lock::check(url, "the voice download (turn “Local only” off to download)")?;
+pub fn http_fetch(url: &str, from: u64) -> Result<Body, String> {
+    winfer_backend::net_lock::check(url, "the download (turn “Local only” off to download)")?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))

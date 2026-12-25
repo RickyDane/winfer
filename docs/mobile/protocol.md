@@ -133,6 +133,32 @@ behaves as before; an older phone ignores the new fields and never sends the new
 | `usage.accounts` | `usage.autoSwitch` (move an agent to its next account at a limit) and `accounts[].active` (the account new sessions use); `usage.set {autoSwitch: bool}` → `ack` |
 | `push.prefs` | `welcome.pushCategories` (`needs`: approvals and questions, `ready`: finished, `error`), `welcome.pushPrefs` (this phone's, unset kinds on); `push.prefs {prefs: {needs?, ready?, error?}}` → `ack` with `value` (all of them). The push sender skips a phone for kinds it turned off. Handled by the relay side, so servers (winferd) list it too |
 
+### Transcripts
+
+Feature `transcripts`: what the desktop transcribed in the background (its Transcripts page), its recorder, and
+recordings made on the phone. One request, `transcripts.call {op, …}`, answered with `ack {ok, value?, error?}`; with
+several machines the phone says which one it asks. Not for paired machines. winferd doesn't have it.
+
+| op | fields | value |
+|---|---|---|
+| `list` | `query?` (words that must all occur) | `{items: Item[], recording: {tid, held?, stopping} \| null, cant?}`: newest first, at most 100. `held`: why nothing is heard at the moment. `cant`: why the desktop can't record (its speech model isn't downloaded, the microphone is muted) |
+| `get` | `tid`, `from?` (paragraph number) | `Item` + `{from, paragraphs: {at, text}[], next \| null, summary: {style, text} \| null, actions: string[], failed?}`: at most 200 paragraphs from `from` on; `next` is the number to go on from |
+| `start` / `stop` | | as `list`. The desktop's microphone; it shows that it's running |
+| `summarize` | `tid`, `style?` (`smart`, `minutes`, `actions`, `brief`) | the answer comes at once, the summary once `making` is over |
+| `rename` / `delete` | `tid`, `title` | |
+| `thread` | `tid`, `workspaceId`, `text` (a question, or a to-do from `actions`), `provider?` | `ack` + `paneId`: an agent started with the text and the transcript's file |
+| `add` | `key` (16 to 32 of `a-z0-9`, one per recording), `started` (ms epoch), `from`, `segments: {at, text}[]` (`at`: ms since `started`; at most 500), `ended?` (ms epoch, with the last ones) | `{tid, have}`: the segments the desktop has, which is the next `from`. Sending some again adds nothing twice. `gone: true`: deleted on the desktop, stop sending |
+
+`Item`: `{tid, name, started, durationMs, live, making, summarized}` (`live`: the desktop is recording it, `making`: its
+summary is being written).
+
+The desktop tells its phones `transcripts {tid \| null}` (no `id`) at most once a second when something about them changed
+(`tid`: the one being recorded); a phone showing them asks again.
+
+On the phone itself the browser recognizes the speech, which on most phones means that the audio goes to its maker
+(Apple, Google); the desktop only gets text. A web app can't listen in the background: recording pauses while the phone is
+locked or another app is in front. What was heard is kept on the phone until the desktop has it.
+
 ### Home and its tasks
 
 The desktop app's Home orchestrator is a `Pane` with `home: true` (id `winfer-conductor`, `workspaceId: ""`), part of `panes` when WinferCode is installed. winferd has none.

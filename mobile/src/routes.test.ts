@@ -15,6 +15,11 @@ describe("parseRoute", () => {
     expect(parseRoute("#/new/ws%201")).toEqual({ name: "start", workspaceId: "ws 1" });
     expect(parseRoute("#/panel")).toEqual({ name: "overview" });
   });
+  it("parses transcripts: the list, a computer's, one of them", () => {
+    expect(parseRoute("#/transcripts")).toEqual({ name: "transcripts", machine: null, id: undefined });
+    expect(parseRoute("#/transcripts/m%201/t12")).toEqual({ name: "transcripts", machine: "m 1", id: "t12" });
+    expect(depthOf(parseRoute("#/transcripts/m/t1"))).toBeGreaterThan(depthOf(parseRoute("#/transcripts/m")));
+  });
   it("parses threads, tasks, projects and tools", () => {
     expect(parseRoute("#/pane/m~p%2F1")).toEqual({ name: "pane", id: "m~p/1" });
     expect(parseRoute("#/task/t1/p2")).toEqual({ name: "task", id: "t1", paneId: "p2" });

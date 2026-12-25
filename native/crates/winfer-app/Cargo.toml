@@ -53,10 +53,12 @@ minisign-verify = "0.2"
 # Checks a downloaded local voice against its pinned hashes (local_voice/voices.rs).
 sha2 = "0.10"
 
-# Jarvis's local voice. Apache-2.0 and, from 2.0 on, without espeak-ng/piper-phonemize (both GPL):
-# nothing GPL is linked. Its build script downloads the static libraries from the sherpa-onnx release.
-[target.'cfg(target_os = "macos")'.dependencies]
+# Jarvis's local voice (macOS) and the speech recognition of transcripts (Windows, Linux). Apache-2.0
+# and, from 2.0 on, without espeak-ng/piper-phonemize (both GPL): nothing GPL is linked. Its build
+# script downloads the static libraries from the sherpa-onnx release.
 sherpa-onnx = { version = "=2.0.3", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 winfer-cef = { path = "../winfer-cef", optional = true }
 # GPUI's view, and the web views over it (ui/web_views.rs).
 objc2 = "0.6"
@@ -64,8 +66,9 @@ objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
 
 [features]
-default = ["local-tts"]
+default = ["local-tts", "local-asr"]
 local-tts = ["dep:sherpa-onnx"]
+local-asr = ["dep:sherpa-onnx"]
 # The browser panel's pages as native views (macOS). Only the app bundle has the Chromium it needs
 # (native/scripts), so it is off for a plain `cargo run`, which shows a headless one's stream.
 native-browser = ["dep:winfer-cef"]

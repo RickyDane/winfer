@@ -13,6 +13,8 @@ ARCH="${TARGET%%-*}"
 OUT="target/bundle"
 EXE="$OUT/winfer-native_${VERSION}_windows-$ARCH.exe"
 SETUP="winfer-native_${VERSION}_windows-$ARCH-setup"
+# sherpa-onnx's libraries, checked by SHA-256 (speech recognition for transcripts).
+. scripts/sherpa-onnx.sh "$TARGET"
 cargo build --release -p winfer-app --bin winfer-native --target "$TARGET"
 mkdir -p "$OUT"
 cp "target/$TARGET/release/winfer-native.exe" "$EXE"

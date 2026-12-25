@@ -113,6 +113,20 @@ impl Transcript {
         self.segments.push(Segment { at, text: text.to_string() });
     }
 
+    /// Segments another recorder (a phone) heard, the first of them being its number `from`. One
+    /// that sends them again, because the answer got lost, adds nothing twice. Returns how many are
+    /// here now: where it goes on, also after a gap.
+    pub fn append(&mut self, from: usize, segments: Vec<Segment>) -> usize {
+        let known = self.segments.len();
+        if from <= known {
+            for s in segments.into_iter().skip(known - from) {
+                let at = s.at.max(self.segments.last().map_or(0, |l| l.at));
+                self.segments.push(Segment { at, text: s.text.trim().to_string() });
+            }
+        }
+        self.segments.len()
+    }
+
     pub fn duration_ms(&self, now: i64) -> u64 {
         (self.ended.unwrap_or(now) - self.started).max(0) as u64
     }
@@ -288,6 +302,8 @@ fn slug(title: &str) -> String {
 pub struct Store {
     dir: PathBuf,
     items: Vec<Transcript>,
+    /// Counts the changes.
+    rev: u64,
 }
 
 impl Store {
@@ -321,11 +337,15 @@ impl Store {
             items.push(t);
         }
         items.sort_by_key(|t| std::cmp::Reverse(t.started));
-        Self { dir: dir.to_path_buf(), items }
+        Self { dir: dir.to_path_buf(), items, rev: 0 }
     }
 
     pub fn items(&self) -> &[Transcript] {
         &self.items
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev
     }
 
     pub fn get(&self, id: &str) -> Option<&Transcript> {
@@ -334,13 +354,17 @@ impl Store {
 
     pub fn add(&mut self, t: Transcript) -> std::io::Result<()> {
         let saved = self.save(&t);
+        self.rev += 1;
         self.items.insert(0, t);
+        // One from a phone that was offline can be older.
+        self.items.sort_by_key(|t| std::cmp::Reverse(t.started));
         saved
     }
 
     /// Changes one and saves it. The change stays in memory when saving fails.
     pub fn update(&mut self, id: &str, change: impl FnOnce(&mut Transcript)) -> std::io::Result<()> {
         let Some(i) = self.items.iter().position(|t| t.id == id) else { return Ok(()) };
+        self.rev += 1;
         change(&mut self.items[i]);
         self.save(&self.items[i])
     }
@@ -356,6 +380,7 @@ impl Store {
         ignore_missing(std::fs::remove_file(self.dir.join(format!("{id}.json"))))?;
         ignore_missing(std::fs::remove_dir_all(self.dir.join(id)))?;
         self.items.remove(i);
+        self.rev += 1;
         Ok(())
     }
 
@@ -386,6 +411,17 @@ mod tests {
         t.push("Ana checks the installer first.", 2_000, START + 6_000);
         t.push("Now, about pricing.", 1_000, START + 64_000);
         t
+    }
+
+    #[test]
+    fn segments_sent_again_are_not_added_twice_and_a_gap_is_told() {
+        let seg = |at: u64| Segment { at, text: format!(" word {at} ") };
+        let mut t = Transcript::new(START);
+        assert_eq!(t.append(0, vec![seg(1), seg(2)]), 2);
+        assert_eq!(t.append(0, vec![seg(1), seg(2), seg(3)]), 3);
+        assert_eq!(t.append(5, vec![seg(9)]), 3);
+        assert_eq!(t.append(3, vec![seg(0)]), 4);
+        assert_eq!(t.segments.iter().map(|s| (s.at, s.text.as_str())).collect::<Vec<_>>(), [(1, "word 1"), (2, "word 2"), (3, "word 3"), (3, "word 0")]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // `?mock=1`: an in-memory desktop so the UI runs without relay or winfer.
 import { BaseClient } from "./client";
 import { MockPanel } from "./mockPanel";
+import { MockTranscripts } from "./mockTranscripts";
 import type { DesktopMsg, HomeTask, Message, ModelOption, Pane, PhoneMsg, Provider, Workspace } from "./protocol";
 
 const now = Date.now();
@@ -137,7 +138,7 @@ const MODES_DESKTOP = [
 ];
 
 /** Every protocol extension (`?mock=1&legacy=1`: none, as an older desktop). */
-const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs"];
+const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts"];
 const legacy = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("legacy");
 
 /** The demo thread's changed files and a diff per file. */
@@ -491,6 +492,7 @@ export class MockClient extends BaseClient {
   private threads: Record<string, Message[]> = structuredClone(THREADS);
   private n = 100;
   private panel = new MockPanel((msg) => this.apply(msg));
+  private said = new MockTranscripts((msg) => this.apply(msg));
   private pushPrefs: Record<string, boolean> = { needs: true, ready: true, error: true };
   private autoSwitch = true;
 
@@ -829,10 +831,20 @@ export class MockClient extends BaseClient {
       case "push.prefs":
         Object.assign(this.pushPrefs, msg.prefs);
         return { t: "ack", id, ok: true, value: { ...this.pushPrefs } };
+      case "transcripts.call": {
+        if (msg.op === "thread") {
+          const started = await this.request({ t: "pane.new", workspaceId: msg.workspaceId as string, text: msg.text as string });
+          return { ...started, id } as DesktopMsg;
+        }
+        const r = this.said.handle(msg);
+        return r.error ? { t: "ack", id, ok: false, error: r.error } : { t: "ack", id, ok: true, value: r.value };
+      }
     }
     return { t: "error", id, error: `unknown request ${msg.t}` };
   }
 
   reconnect() {}
-  close() {}
+  close() {
+    this.said.close();
+  }
 }
