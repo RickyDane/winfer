@@ -150,6 +150,7 @@ impl Root {
         let ui = &self.transcripts.tasks;
         let panel = ModelPanel {
             models: &catalog,
+            loading,
             current: &current,
             favorites: &favorites,
             query: ui.search.as_ref().map(|s| s.read(cx).value().trim().to_lowercase()).unwrap_or_default(),
@@ -201,7 +202,6 @@ impl Root {
                 this.close_task_models(cx);
             }))
             .child(panel)
-            .when(loading, |d| d.child(div().px(SP_5).py(SP_4).border_t_1().border_color(c.border).text_size(T_SM).text_color(c.subtle).child("Loading models…")))
             .children(reset);
         // Below the button, or above it where the window ends, never over it.
         let button = Bounds { origin: point(px(0.0), -H_BTN_SM), size: gpui::size(px(0.0), H_BTN_SM) };
