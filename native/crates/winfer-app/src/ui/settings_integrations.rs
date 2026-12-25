@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use crate::theme::{SP_3, SP_4, T_MD, T_SM};
+use crate::theme::{ICON_SM, SP_3, SP_4, T_MD, T_SM};
 use super::settings_kit::{orow, page_col, rows, sect};
 use super::settings_system::{Look, button};
 use super::*;
@@ -112,10 +112,18 @@ impl Root {
             let state = div().flex().items_center().gap(SP_3).text_size(T_SM).text_color(c.muted)
                 .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(color))
                 .child(health.words());
-            let (label, look) = if health == Health::New { ("Set up", Look::Primary) } else { ("Open", Look::Plain) };
-            let go = button(c, SharedString::from(format!("integration-{id}")), None, label, look, true)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_page_tab(PAGE, id, cx)));
-            list = list.child(orow(c, Some(logo(i.logo, 20.0)), i.label, Some(i.about.into())).right(div().flex().items_center().gap(SP_4).child(state).child(go)));
+            let open = cx.listener(move |this, _: &ClickEvent, _, cx| this.set_page_tab(PAGE, id, cx));
+            let set_up = (health == Health::New).then(|| {
+                button(c, SharedString::from(format!("integration-setup-{id}")), None, "Set up", Look::Primary, true)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_page_tab(PAGE, id, cx)))
+            });
+            let right = div().flex().items_center().gap(SP_4).child(state).children(set_up)
+                .child(Icon::new(IconName::ChevronRight).size(ICON_SM).text_color(c.subtle));
+            // The whole row opens it; its highlight reaches a little past the text on both sides.
+            list = list.child(div().id(SharedString::from(format!("integration-{id}"))).mx(px(-10.0)).px(px(10.0)).rounded(px(9.0)).cursor_pointer()
+                .hover(move |d| d.bg(c.hover))
+                .on_click(open)
+                .child(orow(c, Some(logo(i.logo, 20.0)), i.label, Some(i.about.into())).right(right)));
         }
         page_col().child(sect(c, "Available").child(list))
     }
