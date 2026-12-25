@@ -636,10 +636,10 @@ impl Root {
     }
 }
 
-/// What a pull request link says about itself: its icon, the colour of its checks (muted when
-/// unknown, merged or closed) and its tooltip.
+/// What a pull request link says about itself: its icon, its colour (green merged, red blocked,
+/// orange waiting on its author, else muted) and its tooltip.
 pub(super) fn pr_look(pr: &super::pull_requests::Pr, c: Colors) -> (AnyElement, Hsla, String) {
-    use super::pull_requests::{Checks, PrState};
+    use super::pull_requests::{PrState, Tone};
     let size = px(11.0);
     let icon = match pr.state {
         PrState::Draft => Icon::new(crate::assets::AppIcon::PrDraft).size(size).into_any_element(),
@@ -647,20 +647,20 @@ pub(super) fn pr_look(pr: &super::pull_requests::Pr, c: Colors) -> (AnyElement, 
         PrState::Merged => Icon::new(IconName::GitMerge).size(size).into_any_element(),
         PrState::Closed => Icon::new(IconName::GitPullRequestClosed).size(size).into_any_element(),
     };
-    let color = match pr.checks {
-        Some(Checks::Passed) => c.success,
-        Some(Checks::Running) => c.warning,
-        Some(Checks::Failed) => c.danger,
-        None => c.muted,
+    let color = match pr.tone() {
+        Tone::Merged => c.success,
+        Tone::Blocked => c.danger,
+        Tone::Waiting => c.warning,
+        Tone::Plain => c.muted,
     };
     let kind = if pr.state == PrState::Draft { "draft pull request".to_string() } else { format!("{} pull request", pr.state.word()) };
-    let checks = pr.checks.map(|k| format!(" · {}", k.word())).unwrap_or_default();
-    let tip = format!("Open {kind} #{}{checks}: {}", pr.number, pr.title);
+    let notes: String = pr.notes().iter().map(|n| format!(" · {n}")).collect();
+    let tip = format!("Open {kind} #{}{notes}: {}", pr.number, pr.title);
     (icon, color, tip)
 }
 
-/// "#123" top right on a row (mockup `.r1 .prl`): no frame, its colour shows the checks; opens it in
-/// the browser panel.
+/// "#123" top right on a row (mockup `.r1 .prl`): no frame, its colour shows how it stands; opens it
+/// in the browser panel.
 fn pr_chip(row: &str, pr: super::pull_requests::Pr, c: Colors, mono: SharedString, cx: &mut Context<Root>) -> Stateful<Div> {
     let (icon, color, tip) = pr_look(&pr, c);
     let draft = pr.state == super::pull_requests::PrState::Draft;

@@ -1207,7 +1207,8 @@ impl Root {
                 let draft = (pr.state == PrState::Draft).then(|| badge(c.muted, "draft"));
                 let branch_name = div().min_w_0().truncate().font_family(mono.clone()).child(pr.branch.clone());
                 let place = (!where_.is_empty()).then(|| badge(c.subtle, where_));
-                let checks = pr.checks.map(|k| div().flex_shrink_0().text_color(color).child(k.word()));
+                let notes = pr.notes();
+                let checks = (!notes.is_empty()).then(|| div().flex_shrink_0().text_color(color).child(notes.join(" · ")));
                 let thread = can_open_thread.then(|| {
                     kit::btn(c, SharedString::from(format!("branches-pr-thread-{i}-{group}-{j}")), Look::Ghost, Size::Sm, true)
                         .tooltip(tip("A new thread in a worktree on this branch"))
