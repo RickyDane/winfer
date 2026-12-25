@@ -246,6 +246,12 @@ impl Root {
         .detach();
     }
 
+    /// Names a new Home task from `text` instead of its goal.
+    pub(super) fn name_task_after(&mut self, id: String, text: String, cx: &mut Context<Self>) {
+        self.progress_ui.named_tasks.insert(id.clone());
+        self.name_task(id, text, cx);
+    }
+
     /// Names a Home task from its goal, like a session (its sidebar row shows it).
     fn name_task(&mut self, id: String, goal: String, cx: &mut Context<Self>) {
         let Some((provider, model)) = self.llm_provider(cx) else { return };

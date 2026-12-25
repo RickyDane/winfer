@@ -294,9 +294,11 @@ impl Root {
         // In the background: the user stays where they are.
         let (task, pane) = self.keeping_focus(cx, |this, cx| this.start_thread(NewThread::user(WINFER_PROVIDER, opts), cx))?;
         if let Some(task) = self.task_mut(&task.id) {
-            task.name = format!("Teams: {}", item.messages.last().map_or("message", |m| m.from.as_str()));
-            task.custom_name = true;
+            // Not the message: a task's goal is also told to Home's agent, which can do more.
+            task.goal = format!("Reply to {} in Teams", item.messages.last().map_or("a message", |m| m.from.as_str()));
         }
+        let asked = item.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n");
+        self.name_task_after(task.id, asked, cx);
         self.save_home(cx);
         t.desk(|d| d.working(item, pane, reason, now_ms()));
         Ok(())
