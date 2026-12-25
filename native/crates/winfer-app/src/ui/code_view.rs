@@ -5771,6 +5771,69 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn swarm_messages_tab_scrolls_when_posts_overflow(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::protocol::parse_line;
+        use crate::code::session::CodeModel;
+        use crate::code::state::now_ms;
+        use crate::model::AppState;
+        use gpui_kit::{AppContext, Modifiers, ScrollDelta, ScrollEvent, point, px};
+        use serde_json::json;
+
+        cx.update(gpui_kit::init);
+        let t0 = now_ms() as i64 - 4 * 60_000;
+        let long_body = "line one\nline two\nline three\nline four";
+        let mut posts = vec![json!({"seq":1,"agent":"coordinator","kind":"brief","text":"@shell You own the shell.","time":"12:30:00","at":t0})];
+        for seq in 2..=14 {
+            posts.push(json!({
+                "seq": seq,
+                "agent": if seq % 2 == 0 { "shell" } else { "verifier" },
+                "text": format!("Post {seq}\n{long_body}"),
+                "time": format!("12:30:{seq:02}"),
+                "at": t0 + seq * 1000,
+            }));
+        }
+        let (_view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| {
+                let mut m = CodeModel::for_test(app.clone());
+                for line in [
+                    json!({"type":"user","text":"/swarm scroll test"}),
+                    json!({"type":"task","id":"swarm-board:s1","agent":"swarm-board","title":"Scroll Test","description":"Verify messages scroll.","tools":1,"status":"running"}),
+                    json!({"type":"task","id":"w1","agent":"shell","title":"shell","status":"running"}),
+                    json!({"type":"task","id":"w2","agent":"verifier","title":"verifier","status":"waiting"}),
+                    json!({"type":"task_log","id":"swarm-board:s1","posts": posts}),
+                ] {
+                    m.state.apply(parse_line(&line.to_string()).expect("an event"));
+                }
+                m
+            });
+            CodeView::new(model, app, window, cx)
+        });
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..2 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        draw(vcx);
+        let dock = vcx.debug_bounds("sw-dock").expect("swarm dock");
+        vcx.simulate_click(dock.center(), Modifiers::default());
+        draw(vcx);
+        let tab = vcx.debug_bounds("sw-tab-messages").expect("Messages tab");
+        vcx.simulate_click(tab.center(), Modifiers::default());
+        draw(vcx);
+        let msgs = vcx.debug_bounds("sw-msgs").expect("Messages scroll container");
+        let before = vcx.debug_bounds("sw-more-2").expect("first overflowing post More button").origin.y;
+        vcx.simulate_event(ScrollEvent { position: msgs.center(), delta: ScrollDelta::Pixels(point(px(0.0), px(-240.0))), ..Default::default() });
+        draw(vcx);
+        let after = vcx.debug_bounds("sw-more-2").expect("first overflowing post More button after scroll").origin.y;
+        assert!(after < before, "sw-msgs should scroll down when posts overflow: {before:?} -> {after:?}");
+    }
+
+    #[gpui_kit::test]
     fn subagents_are_one_row_per_turn_that_opens_a_read_only_chat(cx: &mut gpui_kit::TestAppContext) {
         use super::CodeView;
         use crate::code::protocol::parse_line;

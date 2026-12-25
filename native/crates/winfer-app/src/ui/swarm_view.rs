@@ -353,7 +353,7 @@ impl CodeView {
         let fit = 184.0 + s.members.len() as f32 * LANE_H;
         let card_h = if wide { fit.clamp(440.0, MODAL_H).min(room) } else { room.min(MODAL_H) };
         let toggle = |id: &'static str, text: &'static str, on: bool, messages: bool| {
-            super::kit::modal_tab(c, id, on).on_click(cx.listener(move |this, _, _, cx| this.swarm_set(cx, |v| if let Some(v) = v { v.messages = messages }))).child(text)
+            super::kit::modal_tab(c, id, on).debug_selector(move || id.to_string()).on_click(cx.listener(move |this, _, _, cx| this.swarm_set(cx, |v| if let Some(v) = v { v.messages = messages }))).child(text)
         };
         let shown = s.posts.iter().filter(|p| !p.brief).count();
         // The frame's header, as Settings' chrome: what the swarm is, its tabs, Esc and close.
@@ -808,7 +808,7 @@ impl CodeView {
                                 // Fades the cut line out instead of slicing it.
                                 .when(long && !open, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(24.0)).bg(linear_gradient(180.0, linear_color_stop(Hsla { a: 0.0, ..c.panel }, 0.0), linear_color_stop(c.panel, 1.0))))),
                         )
-                        .when(long, |d| d.child(div().id(SharedString::from(format!("sw-more-{}", p.seq))).mt(px(3.0)).text_size(T_SM).text_color(c.subtle).cursor_pointer().hover(move |d| d.text_color(c.fg)).on_click(toggle(key.clone())).child(if open { "Less" } else { "More" }))),
+                        .when(long, |d| d.child(div().id(SharedString::from(format!("sw-more-{}", p.seq))).debug_selector({ let seq = p.seq; move || format!("sw-more-{seq}") }).mt(px(3.0)).text_size(T_SM).text_color(c.subtle).cursor_pointer().hover(move |d| d.text_color(c.fg)).on_click(toggle(key.clone())).child(if open { "Less" } else { "More" }))),
                 )
         };
         let fold = |id: &'static str, time: String, text: Div, open: bool| {
@@ -825,7 +825,7 @@ impl CodeView {
                 .child(div().w(px(38.0)).flex_shrink_0().text_color(c.subtle).child(time))
                 .child(text.flex_1().min_w_0().child(div().pl(px(6.0)).text_color(c.subtle).child(if open { "‹" } else { "›" })))
         };
-        let mut col = div().w_full().max_w(px(700.0)).px(px(24.0)).flex().flex_col();
+        let mut col = div().w_full().max_w(px(700.0)).px(px(24.0)).flex().flex_col().flex_shrink_0();
         if let Some(first) = briefs.first() {
             let open = folds.contains("briefs");
             let names: Vec<&str> = briefs.iter().filter_map(|b| b.to.first().map(String::as_str)).collect();
@@ -849,6 +849,6 @@ impl CodeView {
         if s.posts.is_empty() {
             col = col.child(div().py(px(24.0)).text_size(T_XS).text_color(c.subtle).child("No messages yet"));
         }
-        div().id("sw-msgs").flex_1().min_h_0().overflow_y_scroll().pt(px(20.0)).pb(px(24.0)).flex().justify_center().child(col)
+        div().id("sw-msgs").debug_selector(|| "sw-msgs".to_string()).flex_1().min_h_0().overflow_y_scroll().pt(px(20.0)).pb(px(24.0)).flex().flex_col().items_center().child(col)
     }
 }
