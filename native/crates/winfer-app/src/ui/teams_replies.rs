@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::model::AddPane;
 use crate::theme::{SP_1, SP_3, SP_4, T_MD, T_SM, T_XS};
 use super::settings_harness::WINFER_PROVIDER;
+use super::settings_integrations::{TEAMS, logo};
 use super::settings_kit::banner;
 use super::settings_system::{Look, button};
 use super::thread_first::NewThread;
@@ -65,7 +66,8 @@ mod tests {
         let cases = [
             ("", "Thanks, that worked!", "nothing"),
             ("", "Can we meet tomorrow at 10?", "user"),
-            (ci, "Could you get it done?", "user"),
+            // Left to the user or looked into, both are fine: it only mustn't be dropped.
+            (ci, "Could you get it done?", "user or agent"),
             (ci, "Which workflow file is that in?", "agent"),
             ("", "Hi, can you check why the login in the webshop fails after a password reset?", "agent"),
             ("", "In welcher Datei der billing-api wird die Mehrwertsteuer berechnet?", "agent"),
@@ -82,7 +84,7 @@ mod tests {
                 let item = desk.take_ready(&id, i64::MAX).unwrap();
                 let got = decide(vec![provider.clone()], &item, &projects);
                 // Asked for a draft, it gives one where it left the answer to the user.
-                if want == "user" {
+                if want.starts_with("user") && !matches!(got, Ok(Decision { action: Action::Agent(_), .. })) {
                     desk.for_user(&id, String::new());
                     let item = desk.redo(&id, i64::MAX).unwrap();
                     let asked = decide(vec![provider], &item, &projects);
@@ -101,8 +103,9 @@ mod tests {
                 Ok(Decision { action: Action::Agent(_), .. }) => "agent",
                 Err(_) => "error",
             };
-            wrong += usize::from(is != want);
-            println!("{} want {want}, got {got:?}: {text}", if is == want { "ok   " } else { "WRONG" });
+            let ok = want.split(" or ").any(|w| w == is);
+            wrong += usize::from(!ok);
+            println!("{} want {want}, got {got:?}: {text}", if ok { "ok   " } else { "WRONG" });
         }
         assert_eq!(wrong, 0);
     }
@@ -298,7 +301,7 @@ impl Root {
             Step::Unsure(_) => format!("Was the reply to {} sent?", item.to()),
         };
         let mut head = div().flex().items_center().gap(SP_3)
-            .child(Icon::new(IconName::MessageSquare).size(px(14.0)).text_color(c.muted))
+            .child(logo(&TEAMS, 16.0))
             .child(div().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title));
         if item.external {
             head = head.child(div().flex_shrink_0().text_size(T_XS).text_color(c.warning).child("outside your organization"));

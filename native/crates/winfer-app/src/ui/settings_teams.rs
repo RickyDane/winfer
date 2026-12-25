@@ -4,8 +4,8 @@
 use crate::spoken::{Event, Kind};
 use crate::theme::{SP_1, SP_3, SP_4, T_MD, T_SM, T_XS};
 use super::settings_harness::ago;
-use super::settings_integrations::Health;
-use super::settings_kit::{banner, empty_full, empty_state, note, page_col, rows, sect, srow};
+use super::settings_integrations::{Health, TEAMS, logo};
+use super::settings_kit::{banner, empty_state, empty_with, note, page_col, rows, sect, srow};
 use super::settings_system::{Look, button};
 use super::*;
 use winfer_core::proactive::{Level, Source};
@@ -131,7 +131,7 @@ impl Root {
             let action = button(c, "teams-sign-in", None, "Sign in with Microsoft", Look::Primary, true).on_click(cx.listener(|this, _, _, cx| this.teams_sign_in(false, cx)));
             return page
                 .children(s.sign_in_error.clone().map(|e| div().mt(px(28.0)).child(banner(c.danger, IconName::TriangleAlert, e))))
-                .child(empty_full(c, IconName::MessageSquare, Some("Connect Microsoft Teams".into()), "winfer tells you when someone writes to you or mentions you. It only reads your chats; drafting replies is a separate step you can turn on later. Work or school accounts only.", Some(action.into_any_element())))
+                .child(empty_with(c, logo(&TEAMS, 34.0), Some("Connect Microsoft Teams".into()), "winfer tells you when someone writes to you or mentions you. It only reads your chats; drafting replies is a separate step you can turn on later. Work or school accounts only.", Some(action.into_any_element())))
                 .child(self.teams_admin(c));
         };
 

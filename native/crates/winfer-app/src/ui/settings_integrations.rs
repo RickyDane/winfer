@@ -1,8 +1,10 @@
 //! Settings → Integrations: the services winfer connects to, each with a page of its own.
-//! A new one is an entry in [`INTEGRATIONS`] and its page.
+//! A new one is an entry in [`INTEGRATIONS`], its logo in `assets/integrations` and its page.
 
-use crate::theme::{SP_3, SP_4, T_SM};
-use super::settings_kit::{page_col, rows, sect, srow};
+use std::sync::{Arc, LazyLock};
+
+use crate::theme::{SP_3, SP_4, T_MD, T_SM};
+use super::settings_kit::{orow, page_col, rows, sect};
 use super::settings_system::{Look, button};
 use super::*;
 
@@ -34,10 +36,23 @@ impl Health {
     }
 }
 
+/// A service's own logo in its colours, drawn as an image since `svg()` only tints in one.
+pub(super) type Logo = LazyLock<Arc<Image>>;
+
+pub(super) static TEAMS: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/teams.svg")));
+
+fn logo_image(svg: &[u8]) -> Arc<Image> {
+    Arc::new(Image::from_bytes(ImageFormat::Svg, svg.to_vec()))
+}
+
+pub(super) fn logo(of: &Logo, size: f32) -> AnyElement {
+    img((**of).clone()).size(px(size)).flex_shrink_0().into_any_element()
+}
+
 pub(super) struct Integration {
     id: &'static str,
     label: &'static str,
-    icon: IconName,
+    logo: &'static Logo,
     about: &'static str,
     /// For the settings search: its settings, and words that lead to them.
     settings: &'static [(&'static str, &'static str)],
@@ -48,7 +63,7 @@ pub(super) struct Integration {
 static INTEGRATIONS: &[Integration] = &[Integration {
     id: "teams",
     label: "Microsoft Teams",
-    icon: IconName::MessageSquare,
+    logo: &TEAMS,
     about: "Hear about messages and mentions in your Teams chats, and have replies drafted.",
     settings: &[
         ("Microsoft Teams", "chat messages mentions microsoft account sign in"),
@@ -77,10 +92,11 @@ impl Root {
         if let Some(i) = INTEGRATIONS.iter().find(|i| i.id == open) {
             let back = button(c, "integrations-back", Some(IconName::ArrowLeft), "All integrations", Look::Ghost, true)
                 .on_click(cx.listener(|this, _, _, cx| this.set_page_tab(PAGE, LIST, cx)));
-            let head = div().mt(SP_3).flex().items_center().gap(SP_3)
+            // The button's own padding would push its text off the page's left edge.
+            let head = div().mt(SP_3).ml(px(-10.0)).flex().items_center().gap(SP_3).text_size(T_MD)
                 .child(back)
                 .child(div().text_color(c.subtle).child("/"))
-                .child(Icon::new(i.icon.clone()).size(px(15.0)).text_color(c.muted))
+                .child(logo(i.logo, 18.0))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(i.label));
             return div().child(head).child((i.page)(self, c, cx));
         }
@@ -99,7 +115,7 @@ impl Root {
             let (label, look) = if health == Health::New { ("Set up", Look::Primary) } else { ("Open", Look::Plain) };
             let go = button(c, SharedString::from(format!("integration-{id}")), None, label, look, true)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_page_tab(PAGE, id, cx)));
-            list = list.child(srow(c, i.label).icon(i.icon.clone()).desc(i.about).control(div().flex().items_center().gap(SP_4).child(state).child(go)));
+            list = list.child(orow(c, Some(logo(i.logo, 20.0)), i.label, Some(i.about.into())).right(div().flex().items_center().gap(SP_4).child(state).child(go)));
         }
         page_col().child(sect(c, "Available").child(list))
     }
