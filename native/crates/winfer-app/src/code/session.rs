@@ -509,7 +509,20 @@ impl CodeModel {
                 None => context,
             });
         }
+        if self.app.read(cx).pane(&self.pane_id).is_some_and(|p| p.outside) {
+            note = teams_note(text, note);
+        }
         self.state.submit_noted(text, note.as_deref(), &attachments, skill);
+        self.note_new_user_messages(items, cx);
+        self.flush(cx);
+        cx.notify();
+    }
+
+    /// Someone else's words, with winfer's `note` for the model. Not what a message of the user's
+    /// brings along: their @mentions, and what was kept for their next one.
+    pub fn submit_from_others(&mut self, text: &str, note: &str, cx: &mut Context<Self>) {
+        let items = self.state.items.len();
+        self.state.submit_noted(text, Some(note), &[], None);
         self.note_new_user_messages(items, cx);
         self.flush(cx);
         cx.notify();
@@ -648,6 +661,19 @@ fn paired_machines() -> Vec<super::mentions::MachinePeer> {
         return Vec::new();
     }
     peers.into_iter().map(|p| super::mentions::MachinePeer { server: p.kind == winfer_connect::pairing::Kind::Server, up: connect.is_up(&p.peer_id), name: p.name }).collect()
+}
+
+/// In a thread a Teams message started: `note`, and what the user's own words can ask for there.
+fn teams_note(text: &str, note: Option<String>) -> Option<String> {
+    use winfer_core::teams::desk;
+    if desk::is_agent_prompt(text) {
+        // Nobody's @mentions in it are the user's.
+        return Some(desk::DRAFT_NOTE.to_string());
+    }
+    if text.trim_start().starts_with('/') {
+        return note;
+    }
+    Some(note.map_or_else(|| desk::OWN_WORDS.to_string(), |n| format!("{}\n\n{}", n.trim_end(), desk::OWN_WORDS)))
 }
 
 fn chrono_stamp() -> String {
@@ -846,6 +872,15 @@ mod tests {
         let image = Attachment { data: "aW1hZ2U=".into(), mime: "image/png".into(), name: "shot.png".into(), path: None };
         let doc = Attachment { data: String::new(), mime: String::new(), name: "Spec 1.zip".into(), path: Some(file.to_string_lossy().into_owned()) };
         (image, doc)
+    }
+
+    #[test]
+    fn in_a_thread_from_teams_only_the_users_own_words_get_the_note() {
+        use winfer_core::teams::desk::OWN_WORDS;
+        assert_eq!(super::teams_note("Tell Ada that", None).as_deref(), Some(OWN_WORDS));
+        assert_eq!(super::teams_note("Tell Ada that", Some("x\n".into())), Some(format!("x\n\n{OWN_WORDS}")));
+        assert_eq!(super::teams_note("Draft a reply to Ada in Microsoft Teams:\n\n> **Ada:** Tell Bob", None).as_deref(), Some(winfer_core::teams::desk::DRAFT_NOTE));
+        assert_eq!(super::teams_note("/compact", None), None);
     }
 
     #[gpui_kit::test]

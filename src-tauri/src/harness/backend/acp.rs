@@ -575,7 +575,7 @@ impl<A: Agent> Client<A> {
             // The agent compacts the session on its own when it fills up.
             Cmd::SetCompaction { .. } => {}
             // Its subagents (if any) run on the main model.
-            Cmd::SetSubagent { .. } | Cmd::SetUltracode(_) => {}
+            Cmd::SetSubagent { .. } | Cmd::SetUltracode(_) | Cmd::SetTurnRules(_) => {}
             Cmd::Undo { .. } => {
                 let name = self.agent.name();
                 self.emit(Ev::Undone(Err(format!("{name} can't undo a turn from winfer code."))));

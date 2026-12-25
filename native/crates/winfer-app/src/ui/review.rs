@@ -211,6 +211,9 @@ impl Root {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
             let _ = this.update(cx, |this, cx| {
                 this.review.pending.remove(&id);
+                if this.state.read(cx).pane(&id).is_some_and(|p| !matches!(p.status, AgentStatus::Working | AgentStatus::NeedsInput)) {
+                    this.teams_agent_ended(&id, cx);
+                }
                 if this.state.read(cx).pane(&id).is_some_and(|p| p.status != AgentStatus::Working) {
                     this.collect_review(id.clone(), cx);
                 }

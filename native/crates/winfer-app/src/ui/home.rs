@@ -1290,6 +1290,7 @@ impl Root {
 
     fn close_conductor(&mut self, cx: &mut Context<Self>) {
         self.listen_forget();
+        self.teams_home_forget(cx);
         if self.home.conductor.take().is_some() {
             terminal::close(CONDUCTOR);
             SESSIONS.remove(CONDUCTOR);
@@ -1434,7 +1435,7 @@ impl Root {
         let user_answers = pane_id != CONDUCTOR || !self.home.voice_turn;
         let on_screen = self.home_thread_on_screen(pane_id, cx);
         // A turn that only answers: what it asks to run is decided here.
-        let denied: HashSet<String> = self.home_model(pane_id).map(|m| m.read(cx).state.approvals.iter().filter(|a| a.questions.is_empty() && self.listen_decides(pane_id, &a.tool) == Some(false)).map(|a| a.id.clone()).collect()).unwrap_or_default();
+        let denied: HashSet<String> = self.home_model(pane_id).map(|m| m.read(cx).state.approvals.iter().filter(|a| a.questions.is_empty() && (self.listen_decides(pane_id, &a.tool) == Some(false) || self.teams_home_decides(pane_id, a) == Some(false))).map(|a| a.id.clone()).collect()).unwrap_or_default();
         let Some(o) = self.orch_mut(pane_id) else { return };
         let (asks, step, session) = {
             let st = &o.model.read(cx).state;
@@ -1507,6 +1508,16 @@ impl Root {
 
     /// An orchestrator ended a turn: pass its answer on, then hand it what happened meanwhile.
     fn on_orch_turn(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        if pane_id == CONDUCTOR {
+            self.teams_home_turn_ended(cx);
+        }
+        self.orch_turn_ended(pane_id, cx);
+        if pane_id == CONDUCTOR {
+            self.teams_home_next(cx);
+        }
+    }
+
+    fn orch_turn_ended(&mut self, pane_id: &str, cx: &mut Context<Self>) {
         // Taken back ("not you"): nothing of it is said or shown.
         if pane_id == CONDUCTOR && self.listen_turn_ended(cx) {
             if let Some(o) = self.orch_mut(pane_id) {
@@ -1695,6 +1706,7 @@ impl Root {
         let Some(which) = home_pane(pane_id) else { return false };
         if which == HomePane::Conductor {
             self.listen_forget();
+            self.teams_home_forget(cx);
         }
         let gone = match which {
             HomePane::Conductor => self.home.conductor.take(),

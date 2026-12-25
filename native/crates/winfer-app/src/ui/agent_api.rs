@@ -161,6 +161,24 @@ impl Root {
         let tool = payload["tool"].as_str().unwrap_or_default().to_string();
         let pane_id = payload["paneId"].as_str().unwrap_or_default().to_string();
         let args = payload["args"].clone();
+        // Started by someone else's message: it hands over its draft and reaches nothing else here.
+        if self.started_outside(&pane_id, cx) {
+            if tool == winfer_core::teams::desk::TOOL {
+                return self.tool_teams_draft(&id, &pane_id, &args, cx);
+            }
+            if tool == super::teams_facts::TOOL {
+                return self.tool_teams_facts(&id, &pane_id, cx);
+            }
+            let result = match tool.as_str() {
+                "__plugin_tools" => {
+                    let mut tools = [winfer_core::teams::desk::tool(), super::teams_facts::tool()];
+                    tools.iter_mut().for_each(mcp::always_load);
+                    Ok(json!(tools).to_string())
+                }
+                _ => Err(format!("Not available here: this thread was started by a Teams message. Use {} to hand over the reply.", winfer_core::teams::desk::TOOL)),
+            };
+            return respond(&id, result.is_ok(), result.unwrap_or_else(|e| e));
+        }
         // Jarvis's browser gate asks before a browser call runs (jarvis_ui.rs).
         if tool == winfer_backend::mcp::BROWSER_GATE_TOOL {
             if let Some(answer) = self.jarvis_browser_gate(&id, &pane_id, &args, window, cx) {
@@ -171,6 +189,13 @@ impl Root {
         // Overheard, not asked: Home may only answer and read (`listen`).
         if let Some(why) = self.listen_refuses(&pane_id, &tool, &args) {
             return respond(&id, false, why);
+        }
+        if tool == super::teams_facts::TOOL {
+            return self.tool_teams_facts(&id, &pane_id, cx);
+        }
+        // Home on a quick question from Teams.
+        if let Some(result) = self.teams_home_call(&pane_id, &tool, &args, cx) {
+            return respond(&id, result.is_ok(), result.unwrap_or_else(|e| e));
         }
         // The caller's own: they need no workspace, and another machine's agent can't reach them.
         let scheduled = match tool.as_str() {
@@ -220,6 +245,13 @@ impl Root {
             if let Value::Array(tools) = &mut list {
                 tools.extend(super::connect_ui::agent_tools());
                 tools.extend(super::schedule::agent_tools());
+                if winfer_core::teams::get().is_some_and(|t| t.connected()) {
+                    tools.push(winfer_core::teams::desk::compose_tool());
+                    // For quick questions from there.
+                    if pane_id == crate::voice::CONDUCTOR {
+                        tools.push(super::teams_facts::tool());
+                    }
+                }
                 // A WinferCode thread splits its user's independent tasks into threads.
                 if super::split_threads::offered(self.split_caller(pane_id, cx)) {
                     tools.push(super::split_threads::tool());
@@ -278,6 +310,14 @@ impl Root {
             && let Some(target) = self.read_target(pane_id, a, cx)
         {
             self.read_later(call, pane_id, a, target, wait, window, cx);
+            return Outcome::Later;
+        }
+        if tool == winfer_core::teams::desk::COMPOSE {
+            // Shown in the chat it was asked for in, so that has to be here.
+            if home.is_none() && self.state.read(cx).pane(pane_id).is_none_or(|p| p.remote.is_some()) {
+                return Outcome::Done(Err("Only for agents on this machine.".into()));
+            }
+            self.tool_teams_compose(call, pane_id, a, cx);
             return Outcome::Later;
         }
         if super::memory_ui::is_tool(tool) {

@@ -1871,6 +1871,7 @@ impl Root {
         let searching = !query.trim().is_empty();
         let needs_you = threads.needs_you_count();
         let review_count = self.open_reviews(cx);
+        let teams_row = self.render_teams_nav(false, c, cx);
 
         let s = self.state.read(cx);
         let keys = |cmd: Command| commands::keys_for(&cmd, s);
@@ -2059,6 +2060,7 @@ impl Root {
             .gap(SP_1)
             .pt(SP_2)
             .child(home_row)
+            .children(teams_row)
             .child(search_row);
 
         // Main list: 100% threads in Lifecycle or Workspace mode.
@@ -2561,6 +2563,7 @@ impl Root {
         let home_nav = self.render_home_nav(true, c, cx);
         let mut top = div().flex().flex_col().items_center().gap_1().pt_2p5().pb_2()
             .child(home_nav)
+            .children(self.render_teams_nav(true, c, cx))
             .child(rail_button("rail-new-thread".into(), IconName::Plus, "New thread".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::NewThread { workspace_id: None }, window, cx))))
             .child(rail_button("rail-search".into(), IconName::Search, "Search or jump to…".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Palette(None), window, cx))))
             .child(rail_button("rail-sessions".into(), IconName::Activity, "Sessions".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Progress, provider: None }, window, cx))));

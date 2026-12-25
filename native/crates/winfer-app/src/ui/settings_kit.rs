@@ -239,6 +239,7 @@ impl Root {
                 "Discover plugins" => "discover",
                 _ => "installed",
             })),
+            "integrations" => Some(("integrations", super::settings_integrations::tab_for_label(label))),
             "skills" => Some(("skills", if label == "Discover skills" { "discover" } else { "installed" })),
             "data" => Some(("data", if label.starts_with("Import") { "import" } else { "export" })),
             "diagnostics" => Some(("diagnostics", match label {
@@ -983,6 +984,12 @@ pub(super) fn empty_full(c: Colors, icon: IconName, title: Option<SharedString>,
     } else {
         Icon::new(icon).size(px(22.0)).text_color(c.subtle).into_any_element()
     };
+    empty_with(c, glyph, title, text, action)
+}
+
+/// [`empty_full`] with any picture on top (a service's logo).
+pub(super) fn empty_with(c: Colors, glyph: AnyElement, title: Option<SharedString>, text: impl Into<SharedString>, action: Option<AnyElement>) -> Div {
+    let text: SharedString = text.into();
     div().flex().flex_col().items_center().justify_center().gap(SP_3).px(px(20.0)).py(px(36.0)).text_size(T_SM).text_color(c.muted)
         .child(div().mb(SP_1).child(glyph))
         .children(title.map(|t| div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(t)))

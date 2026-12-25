@@ -28,11 +28,11 @@ tokio.workspace = true
 # Checks the downloaded scrcpy server (scrcpy.rs).
 sha2 = "0.11.1"
 ureq = "3.4.2"
+# The Teams inbox at the relay (teams/).
+tokio-tungstenite = "0.30.0"
+futures-util = "0.3.34"
 # This machine's load, memory, disk and uptime for paired machines (machine.rs).
 sysinfo = { version = "0.31", default-features = false, features = ["system", "disk"] }
 
 [dev-dependencies]
-# The scroll measurement (tests/browser_scroll.rs) talks to headless Chromium.
-tokio-tungstenite = "0.30.0"
-futures-util = "0.3.34"
 openh264 = "0.9"

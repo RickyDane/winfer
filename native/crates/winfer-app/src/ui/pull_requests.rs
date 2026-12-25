@@ -505,11 +505,16 @@ pub(super) fn remote_url(root: &str) -> Option<String> {
     git(&["remote", "get-url", "origin"]).or_else(|| git(&["remote", "get-url", git(&["remote"])?.lines().next()?]))
 }
 
+/// Asks GitHub's `gh` about the project in `root`. Blocks.
+pub(super) fn github(root: &str, args: &[&str]) -> Result<String, String> {
+    run(root, "gh", args, &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1")], GH_TIMEOUT)
+}
+
 /// `gh pr list`, then the open ones' checks, conflicts and reviews (asked apart: a list with every
 /// check of 200 pull requests is slow and big, and without them the links still show), then their
 /// comments.
 fn list_github(root: &str) -> Result<Vec<Pr>, String> {
-    let gh = |args: &[&str]| run(root, "gh", args, &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1")], GH_TIMEOUT);
+    let gh = |args: &[&str]| github(root, args);
     let listed = gh(&["pr", "list", "--state", "all", "--limit", "200", "--json", "number,url,title,state,isDraft,headRefName,isCrossRepository"])?;
     let mut prs = parse_prs(&listed).ok_or("gh printed no list of pull requests")?;
     let Some(host) = prs.iter().find(|p| p.running()).and_then(|p| url::Url::parse(&p.url).ok()?.host_str().map(str::to_string)) else { return Ok(prs) };

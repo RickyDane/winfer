@@ -1018,6 +1018,8 @@ pub enum Cmd {
     /// The model (None: the main one) and effort subagents run on from now on.
     SetSubagent { model: Option<String>, effort: Option<String> },
     SetMode(Mode),
+    /// Tools denied or asked about for this turn ([`super::config::turn_rules`]); None lifts them.
+    SetTurnRules(Option<serde_json::Value>),
     Compact,
     /// Context fill (%) for trimming and for full compaction; 0 = off.
     SetCompaction { trim: u8, compact: u8 },
