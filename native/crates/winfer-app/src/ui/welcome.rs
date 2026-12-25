@@ -320,11 +320,11 @@ impl Root {
     }
 
     /// The favourite models, shared with WinferCode's own picker.
-    fn welcome_favorites(&self, cx: &App) -> Vec<String> {
+    pub(super) fn welcome_favorites(&self, cx: &App) -> Vec<String> {
         self.state.read(cx).rest.get("codeWeb").and_then(|v| v["favModels"].as_array()).map_or(Vec::new(), |a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
     }
 
-    fn toggle_welcome_favorite(&mut self, spec: &str, cx: &mut Context<Self>) {
+    pub(super) fn toggle_welcome_favorite(&mut self, spec: &str, cx: &mut Context<Self>) {
         let mut favs = self.welcome_favorites(cx);
         match favs.iter().position(|f| f == spec) {
             Some(at) => {

@@ -88,6 +88,28 @@ pub struct Transcript {
     pub segments: Vec<Segment>,
     #[serde(default)]
     pub summary: Option<Summary>,
+    /// The [`Group`] it's in, by id. One that's gone counts as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// A group in the list, for transcripts that belong together. The user's order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub folded: bool,
+}
+
+impl Group {
+    /// Nothing typed: it keeps its name.
+    pub fn rename(&mut self, name: &str) {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !name.is_empty() {
+            self.name = clip(&name, TITLE_CHARS);
+        }
+    }
 }
 
 /// "4:07", "1:02:03".
@@ -168,10 +190,12 @@ impl Transcript {
         self.paragraphs().iter().map(|p| format!("[{}] {}", timestamp(p.at), p.text)).collect::<Vec<_>>().join("\n")
     }
 
-    /// Whether every word of `query` is in its title, summary or text.
-    pub fn matches(&self, query: &str) -> bool {
+    /// Whether every word of `query` is in its title, summary, text or the name of its `group`.
+    fn matches(&self, query: &str, group: &str) -> bool {
         let query = query.to_lowercase();
         let mut hay = self.name().to_lowercase();
+        hay.push('\n');
+        hay.push_str(&group.to_lowercase());
         hay.push('\n');
         hay.push_str(&self.summary.as_ref().map(|s| s.text.to_lowercase()).unwrap_or_default());
         for s in &self.segments {
@@ -298,10 +322,28 @@ fn slug(title: &str) -> String {
     if out.is_empty() { "transcript".into() } else { out.into() }
 }
 
+/// Beside the transcripts' files.
+const GROUPS_FILE: &str = "groups.json";
+
+/// The groups in `path`. A file that can't be read is set aside, so saving doesn't overwrite it.
+fn read_groups(path: &Path) -> Vec<Group> {
+    let read = match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => Err(e.to_string()),
+    };
+    read.unwrap_or_else(|e| {
+        eprintln!("winfer: couldn't read {}: {e}", path.display());
+        let _ = std::fs::rename(path, path.with_extension("broken"));
+        Vec::new()
+    })
+}
+
 /// The transcripts on disk, newest first.
 pub struct Store {
     dir: PathBuf,
     items: Vec<Transcript>,
+    groups: Vec<Group>,
     /// Counts the changes.
     rev: u64,
 }
@@ -313,7 +355,7 @@ impl Store {
         let mut items = Vec::new();
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.extension().is_none_or(|e| e != "json") {
+            if path.extension().is_none_or(|e| e != "json") || path.file_name().is_some_and(|n| n == GROUPS_FILE) {
                 continue;
             }
             let read = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Transcript>(&b).map_err(|e| e.to_string()));
@@ -337,7 +379,77 @@ impl Store {
             items.push(t);
         }
         items.sort_by_key(|t| std::cmp::Reverse(t.started));
-        Self { dir: dir.to_path_buf(), items, rev: 0 }
+        Self { dir: dir.to_path_buf(), items, groups: read_groups(&dir.join(GROUPS_FILE)), rev: 0 }
+    }
+
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    pub fn group_of(&self, t: &Transcript) -> Option<&Group> {
+        let id = t.group.as_ref()?;
+        self.groups.iter().find(|g| g.id == *id)
+    }
+
+    /// Those with every word of `query` in them or in their group's name, newest first.
+    pub fn search(&self, query: &str) -> impl Iterator<Item = &Transcript> {
+        self.items.iter().filter(move |t| t.matches(query, self.group_of(t).map_or("", |g| &g.name)))
+    }
+
+    /// Makes a group, the last one, and returns its id.
+    pub fn add_group(&mut self, name: &str, now: i64) -> std::io::Result<String> {
+        let mut n = now;
+        while self.groups.iter().any(|g| g.id == format!("g{n}")) {
+            n += 1;
+        }
+        let id = format!("g{n}");
+        self.change_groups(|groups| groups.push(Group { id: id.clone(), name: name.to_string(), folded: false }))?;
+        Ok(id)
+    }
+
+    pub fn update_group(&mut self, id: &str, change: impl FnOnce(&mut Group)) -> std::io::Result<()> {
+        self.change_groups(|groups| {
+            if let Some(g) = groups.iter_mut().find(|g| g.id == id) {
+                change(g);
+            }
+        })
+    }
+
+    /// Moves a group up (-1) or down (1) in the list.
+    pub fn move_group(&mut self, id: &str, by: isize) -> std::io::Result<()> {
+        self.change_groups(|groups| {
+            let Some(from) = groups.iter().position(|g| g.id == id) else { return };
+            let to = from.saturating_add_signed(by).min(groups.len() - 1);
+            let g = groups.remove(from);
+            groups.insert(to, g);
+        })
+    }
+
+    /// Deletes a group; its transcripts stay, in none.
+    pub fn remove_group(&mut self, id: &str) -> std::io::Result<()> {
+        self.change_groups(|groups| groups.retain(|g| g.id != id))?;
+        let members: Vec<String> = self.items.iter().filter(|t| t.group.as_deref() == Some(id)).map(|t| t.id.clone()).collect();
+        members.iter().try_for_each(|t| self.put(t, None))
+    }
+
+    /// Puts a transcript into a group, or into none.
+    pub fn put(&mut self, id: &str, group: Option<&str>) -> std::io::Result<()> {
+        if self.get(id).is_none_or(|t| t.group.as_deref() == group) {
+            return Ok(());
+        }
+        self.update(id, |t| t.group = group.map(str::to_string))
+    }
+
+    /// Changes the groups and saves them; nothing changes when saving fails.
+    fn change_groups(&mut self, change: impl FnOnce(&mut Vec<Group>)) -> std::io::Result<()> {
+        let mut groups = self.groups.clone();
+        change(&mut groups);
+        if groups != self.groups {
+            write_json(&self.dir.join(GROUPS_FILE), &groups)?;
+            self.groups = groups;
+            self.rev += 1;
+        }
+        Ok(())
     }
 
     pub fn items(&self) -> &[Transcript] {
@@ -470,8 +582,41 @@ mod tests {
     fn search_needs_every_word_somewhere() {
         let mut t = talk();
         t.take_summary(Style::Smart, "# Plan\n\nRoadmap");
-        assert!(t.matches("PRICING roadmap") && t.matches(""));
-        assert!(!t.matches("pricing holiday"));
+        assert!(t.matches("PRICING roadmap", "") && t.matches("", ""));
+        assert!(!t.matches("pricing holiday", "") && t.matches("pricing holiday", "Holidays"));
+    }
+
+    #[test]
+    fn groups_are_kept_and_deleting_one_keeps_its_transcripts() {
+        let dir = std::env::temp_dir().join(format!("winfer-transcript-groups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open(&dir);
+        let id = talk().id;
+        store.add(talk()).unwrap();
+        let work = store.add_group("New group", 5).unwrap();
+        let home = store.add_group("Home", 5).unwrap();
+        assert_ne!(work, home);
+        store.update_group(&work, |g| g.rename("  Work \n calls ")).unwrap();
+        store.update_group(&work, |g| g.rename("  ")).unwrap();
+        store.update_group(&work, |g| g.folded = true).unwrap();
+        store.put(&id, Some(&work)).unwrap();
+        store.move_group(&home, -1).unwrap();
+        store.move_group(&home, -1).unwrap();
+
+        let mut store = Store::open(&dir);
+        assert_eq!(store.groups().iter().map(|g| (g.name.as_str(), g.folded)).collect::<Vec<_>>(), [("Home", false), ("Work calls", true)]);
+        assert_eq!(store.items().len(), 1);
+        assert_eq!(store.group_of(&store.items()[0]).unwrap().id, work);
+        assert_eq!((store.search("calls beta").count(), store.search("home").count()), (1, 0));
+
+        store.remove_group(&work).unwrap();
+        let store = Store::open(&dir);
+        assert_eq!((store.groups().len(), store.items()[0].group.as_deref()), (1, None));
+        // A broken file is set aside, not overwritten; what was in its groups is in none.
+        std::fs::write(dir.join(GROUPS_FILE), "[{").unwrap();
+        assert!(Store::open(&dir).groups().is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("groups.broken")).unwrap(), "[{");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
