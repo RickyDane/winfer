@@ -3,6 +3,7 @@
 
 use crate::spoken::{Event, Kind};
 use crate::theme::{SP_1, SP_3, SP_4, T_MD, T_SM, T_XS};
+use crate::ui::code_view::spinner;
 use super::settings_harness::ago;
 use super::settings_integrations::{Health, TEAMS, logo};
 use super::settings_kit::{banner, empty_state, empty_with, note, page_col, rows, sect, srow};
@@ -265,13 +266,17 @@ impl Root {
                 about.push("outside your organization".into());
             }
             let link = m.link();
+            let progress = super::teams_replies::progress(&m);
             let text: String = m.text.replace('\n', " ").chars().take(300).collect();
             list = list.child(div().flex().items_center().gap(SP_4).px(px(14.0)).py(px(10.0))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(SP_1)
                     .child(div().flex().items_center().gap(SP_3).min_w_0()
                         .child(div().truncate().text_size(T_MD).text_color(c.fg).child(m.from))
                         .child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(about.join(" · "))))
-                    .child(div().truncate().text_size(T_SM).text_color(c.muted).child(text)))
+                    .child(div().truncate().text_size(T_SM).text_color(c.muted).child(text))
+                    .children(progress.map(|(busy, words)| div().flex().items_center().gap(SP_3).min_w_0()
+                        .children(busy.then(|| div().flex_shrink_0().child(spinner(c.accent, 12.0, SharedString::from(format!("teams-busy-{n}"))))))
+                        .child(div().truncate().text_size(T_XS).text_color(if busy { c.fg } else { c.subtle }).child(words)))))
                 .child(button(c, SharedString::from(format!("teams-open-{n}")), None, "Open in Teams", Look::Ghost, true).on_click(move |_, _, cx| cx.open_url(&link))));
         }
         section.child(list)

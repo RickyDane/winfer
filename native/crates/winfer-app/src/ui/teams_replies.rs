@@ -2,10 +2,12 @@
 //! the card the user sends it from (docs/plans/teams-integration.md). The bookkeeping and the
 //! prompts are `winfer_core::teams::desk`. Nothing goes out but by the card's Send button.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::model::AddPane;
 use crate::theme::{SP_1, SP_3, SP_4, T_MD, T_SM, T_XS};
+use crate::ui::code_view::{Tail, spinner};
 use super::settings_harness::WINFER_PROVIDER;
 use super::settings_integrations::{TEAMS, logo};
 use super::settings_kit::banner;
@@ -16,7 +18,7 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use serde_json::json;
 use winfer_core::proactive::{Level, Source};
 use winfer_core::reminders::now_ms;
-use winfer_core::teams::desk::{self, Action, Decision, Item, Step};
+use winfer_core::teams::desk::{self, Action, Decision, Done, Fate, Item, Step};
 use winfer_core::teams::{self, Message};
 
 /// The id of a "reply ready" notification: this and the item's.
@@ -25,6 +27,30 @@ const DECIDE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// The draft being edited: its item and the text field.
 pub(super) type Editing = Option<(String, Entity<TextareaState>)>;
+
+/// What winfer is doing or did about a message, for the list of recent ones: whether it's at it
+/// right now, and the words. None when it wasn't looked at (replies are off, say).
+pub(super) fn progress(m: &Message) -> Option<(bool, String)> {
+    let fate = teams::get()?.look(|d| d.fate(m))?;
+    let (busy, words) = match fate {
+        Fate::Open(Step::Gathering) => (true, "Waiting a moment in case more is written…".into()),
+        Fate::Open(Step::Deciding) => (true, "Checking if this needs a reply or an agent…".into()),
+        Fate::Open(Step::Working) => (true, "An agent is drafting a reply…".into()),
+        Fate::Open(Step::Draft) => (false, "A reply is ready on Home.".into()),
+        Fate::Open(Step::ForUser) => (false, "Needs your answer: see Home.".into()),
+        Fate::Open(Step::Sending) => (true, "Sending the reply…".into()),
+        Fate::Open(Step::Failed(why)) => (false, format!("No reply prepared: {why}")),
+        Fate::Open(Step::Unsure(_)) => (false, "The reply may not have been sent: see Home.".into()),
+        Fate::Later => (false, "Came after the reply was started: see Home.".into()),
+        Fate::Done(Done::NotNeeded(why)) if why.is_empty() => (false, "No reply needed.".into()),
+        Fate::Done(Done::NotNeeded(why)) => (false, format!("No reply needed: {why}")),
+        Fate::Done(Done::Replied) => (false, "Replied from winfer.".into()),
+        Fate::Done(Done::Answered) => (false, "You answered in Teams.".into()),
+        Fate::Done(Done::Dismissed) => (false, "Dismissed.".into()),
+        Fate::Done(Done::Limit) => (false, "Not checked: too many messages in the last hour.".into()),
+    };
+    Some((busy, words))
+}
 
 /// One answer from the user's own AI provider, without tools.
 fn ask(provider: String, input: String) -> Result<String, String> {
@@ -123,6 +149,10 @@ impl Root {
         // "Local only": no cloud model sees anything, so there's only the notification.
         let Some(t) = teams::get().filter(|t| t.status().replies && !crate::local_tier::on()) else { return };
         let id = t.desk(|d| d.add(m, now_ms()));
+        self.teams_wait(id, cx);
+    }
+
+    fn teams_wait(&mut self, id: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(desk::QUIET_MS as u64 + 250)).await;
             let _ = this.update(cx, |this, cx| {
@@ -160,9 +190,11 @@ impl Root {
                 log(&format!("no decision: {why}"));
                 t.desk(|d| d.fail(&item.id, why));
             }
-            Ok(Decision { action: Action::Nothing, .. }) => {
+            Ok(Decision { action: Action::Nothing, reason }) => {
                 log("decided: nothing to prepare");
-                t.desk(|d| d.remove(&item.id));
+                if t.desk(|d| d.not_needed(&item.id, reason, now_ms())) {
+                    self.teams_wait(item.id.clone(), cx);
+                }
             }
             Ok(Decision { action: Action::ForUser, reason }) => {
                 log("decided: only the user can answer");
@@ -283,11 +315,48 @@ impl Root {
         cx.notify();
     }
 
-    /// The cards of prepared replies: all of them on Home, a thread's own on its page (`panes`).
+    /// The prepared replies: all of them, or those of some panes. A thread also has its chat's next
+    /// message while that's being looked at.
+    fn teams_items(&self, panes: Option<&[String]>) -> Vec<Item> {
+        let Some(t) = teams::get() else { return Vec::new() };
+        t.look(|d| {
+            let of = |i: &Item| i.pane.clone().or_else(|| d.thread(&i.chat).map(str::to_string));
+            d.items().iter().filter(|i| panes.is_none_or(|all| of(i).is_some_and(|p| all.contains(&p)))).cloned().collect()
+        })
+    }
+
+    /// The card as the last row of its thread's conversation. Not while the agent works: the
+    /// conversation shows that itself.
+    pub(super) fn teams_tail(&self, pane: &str, c: Colors, cx: &mut Context<Self>) -> Option<(u64, Tail)> {
+        use std::hash::{Hash, Hasher};
+        let panes = [pane.to_string()];
+        let mut items = self.teams_items(Some(&panes));
+        items.retain(|i| i.step != Step::Working);
+        if items.is_empty() {
+            return None;
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        format!("{items:?}").hash(&mut h);
+        if let Some((id, input)) = &self.teams_edit {
+            (id, input.read(cx).value().to_string()).hash(&mut h);
+        }
+        let root = cx.entity().downgrade();
+        let draw: Tail = Rc::new(move |app| {
+            root.update(app, |this, cx| {
+                let items = this.teams_items(Some(&panes));
+                let cards: Vec<Div> = items.iter().filter(|i| i.step != Step::Working).map(|i| this.render_teams_reply(i, false, c, cx)).collect();
+                (!cards.is_empty()).then(|| div().id("teams-replies").w_full().pb_2().flex().flex_col().gap(SP_3).children(cards).into_any_element())
+            })
+            .ok()
+            .flatten()
+        });
+        Some((h.finish(), draw))
+    }
+
+    /// The cards of prepared replies: all of them on Home; above a thread whose agent has only a
+    /// terminal (`panes`), its own.
     pub(super) fn render_teams_replies(&self, panes: Option<&[String]>, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let items: Vec<Item> = teams::get()?.items().into_iter()
-            .filter(|i| i.step != Step::Gathering && panes.is_none_or(|all| i.pane.as_ref().is_some_and(|p| all.contains(p))))
-            .collect();
+        let items = self.teams_items(panes);
         if items.is_empty() {
             return None;
         }
@@ -301,7 +370,8 @@ impl Root {
         let editing = self.teams_edit.as_ref().filter(|(of, _)| *of == item.id).map(|(_, input)| input.clone());
         let text = editing.as_ref().map_or_else(|| item.text.clone(), |i| i.read(cx).value().to_string());
         let title = match &item.step {
-            Step::Gathering | Step::Deciding => format!("Looking at the message from {}…", item.messages.last().map_or("someone", |m| m.from.as_str())),
+            Step::Gathering => format!("New message from {}. Waiting a moment in case more is written…", item.messages.last().map_or("someone", |m| m.from.as_str())),
+            Step::Deciding => format!("Checking if {}'s message needs a reply or an agent…", item.messages.last().map_or("someone", |m| m.from.as_str())),
             Step::Working => format!("An agent is drafting a reply to {}…", item.to()),
             Step::Draft => format!("Reply to {}", item.to()),
             Step::Sending => format!("Sending to {}…", item.to()),
@@ -312,6 +382,9 @@ impl Root {
         let mut head = div().flex().items_center().gap(SP_3)
             .child(logo(&TEAMS, 16.0))
             .child(div().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title));
+        if matches!(item.step, Step::Gathering | Step::Deciding | Step::Working | Step::Sending) {
+            head = head.child(div().flex_shrink_0().child(spinner(c.subtle, 13.0, key("busy"))));
+        }
         if item.external {
             head = head.child(div().flex_shrink_0().text_size(T_XS).text_color(c.warning).child("outside your organization"));
         }
@@ -321,8 +394,12 @@ impl Root {
         for m in item.messages.iter().rev().take(3).rev() {
             said = said.child(div().child(format!("{}: {}", m.from, m.text.chars().take(600).collect::<String>())));
         }
-        card = card.child(said);
-        if !item.reason.is_empty() {
+        // In its thread, the message a draft answers is right above.
+        let known = !thread_link && item.step == Step::Draft && !item.newer && item.pane.is_some();
+        if !known {
+            card = card.child(said);
+        }
+        if !known && !item.reason.is_empty() {
             card = card.child(div().text_size(T_XS).text_color(c.subtle).child(format!("Why: {}", item.reason)));
         }
         match &item.step {
@@ -382,7 +459,7 @@ impl Root {
             actions = actions.child(button(c, key("discard"), None, label, Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
                 this.teams_edit = None;
                 if let Some(t) = teams::get() {
-                    t.desk(|d| d.remove(&id));
+                    t.desk(|d| d.finish(&id, Done::Dismissed));
                 }
                 cx.notify();
             })));

@@ -190,6 +190,8 @@ pub struct CodeView {
     changes: Vec<Rc<winfer_core::change_summary::ChangeCard>>,
     /// The thread's sub-thread panes, shown inside the conversation with the latest turn's subagents.
     sub_threads: Option<Rc<super::root::thread_view::SubThreadsCard>>,
+    /// The host's last row, with a number that changes when it does.
+    tail: Option<(u64, Tail)>,
     /// The subagent whose read-only chat is shown instead of the conversation.
     sub: Option<String>,
     /// The host's header shows the subagent breadcrumb, so this view needn't.
@@ -218,6 +220,9 @@ const PLAN_HIDE_MS: u64 = 15_000;
 
 /// Rows shown initially and added per "Load more".
 const PAGE_ROWS: usize = 30;
+
+/// Draws what the host shows as the conversation's last row.
+pub(super) type Tail = Rc<dyn Fn(&mut App) -> Option<AnyElement>>;
 
 /// A link clicked in the transcript: a web address or a file path (with `:line`).
 pub struct OpenLink(pub String);
@@ -294,6 +299,8 @@ pub(super) enum DisplayRow {
     SubThreads { key: String, card: Rc<super::root::thread_view::SubThreadsCard> },
     /// The thread's worktree/setup progress, its first message; `sig` changes with its height.
     Setup { sig: u64 },
+    /// What the host shows after the last message (`Tail`).
+    Tail { sig: u64 },
     Working,
     /// Everything between a user message and the final answer of a finished turn, folded into one
     /// header row; `body` holds the folded rows while it is expanded (drawn inside it, capped like a
@@ -307,6 +314,7 @@ impl DisplayRow {
             DisplayRow::Item(ix) => items.get(*ix).map_or("", Item::key),
             DisplayRow::WorkGroup { key, .. } | DisplayRow::Report { key, .. } | DisplayRow::Events { key, .. } | DisplayRow::Changes { key, .. } | DisplayRow::SubThreads { key, .. } | DisplayRow::Turn { key, .. } => key.as_str(),
             DisplayRow::Setup { .. } => "cw-setup",
+            DisplayRow::Tail { .. } => "cw-tail",
             DisplayRow::Working => "cw-working",
         }
     }
@@ -685,7 +693,7 @@ fn markdown_items(row: &DisplayRow, out: &mut Vec<usize>) {
 /// One transcript row (all but the setup row, which needs the app); `first` is the list's first row.
 fn render_row(env: &Env, items: &[Item], row: &DisplayRow, first: bool) -> AnyElement {
     match row {
-        DisplayRow::Setup { .. } => div().into_any_element(),
+        DisplayRow::Setup { .. } | DisplayRow::Tail { .. } => div().into_any_element(),
         DisplayRow::Working => working_row(env),
         DisplayRow::Turn { key, ms, steps, body } => turn_row(env, items, key, *ms, *steps, body),
         DisplayRow::Events { key, events } => super::home_events::events_row(env, items, key, events),
@@ -913,7 +921,7 @@ fn setup_signature(setup: &ThreadSetup) -> u64 {
 fn row_signature(row: &DisplayRow, items: &[Item], env_flipped: &HashSet<String>, env_toggled: &HashMap<String, (u64, bool)>, now: u64, wg_max_h: u32) -> u64 {
     match row {
         DisplayRow::Item(ix) => items.get(*ix).map_or(0, |i| signature(i, env_flipped, env_toggled, now)),
-        DisplayRow::Setup { sig } => *sig,
+        DisplayRow::Setup { sig } | DisplayRow::Tail { sig } => *sig,
         DisplayRow::Working => u64::MAX,
         DisplayRow::Turn { key, ms, steps, body } => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1171,7 +1179,7 @@ impl CodeView {
         list.set_follow_mode(FollowMode::Tail);
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, swarm_folds: HashSet::new(), swarm_dismissed: None, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None, steps: Vec::new(), step_jump: None, step_pin: None, md: Default::default() }
+        Self { dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, swarm_folds: HashSet::new(), swarm_dismissed: None, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, tail: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None, steps: Vec::new(), step_jump: None, step_pin: None, md: Default::default() }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -1250,6 +1258,13 @@ impl CodeView {
             self.sub_threads = card.map(Rc::new);
             cx.notify();
         }
+    }
+
+    pub(super) fn set_tail(&mut self, tail: Option<(u64, Tail)>, cx: &mut Context<Self>) {
+        if self.tail.as_ref().map(|t| t.0) != tail.as_ref().map(|t| t.0) {
+            cx.notify();
+        }
+        self.tail = tail;
     }
 
     /// The composer's hint, e.g. who it talks to when Home shows a task's agent.
@@ -2069,6 +2084,9 @@ impl CodeView {
         // One still running or failed stays, it has buttons to act on.
         if let Some(setup) = setup.filter(|s| first_user.is_none() || s.phase != winfer_core::setup::SetupPhase::Done) {
             rows.insert(0, DisplayRow::Setup { sig: setup_signature(setup) });
+        }
+        if let Some((sig, _)) = self.tail.as_ref().filter(|_| self.sub.is_none()) {
+            rows.push(DisplayRow::Tail { sig: *sig });
         }
         if items.len() != self.seen_items {
             self.seen_items = items.len();
@@ -4575,6 +4593,7 @@ impl Render for CodeView {
             let items = items.clone();
             let compact_setup = self.host_tile_id.is_some() || (self.pane_size.width > px(1.0) && self.pane_size.width < px(520.0));
             let (setup, setup_pane) = (setup.clone(), pane_id.clone());
+            let tail = self.tail.as_ref().map(|t| t.1.clone());
             list(self.list.clone(), move |ix, _, cx| {
                 if lm == 1 && ix == 0 {
                     let (view, c) = (list_env.view.clone(), list_env.c);
@@ -4596,6 +4615,16 @@ impl Render for CodeView {
                         .and_then(|s| list_env.view.update(cx, |_, cx| super::setup_view::setup_content(&setup_pane, s, list_env.c, list_env.mono.clone(), compact_setup, px(0.0), cx)).ok().flatten())
                         .map(|el| div().w_full().pb_1().child(el).into_any_element())
                         .unwrap_or_else(|| div().into_any_element()),
+                    // Clicks and typing in it aren't for the conversation (Esc would stop the agent).
+                    DisplayRow::Tail { .. } => div().w_full()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_key_down(|e: &KeyDownEvent, _, cx| {
+                            if !e.keystroke.modifiers.platform && !e.keystroke.modifiers.control {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .children(tail.as_ref().and_then(|t| t(cx)))
+                        .into_any_element(),
                     row => render_row(&list_env, items, row, ix == 0 && lm == 0),
                 };
                 div().w_full().flex().justify_center().px_4().debug_selector(move || format!("cw-row-{ix}")).child(div().w_full().when_some(max_w, |d, m| d.max_w(px(m))).pt(px(if ix == 0 && lm == 0 { 16.0 } else { 0.0 })).pb(px(if ix + lm + 1 == count { 12.0 } else { 0.0 })).child(inner)).into_any_element()
@@ -5768,6 +5797,54 @@ mod tests {
         vcx.simulate_click(x.center(), Modifiers::default());
         draw(vcx);
         assert!(vcx.debug_bounds("sw-dock").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_hosts_card_is_the_conversations_last_row(cx: &mut gpui_kit::TestAppContext) {
+        use super::{CodeView, DisplayRow, Tail};
+        use crate::code::protocol::parse_line;
+        use crate::code::session::CodeModel;
+        use crate::model::AppState;
+        use gpui_kit::{AppContext, InteractiveElement, IntoElement, ParentElement, Styled};
+        use serde_json::json;
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| {
+                let mut m = CodeModel::for_test(app.clone());
+                for line in [json!({"type":"user","text":"one"}), json!({"type":"text","id":"m1","text":"Drafted it"})] {
+                    m.state.apply(parse_line(&line.to_string()).expect("an event"));
+                }
+                m
+            });
+            CodeView::new(model, app, window, cx)
+        });
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..2 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        let clicked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = clicked.clone();
+        let tail: Tail = std::rc::Rc::new(move |_| {
+            let count = count.clone();
+            Some(gpui_kit::div().id("card").debug_selector(|| "card".into()).h(gpui_kit::px(80.0)).child("Send")
+                .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, _| count.set(count.get() + 1)).into_any_element())
+        });
+        view.update(vcx, |v, cx| v.set_tail(Some((1, tail)), cx));
+        draw(vcx);
+        assert!(view.update(vcx, |v, _| matches!(v.rows.last(), Some(DisplayRow::Tail { sig: 1 })) && v.rows.len() > 1));
+        let card = vcx.debug_bounds("card").expect("it's drawn");
+        assert!(card.top() >= vcx.debug_bounds("cw-row-0").unwrap().bottom(), "below the messages, not over them");
+        vcx.simulate_click(card.center(), gpui_kit::Modifiers::default());
+        assert_eq!(clicked.get(), 1);
+        view.update(vcx, |v, cx| v.set_tail(None, cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("card").is_none());
     }
 
     #[gpui_kit::test]

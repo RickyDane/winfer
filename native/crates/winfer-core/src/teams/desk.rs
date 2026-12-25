@@ -3,7 +3,7 @@
 //! the app asks the model and starts the agent, [`super::Teams::send`] is the only thing that posts.
 //! One item per chat. An item's chat comes from Graph and never from a model or an agent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -43,6 +43,28 @@ pub enum Step {
     Unsure(String),
 }
 
+/// How a message's item ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Done {
+    /// The decision model's reason.
+    NotNeeded(String),
+    Replied,
+    /// The user wrote in the chat themselves.
+    Answered,
+    Dismissed,
+    /// Too many decisions in the last hour.
+    Limit,
+}
+
+/// What became of a message, for the user to see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Open(Step),
+    /// It came after the open reply was started, which doesn't know it.
+    Later,
+    Done(Done),
+}
+
 /// Something said earlier in a chat, so that a follow-up can be understood.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
@@ -78,6 +100,9 @@ pub struct Item {
     pub pane: Option<String>,
     /// More was written since the reply was started.
     pub newer: bool,
+    /// The IDs of those messages.
+    #[serde(default)]
+    fresh: Vec<String>,
     since: i64,
     last: i64,
 }
@@ -227,6 +252,9 @@ pub struct Desk {
     /// The last lines of each chat, only in memory.
     #[serde(skip)]
     said: HashMap<String, Vec<Line>>,
+    /// How the last messages ended (chat, message), only in memory.
+    #[serde(skip)]
+    ended: VecDeque<(String, String, Done)>,
 }
 
 impl Desk {
@@ -256,6 +284,15 @@ impl Desk {
         self.items.clear();
         self.said.clear();
         self.threads.clear();
+        self.ended.clear();
+    }
+
+    /// What became of a message; None when it was never looked at.
+    pub fn fate(&self, m: &Message) -> Option<Fate> {
+        if let Some(i) = self.items.iter().find(|i| i.chat == m.chat && i.messages.iter().any(|x| x.id == m.id)) {
+            return Some(if i.fresh.contains(&m.id) { Fate::Later } else { Fate::Open(i.step.clone()) });
+        }
+        self.ended.iter().rev().find(|(chat, id, _)| *chat == m.chat && *id == m.id).map(|(.., done)| Fate::Done(done.clone()))
     }
 
     fn say(&mut self, chat: &str, from: &str, text: &str) {
@@ -271,8 +308,37 @@ impl Desk {
         lines.drain(..extra);
     }
 
-    pub fn remove(&mut self, id: &str) {
-        self.items.retain(|i| i.id != id);
+    /// Ends an item.
+    pub fn finish(&mut self, id: &str, done: Done) {
+        let Some(n) = self.items.iter().position(|i| i.id == id) else { return };
+        let item = self.items.remove(n);
+        self.note(&item.chat, &item.messages, done);
+    }
+
+    fn note(&mut self, chat: &str, messages: &[Message], done: Done) {
+        self.ended.extend(messages.iter().map(|m| (chat.to_string(), m.id.clone(), done.clone())));
+        let extra = self.ended.len().saturating_sub(100);
+        self.ended.drain(..extra);
+    }
+
+    /// An item still being decided needs no reply. True when more was written meanwhile, which
+    /// then gets its own turn.
+    pub fn not_needed(&mut self, id: &str, reason: String, now: i64) -> bool {
+        let Some(i) = self.items.iter_mut().find(|i| i.id == id && i.step == Step::Deciding) else { return false };
+        let fresh = std::mem::take(&mut i.fresh);
+        let (new, old): (Vec<Message>, Vec<Message>) = std::mem::take(&mut i.messages).into_iter().partition(|m| fresh.contains(&m.id));
+        let chat = i.chat.clone();
+        let more = !new.is_empty();
+        if more {
+            i.before.extend(old.iter().map(|m| Line { from: m.from.clone(), text: m.text.chars().take(2000).collect(), told: false }));
+            let extra = i.before.len().saturating_sub(KEEP);
+            i.before.drain(..extra);
+            (i.messages, i.step, i.newer, i.since) = (new, Step::Gathering, false, now);
+        } else {
+            self.items.retain(|i| i.id != id);
+        }
+        self.note(&chat, &old, Done::NotNeeded(reason));
+        more
     }
 
     /// Takes a message; the item's id.
@@ -288,13 +354,16 @@ impl Desk {
             if i.step == Step::ForUser {
                 (i.step, i.since) = (Step::Gathering, now);
             }
-            i.newer |= i.step != Step::Gathering;
+            if i.step != Step::Gathering {
+                i.newer = true;
+                i.fresh.push(m.id.clone());
+            }
             return i.id.clone();
         }
         let id = super::graph::random::<9>();
         self.items.push(Item {
             id: id.clone(), chat: m.chat.clone(), kind: m.kind, external: m.external, messages: vec![m.clone()], before, wanted: false,
-            reason: String::new(), text: String::new(), step: Step::Gathering, pane: None, newer: false, since: now, last: now,
+            reason: String::new(), text: String::new(), step: Step::Gathering, pane: None, newer: false, fresh: Vec::new(), since: now, last: now,
         });
         id
     }
@@ -318,12 +387,15 @@ impl Desk {
     fn start_deciding(&mut self, id: &str, now: i64) -> Option<Item> {
         self.decisions.retain(|at| now - at < HOUR_MS);
         if self.decisions.len() >= DECISIONS_PER_HOUR {
-            self.items.retain(|i| i.id != id || i.step != Step::Gathering);
+            if self.get(id).is_some_and(|i| i.step == Step::Gathering) {
+                self.finish(id, Done::Limit);
+            }
             return None;
         }
         self.decisions.push(now);
         let i = self.get_mut(id)?;
         (i.step, i.newer, i.pane) = (Step::Deciding, false, None);
+        i.fresh.clear();
         Some(i.clone())
     }
 
@@ -408,9 +480,9 @@ impl Desk {
             return false;
         }
         self.say(chat, USER, text);
-        let before = self.items.len();
-        self.items.retain(|i| i.chat != chat);
-        self.items.len() != before
+        let Some(id) = self.items.iter().find(|i| i.chat == chat).map(|i| i.id.clone()) else { return false };
+        self.finish(&id, Done::Answered);
+        true
     }
 
     /// Marks a reply as being sent, with exactly this text; its chat.
@@ -428,7 +500,7 @@ impl Desk {
         if let Some((chat, text)) = self.get(id).map(|i| (i.chat.clone(), i.text.clone())) {
             self.say(&chat, USER, &text);
         }
-        self.remove(id);
+        self.finish(id, Done::Replied);
         self.sent.extend(message.map(str::to_string));
         let extra = self.sent.len().saturating_sub(50);
         self.sent.drain(..extra);
@@ -508,6 +580,32 @@ mod tests {
         d.add(&message("c", "3"), 50_000);
         assert_eq!(d.take_ready(&id, 50_000 + QUIET_MS).unwrap().messages.len(), 2);
         assert!(!serde_json::to_string(&Desk { items: Vec::new(), ..d }).unwrap().contains("my reply"), "kept in memory only");
+    }
+
+    #[test]
+    fn every_message_shows_what_became_of_it() {
+        let mut d = Desk::default();
+        let (one, two, three) = (message("c", "1"), message("c", "2"), message("c", "3"));
+        assert_eq!(d.fate(&one), None);
+        let id = d.add(&one, 0);
+        assert_eq!(d.fate(&one), Some(Fate::Open(Step::Gathering)));
+        d.take_ready(&id, QUIET_MS).unwrap();
+        // Written while the first is being looked at: it isn't lost with it.
+        d.add(&two, QUIET_MS + 1);
+        assert_eq!((d.fate(&one), d.fate(&two)), (Some(Fate::Open(Step::Deciding)), Some(Fate::Later)));
+        assert!(d.not_needed(&id, "thanks".into(), QUIET_MS + 2));
+        assert_eq!((d.fate(&one), d.fate(&two)), (Some(Fate::Done(Done::NotNeeded("thanks".into()))), Some(Fate::Open(Step::Gathering))));
+        let item = d.take_ready(&id, 3 * QUIET_MS).unwrap();
+        assert_eq!((item.messages.len(), item.before.last().unwrap().text.as_str(), item.newer), (1, "text 1", false));
+        assert!(!d.not_needed(&id, String::new(), 0));
+        assert!(d.items().is_empty());
+        let id = d.add(&three, 0);
+        d.finish(&id, Done::Dismissed);
+        assert_eq!(d.fate(&three), Some(Fate::Done(Done::Dismissed)));
+        assert_eq!(d.fate(&message("other", "3")), None, "IDs are only unique in a chat");
+        d.add(&message("c", "4"), 0);
+        assert!(d.answered("c", "mine", "done"));
+        assert_eq!(d.fate(&message("c", "4")), Some(Fate::Done(Done::Answered)));
     }
 
     #[test]

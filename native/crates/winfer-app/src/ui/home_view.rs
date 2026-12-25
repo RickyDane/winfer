@@ -375,7 +375,10 @@ impl Root {
             }
         }
         out.extend(threads_combo.map(IntoElement::into_any_element));
-        out.extend(self.render_teams_replies(Some(&t.panes), c, cx));
+        // In the conversation itself where winfer draws it (`render_task_body`).
+        if !matches!(who, Who::Pane(_)) || !inline_hosted {
+            out.extend(self.render_teams_replies(Some(&t.panes), c, cx));
+        }
         out.extend(self.render_waiting(waiting, c, cx).map(IntoElement::into_any_element));
         out.push(self.render_task_body(t, &who, &label, sub_card, c, window, cx));
         out
@@ -618,10 +621,12 @@ impl Root {
                 if self.uses_code(&provider, id, cx)
                     && let Some(view) = self.code_view(id, window, cx)
                 {
+                    let tail = self.teams_tail(id, c, cx);
                     view.update(cx, |v, cx| {
                         v.set_host_tile(None);
                         v.set_placeholder(&hint, window, cx);
                         v.set_sub_threads(sub_card, cx);
+                        v.set_tail(tail, cx);
                     });
                     if self.thread_ui.pending_code_focus.as_deref() == Some(id.as_str())
                         || self.thread_ui.pending_code_focus.as_deref() == Some(t.id.as_str())

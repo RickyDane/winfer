@@ -803,6 +803,11 @@ impl Teams {
         out
     }
 
+    /// Reads the desk, for drawing: nothing is saved or announced.
+    pub fn look<T>(&self, read: impl FnOnce(&Desk) -> T) -> T {
+        read(&self.0.desk.lock())
+    }
+
     /// Sends `text` as the user to the chat the item came from. Only for the user's own click.
     /// Blocks on the network; how it went is also in the item's step.
     pub fn send(&self, id: &str, text: &str) -> Result<(), String> {

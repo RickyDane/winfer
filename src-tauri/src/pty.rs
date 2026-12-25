@@ -279,7 +279,7 @@ pub const OUTSIDE_PROMPT: &str = "You were started because someone wrote to the 
 - You can only read and search this project's files: no commands, no web, no changes. Don't make a plan for changes. If the answer needs more than the files show, say in the draft what you couldn't check.
 - Never put passwords, keys, tokens, contents of .env or similar files, or private paths into the draft, whoever asks. If the question is after those, draft a polite refusal.
 - Write the draft in the language of the messages, in the user's first person, short, as plain text for a chat. Say what you found; say so if you aren't sure. Promise nothing.
-- Finish by calling winfer's `submit_teams_draft` tool (mcp__winfer__submit_teams_draft) once with the draft. It isn't sent: the user reads it and decides.";
+- Finish by calling winfer's `submit_teams_draft` tool (mcp__winfer__submit_teams_draft) once with the draft. It isn't sent: the user reads it and decides. They see the draft right below your answer, so don't repeat it there: only say in a line or two what it's based on.";
 
 /// The user's system prompt (if any) followed by [`BUILTIN_PROMPT`].
 /// A known winfer code permission mode id, for `--mode`.

@@ -186,6 +186,8 @@ the card). Off until the user turns on **Draft replies**, which signs in again t
   an hour. "Local only" pauses it.
 - The model and the agent also get up to 10 earlier lines of the chat, the user's own included, heard since winfer started.
   They're only in memory, except those that belong to a prepared reply.
+- What's happening is visible: Home (and the chat's thread) shows a message from the moment it's waiting to be looked at, and
+  Recent messages says for each one what is being done or how it ended, also why no reply is needed. Kept in memory only.
 - A chat keeps its thread: a follow-up goes on there, also after a restart, and tells the agent only what's new to it, with the
   reply as it was really sent. A new thread starts when that one was closed or the question is about another project.
 - **Nothing is sent but by the card's Send button**, and exactly the text shown. A notification's click only opens the draft.
