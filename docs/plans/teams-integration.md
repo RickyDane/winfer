@@ -109,7 +109,9 @@ there's no tool that sends.
   item of its own (`Item::outgoing`), so a message that comes in for the same chat is still looked at. At most 20 may wait.
 - A thread started by someone else's message doesn't have the tool, so that message can't cause a draft to a third person.
   It can write to its own chat again with `submit_teams_draft`, once the reply is done, but only when the last message in
-  the thread is the user's own.
+  the thread is the user's own. What the user writes there carries a hidden note about this (`desk::OWN_WORDS`), because
+  Claude Code keeps a chat's first instructions when it's resumed. In a test with made-up threads the agent drafted in 30 of
+  30 cases with the note and in 10 of 30 without.
 - An agent's tools are listed when it starts: one that ran before Teams was connected gets the tool in a new thread.
 
 ## Settings (Settings → Integrations → Microsoft Teams)

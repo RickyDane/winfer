@@ -309,6 +309,11 @@ pub fn agent_prompt(item: &Item, follow_up: bool) -> String {
 const ASKS: &str = "Draft a reply to ";
 const ASKS_END: &str = " in Microsoft Teams:";
 
+/// Goes with what the user writes in a thread a message started, unseen. The agent's instructions
+/// alone don't do: a resumed chat keeps those it began with, and "tell them that" got "I can't send"
+/// two times out of three.
+pub const OWN_WORDS: &str = "[winfer] Teams: the user wrote this here, it's not from the Teams chat. If they want that person told, asked or sent something, call `submit_teams_draft` with the message right away: it puts a draft with a Send button in front of the user. That works again now, for this chat, even if an earlier call was refused. Don't give them text to copy. If they want something else, just answer.";
+
 /// Whether a thread's message is an [`agent_prompt`], not the user's own words.
 pub fn is_agent_prompt(text: &str) -> bool {
     text.lines().any(|l| l.starts_with(ASKS) && l.ends_with(ASKS_END))
@@ -345,7 +350,7 @@ pub const COMPOSE: &str = "draft_teams_message";
 pub fn compose_tool() -> Value {
     json!({
         "name": COMPOSE,
-        "description": "Draft a Microsoft Teams message for the user, when they ask you to write to someone in Teams. This does NOT send it, and you can't: the draft appears in winfer, where the user reads, edits, sends or discards it. Never say it was sent. Works for the user's existing chats (a person, a group, a meeting). Call it again with the same recipient to replace the draft.",
+        "description": "Draft a Microsoft Teams message for the user, when they ask you to write to, tell or send someone something in Teams. This does NOT send it, and you can't: the draft appears in winfer, where the user reads, edits, sends or discards it. Never say it was sent. Works for the user's existing chats (a person, a group, a meeting). Call it again with the same recipient to replace the draft.",
         "inputSchema": { "type": "object", "properties": {
             "to": { "type": "string", "description": "The person's name or email address, or the group chat's name, as the user said it" },
             "text": { "type": "string", "description": "The message, plain text, written as the user" }
@@ -865,7 +870,8 @@ mod tests {
         assert_eq!((d.thread("c"), d.thread("other")), (Some("p1"), None));
         assert!(d.submit("p1", "late").is_err() && !d.wants_reply("p1"), "nothing is open for it");
         assert_eq!((d.chat_of("p1"), d.chat_of("p2")), (Some("c"), None));
-        assert!(is_agent_prompt(&agent_prompt(&item, false)) && !is_agent_prompt("Could you tell that Ada?"));
+        assert_eq!(crate::code::state::without_note(format!("Tell Ada\n\n{OWN_WORDS}")), "Tell Ada");
+        assert!(OWN_WORDS.contains(TOOL) && is_agent_prompt(&agent_prompt(&item, false)) && !is_agent_prompt("Could you tell that Ada?"));
         let id = d.add(&message("c", "3"), 100_000);
         let item = d.take_ready(&id, 100_000 + QUIET_MS).unwrap();
         assert_eq!(
