@@ -292,7 +292,7 @@ impl Root {
 
     fn teams_project_picker(&self, all: &[Project], allowed: &[String], c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let open = self.teams_projects.open.as_ref();
-        let trigger = div().id("teams-projects").w(px(220.0)).h(H_BTN).flex().items_center().gap(SP_4).rounded(R_SM).border_1()
+        let trigger = div().id("teams-projects").w(px(260.0)).h(H_BTN).flex().items_center().gap(SP_4).rounded(R_SM).border_1()
             .border_color(if open.is_some() { c.accent } else { c.border_strong })
             .when(open.is_some(), |d| d.bg(c.hover))
             .pl(SP_5).pr(SP_4).text_size(T_SM).text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover))
@@ -340,7 +340,7 @@ impl Root {
                     }))
                     .child("Clear"),
             ));
-        let panel = div().id("teams-projects-pop").mt(SP_1).w(px(300.0)).flex().flex_col().overflow_hidden().rounded(px(10.0)).bg(c.float).border_1().border_color(c.border_strong).shadow_lg()
+        let panel = div().id("teams-projects-pop").mt(SP_1).w(px(260.0)).flex().flex_col().overflow_hidden().rounded(px(10.0)).bg(c.float).border_1().border_color(c.border_strong).shadow_lg()
             // It can hang outside the settings window: a click there must not reach what's behind.
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
