@@ -167,6 +167,10 @@ pub struct SpawnRequest {
     /// Skip the agent's permission prompts (its `autoApproveArgs`), from settings.
     #[serde(default)]
     auto_approve: bool,
+    /// Started by someone else's message (native `Pane::outside`): no browser, whose signed-in
+    /// pages it could read without asking.
+    #[serde(default)]
+    outside: bool,
     /// Added to the agent's system prompt (from settings); empty or `None` adds nothing.
     #[serde(default)]
     system_prompt: Option<String>,
@@ -434,6 +438,9 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
                 // In a project indexed with codegraph, its own server replaces the kb_* tools it covers.
                 let codegraph = mcp::codegraph_server(&resolve_cwd(req.cwd.as_deref())).filter(|_| local.is_none());
                 let mut hidden = req.hidden_tools.clone();
+                if req.outside {
+                    hidden.extend(mcp::hidden_outside());
+                }
                 if codegraph.is_some() {
                     hidden.extend(mcp::CODEGRAPH_COVERS.map(String::from));
                 }
@@ -679,9 +686,10 @@ fn spawn_session(app: &AppHandle, req: SpawnRequest, on_data: Channel) -> Result
         return Ok(reattach(session, &req, on_data));
     }
 
+    mcp::set_outside(&req.pane_id, req.outside);
     // Agents share the workspace browser (started on demand if one is installed).
     let cdp_url = match (&req.workspace_id, req.provider_id.as_str()) {
-        (Some(ws), provider) if provider != "shell" && !req.plain => {
+        (Some(ws), provider) if provider != "shell" && !req.plain && !req.outside => {
             app.state::<browser::BrowserManager>().cdp_url(app, ws)
         }
         _ => None,
@@ -885,6 +893,7 @@ mod pipe_tests {
             effort: Some("high".into()),
             mode: None,
             auto_approve: false,
+            outside: false,
             system_prompt: None,
             plain: true,
             hidden_tools: Vec::new(),
@@ -918,6 +927,7 @@ mod pipe_tests {
             effort: None,
             mode: mode.map(str::to_string),
             auto_approve: false,
+            outside: false,
             system_prompt: None,
             plain: true,
             hidden_tools: Vec::new(),
@@ -998,6 +1008,7 @@ mod tests {
             effort: None,
             mode: None,
             auto_approve: false,
+            outside: false,
             system_prompt: None,
             plain: false,
             hidden_tools: Vec::new(),
@@ -1121,6 +1132,7 @@ mod tests {
             effort: None,
             mode: None,
             auto_approve: false,
+            outside: false,
             system_prompt: Some("Use your tools.".into()),
             plain: false,
             hidden_tools: Vec::new(),
@@ -1199,6 +1211,7 @@ mod tests {
             effort: None,
             mode: None,
             auto_approve: false,
+            outside: false,
             system_prompt: None,
             plain: false,
             hidden_tools: Vec::new(),

@@ -352,6 +352,10 @@ pub struct Pane {
     /// adopt child panes into their parent's thread rather than as top-level threads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_pane: Option<String>,
+    /// Started because of someone else's message (Teams), not by the user: it never gets
+    /// auto-approve, the browser, or winfer's tools beyond handing over its draft.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
     #[serde(skip)]
     pub workspace_id: String,
     #[serde(skip)]
@@ -773,6 +777,8 @@ pub struct AddPane {
     pub headless: bool,
     /// Calling pane id when spawned as a sub-agent (recorded by `winferd`).
     pub parent_pane: Option<String>,
+    /// See `Pane::outside`.
+    pub outside: bool,
 }
 
 impl AppState {
@@ -1429,6 +1435,7 @@ impl AppState {
                 local_only: self.adding_local_only,
                 headless,
                 parent_pane: opts.parent_pane,
+                outside: opts.outside,
                 ..Default::default()
             });
             if !headless {

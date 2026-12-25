@@ -971,7 +971,8 @@ impl SpawnSettings {
         // never inherit global `auto_approve` flags (`--dangerously-skip-permissions`, `--yolo`).
         let no_project = pane.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID;
         Self {
-            auto_approve: !no_project && state.auto_approve.contains(&pane.provider),
+            // Nor does an agent someone else's message started: `--yolo` would beat its plan mode.
+            auto_approve: !no_project && !pane.outside && state.auto_approve.contains(&pane.provider),
             system_prompt: state.system_prompt_of(),
             hidden_tools: state.hidden_tools(),
             setup_script: state.workspace_setup_script(&pane.workspace_id),
@@ -1556,7 +1557,7 @@ fn run_setup_pipeline(
             "paneId": pane.id, "providerId": pane.provider, "cwd": pane.cwd, "workspaceId": pane.workspace_id,
             "resume": pane.resume, "session": if pane.resume { pane.session_id.clone() } else { None },
             // Pasted images go through the session itself (see CodeModel::new), not the start prompt.
-            "prompt": if pane.attachments.is_empty() { pane.prompt.clone() } else { None }, "model": pane.model, "effort": pane.effort, "mode": pane.mode, "autoApprove": settings.auto_approve,
+            "prompt": if pane.attachments.is_empty() { pane.prompt.clone() } else { None }, "model": pane.model, "effort": pane.effort, "mode": pane.mode, "autoApprove": settings.auto_approve, "outside": pane.outside,
             "systemPrompt": settings.system_prompt, "plain": pane.plain,
             "hiddenTools": settings.hidden_tools, "account": pane.account_id, "cols": size.cols, "rows": size.rows,
             "serve": session.is_code(),
@@ -1835,5 +1836,8 @@ mod tests {
         assert!(SpawnSettings::of(&s, s.pane(&proj_pane).unwrap()).auto_approve);
         assert!(!SpawnSettings::of(&s, s.pane(&chore_pane).unwrap()).auto_approve);
         assert!(!SpawnSettings::of(&s, s.pane(&winfer_chore).unwrap()).auto_approve);
+        // Same project and agent, but started by someone else's message.
+        s.pane_mut(&proj_pane).unwrap().outside = true;
+        assert!(!SpawnSettings::of(&s, s.pane(&proj_pane).unwrap()).auto_approve);
     }
 }

@@ -108,7 +108,7 @@ pub fn plain(body: &Value) -> String {
 }
 
 /// Without control characters and the invisible ones that reorder text on screen.
-fn line_safe(text: &str) -> String {
+pub(super) fn line_safe(text: &str) -> String {
     text.chars().filter(|&c| c == '\n' || !(c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))).collect()
 }
 

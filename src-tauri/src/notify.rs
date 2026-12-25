@@ -53,7 +53,10 @@ fn show(app: &AppHandle, n: &ActionNotification) -> Option<(&'static str, Option
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         // Attributes notifications to winfer (its icon, its notification settings).
-        let _ = mac_notification_sys::set_application(&app.config().identifier);
+        if mac_notification_sys::set_application(&app.config().identifier).is_err() {
+            // A copy run outside its app bundle (a debug build): macOS may not show them.
+            crate::diagnostics::info("notify", &format!("macOS knows no app {}: its notifications may not show", app.config().identifier));
+        }
     });
     let approval = n.kind == "approval";
     let mut note = Notification::new();

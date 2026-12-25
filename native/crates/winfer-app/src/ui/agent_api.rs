@@ -161,6 +161,19 @@ impl Root {
         let tool = payload["tool"].as_str().unwrap_or_default().to_string();
         let pane_id = payload["paneId"].as_str().unwrap_or_default().to_string();
         let args = payload["args"].clone();
+        // Started by someone else's message: it hands over its draft and reaches nothing else here.
+        if self.started_outside(&pane_id, cx) {
+            let result = match tool.as_str() {
+                "__plugin_tools" => {
+                    let mut tool = winfer_core::teams::desk::tool();
+                    mcp::always_load(&mut tool);
+                    Ok(json!([tool]).to_string())
+                }
+                winfer_core::teams::desk::TOOL => self.tool_teams_draft(&pane_id, &args, cx),
+                _ => Err(format!("Not available here: this thread was started by a Teams message. Use {} to hand over the reply.", winfer_core::teams::desk::TOOL)),
+            };
+            return respond(&id, result.is_ok(), result.unwrap_or_else(|e| e));
+        }
         // Jarvis's browser gate asks before a browser call runs (jarvis_ui.rs).
         if tool == winfer_backend::mcp::BROWSER_GATE_TOOL {
             if let Some(answer) = self.jarvis_browser_gate(&id, &pane_id, &args, window, cx) {

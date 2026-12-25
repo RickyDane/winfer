@@ -120,6 +120,8 @@ mod settings_harness;
 mod settings_connect;
 #[path = "settings_teams.rs"]
 mod settings_teams;
+#[path = "teams_replies.rs"]
+mod teams_replies;
 #[path = "connect_ui.rs"]
 mod connect_ui;
 #[path = "machines.rs"]
@@ -691,6 +693,7 @@ pub struct Root {
     skill_page: settings_skills::SkillsPage,
     harness_page: settings_harness::HarnessPage,
     connect_page: settings_connect::ConnectPage,
+    teams_edit: teams_replies::Editing,
     connect: connect_ui::ConnectClient,
     mobile: mobile::MobileBridge,
     new_pane: Option<dialogs::NewPaneDialog>,
@@ -928,7 +931,7 @@ impl Root {
         cx.subscribe(&viewer, |this, _, _: &crate::ui::viewer::DockViewer, cx| this.dock_panel(SidePanel::Viewer, cx)).detach();
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), branches_page: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), panel_windows: HashMap::new(), panels_restored: false, main_window: Some(window.window_handle()), panels_opening: Default::default(), hovered_header: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), branches_page: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), teams_edit: None, connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), panel_windows: HashMap::new(), panels_restored: false, main_window: Some(window.window_handle()), panels_opening: Default::default(), hovered_header: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -1525,7 +1528,7 @@ impl Root {
 
     /// Runs what the user chose in an actionable notification.
     fn on_notification_action(&mut self, payload: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        if self.on_connect_notification(payload, window, cx) || self.on_teams_notification(payload, cx) || self.on_remote_notification(payload, cx) {
+        if self.on_connect_notification(payload, window, cx) || self.on_teams_draft_notification(payload, window, cx) || self.on_teams_notification(payload, cx) || self.on_remote_notification(payload, cx) {
             return;
         }
         let id = payload["paneId"].as_str().unwrap_or_default().to_string();

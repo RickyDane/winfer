@@ -12,8 +12,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// Only what this version uses: sending asks for its own permission when it comes.
+/// Reading only; sending is asked for when the user turns replies on.
 const SCOPES: &str = "openid profile offline_access User.Read Chat.Read";
+const SEND: &str = "ChatMessage.Send";
+
+fn scopes(send: bool) -> String {
+    if send { format!("{SCOPES} {SEND}") } else { SCOPES.to_string() }
+}
 /// How long the browser may take to come back.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
 
@@ -46,7 +51,8 @@ impl Default for Endpoints {
 impl Endpoints {
     /// What an organization's admin opens to approve winfer for everyone in it.
     pub fn admin_link(&self) -> String {
-        let scope: String = SCOPES.split(' ').map(|s| if s.contains('.') { format!("https://graph.microsoft.com/{s}") } else { s.to_string() }).collect::<Vec<_>>().join(" ");
+        // Both, so that turning replies on later doesn't need the admin again.
+        let scope: String = scopes(true).split(' ').map(|s| if s.contains('.') { format!("https://graph.microsoft.com/{s}") } else { s.to_string() }).collect::<Vec<_>>().join(" ");
         format!("{}/organizations/v2.0/adminconsent?{}", self.login, query(&[("client_id", &self.client_id), ("scope", &scope), ("redirect_uri", "http://localhost"), ("state", "winfer")]))
     }
 }
@@ -112,10 +118,12 @@ pub struct Tokens {
     pub until: i64,
     /// Entra usually sends a new one; the old one stays valid otherwise.
     pub refresh: Option<String>,
+    pub can_send: bool,
 }
 
-fn token(at: &Endpoints, pairs: &[(&str, &str)]) -> Result<Tokens, Fail> {
-    let mut form = vec![("client_id", at.client_id.as_str()), ("scope", SCOPES)];
+fn token(at: &Endpoints, send: bool, pairs: &[(&str, &str)]) -> Result<Tokens, Fail> {
+    let scope = scopes(send);
+    let mut form = vec![("client_id", at.client_id.as_str()), ("scope", scope.as_str())];
     form.extend_from_slice(pairs);
     let mut res = agent().post(format!("{}/organizations/oauth2/v2.0/token", at.login)).send_form(form).map_err(|e| Fail::Offline(e.to_string()))?;
     let status = res.status().as_u16();
@@ -130,11 +138,15 @@ fn token(at: &Endpoints, pairs: &[(&str, &str)]) -> Result<Tokens, Fail> {
     }
     let access = json["access_token"].as_str().ok_or_else(|| Fail::Offline("no token in the answer".into()))?.to_string();
     let seconds = json["expires_in"].as_i64().unwrap_or(3600);
-    Ok(Tokens { access, until: crate::reminders::now_ms() + (seconds - 300).max(30) * 1000, refresh: json["refresh_token"].as_str().map(str::to_string) })
+    Ok(Tokens { access, until: crate::reminders::now_ms() + (seconds - 300).max(30) * 1000, refresh: json["refresh_token"].as_str().map(str::to_string),
+        // Entra lists what was granted, sometimes with Graph's address in front. An app the
+        // organization approved may get more than was asked for: that doesn't turn replies on.
+        can_send: send && json["scope"].as_str().is_some_and(|s| s.split(' ').any(|s| s.rsplit('/').next() == Some(SEND))),
+    })
 }
 
-pub fn refresh(at: &Endpoints, refresh: &str) -> Result<Tokens, Fail> {
-    token(at, &[("grant_type", "refresh_token"), ("refresh_token", refresh)])
+pub fn refresh(at: &Endpoints, refresh: &str, send: bool) -> Result<Tokens, Fail> {
+    token(at, send, &[("grant_type", "refresh_token"), ("refresh_token", refresh)])
 }
 
 /// A sign-in waiting for the browser.
@@ -143,22 +155,24 @@ pub struct SignIn {
     redirect: String,
     state: String,
     verifier: String,
+    send: bool,
     /// What to open in the browser.
     pub url: String,
 }
 
 impl SignIn {
-    pub fn begin(at: &Endpoints) -> Result<SignIn, String> {
+    /// `send`: also ask for the permission to send messages.
+    pub fn begin(at: &Endpoints, send: bool) -> Result<SignIn, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         // Entra ignores the port of a registered `http://localhost`, but not of 127.0.0.1.
         let redirect = format!("http://localhost:{}", listener.local_addr().map_err(|e| e.to_string())?.port());
         let (state, verifier) = (random::<24>(), random::<48>());
         let url = format!("{}/organizations/oauth2/v2.0/authorize?{}", at.login, query(&[
-            ("client_id", &at.client_id), ("response_type", "code"), ("redirect_uri", &redirect), ("response_mode", "query"), ("scope", SCOPES),
+            ("client_id", &at.client_id), ("response_type", "code"), ("redirect_uri", &redirect), ("response_mode", "query"), ("scope", &scopes(send)),
             ("state", &state), ("code_challenge", &sha(&verifier)), ("code_challenge_method", "S256"), ("prompt", "select_account"),
         ]));
-        Ok(SignIn { listener, redirect, state, verifier, url })
+        Ok(SignIn { listener, redirect, state, verifier, send, url })
     }
 
     /// Waits for the browser and trades its code for tokens; None when cancelled.
@@ -186,7 +200,7 @@ impl SignIn {
                 Err(_) => continue,
             }
         };
-        token(at, &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &self.redirect), ("code_verifier", &self.verifier)]).map(Some)
+        token(at, self.send, &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &self.redirect), ("code_verifier", &self.verifier)]).map(Some)
     }
 }
 
@@ -268,11 +282,12 @@ mod tests {
     #[test]
     fn links_carry_what_microsoft_needs() {
         let at = Endpoints { login: "https://login".into(), graph: String::new(), relay: String::new(), client_id: "app".into() };
-        let sign_in = SignIn::begin(&at).unwrap();
+        let sign_in = SignIn::begin(&at, false).unwrap();
         for part in ["https://login/organizations/oauth2/v2.0/authorize?client_id=app", "redirect_uri=http%3A%2F%2Flocalhost%3A", "code_challenge_method=S256", "Chat.Read"] {
             assert!(sign_in.url.contains(part), "{part}");
         }
         assert!(!sign_in.url.contains(&sign_in.verifier) && !sign_in.url.contains("ChatMessage.Send"));
+        assert!(SignIn::begin(&at, true).unwrap().url.contains("ChatMessage.Send"));
         let admin = at.admin_link();
         assert!(admin.starts_with("https://login/organizations/v2.0/adminconsent?client_id=app") && admin.contains("graph.microsoft.com%2FChat.Read"));
     }

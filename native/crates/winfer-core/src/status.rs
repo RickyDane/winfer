@@ -75,7 +75,7 @@ fn notify_user(state: &mut impl Cell, id: &str, status: AgentStatus, message: Op
     if window_focused() && s.focused_pane_id.as_deref() == Some(id) {
         return;
     }
-    if status == AgentStatus::NeedsInput && s.auto_approve.contains(&pane.provider) {
+    if status == AgentStatus::NeedsInput && !pane.outside && s.auto_approve.contains(&pane.provider) {
         return;
     }
     let workspace = s.workspaces.iter().find(|w| w.id == pane.workspace_id).map_or(String::new(), |w| w.name.clone());

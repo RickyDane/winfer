@@ -41,9 +41,12 @@ pub fn is_show_html(name: &str) -> bool {
     is_tool(name, "show_html")
 }
 
-/// winfer tools that only draw something in the chat: never asked about.
+/// Hands a drafted Teams reply to the user (`winfer_core::teams::desk`); it sends nothing.
+pub const TEAMS_DRAFT: &str = "submit_teams_draft";
+
+/// winfer tools that only show the user something: never asked about.
 pub fn only_shows(name: &str) -> bool {
-    crate::viz::is_visualize(name) || is_show_image(name) || is_show_html(name)
+    crate::viz::is_visualize(name) || is_show_image(name) || is_show_html(name) || is_tool(name, TEAMS_DRAFT)
 }
 
 /// The arguments inside a tool call's input: bare (Claude), under `arguments` (Codex),

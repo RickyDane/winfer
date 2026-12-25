@@ -259,7 +259,7 @@ impl Root {
                     .child(Icon::new(IconName::RotateCcw).size(ICON_SM))
                     .child("New chat"),
             );
-        panel(div()).child(header).children(self.render_waiting(&waiting, c, cx)).child(body)
+        panel(div()).child(header).children(self.render_teams_replies(None, c, cx)).children(self.render_waiting(&waiting, c, cx)).child(body)
     }
 
     /// What a task's chat shows: its picked agent, else its main chat. A remote task's
@@ -375,6 +375,7 @@ impl Root {
             }
         }
         out.extend(threads_combo.map(IntoElement::into_any_element));
+        out.extend(self.render_teams_replies(Some(&t.panes), c, cx));
         out.extend(self.render_waiting(waiting, c, cx).map(IntoElement::into_any_element));
         out.push(self.render_task_body(t, &who, &label, sub_card, c, window, cx));
         out

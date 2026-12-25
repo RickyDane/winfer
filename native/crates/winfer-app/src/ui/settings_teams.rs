@@ -39,18 +39,17 @@ fn missed_words(names: &[String], lang: &str) -> String {
 
 impl Root {
     pub(super) fn on_teams_changed(&mut self, cx: &mut Context<Self>) {
-        let s = self.state.read(cx);
-        if s.settings_open && s.settings_page == "teams" {
-            cx.notify();
-        }
+        // The settings page, and the prepared replies on Home and in threads.
+        cx.notify();
     }
 
-    /// `teams://message`: shown to the user only. Its text comes from someone else, so it reaches
-    /// no model, and only the sender's name is kept or spoken.
+    /// `teams://message`: shown to the user, and with replies on, given to the decision model.
+    /// Only the sender's name is spoken.
     pub(super) fn on_teams_message(&mut self, payload: &Value, cx: &mut Context<Self>) {
         let Ok(m) = serde_json::from_value::<Message>(payload.clone()) else { return };
         let words = message_words(&m.from, self.spoken_config(cx).lang);
         self.teams_notice(&m.id, &format!("{}: {}", m.from, m.text), &m.chat, words, cx);
+        self.teams_prepare(&m, cx);
         self.on_teams_changed(cx);
     }
 
@@ -83,10 +82,11 @@ impl Root {
         true
     }
 
-    fn teams_sign_in(&mut self, cx: &mut Context<Self>) {
+    /// `replies`: Microsoft then also asks the user to let winfer send.
+    fn teams_sign_in(&mut self, replies: bool, cx: &mut Context<Self>) {
         let Some(teams) = teams::get() else { return };
         // An error is in the status, which the page shows.
-        if let Ok(url) = teams.sign_in() {
+        if let Ok(url) = teams.sign_in(replies) {
             cx.open_url(&url);
         }
         cx.notify();
@@ -110,14 +110,14 @@ impl Root {
                 .child(self.teams_admin(c));
         }
         let Some(account) = s.account.clone() else {
-            let action = button(c, "teams-sign-in", None, "Sign in with Microsoft", Look::Primary, true).on_click(cx.listener(|this, _, _, cx| this.teams_sign_in(cx)));
+            let action = button(c, "teams-sign-in", None, "Sign in with Microsoft", Look::Primary, true).on_click(cx.listener(|this, _, _, cx| this.teams_sign_in(false, cx)));
             return page
                 .children(s.sign_in_error.clone().map(|e| div().mt(px(28.0)).child(banner(c.danger, IconName::TriangleAlert, e))))
-                .child(empty_full(c, IconName::MessageSquare, Some("Connect Microsoft Teams".into()), "winfer tells you when someone writes to you or mentions you. It only reads your chats and can't send anything. Work or school accounts only.", Some(action.into_any_element())))
+                .child(empty_full(c, IconName::MessageSquare, Some("Connect Microsoft Teams".into()), "winfer tells you when someone writes to you or mentions you. It only reads your chats; drafting replies is a separate step you can turn on later. Work or school accounts only.", Some(action.into_any_element())))
                 .child(self.teams_admin(c));
         };
 
-        let enabled = s.enabled;
+        let (enabled, replies) = (s.enabled, s.replies);
         let (dot, words) = match &s.phase {
             Phase::Live => (c.success, "Connected. New messages arrive right away.".to_string()),
             Phase::Connecting => (c.subtle, "Connecting…".into()),
@@ -132,7 +132,7 @@ impl Root {
                 }
                 cx.notify();
             }))),
-            Phase::Stopped(_) => Some(button(c, "teams-again", None, "Sign in again", Look::Primary, true).on_click(cx.listener(|this, _, _, cx| this.teams_sign_in(cx)))),
+            Phase::Stopped(_) => Some(button(c, "teams-again", None, "Sign in again", Look::Primary, true).on_click(cx.listener(move |this, _, _, cx| this.teams_sign_in(replies, cx)))),
             _ => None,
         };
         let state = div().flex().items_center().gap(SP_3).child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(dot)).child(div().min_w_0().child(words));
@@ -156,8 +156,52 @@ impl Root {
             .children(s.sign_in_error.clone().map(|e| div().mt(px(28.0)).child(banner(c.danger, IconName::TriangleAlert, e))))
             .child(sect(c, "Account").child(connection))
             .child(self.teams_rules(&s, c, cx))
+            .child(self.teams_reply_settings(&s, c, cx))
             .child(self.teams_recent(c))
-            .child(div().mt(px(28.0)).child(note(c, IconName::Lock, "Messages go straight from Microsoft to this computer. winfer doesn't save them or give them to a model. Its relay sees the IDs of chats and messages, never their text.")))
+            .child(div().mt(px(28.0)).child(note(c, IconName::Lock, if replies {
+                "Messages go straight from Microsoft to this computer, then to your AI provider to prepare replies. Messages with a prepared reply are saved on this computer until you send or discard it. winfer's relay sees the IDs of chats and messages, never their text."
+            } else {
+                "Messages go straight from Microsoft to this computer. winfer doesn't save them or give them to a model. Its relay sees the IDs of chats and messages, never their text."
+            })))
+    }
+
+    fn teams_reply_settings(&mut self, s: &Status, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (on, can_send) = (s.replies, s.can_send);
+        let mut list = rows(c).child(srow(c, "Draft replies").desc(if can_send {
+            "A fast AI model looks at each message that counts and decides: do nothing, draft a short reply, or start an agent that looks into a project. You read and send every reply yourself."
+        } else {
+            "A fast AI model looks at each message that counts and decides: do nothing, draft a short reply, or start an agent that looks into a project. You read and send every reply yourself. Turning it on opens Microsoft's sign-in, which asks to let winfer send messages as you."
+        }).control(self.toggle("teams-replies", on, c, cx, move |this, cx| {
+            if !on && !can_send {
+                return this.teams_sign_in(true, cx);
+            }
+            if let Some(t) = teams::get() {
+                t.set_replies(!on);
+            }
+            cx.notify();
+        })));
+        if on {
+            if crate::local_tier::on() {
+                list = list.child(srow(c, "Paused").desc("“Local only” is on, so no AI provider gets your messages."));
+            }
+            let projects: Vec<(String, String)> = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| (w.id.clone(), w.name.clone())).collect();
+            list = list.child(srow(c, "Projects agents may read").desc(if projects.is_empty() {
+                "Open a project in winfer first."
+            } else {
+                "Agents started by a message can read these, but not change them. Without one, only short replies are drafted. At most 5 agents an hour and 20 a day; none for people outside your organization."
+            }));
+            for (id, name) in projects {
+                let allowed = s.projects.contains(&id);
+                let key = SharedString::from(format!("teams-project-{id}"));
+                list = list.child(srow(c, name).control(self.toggle(key, allowed, c, cx, move |_, cx| {
+                    if let Some(t) = teams::get() {
+                        t.set_project(&id, !allowed);
+                    }
+                    cx.notify();
+                })));
+            }
+        }
+        sect(c, "Replies").child(list)
     }
 
     fn teams_rules(&mut self, s: &Status, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {

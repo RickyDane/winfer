@@ -1,10 +1,12 @@
 //! Microsoft Teams (docs/plans/teams-integration.md): signs the user in, keeps one Graph
 //! subscription on their chats and reports the messages that matter. Graph can only push to a
 //! public address, so notifications come through the relay's `/teams/<inbox>` (relay/src/teams.ts),
-//! which sees IDs, never text; the text is fetched from here. Nothing is ever sent to Teams.
+//! which sees IDs, never text; the text is fetched from here. Only [`Teams::send`] writes to Teams,
+//! when the user clicks Send on a draft ([`desk`]).
 //!
 //! The UI hears `teams://changed`, `teams://message` (a [`Message`]) and `teams://missed`.
 
+pub mod desk;
 mod graph;
 pub mod rules;
 
@@ -24,6 +26,7 @@ use tokio_tungstenite::tungstenite::{self, Message as Frame};
 use winfer_connect::store::SecretStore;
 
 use crate::reminders::{now_ms, read_json, write_json};
+use desk::{Desk, Item};
 use graph::{Endpoints, Fail, SignIn, call};
 pub use rules::{Account, ChatKind, Groups, Message};
 
@@ -47,6 +50,12 @@ struct Config {
     groups: Groups,
     external: bool,
     notify: bool,
+    /// Prepare replies: the messages then go to the user's AI provider.
+    replies: bool,
+    /// The projects (workspace ids) agents may look into.
+    projects: Vec<String>,
+    /// The sign-in includes the permission to send.
+    can_send: bool,
     account: Option<Account>,
     subscription: Option<Subscription>,
     /// When the connection was last known to work, Unix ms.
@@ -56,7 +65,7 @@ struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: true, groups: Groups::default(), external: false, notify: true, account: None, subscription: None, last_live: 0, last_catch_up: 0 }
+        Config { enabled: true, groups: Groups::default(), external: false, notify: true, replies: false, projects: Vec::new(), can_send: false, account: None, subscription: None, last_live: 0, last_catch_up: 0 }
     }
 }
 
@@ -98,6 +107,9 @@ pub struct Status {
     pub groups: Groups,
     pub external: bool,
     pub notify: bool,
+    pub replies: bool,
+    pub projects: Vec<String>,
+    pub can_send: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +139,7 @@ struct Inner {
     /// The access token and when it ends. Held while refreshing, so only one refresh runs.
     access: Mutex<Option<(String, i64)>>,
     live: Mutex<Live>,
+    desk: Mutex<Desk>,
     /// Counts starts; a running connection ends once it isn't the newest.
     run: watch::Sender<u64>,
     on: OnEvent,
@@ -206,6 +219,20 @@ impl Inner {
         }
     }
 
+    fn desk_path(&self) -> PathBuf {
+        self.path.with_file_name("teams-drafts.json")
+    }
+
+    /// Changes the desk and saves it.
+    fn on_desk<T>(&self, change: impl FnOnce(&mut Desk) -> T) -> T {
+        let mut desk = self.desk.lock();
+        let out = change(&mut desk);
+        if let Err(e) = write_json(&self.desk_path(), &*desk) {
+            eprintln!("teams: couldn't save the drafts: {e}");
+        }
+        out
+    }
+
     fn set_phase(&self, run: u64, phase: Phase) {
         {
             let mut live = self.live.lock();
@@ -242,7 +269,8 @@ impl Inner {
             return Ok(token.clone());
         }
         let secrets = self.secrets().ok_or_else(|| Fail::SignIn("The sign-in is missing from the keychain.".into()))?;
-        let tokens = graph::refresh(&self.at, &secrets.refresh)?;
+        let can_send = self.config.lock().can_send;
+        let tokens = graph::refresh(&self.at, &secrets.refresh, can_send)?;
         if let Some(refresh) = tokens.refresh {
             // Signed out or in again meanwhile: that one wins.
             if self.secrets().is_some_and(|now| now.inbox == secrets.inbox) {
@@ -376,7 +404,11 @@ impl Inner {
         if *self.run.borrow() != run {
             return;
         }
-        if let Ok(message) = rules::check(&msg, &chat, &me, config.groups, config.external) {
+        let checked = rules::check(&msg, &chat, &me, config.groups, config.external);
+        if checked == Err(rules::Skip::Own) && self.on_desk(|d| d.answered(&chat, &id)) {
+            self.emit(Event::Changed);
+        }
+        if let Ok(message) = checked {
             {
                 let mut live = self.live.lock();
                 live.recent.push_front(message.clone());
@@ -531,8 +563,11 @@ async fn keep(inner: Arc<Inner>, run: u64) {
 impl Teams {
     fn new(at: Endpoints, path: PathBuf, store: SecretStore, on: OnEvent) -> Teams {
         let config: Config = read_json(&path);
+        let mut desk: Desk = read_json(&path.with_file_name("teams-drafts.json"));
+        desk.reopen();
         Teams(Arc::new(Inner {
             at, path, store, on,
+            desk: Mutex::new(desk),
             config: Mutex::new(config),
             secrets: Mutex::new(None),
             access: Mutex::new(None),
@@ -570,6 +605,9 @@ impl Teams {
             groups: config.groups,
             external: config.external,
             notify: config.notify,
+            replies: config.replies,
+            projects: config.projects,
+            can_send: config.can_send,
         }
     }
 
@@ -582,10 +620,11 @@ impl Teams {
         self.0.at.admin_link()
     }
 
-    /// Starts a sign-in; returns the page to open in the browser.
-    pub fn sign_in(&self) -> Result<String, String> {
+    /// Starts a sign-in; returns the page to open in the browser. `replies`: also asks for the
+    /// permission to send, and prepares replies once it's given.
+    pub fn sign_in(&self, replies: bool) -> Result<String, String> {
         self.cancel_sign_in();
-        let sign_in = SignIn::begin(&self.0.at).inspect_err(|e| self.0.live.lock().sign_in_error = Some(format!("Couldn't start the sign-in: {e}")))?;
+        let sign_in = SignIn::begin(&self.0.at, replies).inspect_err(|e| self.0.live.lock().sign_in_error = Some(format!("Couldn't start the sign-in: {e}")))?;
         let url = sign_in.url.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         {
@@ -626,12 +665,17 @@ impl Teams {
             return Ok(());
         }
         // Signing in again replaces the old connection, whoever it was for.
+        let same = inner.config.lock().account.as_ref().is_some_and(|a| a.id == account.id);
+        let projects = if same { inner.config.lock().projects.clone() } else { Vec::new() };
         self.drop_account();
         inner.set_secrets(Secrets { refresh, inbox: graph::random::<16>(), auth: graph::random::<32>() }).map_err(|e| format!("Couldn't save the sign-in in the keychain: {e}"))?;
         *inner.access.lock() = Some((tokens.access, tokens.until));
         inner.save(|c| {
             c.account = Some(account);
             c.enabled = true;
+            c.can_send = tokens.can_send;
+            c.replies = tokens.can_send;
+            c.projects = projects;
             c.last_live = 0;
         });
         self.restart();
@@ -656,7 +700,10 @@ impl Teams {
             inner.save(|c| {
                 subscription = c.subscription.take();
                 c.account = None;
+                (c.replies, c.can_send) = (false, false);
+                c.projects.clear();
             });
+            inner.on_desk(Desk::clear);
             subscription
         };
         self.restart();
@@ -717,6 +764,69 @@ impl Teams {
     pub fn set_notify(&self, on: bool) {
         self.0.save(|c| c.notify = on);
         self.0.emit(Event::Changed);
+    }
+
+    /// Off also drops what was prepared. On needs [`Status::can_send`]; sign in with replies otherwise.
+    pub fn set_replies(&self, on: bool) {
+        self.0.save(|c| c.replies = on && c.can_send);
+        if !on {
+            self.0.on_desk(Desk::clear);
+        }
+        self.0.emit(Event::Changed);
+    }
+
+    pub fn set_project(&self, id: &str, on: bool) {
+        self.0.save(|c| {
+            c.projects.retain(|p| p != id);
+            if on {
+                c.projects.push(id.to_string());
+            }
+        });
+        self.0.emit(Event::Changed);
+    }
+
+    // ---- replies ----
+
+    pub fn items(&self) -> Vec<Item> {
+        self.0.desk.lock().items().to_vec()
+    }
+
+    /// Changes what's prepared (see [`Desk`]), saves it and tells the UI.
+    pub fn desk<T>(&self, change: impl FnOnce(&mut Desk) -> T) -> T {
+        let out = self.0.on_desk(change);
+        self.0.emit(Event::Changed);
+        out
+    }
+
+    /// Sends `text` as the user to the chat the item came from. Only for the user's own click.
+    /// Blocks on the network; how it went is also in the item's step.
+    pub fn send(&self, id: &str, text: &str) -> Result<(), String> {
+        if !self.0.config.lock().can_send {
+            return Err("winfer may not send yet. Turn replies on in Settings → Microsoft Teams.".into());
+        }
+        let chat = self.desk(|d| d.sending(id, text))?;
+        // Before the message goes out: a failure here means it wasn't sent.
+        if let Err(e) = self.0.access() {
+            self.desk(|d| d.fail(id, e.to_string()));
+            return Err(e.to_string());
+        }
+        // As cleaned: exactly what's saved is sent.
+        let text = self.0.desk.lock().get(id).map(|i| i.text.clone()).ok_or("That draft is gone.")?;
+        let body = json!({ "body": { "contentType": "text", "content": text } });
+        match self.0.graph("POST", &format!("/chats/{}/messages", rules::encode(&chat)), Some(&body)) {
+            Ok(made) => {
+                self.desk(|d| d.sent(id, made["id"].as_str()));
+                Ok(())
+            }
+            Err(Fail::Offline(e)) => {
+                self.desk(|d| d.unsure(id, e.clone()));
+                Err(format!("It isn't clear whether the reply was sent ({e}). Look in Teams first."))
+            }
+            Err(e) => {
+                self.desk(|d| d.fail(id, e.to_string()));
+                Err(e.to_string())
+            }
+        }
     }
 }
 

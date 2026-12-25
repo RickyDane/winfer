@@ -35,12 +35,13 @@ fn respond(mut stream: TcpStream, log: &Log) {
     let (status, json) = match (method, path.split('?').next().unwrap()) {
         ("POST", "/organizations/oauth2/v2.0/token") => {
             // {"tid":"home"}
-            (200, json!({ "access_token": "x.eyJ0aWQiOiJob21lIn0.x", "refresh_token": "r2", "expires_in": 3600 }))
+            (200, json!({ "access_token": "x.eyJ0aWQiOiJob21lIn0.x", "refresh_token": "r2", "expires_in": 3600, "scope": "openid https://graph.microsoft.com/Chat.Read https://graph.microsoft.com/ChatMessage.Send" }))
         }
         ("GET", "/v1.0/me") => (200, json!({ "id": "me", "displayName": "Me", "userPrincipalName": "me@example.com" })),
+        ("POST", p) if p.starts_with("/v1.0/chats/") => (if body.contains("overloaded") { 503 } else { 201 }, json!({ "id": "sent-1" })),
         ("POST", "/v1.0/subscriptions") => (201, json!({ "id": "sub-1" })),
         ("GET", p) if p.starts_with("/v1.0/chats/") => {
-            let from = if p.ends_with("/own") { "me" } else { "ada" };
+            let from = if p.contains("/own") { "me" } else { "ada" };
             (200, json!({
                 "id": "1", "messageType": "message", "createdDateTime": "2026-12-25T09:51:00Z",
                 "from": { "user": { "id": from, "displayName": "Ada", "userIdentityType": "aadUser", "tenantId": "home" } },
@@ -124,7 +125,7 @@ fn signs_in_receives_and_signs_out() {
     assert_eq!(teams.status().phase, Phase::Off);
 
     // The browser comes back with a code.
-    let page = url::Url::parse(&teams.sign_in().unwrap()).unwrap();
+    let page = url::Url::parse(&teams.sign_in(true).unwrap()).unwrap();
     assert!(teams.status().signing_in);
     let get = |key: &str| page.query_pairs().find(|(k, _)| k == key).unwrap().1.into_owned();
     let back = get("redirect_uri").replace("localhost", "127.0.0.1");
@@ -149,6 +150,36 @@ fn signs_in_receives_and_signs_out() {
     assert_eq!((got.from.as_str(), got.text.as_str()), ("Ada", "Can you check the login bug?"));
     assert!(events.recv_timeout(Duration::from_millis(400)).is_err());
     assert_eq!(teams.recent().len(), 1);
+
+    // A drafted reply goes to the chat it came from, once, and only what was approved.
+    assert!(teams.status().can_send && teams.status().replies);
+    let draft = |text: &str| {
+        let id = teams.desk(|d| d.add(&got, 0));
+        teams.desk(|d| d.take_ready(&id, i64::MAX)).unwrap();
+        assert!(teams.desk(|d| d.drafted(&id, text.into(), String::new())));
+        id
+    };
+    let posts = || log.lock().iter().filter(|l| l.starts_with("POST /v1.0/chats/")).cloned().collect::<Vec<_>>();
+    let id = draft("Draft");
+    assert!(posts().is_empty());
+    teams.send(&id, "Edited").unwrap();
+    assert!(teams.send(&id, "Edited").is_err());
+    assert_eq!(posts().len(), 1);
+    let sent = posts()[0].strip_prefix("POST /v1.0/chats/19%3Aa_b%40unq.gbl.spaces/messages ").map(|b| serde_json::from_str::<Value>(b).unwrap());
+    assert_eq!(sent, Some(json!({ "body": { "contentType": "text", "content": "Edited" } })));
+    // An unclear answer isn't tried again.
+    let id = draft("overloaded");
+    assert!(teams.send(&id, "overloaded").is_err() && teams.send(&id, "overloaded").is_err());
+    assert_eq!(posts().len(), 2);
+    assert!(matches!(teams.items()[0].step, desk::Step::Unsure(_)));
+    // The user answering in Teams withdraws it.
+    frames.send_blocking(notification("own2")).unwrap();
+    wait_for("withdrawn", || teams.items().is_empty());
+    // Without the permission nothing is posted.
+    let id = draft("x");
+    teams.0.save(|c| c.can_send = false);
+    assert!(teams.send(&id, "x").is_err());
+    assert_eq!(posts().len(), 2);
 
     // Neither tokens nor messages are in the file.
     let saved = std::fs::read_to_string(dir.join("teams.json")).unwrap();
