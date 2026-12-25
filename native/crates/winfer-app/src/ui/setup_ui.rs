@@ -186,7 +186,7 @@ impl Root {
                 }
                 SetupPhase::Failed | SetupPhase::Interrupted => {
                     s.starting.remove(&pane_id);
-                    s.set_pane_status(&pane_id, AgentStatus::Error, true);
+                    s.set_pane_status(&pane_id, AgentStatus::Error, crate::status::window_focused());
                 }
                 SetupPhase::Cancelled => {
                     s.starting.remove(&pane_id);

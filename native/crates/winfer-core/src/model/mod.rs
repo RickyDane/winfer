@@ -1605,6 +1605,13 @@ impl AppState {
         }
     }
 
+    /// The main window has the focus again: what the selected pane reported meanwhile is on screen
+    /// now. `true` if there was something.
+    pub fn see_focused_pane(&mut self) -> bool {
+        let Some(id) = self.focused_pane_id.clone() else { return false };
+        self.pane_mut(&id).is_some_and(|p| std::mem::take(&mut p.unseen))
+    }
+
     pub fn set_pane_session(&mut self, id: &str, session: &str) {
         let Some(pane) = self.pane(id).filter(|p| p.provider != "shell") else { return };
         let key = session_key(&pane.provider, pane.worktree.as_ref().map_or(&pane.cwd, |t| &t.path));
@@ -1762,6 +1769,27 @@ mod tests {
         assert_eq!(clean_agent_title("C:\\WINDOWS\\system32\\cmd.exe", &[]), None);
         assert_eq!(clean_agent_title("Administrator: C:\\x\\cmd.exe", &[]), None);
         assert_eq!(clean_agent_title("⠂ ⠂", &[]), None);
+    }
+
+    #[test]
+    fn a_result_in_an_unfocused_window_is_unseen_until_the_window_is_back() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let other = s.add_pane("claude", AddPane::default());
+        let selected = s.add_pane("claude", AddPane::default());
+        s.focus_pane(&selected);
+        let unseen = |s: &AppState| [&selected, &other].map(|id| s.pane(id).unwrap().unseen);
+
+        s.set_pane_status(&selected, AgentStatus::Done, true);
+        assert_eq!(unseen(&s), [false, false], "the user is looking at it");
+        assert!(!s.see_focused_pane());
+
+        s.set_pane_status(&selected, AgentStatus::Done, false);
+        s.set_pane_status(&other, AgentStatus::Done, false);
+        assert_eq!(unseen(&s), [true, true], "the user is in another app");
+        assert!(s.see_focused_pane());
+        assert_eq!(unseen(&s), [false, true], "only the selected pane is looked at");
+        assert_eq!(s.pane(&selected).unwrap().status, AgentStatus::Done);
     }
 
     #[test]

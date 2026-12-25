@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 #[derive(Debug)]
@@ -59,7 +58,8 @@ struct Inner {
     listeners: RwLock<Vec<Listener>>,
     identifier: String,
     data_dir: PathBuf,
-    focused: AtomicBool,
+    /// The label of the winfer window that has the focus.
+    focused: RwLock<Option<String>>,
 }
 
 pub struct AppHandle<R: Runtime = Wry> {
@@ -83,7 +83,7 @@ impl AppHandle<Wry> {
                 listeners: RwLock::default(),
                 identifier: identifier.to_string(),
                 data_dir,
-                focused: AtomicBool::new(true),
+                focused: RwLock::default(),
             }),
             runtime: PhantomData,
         }
@@ -96,9 +96,15 @@ impl<R: Runtime> AppHandle<R> {
         self.inner.listeners.write().unwrap().push(Arc::new(listener));
     }
 
-    /// Tells the backend whether the app has focus (it decides whether to push to the phone).
-    pub fn set_focused(&self, focused: bool) {
-        self.inner.focused.store(focused, Ordering::Relaxed);
+    /// Tells the backend that the window `label` got or lost the focus. When it moves between two
+    /// windows, their reports may come in either order.
+    pub fn set_focused(&self, label: &str, focused: bool) {
+        let mut current = self.inner.focused.write().unwrap();
+        if focused {
+            *current = Some(label.to_string());
+        } else if current.as_deref() == Some(label) {
+            *current = None;
+        }
     }
 
     pub fn config(&self) -> Config {
@@ -207,8 +213,12 @@ pub trait Manager<R: Runtime>: Sized {
         ResourceTable
     }
 
+    /// The main window, and the one with the focus if that's another.
     fn webview_windows(&self) -> HashMap<String, WebviewWindow<R>> {
-        HashMap::from([("main".to_string(), WebviewWindow { app: self.app_handle().clone() })])
+        let app = self.app_handle();
+        let focused = app.inner.focused.read().unwrap().clone();
+        let window = |label: String| (label.clone(), WebviewWindow { app: app.clone(), label });
+        std::iter::once("main".to_string()).chain(focused).map(window).collect()
     }
 
     fn get_webview_window(&self, label: &str) -> Option<WebviewWindow<R>> {
@@ -237,20 +247,21 @@ impl<R: Runtime> Emitter<R> for AppHandle<R> {
     }
 }
 
-/// The app's one window, as the backend sees it.
+/// A window of the app, as the backend sees it.
 pub struct WebviewWindow<R: Runtime = Wry> {
     app: AppHandle<R>,
+    label: String,
 }
 
 impl<R: Runtime> Clone for WebviewWindow<R> {
     fn clone(&self) -> Self {
-        Self { app: self.app.clone() }
+        Self { app: self.app.clone(), label: self.label.clone() }
     }
 }
 
 impl<R: Runtime> WebviewWindow<R> {
     pub fn is_focused(&self) -> Result<bool> {
-        Ok(self.app.inner.focused.load(Ordering::Relaxed))
+        Ok(self.app.inner.focused.read().unwrap().as_ref() == Some(&self.label))
     }
 
     pub fn unminimize(&self) -> Result<()> {

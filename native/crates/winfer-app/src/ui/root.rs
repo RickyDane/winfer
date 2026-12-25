@@ -761,6 +761,17 @@ impl Root {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
         let (tx, rx) = async_channel::unbounded::<SessionEvent>();
         let state = cx.new(|_| AppState::new());
+        status::track_focus(backend::app(), status::MAIN_WINDOW, window, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.state.update(cx, |s, cx| {
+                    if s.see_focused_pane() {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
         // Paired desktops show this machine's browser tabs (not what it shows of other machines).
         let shared_workspaces = Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
         let lookup = shared_workspaces.clone();
@@ -1059,7 +1070,7 @@ impl Root {
                 self.orchestrator_exited(&id, 1, cx);
                 self.state.update(cx, |s, cx| {
                     s.starting.remove(&id);
-                    s.set_pane_status(&id, AgentStatus::Error, true);
+                    s.set_pane_status(&id, AgentStatus::Error, status::window_focused());
                     cx.notify();
                 })
             }
@@ -1355,6 +1366,7 @@ impl Root {
                     }
                 });
                 let view = cx.new(|cx| {
+                    status::track_focus(backend::app(), format!("panel-{panel:?}"), window, cx);
                     // The browser redraws itself and only takes the theme from the state; the others'
                     // windows also show what the root view keeps (the side terminal's tabs, plugins' buttons).
                     let changed = match (panel, root.upgrade()) {
