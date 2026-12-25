@@ -124,6 +124,8 @@ mod settings_integrations;
 mod settings_teams;
 #[path = "teams_replies.rs"]
 mod teams_replies;
+#[path = "teams_facts.rs"]
+mod teams_facts;
 #[path = "teams_home.rs"]
 mod teams_home;
 #[path = "connect_ui.rs"]

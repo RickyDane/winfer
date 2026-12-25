@@ -764,7 +764,7 @@ impl CodeState {
                     h.turn_sent(&self.model, &self.effort, self.ultracode, self.surface, *steer);
                 }
             }
-            Cmd::SetMode(m) | Cmd::SetModeOnce(m) => self.mode = *m,
+            Cmd::SetMode(m) | Cmd::SetModeOnce(m) | Cmd::SetRulesOnce { mode: m, .. } => self.mode = *m,
             Cmd::SetModel(m) => {
                 self.model = m.clone();
                 self.actual_model = None;

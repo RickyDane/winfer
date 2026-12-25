@@ -60,6 +60,8 @@ struct Config {
     /// Which messages go where, in the user's words. None: the default.
     rules: Option<desk::Rules>,
     limits: desk::Limits,
+    /// Agents on messages may run commands and use the web. Off: they read files, see [`commands`].
+    commands: bool,
     /// The sign-in includes the permission to send.
     can_send: bool,
     account: Option<Account>,
@@ -71,7 +73,7 @@ struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: true, groups: Groups::default(), external: false, notify: true, replies: false, projects: Vec::new(), rules: None, limits: desk::Limits::default(), can_send: false, account: None, subscription: None, last_live: 0, last_catch_up: 0 }
+        Config { enabled: true, groups: Groups::default(), external: false, notify: true, replies: false, projects: Vec::new(), rules: None, limits: desk::Limits::default(), commands: false, can_send: false, account: None, subscription: None, last_live: 0, last_catch_up: 0 }
     }
 }
 
@@ -118,6 +120,7 @@ pub struct Status {
     /// Which messages go where, for the decision model.
     pub rules: desk::Rules,
     pub limits: desk::Limits,
+    pub commands: bool,
     pub can_send: bool,
 }
 
@@ -163,6 +166,12 @@ struct Inner {
 pub struct Teams(Arc<Inner>);
 
 static TEAMS: OnceLock<Teams> = OnceLock::new();
+
+/// Whether agents that messages start may run commands and use the web, without asking. The user's
+/// choice, off by default: it lets whoever can write to them try to mislead one.
+pub fn commands() -> bool {
+    get().is_some_and(|t| t.0.config.lock().commands)
+}
 
 /// The service, once the backend has started it (never on a server: signing in needs a browser).
 pub fn get() -> Option<&'static Teams> {
@@ -642,6 +651,7 @@ impl Teams {
             projects: config.projects,
             rules: config.rules.unwrap_or_default(),
             limits: config.limits,
+            commands: config.commands,
             can_send: config.can_send,
         }
     }
@@ -828,6 +838,11 @@ impl Teams {
 
     pub fn set_limits(&self, limits: desk::Limits) {
         self.0.save(|c| c.limits = limits);
+        self.0.emit(Event::Changed);
+    }
+
+    pub fn set_commands(&self, on: bool) {
+        self.0.save(|c| c.commands = on);
         self.0.emit(Event::Changed);
     }
 

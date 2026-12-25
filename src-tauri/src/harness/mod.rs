@@ -253,6 +253,7 @@ pub fn run(args: &[String]) {
             "--no-mouse" => mouse = false,
             "--clean" => config::set_clean(),
             "--outside" => config::set_outside(),
+            "--outside-commands" => config::set_outside_commands(),
             // Old scripts may still pass it; the full setup is the only one now.
             "--full-prompt" => {}
             "--list-models" => {

@@ -332,7 +332,8 @@ impl Root {
             prompt: Some(desk::agent_prompt(item, false)),
             // It changes nothing, so it needs no copy of the project.
             worktree: Some(false),
-            // Autopilot plan: it looks things up with commands, without asking.
+            // Autopilot plan: it looks things up without asking. What it has for that is decided as
+            // it starts (`teams::commands`).
             mode: Some("yolo-plan".into()),
             // The one that knows `--outside`.
             model: Some("claude/sonnet".into()),
@@ -373,6 +374,47 @@ impl Root {
             "The user has the draft now and decides whether to send it. You're done.".to_string()
         });
         super::agent_api::respond(call, result.is_ok(), result.unwrap_or_else(|e| e));
+    }
+
+    /// `project_status`, about the project the thread runs in, or Home answers about.
+    pub(super) fn tool_teams_facts(&mut self, call: &str, pane: &str, cx: &mut Context<Self>) {
+        let call = call.to_string();
+        let root = match self.started_outside(pane, cx) {
+            true => self.state.read(cx).pane(pane).filter(|p| p.remote.is_none()).map(|p| p.cwd.clone()),
+            false => self.teams_home_root(pane),
+        };
+        let Some(root) = root else {
+            return super::agent_api::respond(&call, false, "This is only for answering a Teams message about a project on this machine.".into());
+        };
+        cx.background_spawn(async move {
+            let result = super::teams_facts::look_up(&root);
+            super::agent_api::respond(&call, result.is_ok(), result.unwrap_or_else(|e| e));
+        })
+        .detach();
+    }
+
+    /// Lets the agents messages start run commands, or not. An agent has the tools it started with:
+    /// off stops the running ones at once, on leaves those at work alone. Their chats go on later.
+    pub(super) fn teams_set_commands(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(t) = teams::get() else { return };
+        t.set_commands(on);
+        let panes: Vec<String> = self.state.read(cx).all_panes().filter(|p| p.outside).map(|p| p.id.clone()).collect();
+        for id in panes {
+            let Some(model) = self.code_models.get(&id) else { continue };
+            if on && model.read(cx).state.busy {
+                continue;
+            }
+            self.update_state(cx, |s| {
+                if let Some(p) = s.pane_mut(&id) {
+                    p.resume = true;
+                    p.prompt = None;
+                }
+            });
+            self.restart_pane(&id, cx);
+            self.teams_agent_ended(&id, cx);
+        }
+        self.teams_home_commands(on, cx);
+        cx.notify();
     }
 
     /// Whether the last message in the thread is the user's own, not one from Teams.

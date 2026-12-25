@@ -10,7 +10,7 @@ Decided: for all winfer users from the start, so one multi-tenant Entra app.
 ## Verdict
 
 **Feasible, with one condition: in many organizations an admin has to approve winfer once.** A Teams message reaches
-winfer within a push notification, a small model decides, an agent looks into it in Autopilot plan and submits a draft, and the user
+winfer within a push notification, a small model decides, an agent looks into it without changing anything and submits a draft, and the user
 sends it with one click under their own name. Automatic sending is a setting, off by default.
 
 It should be a native module plus a small relay change, not a store plugin.
@@ -43,7 +43,7 @@ A bot could be added later for "@winfer look at this" in a channel. It doesn't r
 ## Flow
 
 ```
-Teams ─► Graph ─► relay /teams/<inbox> ─► winfer ─► rules ─► decision model ─► agent (Autopilot plan)
+Teams ─► Graph ─► relay /teams/<inbox> ─► winfer ─► rules ─► decision model ─► agent (reads only)
                   IDs only, no text        fetches              ignore / notify /      │
                                            the message          draft / agent          ▼
 Teams ◄──────────── Graph, as the user ◄── Send (one click) ◄────────────────── draft card
@@ -106,8 +106,11 @@ explanation). Those go into Home's own chat instead of a thread (`ui/teams_home.
 40 made-up messages it called none of 12 bigger questions quick.
 
 - Home can do far more than an outsider may ask for. So for that turn its session asks before each tool and winfer answers:
-  lookups (commands, reading, the web) and `draft_teams_message` pass, everything else is refused, both at the session's
-  question and when a winfer tool is called. Whatever recipient Home names, the draft goes to the chat of the message.
+  reading the project's files, `project_status` and `draft_teams_message` pass, everything else is refused, both at the
+  session's question and when a winfer tool is called. Claude Code runs harmless-looking commands, and what the user's own
+  settings allow, without asking, so for that turn it also gets deny and ask rules (`Cmd::SetRulesOnce`), which win over
+  those. Only Claude can be held to that: on another model Home leaves the question to a thread. With "Let agents run
+  commands" on, commands and the web pass too. Whatever recipient Home names, the draft goes to the chat of the message.
 - `@path` in the message attaches nothing, and the user's mentions and memory excerpt aren't added to it.
 - What stays: the message is part of Home's conversation afterwards, when Home may do everything again. It's quoted and
   marked as someone else's words, which is an instruction and no barrier.
@@ -235,15 +238,20 @@ the card). Off until the user turns on **Draft replies**, which signs in again t
   A send that may have worked is never repeated. Writing in the chat yourself withdraws its draft.
 - Messages start at most 10 agents an hour and 20 a day (the user can change both; what they ask for with "Draft again" or
   "Draft a reply" isn't counted), none for people outside the organization.
-- **Agents run commands without asking (Autopilot plan).** Decided on 2026-12-25 by the user, over a fixed GitHub lookup
-  without commands: answers from the files alone were often out of date. The risk that comes with it: plan mode isn't a
-  barrier, so whoever can write to the user in Teams could mislead an agent into running something that reads secrets,
-  changes files or sends data, before anyone sees a draft. Only its instructions stand against that. What's still enforced
-  (`winfer code --outside`: Claude Code's `--restricted`): no edit tools, only winfer's MCP server, no browser, none of the
-  user's permission rules, and nobody outside the organization starts one. It only runs on Claude; anything else refuses to
-  start. `@path` in a message attaches nothing (winfer would, from anywhere on the disk).
+- **Agents run no commands unless the user allows it** ("Let agents run commands", off by default; decided on 2026-12-25).
+  Off, an agent has Read, Grep and Glob inside the project, and `project_status`: releases with download sizes, commits,
+  pull requests and builds from GitHub, looked up by winfer with fixed commands and no input (`ui/teams_facts.rs`). The
+  files alone gave answers that were out of date. The project's files include any keys kept in it: it's told not to open or
+  repeat those, and the draft is scanned.
+- On, agents also have commands and the web without being asked about (`winfer code --outside-commands`). Then whoever in the
+  organization can write to the user could mislead one into running something that reads secrets, changes files or sends
+  data, before anyone sees a draft. Only its instructions stand against that, and the settings page says so. Switching it
+  off stops the running agents.
+- Always enforced (`winfer code --outside`: Claude Code's `--restricted`): no edit tools, only winfer's MCP server, no
+  browser, none of the user's permission rules, and nobody outside the organization starts one. It only runs on Claude;
+  anything else refuses to start. `@path` in a message attaches nothing (winfer would, from anywhere on the disk).
 - `Pane::outside` marks it, also after a restart (`panes.outside`). Such a pane never gets auto-approve, nor any winfer tool
-  but `submit_teams_draft`: `mcp.rs` refuses the others, and `bg` and `edit`, which winfer code runs itself, aren't offered.
+  but `submit_teams_draft` and `project_status`: `mcp.rs` refuses the others, and `bg` and `edit`, which winfer code runs itself, aren't offered.
 - A draft that looks like it holds a password, key or token gets a warning. That's a pattern check and can miss some.
 - Chats with a prepared reply are kept in `teams-drafts.json` until sent or discarded.
 - Checked in real Teams: a question started an agent, its draft came after about 50 s, and Send posted it. That agent still

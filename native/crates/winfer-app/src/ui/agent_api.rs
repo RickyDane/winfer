@@ -166,11 +166,14 @@ impl Root {
             if tool == winfer_core::teams::desk::TOOL {
                 return self.tool_teams_draft(&id, &pane_id, &args, cx);
             }
+            if tool == super::teams_facts::TOOL {
+                return self.tool_teams_facts(&id, &pane_id, cx);
+            }
             let result = match tool.as_str() {
                 "__plugin_tools" => {
-                    let mut tool = winfer_core::teams::desk::tool();
-                    mcp::always_load(&mut tool);
-                    Ok(json!([tool]).to_string())
+                    let mut tools = [winfer_core::teams::desk::tool(), super::teams_facts::tool()];
+                    tools.iter_mut().for_each(mcp::always_load);
+                    Ok(json!(tools).to_string())
                 }
                 _ => Err(format!("Not available here: this thread was started by a Teams message. Use {} to hand over the reply.", winfer_core::teams::desk::TOOL)),
             };
@@ -186,6 +189,9 @@ impl Root {
         // Overheard, not asked: Home may only answer and read (`listen`).
         if let Some(why) = self.listen_refuses(&pane_id, &tool, &args) {
             return respond(&id, false, why);
+        }
+        if tool == super::teams_facts::TOOL {
+            return self.tool_teams_facts(&id, &pane_id, cx);
         }
         // Home on a quick question from Teams.
         if let Some(result) = self.teams_home_call(&pane_id, &tool, &args, cx) {
@@ -241,6 +247,10 @@ impl Root {
                 tools.extend(super::schedule::agent_tools());
                 if winfer_core::teams::get().is_some_and(|t| t.connected()) {
                     tools.push(winfer_core::teams::desk::compose_tool());
+                    // For quick questions from there.
+                    if pane_id == crate::voice::CONDUCTOR {
+                        tools.push(super::teams_facts::tool());
+                    }
                 }
                 // A WinferCode thread splits its user's independent tasks into threads.
                 if super::split_threads::offered(self.split_caller(pane_id, cx)) {

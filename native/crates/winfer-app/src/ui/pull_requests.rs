@@ -417,10 +417,15 @@ fn remote_url(root: &str) -> Option<String> {
     git(&["remote", "get-url", "origin"]).or_else(|| git(&["remote", "get-url", git(&["remote"])?.lines().next()?]))
 }
 
+/// Asks GitHub's `gh` about the project in `root`. Blocks.
+pub(super) fn github(root: &str, args: &[&str]) -> Result<String, String> {
+    run(root, "gh", args, &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1")], GH_TIMEOUT)
+}
+
 /// `gh pr list`, then the open ones' checks (asked apart: a list with every check of 200 pull
 /// requests is slow and big, and without checks the links still show).
 fn list_github(root: &str) -> Result<Vec<Pr>, String> {
-    let gh = |args: &[&str]| run(root, "gh", args, &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1")], GH_TIMEOUT);
+    let gh = |args: &[&str]| github(root, args);
     let listed = gh(&["pr", "list", "--state", "all", "--limit", "200", "--json", "number,url,title,state,isDraft,headRefName,isCrossRepository"])?;
     let mut prs = parse_prs(&listed).ok_or("gh printed no list of pull requests")?;
     if prs.iter().any(|p| matches!(p.state, PrState::Open | PrState::Draft))

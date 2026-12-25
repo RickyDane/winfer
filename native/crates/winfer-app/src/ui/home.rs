@@ -1435,7 +1435,7 @@ impl Root {
         let user_answers = pane_id != CONDUCTOR || !self.home.voice_turn;
         let on_screen = self.home_thread_on_screen(pane_id, cx);
         // A turn that only answers: what it asks to run is decided here.
-        let denied: HashSet<String> = self.home_model(pane_id).map(|m| m.read(cx).state.approvals.iter().filter(|a| a.questions.is_empty() && (self.listen_decides(pane_id, &a.tool) == Some(false) || self.teams_home_decides(pane_id, &a.tool) == Some(false))).map(|a| a.id.clone()).collect()).unwrap_or_default();
+        let denied: HashSet<String> = self.home_model(pane_id).map(|m| m.read(cx).state.approvals.iter().filter(|a| a.questions.is_empty() && (self.listen_decides(pane_id, &a.tool) == Some(false) || self.teams_home_decides(pane_id, a) == Some(false))).map(|a| a.id.clone()).collect()).unwrap_or_default();
         let Some(o) = self.orch_mut(pane_id) else { return };
         let (asks, step, session) = {
             let st = &o.model.read(cx).state;

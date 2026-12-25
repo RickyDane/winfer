@@ -77,6 +77,7 @@ static INTEGRATIONS: &[Integration] = &[Integration {
         ("Microsoft Teams", "chat messages mentions microsoft account sign in"),
         ("Draft replies", "teams answer agent automatic send"),
         ("Projects agents may read", "teams"),
+        ("Let agents run commands", "teams shell terminal web permission security autopilot"),
         ("Agents per hour", "teams limit usage"),
         ("Agents per day", "teams limit usage"),
         ("What gets an answer", "teams instructions system prompt decision model rules"),

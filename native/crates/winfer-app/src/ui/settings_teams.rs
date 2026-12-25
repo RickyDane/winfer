@@ -254,6 +254,7 @@ impl Root {
             }
             cx.notify();
         })));
+        let mut risk = None;
         if on {
             if crate::local_tier::on() {
                 list = list.child(srow(c, "Paused").desc("“Local only” is on, so no cloud model gets your messages."));
@@ -263,7 +264,7 @@ impl Root {
             let row = srow(c, "Projects agents may read").desc(if projects.is_empty() {
                 "Open a project in winfer first."
             } else {
-                "Home answers small questions about these in its own chat; anything bigger gets an agent and a thread. Both work in Autopilot plan: they run commands and use the web without asking. They're told to change nothing, but a harmful message could mislead one. Without a project, no agent starts, and none starts for people outside your organization."
+                "Home answers small questions about these in its own chat; anything bigger gets an agent and a thread. They read the project's files and look up its releases, commits, pull requests and builds on GitHub. Without a project, no agent starts, and none starts for people outside your organization."
             });
             list = list.child(match picker {
                 Some(picker) => row.control(picker),
@@ -279,13 +280,17 @@ impl Root {
                 let hour = self.stepper("teams-hour", l.hour.to_string(), c, cx, (l.hour > 1).then(|| set(l.with_hour(l.hour - 1))), (l.hour < max.hour).then(|| set(l.with_hour(l.hour + 1))));
                 let day = self.stepper("teams-day", l.day.to_string(), c, cx, (l.day > 1).then(|| set(l.with_day((l.day - 1) / 5 * 5))), (l.day < max.day).then(|| set(l.with_day((l.day / 5 + 1) * 5))));
                 let usual = Limits::default();
+                let commands = s.commands;
+                let desc = "They can then look up more, like the web or the project's history, without asking you. But anyone in your organization who writes to you could trick one into reading keys, changing files or sending data, before you see a draft. Off by default.";
+                list = list.child(srow(c, "Let agents run commands").desc(desc).control(self.toggle("teams-commands", commands, c, cx, move |this, cx| this.teams_set_commands(!commands, cx))));
+                risk = commands.then(|| div().mt(SP_3).child(banner(c.warning, IconName::TriangleAlert, "Agents run commands on this computer because of messages from others. They're told to only look things up, but nothing enforces that.")));
                 list = list
                     .child(srow(c, "Agents per hour").desc(format!("How many agents messages may start at most, so a busy chat can't use up your AI plan. A reply you ask for yourself isn't counted. {} by default.", usual.hour)).control(hour))
                     .child(srow(c, "Agents per day").desc(format!("The same for 24 hours. {} by default.", usual.day)).control(day));
             }
         }
         let (rules, buttons) = on.then(|| self.teams_rules_editor(&s.rules, c, cx)).unwrap_or_default();
-        sect(c, "Replies").child(list.children(rules)).children(buttons)
+        sect(c, "Replies").child(list.children(rules)).children(buttons).children(risk)
     }
 
     /// Which messages go where: the descriptions the decision model chooses from, behind a row that
