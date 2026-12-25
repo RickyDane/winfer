@@ -3,7 +3,8 @@
 Cloudflare Worker that serves the mobile PWA (`../mobile/dist`) and relays `/r/*` websocket rooms
 (Durable Object `Room`). Protocols: `docs/mobile/protocol.md`, `docs/connect/protocol.md`.
 `/teams/*` (Durable Object `TeamsInbox`) passes Microsoft Graph's Teams notifications on to winfer:
-IDs only, nothing stored. Used by the spike in `spikes/teams` so far.
+IDs only, nothing stored. `/teams/<inbox>/decide` asks a decision model on Workers AI (`src/decide.ts`) what to do with a
+message: its text passes through and is never stored or logged. Limits: 60 an hour per inbox, 20,000 a day in all.
 
 ```sh
 pnpm install

@@ -1,13 +1,22 @@
 // Teams inbox (docs/plans/teams-integration.md): Microsoft Graph posts change notifications to
 // `/teams/<inbox>`, and the winfer that owns the inbox receives them over a WebSocket on the same
 // path. winfer subscribes without message content and only IDs are passed on, never text.
+// Only a decision winfer asks for contains text (decide.ts).
 import { DurableObject } from "cloudflare:workers";
+import { MAX_ASK, type Runner, decide, readAsk } from "./decide";
 
 const INBOX_RE = /^[A-Za-z0-9_-]{22}$/; // 16 bytes, base64url
 const AUTH_RE = /^[A-Za-z0-9_-]{43}$/; // 32 bytes, base64url
 const MAX_BODY = 256 * 1024;
 const MAX_TOKEN = 4096;
 const IDLE_MS = 30 * 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+/** winfer itself stops at 30. */
+export const DECISIONS_PER_HOUR = 60;
+/** Of all inboxes together. Anyone can make an inbox, so this is what bounds the bill. */
+export const DECISIONS_PER_DAY = 20_000;
+/** The inbox object that counts them: no real inbox can have this name. */
+const BUDGET = "budget";
 
 const text = (body: string, status: number) =>
   new Response(body, {
@@ -48,22 +57,39 @@ export async function teamsRequest(request: Request, env: Env, inbox: string): P
   const stub = env.TEAMS.get(env.TEAMS.idFromName(inbox));
   if (request.method !== "POST") return stub.fetch(request);
   // Read here rather than streamed on: the inbox may answer before it has read a body.
-  const body = await readBody(request);
+  const body = await readBody(request, MAX_BODY);
   return body === null ? text("too large", 413) : stub.fetch(request.url, { method: "POST", body });
 }
 
-/** The body as text, or null past `MAX_BODY`. It's read to the end either way: answering with some
+/** `POST /teams/<inbox>/decide`, for the winfer that claimed the inbox. The token comes in a header
+ * because URLs end up in logs. */
+export async function decideRequest(request: Request, env: Env, inbox: string): Promise<Response> {
+  if (request.method !== "POST") return text("expected post", 405);
+  const body = await readBody(request, MAX_ASK);
+  const auth = request.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1] ?? "";
+  if (!INBOX_RE.test(inbox) || !AUTH_RE.test(auth)) return text("bad inbox or auth", 400);
+  if (body === null) return text("too large", 413);
+  const ask = readAsk(body);
+  if (!ask) return text("bad body", 400);
+  const admitted = await env.TEAMS.get(env.TEAMS.idFromName(inbox)).admit(auth);
+  if (admitted === "forbidden") return text("forbidden", 403);
+  if (admitted === "limit" || !(await env.TEAMS.get(env.TEAMS.idFromName(BUDGET)).spend())) return text("too many decisions", 429);
+  const answers = await decide(env.AI as unknown as Runner, ask);
+  return answers ? Response.json(answers, { headers: { "cache-control": "no-store" } }) : text("no decision", 502);
+}
+
+/** The body as text, or null past `max`. It's read to the end either way: answering with some
  * of it unread breaks the connection for the request after it. */
-async function readBody(request: Request): Promise<string | null> {
+async function readBody(request: Request, max: number): Promise<string | null> {
   if (!request.body) return "";
   const decoder = new TextDecoder();
   let size = 0;
   let out = "";
   for await (const chunk of request.body) {
     size += chunk.byteLength;
-    if (size <= MAX_BODY) out += decoder.decode(chunk, { stream: true });
+    if (size <= max) out += decoder.decode(chunk, { stream: true });
   }
-  return size > MAX_BODY ? null : out + decoder.decode();
+  return size > max ? null : out + decoder.decode();
 }
 
 export class TeamsInbox extends DurableObject<Env> {
@@ -74,6 +100,27 @@ export class TeamsInbox extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     return request.method === "POST" ? this.receive(request) : this.listen(request);
+  }
+
+  /** Whether the inbox's owner may have another decision now, which is counted. */
+  async admit(auth: string): Promise<"ok" | "forbidden" | "limit"> {
+    const stored = await this.ctx.storage.get<ArrayBuffer>("authHash");
+    if (stored === undefined || !crypto.subtle.timingSafeEqual(stored, await digest(auth))) return "forbidden";
+    return (await this.count(HOUR_MS, DECISIONS_PER_HOUR)) ? "ok" : "limit";
+  }
+
+  /** On the `BUDGET` object: whether today has another decision left, which is counted. */
+  spend(): Promise<boolean> {
+    return this.count(24 * HOUR_MS, DECISIONS_PER_DAY);
+  }
+
+  private async count(span: number, max: number): Promise<boolean> {
+    const now = Math.floor(Date.now() / span);
+    const last = await this.ctx.storage.get<{ at: number; n: number }>("decisions");
+    const n = last?.at === now ? last.n : 0;
+    if (n >= max) return false;
+    await this.ctx.storage.put("decisions", { at: now, n: n + 1 });
+    return true;
   }
 
   /** winfer's side. The first connection claims the inbox; a newer one replaces the older. */

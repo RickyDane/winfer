@@ -1,7 +1,8 @@
 //! Microsoft Teams (docs/plans/teams-integration.md): signs the user in, keeps one Graph
 //! subscription on their chats and reports the messages that matter. Graph can only push to a
 //! public address, so notifications come through the relay's `/teams/<inbox>` (relay/src/teams.ts),
-//! which sees IDs, never text; the text is fetched from here. Only [`Teams::send`] writes to Teams,
+//! which sees IDs only; the text is fetched from here. With replies on, the relay also passes a
+//! message's text to the decision model, without keeping it ([`Teams::decide`]). Only [`Teams::send`] writes to Teams,
 //! when the user clicks Send on a draft ([`desk`]).
 //!
 //! The UI hears `teams://changed`, `teams://message` (a [`Message`]) and `teams://missed`.
@@ -54,8 +55,8 @@ struct Config {
     replies: bool,
     /// The projects (workspace ids) agents may look into.
     projects: Vec<String>,
-    /// What the decision model should prepare, in the user's words. None: the default.
-    instructions: Option<String>,
+    /// Which messages go where, in the user's words. None: the default.
+    rules: Option<desk::Rules>,
     /// The sign-in includes the permission to send.
     can_send: bool,
     account: Option<Account>,
@@ -67,7 +68,7 @@ struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: true, groups: Groups::default(), external: false, notify: true, replies: false, projects: Vec::new(), instructions: None, can_send: false, account: None, subscription: None, last_live: 0, last_catch_up: 0 }
+        Config { enabled: true, groups: Groups::default(), external: false, notify: true, replies: false, projects: Vec::new(), rules: None, can_send: false, account: None, subscription: None, last_live: 0, last_catch_up: 0 }
     }
 }
 
@@ -111,8 +112,8 @@ pub struct Status {
     pub notify: bool,
     pub replies: bool,
     pub projects: Vec<String>,
-    /// The user's own instructions for the decision model; None: the default.
-    pub instructions: Option<String>,
+    /// Which messages go where, for the decision model.
+    pub rules: desk::Rules,
     pub can_send: bool,
 }
 
@@ -616,7 +617,7 @@ impl Teams {
             notify: config.notify,
             replies: config.replies,
             projects: config.projects,
-            instructions: config.instructions,
+            rules: config.rules.unwrap_or_default(),
             can_send: config.can_send,
         }
     }
@@ -795,14 +796,21 @@ impl Teams {
         self.0.emit(Event::Changed);
     }
 
-    /// What the decision model should prepare. Empty or unchanged text means the default.
-    pub fn set_instructions(&self, text: &str) {
-        let text: String = text.trim().chars().take(desk::MAX_INSTRUCTIONS).collect();
-        self.0.save(|c| c.instructions = Some(text).filter(|t| !t.is_empty() && t != desk::DEFAULT_INSTRUCTIONS));
+    /// Which messages go where. What's empty is the default again.
+    pub fn set_rules(&self, rules: desk::Rules) {
+        self.0.save(|c| c.rules = Some(rules.tidy()).filter(desk::Rules::custom));
         self.0.emit(Event::Changed);
     }
 
     // ---- replies ----
+
+    /// Asks the decision model about an item, through the relay. Blocks on the network.
+    pub fn decide(&self, item: &Item, projects: &[String]) -> Result<desk::Decision, String> {
+        let secrets = self.0.secrets().ok_or("The sign-in is missing from the keychain.")?;
+        let rules = self.0.config.lock().rules.clone().unwrap_or_default();
+        let answer = graph::decide(&self.0.hook(&secrets), &secrets.auth, &desk::decide_input(item, projects, &rules))?;
+        Ok(desk::judge(&answer, projects, rules.custom()))
+    }
 
     pub fn items(&self) -> Vec<Item> {
         self.0.desk.lock().items().to_vec()

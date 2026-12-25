@@ -49,6 +49,8 @@ fn respond(mut stream: TcpStream, log: &Log) {
             }))
         }
         ("DELETE", _) => (204, Value::Null),
+        ("POST", "/teams/busy/decide") => (429, Value::Null),
+        ("POST", "/teams/mine/decide") if head.to_ascii_lowercase().contains("authorization: bearer token") => (200, json!({ "answer": 0.5 })),
         _ => (404, json!({ "error": { "message": "unknown" } })),
     };
     let body = if json.is_null() { String::new() } else { json.to_string() };
@@ -65,6 +67,17 @@ fn microsoft(log: Log) -> String {
         }
     });
     url
+}
+
+#[test]
+fn the_relay_is_asked_for_a_decision() {
+    let relay = microsoft(Log::default());
+    let ask = |inbox: &str, auth: &str| graph::decide(&format!("{relay}/teams/{inbox}"), auth, &json!({ "message": "hi" }));
+    assert_eq!(ask("mine", "token"), Ok(json!({ "answer": 0.5 })));
+    assert_eq!(ask("busy", "token"), Err("Too many decisions for now.".into()));
+    // The address is a secret.
+    assert!(!ask("mine", "other").unwrap_err().contains("mine"));
+    assert!(!graph::decide("http://127.0.0.1:9/teams/mine", "token", &Value::Null).unwrap_err().contains("mine"));
 }
 
 /// Takes connections and passes on the frames given to it.

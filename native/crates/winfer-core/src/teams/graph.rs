@@ -265,6 +265,27 @@ pub fn call(at: &Endpoints, access: &str, method: &str, path: &str, body: Option
     Err(if status == 429 || status >= 500 { Fail::Offline(format!("it answered {status}")) } else { Fail::Http(status, words) })
 }
 
+/// The decision model's numbers for `ask` (relay/src/decide.ts). Errors never name the address,
+/// which is the inbox's secret half, or quote the message.
+pub fn decide(hook: &str, auth: &str, ask: &Value) -> Result<Value, String> {
+    let once = || {
+        let mut res = agent().post(format!("{hook}/decide")).header("authorization", format!("Bearer {auth}")).send_json(ask).ok()?;
+        let status = res.status().as_u16();
+        Some((status, res.body_mut().read_to_string().ok()?))
+    };
+    let mut answer = once();
+    if answer.as_ref().is_none_or(|(status, _)| *status >= 500) {
+        std::thread::sleep(Duration::from_secs(1));
+        answer = once();
+    }
+    match answer {
+        Some((200, text)) => serde_json::from_str(&text).map_err(|_| "The decision model gave no clear answer.".into()),
+        Some((429, _)) => Err("Too many decisions for now.".into()),
+        Some((status, _)) => Err(format!("The decision model isn't available (the relay answered {status}).")),
+        None => Err("Couldn't reach the relay for the decision.".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

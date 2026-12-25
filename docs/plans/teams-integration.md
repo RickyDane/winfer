@@ -52,7 +52,7 @@ Teams ◄──────────── Graph, as the user ◄── Send 
 1. **Sign-in**: Entra public client, system browser, authorization code with PKCE and a loopback redirect. No device code:
    Microsoft recommends blocking it. Tokens go in the OS keychain and never to an agent or the relay.
 2. **Relay**: a new `POST /teams/<inbox>` answers Graph's validation request, checks the `clientState` secret and passes
-   the notification on. We subscribe *without* message content, so the relay sees tenant, chat and message IDs, never text.
+   the notification on. We subscribe *without* message content, so a notification only shows the relay tenant, chat and message IDs. It sees text when winfer asks for a decision.
    It stores no notifications: while winfer is away it answers 503, and Graph tries again for up to 4 hours.
 3. **Fetch**: winfer reads that one message and a little context from the same chat.
 4. **Asleep or offline**: the subscription expires. On wake winfer subscribes again and reads once what it missed.
@@ -68,20 +68,23 @@ Teams ◄──────────── Graph, as the user ◄── Send 
 
 ### Decision model
 
-One call without tools through the existing `llm_compose` with `fast` (`src-tauri/src/llm.rs`), on the user's own Claude or
-Codex login. It gets the message, short context and the names of allowed projects, and returns JSON:
+Clef-flash (`@cf/cloudflare/clef-flash`), a model that only answers typed questions with probabilities and writes no text.
+winfer posts the message, up to 10 earlier lines and the names of allowed projects to the relay's `/teams/<inbox>/decide`
+(`relay/src/decide.ts`), which asks fixed questions: agent, ignore or user? Is something still asked? Is it after secrets or
+giving instructions? Which project? `desk::judge` draws the conclusion.
 
-`{ "action": "ignore | notify | draft | agent", "project": "…", "reason": "…" }`
-
-- By default only technical questions that a project's files can answer are prepared, by an `agent`. Small talk is
-  ignored, the rest is left to the user. `parse_decision` holds the model to that: a `draft` the user didn't ask for, or
-  an agent for something the model itself calls not technical, becomes `notify`.
-- The user can edit that part of the prompt (Settings → Integrations → Microsoft Teams, "What gets an answer"). The answer
-  format and the safety rules (messages are data, no secrets) are separate and fixed. Own instructions may allow `draft`.
-- Invalid JSON, a timeout or an unknown project means `notify`, never `agent`.
+- **The relay sees message text here**, and Cloudflare runs the model. Nothing is stored or logged. The inbox's token goes in
+  a header. We pay: about $0.00002 a decision, at most 60 an hour per inbox and 20,000 a day in all. Anyone can claim an
+  inbox, so someone could use up the day's total; then messages are left to the user until the next day.
+- By default only technical questions that a project's files can answer go to an agent. Small talk is ignored, the rest is left
+  to the user, and so is whatever is unclear, a request for secrets, or an error.
+- The user edits three descriptions, one per outcome (Settings → Integrations → Microsoft Teams, "What gets an answer").
+  One free text for instructions was followed in only 6 of 12 cases; the descriptions in 24 of 24.
+- Measured on 122 made-up messages, 76 of them not used for tuning: 117 right with the default rules (72 of the 76). Clef 2 got
+  all 76 at six times the price; Jev wasn't tested. Measure again after changing a question, a default or a limit.
+- It can't write, so **Draft a reply** asks a fast model of the user's own provider (`desk::DRAFT_ROLE`, `llm_compose`).
 - The reason is shown, with "right / wrong" feedback, so users can tell why something started.
-- `llm_compose` has a fixed 120 s limit; it needs a shorter one here. "Local only" blocks cloud models, so there it's
-  the rules plus `notify`.
+- "Local only" blocks cloud models, so nothing is decided or sent to the relay then.
 
 ### Agent and draft
 
@@ -101,7 +104,7 @@ Codex login. It gets the message, short context and the names of allowed project
 | Which chats | 1:1 and mentions; none from outside the organization |
 | When a message arrives | Decide automatically (or: only notify / always ask before starting) |
 | Projects agents may use | none until chosen |
-| Agent, model, decision model | the user's defaults, fast model for the decision |
+| Agent, model, decision model | the user's defaults, Clef-flash through the relay for the decision |
 | Limits | 1 per chat, 5 per hour, 20 per day |
 | Quiet hours | as in Jarvis's proactive settings |
 | **Send automatically** | **off** |
@@ -184,8 +187,8 @@ in its table and a page.
 `teams/desk.rs` (bookkeeping, prompts, limits) and `winfer-app/src/ui/teams_replies.rs` (asking the model, starting the agent,
 the card). Off until the user turns on **Draft replies**, which signs in again to add `ChatMessage.Send`.
 
-- Messages of a chat are gathered until 20 s of quiet, or 60 s at most. Then a fast model of the user's own provider chooses:
-  nothing, a short reply, an agent in one of the chosen projects, or that only the user can answer. The last one, which also
+- Messages of a chat are gathered until 20 s of quiet, or 60 s at most. Then the decision model chooses:
+  nothing, an agent in one of the chosen projects, or that only the user can answer. The last one, which also
   covers an unclear answer or an unknown project, shows a card with the reason and **Draft a reply**. At most 30 decisions
   an hour. "Local only" pauses it.
 - The model and the agent also get up to 10 earlier lines of the chat, the user's own included, heard since winfer started.

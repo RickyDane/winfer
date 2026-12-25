@@ -4,7 +4,7 @@
 // Frames are end-to-end encrypted; the relay never sees plaintext.
 // Beside them, `/teams/<inbox>` takes Microsoft Graph's notifications (teams.ts).
 import { DurableObject } from "cloudflare:workers";
-import { teamsRequest } from "./teams";
+import { decideRequest, teamsRequest } from "./teams";
 
 export { TeamsInbox } from "./teams";
 
@@ -75,6 +75,8 @@ export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/install.sh") return installScript();
+    const decision = url.pathname.match(/^\/teams\/([^/]+)\/decide$/);
+    if (decision) return decideRequest(request, env, decision[1]);
     const teams = url.pathname.match(/^\/teams\/([^/]+)\/?$/);
     if (teams) return teamsRequest(request, env, teams[1]);
     const match = url.pathname.match(/^\/r\/([^/]+)\/?$/);

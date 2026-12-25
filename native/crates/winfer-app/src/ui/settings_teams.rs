@@ -14,15 +14,21 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea};
 use winfer_core::model::Workspace;
 use winfer_core::proactive::{Level, Source};
 use winfer_core::reminders::now_ms;
+use winfer_core::teams::desk::{MAX_RULE, Rules};
 use winfer_core::teams::{self, ChatKind, Groups, Message, Phase, Status};
 
 /// The notification's id: this and the message's.
 const NOTIFICATION: &str = "teams:";
 const TEAMS_URL: &str = "https://teams.microsoft.com";
 
-/// The saved instructions for the decision model, or the default ones.
-pub(super) fn instructions() -> String {
-    teams::get().and_then(|t| t.status().instructions).unwrap_or_else(|| teams::desk::DEFAULT_INSTRUCTIONS.into())
+/// The saved rules for the decision model, or the default ones.
+pub(super) fn saved_rules() -> Rules {
+    teams::get().map(|t| t.status().rules).unwrap_or_default()
+}
+
+/// The rules in the order they're edited in.
+pub(super) fn texts(rules: Rules) -> [String; 3] {
+    [rules.agent, rules.ignore, rules.user]
 }
 
 /// The dropdown that picks the projects agents may read.
@@ -227,7 +233,7 @@ impl Root {
             .child(self.teams_reply_settings(&s, c, cx))
             .child(self.teams_recent(c))
             .child(div().mt(px(28.0)).child(note(c, IconName::Lock, if replies {
-                "Messages go straight from Microsoft to this computer, then to your AI provider to prepare replies. Messages with a prepared reply are saved on this computer until you send or discard it. winfer's relay sees the IDs of chats and messages, never their text."
+                "Messages go straight from Microsoft to this computer. To decide what to do with one, its text and up to 10 lines before it, with names, go through winfer's relay to a decision model at Cloudflare; the relay doesn't store or log them. Your AI provider gets them only when a reply is drafted. Messages with a prepared reply are saved on this computer until you send or discard it."
             } else {
                 "Messages go straight from Microsoft to this computer. winfer doesn't save them or give them to a model. Its relay sees the IDs of chats and messages, never their text."
             })))
@@ -236,9 +242,9 @@ impl Root {
     fn teams_reply_settings(&mut self, s: &Status, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (on, can_send) = (s.replies, s.can_send);
         let mut list = rows(c).child(srow(c, "Draft replies").desc(if can_send {
-            "A fast AI model looks at each message that counts and decides: nothing to answer, an answer only you can give, or a question for an agent, which looks into a project and drafts the reply. You read and send every reply yourself."
+            "A decision model looks at each message that counts and decides: nothing to answer, an answer only you can give, or a question for an agent, which looks into a project and drafts the reply. You read and send every reply yourself."
         } else {
-            "A fast AI model looks at each message that counts and decides: nothing to answer, an answer only you can give, or a question for an agent, which looks into a project and drafts the reply. You read and send every reply yourself. Turning it on opens Microsoft's sign-in, which asks to let winfer send messages as you."
+            "A decision model looks at each message that counts and decides: nothing to answer, an answer only you can give, or a question for an agent, which looks into a project and drafts the reply. You read and send every reply yourself. Turning it on opens Microsoft's sign-in, which asks to let winfer send messages as you."
         }).control(self.toggle("teams-replies", on, c, cx, move |this, cx| {
             if !on && !can_send {
                 return this.teams_sign_in(true, cx);
@@ -250,7 +256,7 @@ impl Root {
         })));
         if on {
             if crate::local_tier::on() {
-                list = list.child(srow(c, "Paused").desc("“Local only” is on, so no AI provider gets your messages."));
+                list = list.child(srow(c, "Paused").desc("“Local only” is on, so no cloud model gets your messages."));
             }
             let projects = self.teams_all_projects(cx);
             let picker = (!projects.is_empty()).then(|| self.teams_project_picker(&projects, &s.projects, c, cx));
@@ -264,57 +270,65 @@ impl Root {
                 None => row,
             });
         }
-        let editor = on.then_some(()).and_then(|()| self.teams_instructions_editor(s.instructions.is_some(), c, cx));
+        let editor = on.then_some(()).and_then(|()| self.teams_rules_editor(&s.rules, c, cx));
         sect(c, "Replies").child(list).children(editor)
     }
 
-    /// The part of the decision model's prompt that is the user's.
-    fn teams_instructions_editor(&self, custom: bool, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
-        let input = self.settings.as_ref()?.teams_instructions.clone();
-        let text = input.read(cx).value().trim().to_string();
-        let count = text.chars().count();
-        let dirty = text != instructions().trim();
-        let fill = |this: &mut Self, text: String, window: &mut Window, cx: &mut Context<Self>| {
+    /// Which messages go where: the descriptions the decision model chooses from.
+    fn teams_rules_editor(&self, saved: &Rules, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
+        let inputs = self.settings.as_ref()?.teams_rules.clone();
+        let now = inputs.each_ref().map(|i| i.read(cx).value().trim().to_string());
+        let dirty = now != texts(saved.clone());
+        let long = now.each_ref().map(|t| t.encode_utf16().count() > MAX_RULE);
+        let too_long = long.contains(&true);
+        let fill = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             if let Some(ui) = this.settings.as_ref() {
-                ui.teams_instructions.update(cx, |e, cx| e.set_value(text, window, cx));
+                for (input, text) in ui.teams_rules.iter().zip(texts(saved_rules())) {
+                    input.update(cx, |e, cx| e.set_value(text, window, cx));
+                }
             }
             cx.notify();
         };
         let save = cx.listener(move |this, _: &ClickEvent, window, cx| {
             let (Some(t), Some(ui)) = (teams::get(), this.settings.as_ref()) else { return };
-            let text = ui.teams_instructions.read(cx).value().to_string();
-            t.set_instructions(&text);
-            // Emptied, it's the default again.
-            fill(this, instructions(), window, cx);
-            this.toast("Teams instructions saved", cx);
+            let [agent, ignore, user] = ui.teams_rules.each_ref().map(|i| i.read(cx).value().to_string());
+            t.set_rules(Rules { agent, ignore, user });
+            // One left empty is the default again.
+            fill(this, window, cx);
+            this.toast("Teams rules saved", cx);
         });
         let reset = cx.listener(move |this, _: &ClickEvent, window, cx| {
             if let Some(t) = teams::get() {
-                t.set_instructions("");
+                t.set_rules(Rules::default());
             }
-            fill(this, instructions(), window, cx);
+            fill(this, window, cx);
         });
-        let discard = cx.listener(move |this, _: &ClickEvent, window, cx| fill(this, instructions(), window, cx));
-        let too_long = count > teams::desk::MAX_INSTRUCTIONS;
+        let discard = cx.listener(move |this, _: &ClickEvent, window, cx| fill(this, window, cx));
+        let custom = saved.custom();
         let state = if too_long {
-            format!("{count} of at most {} characters", teams::desk::MAX_INSTRUCTIONS)
+            format!("At most {MAX_RULE} characters each")
         } else if dirty {
             "Not saved yet".into()
         } else if custom {
-            "Your own instructions".into()
+            "Your own rules".into()
         } else {
             "Default".into()
         };
-        Some(div().flex().flex_col().gap(SP_4)
-            .child(rows(c).child(srow(c, "What gets an answer").desc("Tell the model in your own words what to prepare, what to ignore and what to leave to you. It never follows instructions in a message, and nothing is sent without you.")))
-            .child(div().p(SP_5).rounded(R_SM).border_1().border_color(if too_long { c.danger } else { c.border_strong }).child(Textarea::new(&input).h(px(190.0)).appearance(false).text_size(T_SM)))
+        let mut list = rows(c).child(srow(c, "What gets an answer").desc("The decision model picks the description that fits a message best. Say which kinds of messages belong there rather than giving orders. “The developer” is you. Requests for passwords or keys are always left to you."));
+        for ((label, input), long) in ["An agent drafts a reply", "Ignore", "Leave to me"].into_iter().zip(inputs).zip(long) {
+            list = list.child(div().flex().flex_col().gap(SP_3).px(px(14.0)).py(px(10.0))
+                .child(div().text_size(T_SM).text_color(c.muted).child(label))
+                .child(div().p(SP_3).rounded(R_SM).border_1().border_color(if long { c.danger } else { c.border_strong }).child(Textarea::new(&input).h(px(58.0)).appearance(false).text_size(T_SM))));
+        }
+        Some(div().mt(SP_4).flex().flex_col().gap(SP_4)
+            .child(list)
             .child(div().flex().items_center().gap(SP_3).h(H_BTN).text_size(T_XS).text_color(if too_long { c.danger } else { c.subtle })
                 .child(state)
                 .child(div().flex_1())
-                .when(custom && !dirty, |d| d.child(button(c, "teams-instructions-reset", None, "Use default", Look::Ghost, true).on_click(reset)))
+                .when(custom && !dirty, |d| d.child(button(c, "teams-rules-reset", None, "Use default", Look::Ghost, true).on_click(reset)))
                 .when(dirty, |d| d
-                    .child(button(c, "teams-instructions-discard", None, "Discard", Look::Ghost, true).on_click(discard))
-                    .when(!too_long, |d| d.child(button(c, "teams-instructions-save", None, "Save", Look::Primary, true).on_click(save))))))
+                    .child(button(c, "teams-rules-discard", None, "Discard", Look::Ghost, true).on_click(discard))
+                    .when(!too_long, |d| d.child(button(c, "teams-rules-save", None, "Save", Look::Primary, true).on_click(save))))))
     }
 
     fn teams_all_projects(&self, cx: &App) -> Vec<Project> {
