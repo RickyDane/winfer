@@ -902,7 +902,7 @@ impl Tracker {
         if method == "Target.activateTarget" {
             return v["params"]["targetId"].as_str().map(String::from);
         }
-        if !acts(method) || reads_title(&v) {
+        if !acts(method) || lists_tabs(&v) {
             return None;
         }
         match v["sessionId"].as_str() {
@@ -937,15 +937,20 @@ fn acts(method: &str) -> bool {
         )
 }
 
-/// Playwright's `page.title()`, which Playwright MCP calls on every open tab after each tool call
-/// (for the "Open tabs" list in its answer): reading a background tab's title isn't using it.
-/// It goes through Playwright's utility script, with the function's source as an argument.
-fn reads_title(v: &Value) -> bool {
+/// Playwright MCP calls `page.title()` on every open tab after each tool call (for the "Open tabs"
+/// list in its answer): reading a background tab's title isn't using it, nor is setting up
+/// Playwright's utility script, which the first read in a page does. The read goes through that
+/// script, with the function's source written into the call (Playwright before 1.6x passed it as
+/// an argument).
+fn lists_tabs(v: &Value) -> bool {
     let is_title = |s: &str| s.chars().filter(|c| !c.is_whitespace()).eq("()=>document.title".chars());
     let params = &v["params"];
     match v["method"].as_str() {
-        Some("Runtime.callFunctionOn") => params["arguments"].as_array().is_some_and(|args| args.iter().any(|a| a["value"].as_str().is_some_and(is_title))),
-        Some("Runtime.evaluate") => params["expression"].as_str().is_some_and(|e| e.trim() == "document.title"),
+        Some("Runtime.callFunctionOn") => {
+            params["functionDeclaration"].as_str().is_some_and(|f| f.contains(r#"utilityScript.evaluate(true, true, "() => document.title","#))
+                || params["arguments"].as_array().is_some_and(|args| args.iter().any(|a| a["value"].as_str().is_some_and(is_title)))
+        }
+        Some("Runtime.evaluate") => params["expression"].as_str().is_some_and(|e| e.trim() == "document.title" || e.contains("new (module.exports.UtilityScript())")),
         _ => false,
     }
 }
@@ -989,6 +994,15 @@ mod tests {
             "arguments": [{ "objectId": "1" }, { "value": true }, { "value": true }, { "value": false }, { "value": "() => document.title" }, { "value": 0 }],
         } });
         assert_eq!(t.command(&title.to_string()), None);
+        let title = serde_json::json!({ "id": 4, "sessionId": "S1", "method": "Runtime.callFunctionOn", "params": {
+            "functionDeclaration": r#"(utilityScript, ...handles) => utilityScript.evaluate(true, true, "() => document.title", [{"v":"undefined"}], handles)"#,
+            "arguments": [{ "objectId": "1" }],
+        } });
+        assert_eq!(t.command(&title.to_string()), None);
+        let setup = serde_json::json!({ "id": 5, "sessionId": "S1", "method": "Runtime.evaluate", "params": {
+            "expression": "(() => { const module = {}; return new (module.exports.UtilityScript())(globalThis, false); })();",
+        } });
+        assert_eq!(t.command(&setup.to_string()), None);
         // Unknown sessions and detached ones don't.
         t.event(&serde_json::json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": "S1" } }).to_string());
         assert_eq!(t.command(&command("Input.dispatchKeyEvent", Some("S1"))), None);
@@ -1311,6 +1325,88 @@ const { chromium } = require(process.argv[3]);
             let names: Vec<&str> = b_cookies["cookies"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
             assert_eq!(names, ["other"]);
             assert!(chrome::ws_url(launched.port).is_some(), "closing Playwright left the shared browser running");
+        });
+    }
+
+    /// Real Playwright MCP through the proxy, with three tabs open: what it does in one of them
+    /// counts for that one alone, though it lists them all after each tool call. Opt-in: set
+    /// `WINFER_PLAYWRIGHT_MCP` to `@playwright/mcp`'s `cli.js` (e.g. in the npx cache).
+    #[test]
+    #[ignore]
+    fn playwright_mcp_uses_only_the_tab_it_works_in() {
+        use super::super::chrome;
+        let Some(cli) = std::env::var_os("WINFER_PLAYWRIGHT_MCP") else {
+            eprintln!("WINFER_PLAYWRIGHT_MCP not set; skipping");
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!("winfer-mcp-{:x}", rand::random::<u32>()));
+        let exe = chrome::find(&tmp.join("managed")).expect("a Chrome (WINFER_CHROME)");
+        let launched = chrome::launch(&exe, &tmp.join("profile")).unwrap();
+        let _guard = chrome::ChromeGuard(launched.child);
+        chrome::wait_ws_url(launched.port, Duration::from_secs(45)).unwrap();
+        let script = tmp.join("agent.js");
+        std::fs::write(
+            &script,
+            r#"
+const { spawn } = require('child_process');
+const mcp = spawn(process.execPath, [process.argv[3], '--cdp-endpoint', process.argv[2]], { stdio: ['pipe', 'pipe', 'inherit'], cwd: __dirname });
+const waiting = new Map();
+require('readline').createInterface({ input: mcp.stdout }).on('line', line => {
+  const message = JSON.parse(line);
+  waiting.get(message.id)?.(message);
+});
+let id = 0;
+const call = (method, params) => new Promise(done => {
+  waiting.set(++id, done);
+  mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+});
+const tool = async (name, args) => {
+  const { result, error } = await call('tools/call', { name, arguments: args });
+  if (error || result.isError) throw new Error(JSON.stringify(error || result));
+};
+(async () => {
+  await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+  mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+  // A page that takes longer than a tab's setup: the tabs are listed after it.
+  const server = require('http').createServer((_, res) => setTimeout(() => res.end('<title>used</title><button>go</button>'), 3000));
+  await new Promise(listening => server.listen(0, '127.0.0.1', listening));
+  await tool('browser_navigate', { url: `http://127.0.0.1:${server.address().port}/` });
+  await tool('browser_snapshot', {});
+  server.close();
+  mcp.kill();
+  process.exit(0);
+})().catch(e => { console.error(e); mcp.kill(); process.exit(1); });
+"#,
+        )
+        .unwrap();
+
+        tauri::async_runtime::block_on(async {
+            let side = TestSide::new(launched.port).await;
+            for page in ["a", "b", "c"] {
+                side.new_tab(format!("data:text/html,{page}")).await.unwrap();
+            }
+            let acted = Arc::new(Mutex::new((HashSet::new(), HashSet::new())));
+            let seen = acted.clone();
+            let proxy = Listener::bind().unwrap().serve(
+                side,
+                Arc::new(move |a: Activity| match a {
+                    Activity::Acted(target, _) => {
+                        seen.lock().unwrap().0.insert(target.to_string());
+                    }
+                    Activity::Navigated(target) => {
+                        seen.lock().unwrap().1.insert(target.to_string());
+                    }
+                    _ => {}
+                }),
+            );
+            let url = format!("http://127.0.0.1:{}", proxy.port);
+            let out = tauri::async_runtime::spawn_blocking(move || std::process::Command::new("node").arg(&script).arg(url).arg(cli).output().unwrap())
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let (acted, navigated) = &*acted.lock().unwrap();
+            assert_eq!(navigated.len(), 1);
+            assert_eq!(acted, navigated);
         });
     }
 
