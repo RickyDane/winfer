@@ -72,7 +72,7 @@ fn notify_user(state: &mut impl Cell, id: &str, status: AgentStatus, message: Op
     }
     let s = state.get();
     let Some(pane) = s.pane(id) else { return };
-    if window_focused() && s.focused_pane_id.as_deref() == Some(id) {
+    if window_focused() && s.looked_at_pane_id() == Some(id) {
         return;
     }
     if status == AgentStatus::NeedsInput && !pane.outside && s.auto_approve.contains(&pane.provider) {

@@ -1362,7 +1362,7 @@ impl Root {
     pub(super) fn next_attention(&mut self, cx: &mut Context<Self>) -> Option<Pane> {
         let s = self.state.read(cx);
         let in_home = s.view() == View::Home;
-        let mut focused = s.focused_pane_id.clone();
+        let mut focused = s.looked_at_pane_id().map(str::to_string);
         // With Home open, the active pane is whichever agent chat Home currently shows (if any).
         if in_home {
             focused = self.home_shown_pane(cx);

@@ -673,6 +673,28 @@ impl Root {
             .or_else(|| self.overview_main_pane_id_readonly(task, cx))
     }
 
+    /// Tells the state which pane the selected tile shows if it's drawn as a thread, so that pane
+    /// counts as looked at (`AppState::looked_at_pane_id`). Only while tiles are on screen, and in
+    /// the project tab only the open project's.
+    pub(super) fn sync_tile_pane(&mut self, cx: &mut Context<Self>) {
+        let s = self.state.read(cx);
+        let shown = s.focused_pane_id.clone().filter(|_| matches!(s.view(), View::Overview | View::Workspace)).and_then(|tile| {
+            let pane = self.overview_active_pane_id(&self.focused_thread_tile(&tile, cx)?, cx)?;
+            let here = s.view() == View::Overview || s.pane(&pane)?.workspace_id == s.active_workspace_id;
+            here.then_some((tile, pane))
+        });
+        if s.tile_pane == shown {
+            return;
+        }
+        let looking = crate::status::window_focused();
+        self.state.update(cx, |s, cx| {
+            s.tile_pane = shown;
+            if looking && s.see_focused_pane() {
+                cx.notify();
+            }
+        });
+    }
+
     /// Handles `Command::Close` (e.g. `Mod+W`) when a thread tile is focused in Overview:
     /// closes only the drilled-in sub-thread when drilled, or opens the close-thread confirmation
     /// dialog when on Main (never silently cancelling the task or killing hidden sub-threads).
