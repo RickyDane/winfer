@@ -233,6 +233,9 @@ impl Root {
             if let Value::Array(tools) = &mut list {
                 tools.extend(super::connect_ui::agent_tools());
                 tools.extend(super::schedule::agent_tools());
+                if winfer_core::teams::get().is_some_and(|t| t.connected()) {
+                    tools.push(winfer_core::teams::desk::compose_tool());
+                }
                 // A WinferCode thread splits its user's independent tasks into threads.
                 if super::split_threads::offered(self.split_caller(pane_id, cx)) {
                     tools.push(super::split_threads::tool());
@@ -290,6 +293,14 @@ impl Root {
             && let Some(target) = self.read_target(pane_id, a, cx)
         {
             self.read_later(call, pane_id, a, target, wait, window, cx);
+            return Outcome::Later;
+        }
+        if tool == winfer_core::teams::desk::COMPOSE {
+            // Shown in the chat it was asked for in, so that has to be here.
+            if home.is_none() && self.state.read(cx).pane(pane_id).is_none_or(|p| p.remote.is_some()) {
+                return Outcome::Done(Err("Only for agents on this machine.".into()));
+            }
+            self.tool_teams_compose(call, pane_id, a, cx);
             return Outcome::Later;
         }
         if super::memory_ui::is_tool(tool) {

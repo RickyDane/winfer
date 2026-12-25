@@ -10,7 +10,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::rules::{ChatKind, Message};
+use super::rules::{ChatKind, Message, Recipient};
 
 /// People write in several short messages: this much quiet comes first...
 pub const QUIET_MS: i64 = 20_000;
@@ -20,6 +20,8 @@ const HOUR_MS: i64 = 3_600_000;
 const AGENTS_PER_HOUR: usize = 5;
 const AGENTS_PER_DAY: usize = 20;
 const DECISIONS_PER_HOUR: usize = 30;
+/// Messages an agent drafted that may wait for the user at once.
+const OUTGOING: usize = 20;
 /// Messages kept per chat.
 const KEEP: usize = 10;
 const MAX_TEXT: usize = 10_000;
@@ -78,6 +80,14 @@ pub struct Line {
 /// How the user's own lines are signed for a model.
 const USER: &str = "the developer";
 
+/// Who a message goes to that answers none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outgoing {
+    pub to: String,
+    /// Opens the chat in Teams; may be empty.
+    pub link: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Item {
@@ -86,6 +96,10 @@ pub struct Item {
     pub kind: ChatKind,
     pub external: bool,
     pub messages: Vec<Message>,
+    /// Set for a message the user asked one of their own agents for. It has no `messages`, and what
+    /// comes in for the chat meanwhile has its own item.
+    #[serde(default)]
+    pub outgoing: Option<Outgoing>,
     /// What was said before them.
     #[serde(default)]
     before: Vec<Line>,
@@ -110,6 +124,9 @@ pub struct Item {
 impl Item {
     /// Who the reply goes to, for the card.
     pub fn to(&self) -> String {
+        if let Some(o) = &self.outgoing {
+            return o.to.clone();
+        }
         let from = self.messages.last().map_or("Someone", |m| m.from.as_str());
         match self.kind {
             ChatKind::Direct => from.to_string(),
@@ -314,6 +331,21 @@ pub fn tool() -> Value {
     })
 }
 
+/// The tool the user's own agents draft a message with, while Teams is connected.
+pub const COMPOSE: &str = "draft_teams_message";
+
+pub fn compose_tool() -> Value {
+    json!({
+        "name": COMPOSE,
+        "description": "Draft a Microsoft Teams message for the user, when they ask you to write to someone in Teams. This does NOT send it, and you can't: the draft appears in winfer, where the user reads, edits, sends or discards it. Never say it was sent. Works for the user's existing chats (a person, a group, a meeting). Call it again with the same recipient to replace the draft.",
+        "inputSchema": { "type": "object", "properties": {
+            "to": { "type": "string", "description": "The person's name or email address, or the group chat's name, as the user said it" },
+            "text": { "type": "string", "description": "The message, plain text, written as the user" }
+        }, "required": ["to", "text"] },
+        "annotations": { "readOnlyHint": true }
+    })
+}
+
 /// A reply as it may be sent: no control or reordering characters, not empty, not endless.
 pub fn clean(text: &str) -> Option<String> {
     let text = super::rules::line_safe(&text.replace("\r\n", "\n")).trim().to_string();
@@ -377,6 +409,12 @@ impl Desk {
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.clear_replies();
+    }
+
+    /// Without the messages the user asked for themselves.
+    pub fn clear_replies(&mut self) {
+        self.items.retain(|i| i.outgoing.is_some());
         self.said.clear();
         self.threads.clear();
         self.ended.clear();
@@ -436,11 +474,32 @@ impl Desk {
         more
     }
 
+    /// A message an agent in the user's own chat (`pane`) drafted for them. Nothing goes out: it waits
+    /// for the user like a reply. Drafted again for the same chat, it's replaced.
+    pub fn propose(&mut self, to: &Recipient, pane: &str, text: &str, now: i64) -> Result<Item, String> {
+        let text = clean(text).ok_or_else(|| format!("The message is empty or longer than {MAX_TEXT} characters."))?;
+        let mine = |i: &&mut Item| i.outgoing.is_some() && i.chat == to.chat && i.pane.as_deref() == Some(pane) && matches!(i.step, Step::Draft | Step::Failed(_));
+        if let Some(i) = self.items.iter_mut().find(mine) {
+            (i.text, i.step, i.last) = (text, Step::Draft, now);
+            return Ok(i.clone());
+        }
+        if self.items.iter().filter(|i| i.outgoing.is_some()).count() >= OUTGOING {
+            return Err(format!("{OUTGOING} drafted messages wait for the user already. They have to send or discard some first."));
+        }
+        let item = Item {
+            id: super::graph::random::<9>(), chat: to.chat.clone(), kind: to.kind, external: to.external, messages: Vec::new(),
+            outgoing: Some(Outgoing { to: to.label(), link: to.link.clone() }), before: Vec::new(), wanted: false, reason: String::new(),
+            text, step: Step::Draft, pane: Some(pane.to_string()), newer: false, fresh: Vec::new(), since: now, last: now,
+        };
+        self.items.push(item.clone());
+        Ok(item)
+    }
+
     /// Takes a message; the item's id.
     pub fn add(&mut self, m: &Message, now: i64) -> String {
         let before = self.said.get(&m.chat).cloned().unwrap_or_default();
         self.say(&m.chat, &m.from, &m.text);
-        if let Some(i) = self.items.iter_mut().find(|i| i.chat == m.chat) {
+        if let Some(i) = self.items.iter_mut().find(|i| i.chat == m.chat && i.outgoing.is_none()) {
             i.messages.push(m.clone());
             let extra = i.messages.len().saturating_sub(KEEP);
             i.messages.drain(..extra);
@@ -457,7 +516,7 @@ impl Desk {
         }
         let id = super::graph::random::<9>();
         self.items.push(Item {
-            id: id.clone(), chat: m.chat.clone(), kind: m.kind, external: m.external, messages: vec![m.clone()], before, wanted: false,
+            id: id.clone(), chat: m.chat.clone(), kind: m.kind, external: m.external, messages: vec![m.clone()], outgoing: None, before, wanted: false,
             reason: String::new(), text: String::new(), step: Step::Gathering, pane: None, newer: false, fresh: Vec::new(), since: now, last: now,
         });
         id
@@ -474,7 +533,7 @@ impl Desk {
 
     /// Decides again, with everything written since, because the user wants a draft.
     pub fn redo(&mut self, id: &str, now: i64) -> Option<Item> {
-        let i = self.get_mut(id).filter(|i| matches!(i.step, Step::Draft | Step::Failed(_) | Step::ForUser))?;
+        let i = self.get_mut(id).filter(|i| i.outgoing.is_none() && matches!(i.step, Step::Draft | Step::Failed(_) | Step::ForUser))?;
         i.wanted = true;
         self.start_deciding(id, now)
     }
@@ -552,7 +611,7 @@ impl Desk {
 
     /// An agent hands over its draft; it's told what's wrong otherwise.
     pub fn submit(&mut self, pane: &str, text: &str) -> Result<Item, String> {
-        let i = self.items.iter_mut().find(|i| i.pane.as_deref() == Some(pane)).ok_or("This reply isn't needed anymore: the user answered or dismissed it. You're done.")?;
+        let i = self.items.iter_mut().find(|i| i.outgoing.is_none() && i.pane.as_deref() == Some(pane)).ok_or("This reply isn't needed anymore: the user answered or dismissed it. You're done.")?;
         if matches!(i.step, Step::Sending | Step::Unsure(_)) {
             return Err("The user is already sending a reply. You're done.".into());
         }
@@ -568,14 +627,14 @@ impl Desk {
         true
     }
 
-    /// The user wrote in the chat themselves: what was prepared for it is moot. False when that was
-    /// a reply sent from here.
+    /// The user wrote in the chat themselves: the reply prepared for it is moot (a message they had
+    /// drafted isn't). False when that was one sent from here.
     pub fn answered(&mut self, chat: &str, message: &str, text: &str) -> bool {
         if self.sent.iter().any(|s| s == message) || self.items.iter().any(|i| i.chat == chat && i.step == Step::Sending) {
             return false;
         }
         self.say(chat, USER, text);
-        let Some(id) = self.items.iter().find(|i| i.chat == chat).map(|i| i.id.clone()) else { return false };
+        let Some(id) = self.items.iter().find(|i| i.chat == chat && i.outgoing.is_none()).map(|i| i.id.clone()) else { return false };
         self.finish(&id, Done::Answered);
         true
     }
@@ -636,6 +695,39 @@ mod tests {
         let id = d.add(&message("busy", "1"), 0);
         d.add(&message("busy", "2"), 59_000);
         assert!(d.take_ready(&id, 60_000).is_some());
+    }
+
+    #[test]
+    fn a_drafted_message_stays_apart_from_replies() {
+        let mut d = Desk::default();
+        let chats = json!({ "value": [{ "id": "c", "chatType": "oneOnOne", "members": [{ "userId": "ada", "displayName": "Ada" }] }] });
+        let ada = super::super::rules::recipients(&chats, &Default::default()).remove(0);
+        let first = d.propose(&ada, "mine", "Hello", 0).unwrap();
+        let again = d.propose(&ada, "mine", "Hello Ada", 0).unwrap();
+        assert_eq!((again.id.as_str(), again.text.as_str(), again.to()), (first.id.as_str(), "Hello Ada", "Ada".to_string()));
+        assert!(d.propose(&ada, "mine", " ", 0).is_err());
+        // What Ada writes meanwhile is looked at as always, and answering it leaves the draft.
+        let id = d.add(&message("c", "1"), 0);
+        assert_ne!(id, first.id);
+        assert!(d.take_ready(&id, QUIET_MS).is_some());
+        assert!(d.answered("c", "typed", "in Teams"));
+        assert_eq!(d.items().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), [first.id.as_str()]);
+        assert!(d.redo(&first.id, 0).is_none() && d.submit("mine", "x").is_err());
+        // While one is being sent, another draft doesn't change it.
+        assert_eq!(d.sending(&first.id, "Hello Ada"), Ok("c".into()));
+        assert_ne!(d.propose(&ada, "mine", "More", 0).unwrap().id, first.id);
+        d.sent(&first.id, Some("m"));
+        assert!(!d.answered("c", "m", "Hello Ada"));
+        for n in d.items().len()..OUTGOING {
+            d.propose(&ada, &format!("p{n}"), "x", 0).unwrap();
+        }
+        assert!(d.propose(&ada, "one more", "x", 0).is_err());
+        // Turning replies off keeps what the user asked for; signing out doesn't.
+        d.add(&message("c", "2"), 0);
+        d.clear_replies();
+        assert_eq!(d.items().len(), OUTGOING);
+        d.clear();
+        assert!(d.items().is_empty());
     }
 
     #[test]

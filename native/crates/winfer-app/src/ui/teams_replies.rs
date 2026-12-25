@@ -65,6 +65,11 @@ fn nav_words(items: &[Item]) -> Option<(usize, bool, String)> {
     let from = |i: &Item| i.messages.last().map_or("Someone".to_string(), |m| m.from.clone());
     let words = match (waiting.as_slice(), busy.as_slice()) {
         ([], []) => return None,
+        ([i], _) if i.outgoing.is_some() => match i.step {
+            Step::Unsure(_) => format!("Check message to {}", i.to()),
+            Step::Failed(_) => format!("Not sent to {}", i.to()),
+            _ => format!("Draft to {}", i.to()),
+        },
         ([i], _) => match i.step {
             _ if i.newer => format!("{} wrote more", from(i)),
             Step::Draft => format!("Reply to {} ready", from(i)),
@@ -75,10 +80,12 @@ fn nav_words(items: &[Item]) -> Option<(usize, bool, String)> {
         ([], [i]) => match i.step {
             Step::Gathering => format!("New from {}", from(i)),
             Step::Deciding => format!("Checking: {}", from(i)),
+            Step::Sending if i.outgoing.is_some() => format!("Sending to {}", i.to()),
             Step::Sending => format!("Sending to {}", from(i)),
             _ => format!("Drafting for {}", from(i)),
         },
         ([], many) => format!("{} new messages", many.len()),
+        (many, _) if many.iter().any(|i| i.outgoing.is_some()) => format!("{} messages need you", many.len()),
         (many, _) => format!("{} chats need you", many.len()),
     };
     Some((waiting.len(), !busy.is_empty(), words))
@@ -110,7 +117,7 @@ fn draft(providers: Vec<String>, item: &Item, projects: &[String]) -> Result<Dec
 #[cfg(test)]
 mod tests {
     use super::{Action, Decision, Item, Step, draft, nav_words};
-    use winfer_core::teams::desk::Desk;
+    use winfer_core::teams::desk::{Desk, Outgoing};
     use winfer_core::teams::{ChatKind, Message};
 
     #[test]
@@ -131,6 +138,11 @@ mod tests {
         assert_eq!(says(&[more.clone()]), Some((1, false, "Reply to Ada ready".into())));
         more.newer = true;
         assert_eq!(says(&[more]), Some((1, false, "Ada wrote more".into())));
+        let mut own = item("", Step::Draft);
+        own.messages.clear();
+        own.outgoing = Some(Outgoing { to: "Bob".into(), link: String::new() });
+        assert_eq!(says(&[own.clone()]), Some((1, false, "Draft to Bob".into())));
+        assert_eq!(says(&[own, item("Ada", Step::ForUser)]), Some((2, false, "2 messages need you".into())));
     }
 
     /// The prompt for asked-for drafts against real models: `WINFER_TEAMS_LIVE=claude cargo test -p winfer-app teams_replies -- --ignored --nocapture`.
@@ -317,6 +329,28 @@ impl Root {
         Ok("The user has the draft now and decides whether to send it. You're done.".into())
     }
 
+    /// `draft_teams_message`, for the user's own agents while Teams is connected. It only drafts:
+    /// sending is the user's click. Answers `call` once the chat is found.
+    pub(super) fn tool_teams_compose(&mut self, call: &str, pane: &str, a: &Value, cx: &mut Context<Self>) {
+        let (call, pane) = (call.to_string(), pane.to_string());
+        let arg = |name: &str| a[name].as_str().unwrap_or_default().to_string();
+        let (to, text) = (arg("to"), arg("text"));
+        let made = cx.background_spawn(async move { teams::get().ok_or("The Teams connection isn't running.")?.propose(&pane, &to, &text) });
+        cx.spawn(async move |this, cx| {
+            let result = made.await.map(|item| {
+                let _ = this.update(cx, |this, cx| {
+                    this.teams_say_waiting(&item.id, cx);
+                    cx.notify();
+                });
+                let may = teams::get().is_some_and(|t| t.status().can_send);
+                let how = if may { "" } else { " winfer may not send in Teams yet: for that, they turn on Draft replies in Settings → Integrations → Microsoft Teams." };
+                format!("Drafted for {}, NOT sent. The user sees it in winfer and decides whether to send it.{how}", item.to())
+            });
+            super::agent_api::respond(&call, result.is_ok(), result.unwrap_or_else(|e| e));
+        })
+        .detach();
+    }
+
     /// The agent in `pane` stopped.
     pub(super) fn teams_agent_ended(&mut self, pane: &str, cx: &mut Context<Self>) {
         if self.started_outside(pane, cx) && teams::get().is_some_and(|t| t.desk(|d| d.agent_ended(pane))) {
@@ -476,11 +510,14 @@ impl Root {
         let editing = self.teams_edit.as_ref().filter(|(of, _)| *of == item.id).map(|(_, input)| input.clone());
         let text = editing.as_ref().map_or_else(|| item.text.clone(), |i| i.read(cx).value().to_string());
         let title = match &item.step {
+            Step::Sending => format!("Sending to {}…", item.to()),
+            Step::Failed(_) if item.outgoing.is_some() => format!("Not sent to {}", item.to()),
+            Step::Unsure(_) if item.outgoing.is_some() => format!("Was the message to {} sent?", item.to()),
+            _ if item.outgoing.is_some() => format!("Message to {}", item.to()),
             Step::Gathering => format!("New message from {}. Waiting a moment in case more is written…", item.messages.last().map_or("someone", |m| m.from.as_str())),
             Step::Deciding => format!("Checking if {}'s message needs a reply or an agent…", item.messages.last().map_or("someone", |m| m.from.as_str())),
             Step::Working => format!("An agent is drafting a reply to {}…", item.to()),
             Step::Draft => format!("Reply to {}", item.to()),
-            Step::Sending => format!("Sending to {}…", item.to()),
             Step::ForUser => format!("{} needs your answer", item.messages.last().map_or("Someone", |m| m.from.as_str())),
             Step::Failed(_) => format!("No reply to {} yet", item.to()),
             Step::Unsure(_) => format!("Was the reply to {} sent?", item.to()),
@@ -502,7 +539,7 @@ impl Root {
         }
         // In its thread, the message a draft answers is right above.
         let known = !thread_link && item.step == Step::Draft && !item.newer && item.pane.is_some();
-        if !known {
+        if !known && !item.messages.is_empty() {
             card = card.child(said);
         }
         if !known && !item.reason.is_empty() {
@@ -550,7 +587,7 @@ impl Root {
                 }
             })));
         }
-        if open && (item.newer || matches!(item.step, Step::Failed(_))) || item.step == Step::ForUser {
+        if item.outgoing.is_none() && (open && (item.newer || matches!(item.step, Step::Failed(_))) || item.step == Step::ForUser) {
             let id = id.clone();
             let (icon, label) = if item.step == Step::ForUser { (IconName::Sparkles, "Draft a reply") } else { (IconName::RefreshCw, "Draft again") };
             actions = actions.child(button(c, key("redo"), Some(icon), label, Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
@@ -576,7 +613,8 @@ impl Root {
         if thread_link && let Some(task) = item.pane.as_ref().and_then(|p| self.home.tasks.iter().find(|t| t.panes.contains(p))).map(|t| t.id.clone()) {
             actions = actions.child(button(c, key("thread"), Some(IconName::MessageSquareText), "Open thread", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| this.open_thread(&task, None, cx))));
         }
-        if let Some(link) = item.messages.last().map(Message::link) {
+        let link = item.outgoing.as_ref().map(|o| o.link.clone()).filter(|l| !l.is_empty());
+        if let Some(link) = link.or_else(|| item.messages.last().map(Message::link)) {
             actions = actions.child(open_in(c, key("open"), &TEAMS, "Teams", link));
         }
         card.child(actions)

@@ -1197,7 +1197,7 @@ mod tests {
             assert!(!super::outside_may(tool) && hidden.iter().any(|h| h == tool), "{tool}");
         }
         // The app adds these; it offers such a pane only its draft tool, and they're refused here too.
-        for tool in ["run_with_secrets", "list_secrets", "start_thread", "bg", "edit"] {
+        for tool in ["run_with_secrets", "list_secrets", "start_thread", "draft_teams_message", "bg", "edit"] {
             assert!(!super::outside_may(tool), "{tool}");
         }
     }

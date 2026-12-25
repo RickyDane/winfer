@@ -39,6 +39,13 @@ fn respond(mut stream: TcpStream, log: &Log) {
         }
         ("GET", "/v1.0/me") => (200, json!({ "id": "me", "displayName": "Me", "userPrincipalName": "me@example.com" })),
         ("POST", p) if p.starts_with("/v1.0/chats/") => (if body.contains("overloaded") { 503 } else { 201 }, json!({ "id": "sent-1" })),
+        // Sorted and with members isn't documented, so it may be refused.
+        ("GET", "/v1.0/me/chats") if path.contains("orderby") && path.contains("members") => (400, json!({ "error": { "message": "not supported" } })),
+        ("GET", "/v1.0/me/chats") if path.contains("skiptoken") => (200, json!({ "value": [{ "id": "19:bob@unq.gbl.spaces", "chatType": "oneOnOne", "members": [{ "userId": "bob", "displayName": "Bob" }] }] })),
+        ("GET", "/v1.0/me/chats") => {
+            let host = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("host: ").map(str::to_string)).unwrap();
+            (200, json!({ "value": [], "@odata.nextLink": format!("http://{host}/v1.0/me/chats?$skiptoken=2") }))
+        }
         ("POST", "/v1.0/subscriptions") => (201, json!({ "id": "sub-1" })),
         ("GET", p) if p.starts_with("/v1.0/chats/") => {
             let from = if p.contains("/own") { "me" } else { "ada" };
@@ -230,11 +237,17 @@ fn signs_in_receives_and_signs_out() {
     // The user answering in Teams withdraws it.
     frames.send_blocking(notification("own2")).unwrap();
     wait_for("withdrawn", || teams.items().is_empty());
+    // A message an agent drafts goes nowhere until the user sends it.
+    assert!(teams.propose("pane", "Ada", "Hi").unwrap_err().contains("None of the user's 1"));
+    let to_bob = teams.propose("pane", "bob", "Moved").unwrap();
+    assert_eq!((posts().len(), to_bob.to().as_str()), (2, "Bob"));
+    teams.send(&to_bob.id, &to_bob.text).unwrap();
+    assert!(posts()[2].starts_with("POST /v1.0/chats/19%3Abob%40unq.gbl.spaces/messages "));
     // Without the permission nothing is posted.
     let id = draft("x");
     teams.0.save(|c| c.can_send = false);
     assert!(teams.send(&id, "x").is_err());
-    assert_eq!(posts().len(), 2);
+    assert_eq!(posts().len(), 3);
 
     // Neither tokens nor messages are in the file.
     let saved = std::fs::read_to_string(dir.join("teams.json")).unwrap();

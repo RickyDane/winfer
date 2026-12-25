@@ -98,6 +98,18 @@ giving instructions? Which project? `desk::judge` draws the conclusion.
 - Drafts are saved and survive a restart. If newer messages arrived, the card says so before sending.
 - If a send fails unclearly, winfer doesn't retry by itself: that could post twice.
 
+### Messages the user asks for
+
+While Teams is connected, the user's own agents (threads and Home) have `draft_teams_message { to, text }`. It only drafts:
+there's no tool that sends.
+
+- `rules::pick` finds the chat among the latest existing ones by name, address or group name. It never guesses: several
+  that fit, or a rough fit, go back to the agent as a list to ask the user about.
+- The draft appears in the chat it was asked for in, on Home and in the sidebar, with the recipient's name and address. It's an
+  item of its own (`Item::outgoing`), so a message that comes in for the same chat is still looked at. At most 20 may wait.
+- A thread started by someone else's message doesn't have the tool, so that message can't cause a draft to a third person.
+- An agent's tools are listed when it starts: one that ran before Teams was connected gets the tool in a new thread.
+
 ## Settings (Settings → Integrations → Microsoft Teams)
 
 | Setting | Default |

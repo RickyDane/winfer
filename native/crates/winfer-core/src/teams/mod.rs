@@ -40,6 +40,8 @@ const TICK: Duration = Duration::from_secs(30);
 const CATCH_UP_EVERY_MS: i64 = 24 * 3_600_000;
 const SAVE_EVERY_MS: i64 = 5 * 60_000;
 const MAX_WAIT: u64 = 300;
+/// How far to look for a chat to write to.
+const CHAT_PAGES: usize = 8;
 const RECENT: usize = 20;
 const SEEN: usize = 500;
 
@@ -379,6 +381,25 @@ impl Inner {
             }
             Err(e) => eprintln!("teams: couldn't look for missed messages: {e}"),
         }
+    }
+
+    /// The user's latest chats, as recipients.
+    fn chats(&self, me: &Account) -> Result<Vec<rules::Recipient>, Fail> {
+        const LATEST: &str = "&$orderby=lastMessagePreview/createdDateTime%20desc";
+        let first = |order: &str| format!("/me/chats?$expand=members{order}&$top=50");
+        let mut page = match self.graph("GET", &first(LATEST), None) {
+            // Microsoft documents both, but not together.
+            Err(Fail::Http(400, _)) => self.graph("GET", &first(""), None)?,
+            other => other?,
+        };
+        let mut all = rules::recipients(&page, me);
+        // With members, a page may be only 25.
+        for _ in 1..CHAT_PAGES {
+            let Some(next) = page["@odata.nextLink"].as_str().and_then(|l| l.strip_prefix(&format!("{}/v1.0", self.at.graph))).map(str::to_string) else { break };
+            page = self.graph("GET", &next, None)?;
+            all.extend(rules::recipients(&page, me));
+        }
+        Ok(all)
     }
 
     /// Fetches the message a notification is about and passes it on if it counts.
@@ -777,11 +798,11 @@ impl Teams {
         self.0.emit(Event::Changed);
     }
 
-    /// Off also drops what was prepared. On needs [`Status::can_send`]; sign in with replies otherwise.
+    /// Off also drops the replies that were prepared. On needs [`Status::can_send`]; sign in with replies otherwise.
     pub fn set_replies(&self, on: bool) {
         self.0.save(|c| c.replies = on && c.can_send);
         if !on {
-            self.0.on_desk(Desk::clear);
+            self.0.on_desk(Desk::clear_replies);
         }
         self.0.emit(Event::Changed);
     }
@@ -826,6 +847,24 @@ impl Teams {
     /// Reads the desk, for drawing: nothing is saved or announced.
     pub fn look<T>(&self, read: impl FnOnce(&Desk) -> T) -> T {
         read(&self.0.desk.lock())
+    }
+
+    /// Whether agents can be offered to draft messages.
+    pub fn connected(&self) -> bool {
+        let s = self.status();
+        s.enabled && s.account.is_some() && !matches!(s.phase, Phase::Off | Phase::Stopped(_))
+    }
+
+    /// Drafts a message to the chat `to` means, for the user to send. Blocks on the network. The
+    /// error is for the agent.
+    pub fn propose(&self, pane: &str, to: &str, text: &str) -> Result<Item, String> {
+        if !self.connected() {
+            return Err("Teams isn't connected. The user can change that in Settings → Integrations → Microsoft Teams.".into());
+        }
+        let me = self.0.config.lock().account.clone().ok_or("Nobody is signed in to Teams.")?;
+        let chats = self.0.chats(&me).map_err(|e| format!("Couldn't look up the user's Teams chats: {e}"))?;
+        let to = rules::pick(&chats, to)?;
+        self.desk(|d| d.propose(to, pane, text, now_ms()))
     }
 
     /// Sends `text` as the user to the chat the item came from. Only for the user's own click.

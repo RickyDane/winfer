@@ -233,9 +233,9 @@ impl Root {
             .child(self.teams_reply_settings(&s, c, cx))
             .child(self.teams_recent(c))
             .child(div().mt(px(28.0)).child(note(c, IconName::Lock, if replies {
-                "Messages go straight from Microsoft to this computer. To decide what to do with one, its text and up to 10 lines before it, with names, go through winfer's relay to a decision model at Cloudflare; the relay doesn't store or log them. Your AI provider gets them only when a reply is drafted. Messages with a prepared reply are saved on this computer until you send or discard it."
+                "Messages go straight from Microsoft to this computer. To decide what to do with one, its text and up to 10 lines before it, with names, go through winfer's relay to a decision model at Cloudflare; the relay doesn't store or log them. Your AI provider gets them only when a reply is drafted. Messages with a prepared reply are saved on this computer until you send or discard it. Your own agents can draft a message when you ask for one: they learn which of your chats fit the name you gave, and only you can send it."
             } else {
-                "Messages go straight from Microsoft to this computer. winfer doesn't save them or give them to a model. Its relay sees the IDs of chats and messages, never their text."
+                "Messages go straight from Microsoft to this computer. winfer doesn't save them or give them to a model. Its relay sees the IDs of chats and messages, never their text. Your own agents can draft a message when you ask for one: they learn which of your chats fit the name you gave, and only you can send it."
             })))
     }
 
