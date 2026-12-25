@@ -2,7 +2,6 @@
 //! doing (`machine.get`, asked while something shows it), its link's round trips over time, and
 //! the pieces every surface shows a machine with: its icon, the chip, the card, the sparklines.
 
-use crate::ui::code_view::ease_out;
 use super::settings_kit::alpha;
 use super::*;
 use crate::theme::{SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_SM, T_XS};
@@ -158,9 +157,6 @@ pub struct Machines {
     ticking: bool,
     /// When something last drew live machine numbers.
     watched_at: Option<Instant>,
-    /// The pointer on the header's pill: whether it's there, and a count of its comings and
-    /// goings that restarts the animation.
-    pill_hover: (bool, u64),
 }
 
 impl Machines {
@@ -823,21 +819,13 @@ pub(super) fn set_root(root: WeakEntity<Root>, cx: &mut App) {
     cx.set_global(RootRef(root));
 }
 
-/// The header pill's trailing part: how busy its CPU is. The meter stretches under the pointer.
-fn pill_load(c: Colors, pct: f32, (hovered, seq): (bool, u64)) -> Div {
-    const REST: f32 = 24.0;
-    const WIDE: f32 = 44.0;
-    let track = div().w(px(REST)).child(meter(c, pct, level_color(pct, c), 3.0));
-    let track = if seq == 0 {
-        track.into_any_element()
-    } else {
-        let (from, to) = if hovered { (REST, WIDE) } else { (WIDE, REST) };
-        track.with_animation(("thread-hdr-machine-load", seq), Animation::new(Duration::from_millis(220)), move |d, t| d.w(px(from + (to - from) * ease_out(t)))).into_any_element()
-    };
+/// The header pill's trailing part: how busy its CPU is.
+fn pill_load(c: Colors, pct: f32) -> Div {
+    let track = div().w(px(24.0)).child(meter(c, pct, level_color(pct, c), 3.0));
     div().flex().items_center().gap(px(6.0))
         .child(div().w(px(1.0)).h(px(11.0)).mr(px(1.0)).bg(c.border_strong))
         .child(track)
-        .child(div().min_w(px(26.0)).text_size(px(10.5)).text_color(if hovered { c.fg } else { c.subtle }).child(format!("{pct:.0}%")))
+        .child(div().min_w(px(26.0)).text_size(px(10.5)).text_color(c.subtle).group_hover("thread-hdr-machine", move |d| d.text_color(c.fg)).child(format!("{pct:.0}%")))
 }
 
 impl Root {
@@ -853,17 +841,10 @@ impl Root {
         // Its load is on screen: keep it asked for.
         self.watch_machines(cx);
         let load = m.stats().filter(|_| m.up()).and_then(Stats::cpu_pct);
-        let hover = self.connect.machines.pill_hover;
         let el = pill(c, None, m.icon(), Some(m.reach), ChipSize::Md)
-            .children(load.map(|p| pill_load(c, p, hover)))
+            .children(load.map(|p| pill_load(c, p)))
             .id(id)
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                let state = &mut this.connect.machines.pill_hover;
-                if state.0 != *hovered {
-                    *state = (*hovered, state.1 + 1);
-                    cx.notify();
-                }
-            }));
+            .group(id);
         with_card(el, name, c)
     }
 }
