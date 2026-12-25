@@ -303,7 +303,13 @@ impl Root {
 
     fn teams_start_agent(&mut self, item: &Item, project: &str, reason: String, cx: &mut Context<Self>) -> Result<(), String> {
         let t = teams::get().ok_or("The Teams connection isn't running.")?;
-        t.desk(|d| d.may_start(now_ms()))?;
+        if !item.wanted {
+            let limits = t.status().limits;
+            t.desk(|d| d.may_start(limits, now_ms())).map_err(|(why, free)| {
+                let free = super::usage::short_when(free as f64, now_ms() as f64);
+                format!("{why} The next one can start {free}. “Draft again” works anyway, and you can change the limit in the Teams settings.")
+            })?;
+        }
         let (workspace, _) = self.teams_projects(cx).into_iter().find(|(_, name)| name == project).ok_or("That project isn't open to Teams agents anymore.")?;
         // A follow-up goes on in the chat's thread, unless that was closed or is about another
         // project. It must be one of these restricted agents.
@@ -636,9 +642,9 @@ impl Root {
             let (icon, label) = if item.step == Step::ForUser { (IconName::Sparkles, "Draft a reply") } else { (IconName::RefreshCw, "Draft again") };
             actions = actions.child(button(c, key("redo"), Some(icon), label, Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
                 this.teams_edit = None;
-                match teams::get().and_then(|t| t.desk(|d| d.redo(&id, now_ms()))) {
+                match teams::get().and_then(|t| t.desk(|d| d.redo(&id))) {
                     Some(item) => this.teams_decide(item, cx),
-                    None => this.toast("Too many decisions in the last hour. Try again later.", cx),
+                    None => this.toast("That message was already answered or dismissed.", cx),
                 }
             })));
         }

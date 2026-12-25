@@ -14,7 +14,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea};
 use winfer_core::model::Workspace;
 use winfer_core::proactive::{Level, Source};
 use winfer_core::reminders::now_ms;
-use winfer_core::teams::desk::{MAX_RULE, Rules};
+use winfer_core::teams::desk::{Limits, MAX_RULE, Rules};
 use winfer_core::teams::{self, ChatKind, Groups, Message, Phase, Status};
 
 /// The notification's id: this and the message's.
@@ -263,12 +263,26 @@ impl Root {
             let row = srow(c, "Projects agents may read").desc(if projects.is_empty() {
                 "Open a project in winfer first."
             } else {
-                "Agents started by a message can read these, but not change them. Without one, no agent starts. At most 5 agents an hour and 20 a day; none for people outside your organization."
+                "Agents started by a message can read these, but not change them. Without one, no agent starts, and none starts for people outside your organization."
             });
             list = list.child(match picker {
                 Some(picker) => row.control(picker),
                 None => row,
             });
+            if !s.projects.is_empty() {
+                let (l, max) = (s.limits, Limits::MAX);
+                let set = |to: Limits| move |_: &mut Self, _: &mut Context<Self>| {
+                    if let Some(t) = teams::get() {
+                        t.set_limits(to);
+                    }
+                };
+                let hour = self.stepper("teams-hour", l.hour.to_string(), c, cx, (l.hour > 1).then(|| set(l.with_hour(l.hour - 1))), (l.hour < max.hour).then(|| set(l.with_hour(l.hour + 1))));
+                let day = self.stepper("teams-day", l.day.to_string(), c, cx, (l.day > 1).then(|| set(l.with_day((l.day - 1) / 5 * 5))), (l.day < max.day).then(|| set(l.with_day((l.day / 5 + 1) * 5))));
+                let usual = Limits::default();
+                list = list
+                    .child(srow(c, "Agents per hour").desc(format!("How many agents messages may start at most, so a busy chat can't use up your AI plan. A reply you ask for yourself isn't counted. {} by default.", usual.hour)).control(hour))
+                    .child(srow(c, "Agents per day").desc(format!("The same for 24 hours. {} by default.", usual.day)).control(day));
+            }
         }
         let (rules, buttons) = on.then(|| self.teams_rules_editor(&s.rules, c, cx)).unwrap_or_default();
         sect(c, "Replies").child(list.children(rules)).children(buttons)

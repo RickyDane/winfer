@@ -59,6 +59,7 @@ struct Config {
     projects: Vec<String>,
     /// Which messages go where, in the user's words. None: the default.
     rules: Option<desk::Rules>,
+    limits: desk::Limits,
     /// The sign-in includes the permission to send.
     can_send: bool,
     account: Option<Account>,
@@ -70,7 +71,7 @@ struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: true, groups: Groups::default(), external: false, notify: true, replies: false, projects: Vec::new(), rules: None, can_send: false, account: None, subscription: None, last_live: 0, last_catch_up: 0 }
+        Config { enabled: true, groups: Groups::default(), external: false, notify: true, replies: false, projects: Vec::new(), rules: None, limits: desk::Limits::default(), can_send: false, account: None, subscription: None, last_live: 0, last_catch_up: 0 }
     }
 }
 
@@ -116,6 +117,7 @@ pub struct Status {
     pub projects: Vec<String>,
     /// Which messages go where, for the decision model.
     pub rules: desk::Rules,
+    pub limits: desk::Limits,
     pub can_send: bool,
 }
 
@@ -639,6 +641,7 @@ impl Teams {
             replies: config.replies,
             projects: config.projects,
             rules: config.rules.unwrap_or_default(),
+            limits: config.limits,
             can_send: config.can_send,
         }
     }
@@ -820,6 +823,11 @@ impl Teams {
     /// Which messages go where. What's empty is the default again.
     pub fn set_rules(&self, rules: desk::Rules) {
         self.0.save(|c| c.rules = Some(rules.tidy()).filter(desk::Rules::custom));
+        self.0.emit(Event::Changed);
+    }
+
+    pub fn set_limits(&self, limits: desk::Limits) {
+        self.0.save(|c| c.limits = limits);
         self.0.emit(Event::Changed);
     }
 

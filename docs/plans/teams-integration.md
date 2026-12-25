@@ -123,7 +123,7 @@ there's no tool that sends.
 | When a message arrives | Decide automatically (or: only notify / always ask before starting) |
 | Projects agents may use | none until chosen |
 | Agent, model, decision model | the user's defaults, Clef-flash through the relay for the decision |
-| Limits | 1 per chat, 5 per hour, 20 per day |
+| Limits | 1 per chat; 10 per hour and 20 per day, both adjustable |
 | Quiet hours | as in Jarvis's proactive settings |
 | **Send automatically** | **off** |
 
@@ -217,7 +217,8 @@ the card). Off until the user turns on **Draft replies**, which signs in again t
   reply as it was really sent. A new thread starts when that one was closed or the question is about another project.
 - **Nothing is sent but by the card's Send button**, and exactly the text shown. A notification's click only opens the draft.
   A send that may have worked is never repeated. Writing in the chat yourself withdraws its draft.
-- At most 5 agents an hour and 20 a day, none for people outside the organization.
+- Messages start at most 10 agents an hour and 20 a day (the user can change both; what they ask for with "Draft again" or
+  "Draft a reply" isn't counted), none for people outside the organization.
 - **Plan mode isn't a barrier**: Claude Code runs shell commands in it without asking. So an agent is held to reading and
   searching the project's files (`winfer code --outside`: Claude Code's `--restricted`, only Read, Grep and Glob, only
   winfer's MCP server). No shell, web, browser or other servers, so it can't look at git history or CI. It only runs on

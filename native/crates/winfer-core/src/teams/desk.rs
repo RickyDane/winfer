@@ -17,14 +17,43 @@ pub const QUIET_MS: i64 = 20_000;
 /// ...unless the first one waits this long already.
 const PATIENCE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
-const AGENTS_PER_HOUR: usize = 5;
-const AGENTS_PER_DAY: usize = 20;
 const DECISIONS_PER_HOUR: usize = 30;
 /// Messages an agent drafted that may wait for the user at once.
 const OUTGOING: usize = 20;
 /// Messages kept per chat.
 const KEEP: usize = 10;
 const MAX_TEXT: usize = 10_000;
+
+/// How many agents messages may start by themselves. What the user asks for isn't counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    pub hour: usize,
+    pub day: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { hour: 10, day: 20 }
+    }
+}
+
+impl Limits {
+    /// More than are decided on in an hour makes no sense.
+    pub const MAX: Limits = Limits { hour: DECISIONS_PER_HOUR, day: 200 };
+
+    /// Another limit per hour; the day allows at least as many.
+    pub fn with_hour(self, hour: usize) -> Self {
+        let hour = hour.clamp(1, Self::MAX.hour);
+        Limits { hour, day: self.day.max(hour) }
+    }
+
+    /// Another limit per day; an hour allows at most as many.
+    pub fn with_day(self, day: usize) -> Self {
+        let day = day.clamp(1, Self::MAX.day);
+        Limits { hour: self.hour.min(day), day }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "is", content = "why")]
@@ -541,41 +570,42 @@ impl Desk {
         if i.step != Step::Gathering || (now - i.last < QUIET_MS && now - i.since < PATIENCE_MS) {
             return None;
         }
-        self.start_deciding(id, now)
-    }
-
-    /// Decides again, with everything written since, because the user wants a draft.
-    pub fn redo(&mut self, id: &str, now: i64) -> Option<Item> {
-        let i = self.get_mut(id).filter(|i| i.outgoing.is_none() && matches!(i.step, Step::Draft | Step::Failed(_) | Step::ForUser))?;
-        i.wanted = true;
-        self.start_deciding(id, now)
-    }
-
-    fn start_deciding(&mut self, id: &str, now: i64) -> Option<Item> {
         self.decisions.retain(|at| now - at < HOUR_MS);
         if self.decisions.len() >= DECISIONS_PER_HOUR {
-            if self.get(id).is_some_and(|i| i.step == Step::Gathering) {
-                self.finish(id, Done::Limit);
-            }
+            self.finish(id, Done::Limit);
             return None;
         }
         self.decisions.push(now);
+        // Asked for once, not for all that's written later.
+        self.get_mut(id)?.wanted = false;
+        self.start_deciding(id)
+    }
+
+    /// Decides again, with everything written since, because the user wants a draft.
+    /// No limit counts this.
+    pub fn redo(&mut self, id: &str) -> Option<Item> {
+        let i = self.get_mut(id).filter(|i| i.outgoing.is_none() && matches!(i.step, Step::Draft | Step::Failed(_) | Step::ForUser))?;
+        i.wanted = true;
+        self.start_deciding(id)
+    }
+
+    fn start_deciding(&mut self, id: &str) -> Option<Item> {
         let i = self.get_mut(id)?;
         (i.step, i.newer, i.pane) = (Step::Deciding, false, None);
         i.fresh.clear();
         Some(i.clone())
     }
 
-    /// Whether one more agent may start now.
-    pub fn may_start(&self, now: i64) -> Result<(), String> {
-        let within = |ms: i64| self.agents.iter().filter(|at| now - **at < ms).count();
-        if within(HOUR_MS) >= AGENTS_PER_HOUR {
-            return Err(format!("The limit of {AGENTS_PER_HOUR} agents per hour is reached."));
-        }
-        if within(24 * HOUR_MS) >= AGENTS_PER_DAY {
-            return Err(format!("The limit of {AGENTS_PER_DAY} agents per day is reached."));
-        }
-        Ok(())
+    /// Whether a message may start one more agent now; else why not, and from when it may.
+    pub fn may_start(&self, limits: Limits, now: i64) -> Result<(), (String, i64)> {
+        let full = |span: i64, max: usize, per: &str| {
+            let mut at: Vec<i64> = self.agents.iter().copied().filter(|at| now - at < span).collect();
+            at.sort_unstable();
+            let free = at.len().checked_sub(max.max(1)).map(|n| at[n] + span)?;
+            Some((format!("The limit of {max} automatic agents per {per} is reached."), free))
+        };
+        let reached = [full(HOUR_MS, limits.hour, "hour"), full(24 * HOUR_MS, limits.day, "day")];
+        reached.into_iter().flatten().max_by_key(|(_, free)| *free).map_or(Ok(()), Err)
     }
 
     /// An item still being decided gets its reply.
@@ -610,7 +640,9 @@ impl Desk {
     /// The agent in `pane` was asked about `item`, as it was then: more may have come since.
     pub fn working(&mut self, item: &Item, pane: String, reason: String, now: i64) {
         self.agents.retain(|at| now - at < 24 * HOUR_MS);
-        self.agents.push(now);
+        if !item.wanted {
+            self.agents.push(now);
+        }
         if self.threads.len() >= 200 && !self.threads.contains_key(&item.chat) {
             self.threads.clear();
         }
@@ -735,7 +767,7 @@ mod tests {
         assert!(d.take_ready(&id, QUIET_MS).is_some());
         assert!(d.answered("c", "typed", "in Teams"));
         assert_eq!(d.items().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), [first.id.as_str()]);
-        assert!(d.redo(&first.id, 0).is_none() && d.submit("mine", "x").is_err());
+        assert!(d.redo(&first.id).is_none() && d.submit("mine", "x").is_err());
         // While one is being sent, another draft doesn't change it.
         assert_eq!(d.sending(&first.id, "Hello Ada"), Ok("c".into()));
         assert_ne!(d.propose(&ada, "mine", "More", 0).unwrap().id, first.id);
@@ -822,10 +854,11 @@ mod tests {
         );
         // Left to the user, who can ask for a draft; a new message is decided again.
         d.for_user(&id, "a promise".into());
-        assert!(d.redo(&id, 0).unwrap().wanted);
+        assert!(d.redo(&id).unwrap().wanted);
         d.for_user(&id, "a promise".into());
         d.add(&message("c", "3"), 50_000);
-        assert_eq!(d.take_ready(&id, 50_000 + QUIET_MS).unwrap().messages.len(), 2);
+        let item = d.take_ready(&id, 50_000 + QUIET_MS).unwrap();
+        assert_eq!((item.messages.len(), item.wanted), (2, false), "the new one wasn't asked for");
         assert!(!serde_json::to_string(&Desk { items: Vec::new(), ..d }).unwrap().contains("my reply"), "kept in memory only");
     }
 
@@ -882,7 +915,7 @@ mod tests {
         d.working(&item, "p1".into(), String::new(), 0);
         // Asked for again: nothing but the message.
         d.submit("p1", "again").unwrap();
-        let item = d.redo(&id, 200_000).unwrap();
+        let item = d.redo(&id).unwrap();
         assert_eq!(agent_prompt(&item, true), "Draft a reply to Ada in Microsoft Teams:\n\n> **Ada:** text 3");
         let d: Desk = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
         assert_eq!(d.thread("c"), Some("p1"), "also after a restart");
@@ -900,16 +933,33 @@ mod tests {
         let mut d = Desk::default();
         let id = deciding(&mut d);
         let item = d.get(&id).unwrap().clone();
-        for n in 0..AGENTS_PER_HOUR {
-            assert!(d.may_start(n as i64).is_ok());
-            d.working(&item, "p".into(), String::new(), n as i64);
+        let limits = Limits { hour: 3, day: 5 };
+        for n in 0..3 {
+            assert!(d.may_start(limits, n).is_ok());
+            d.working(&item, "p".into(), String::new(), n);
         }
-        assert!(d.may_start(10).is_err());
-        assert!(d.may_start(HOUR_MS + 10).is_ok());
-        for n in 0..AGENTS_PER_DAY {
-            d.working(&item, "p".into(), String::new(), n as i64);
+        let (why, free) = d.may_start(limits, 10).unwrap_err();
+        assert_eq!((why.as_str(), free), ("The limit of 3 automatic agents per hour is reached.", HOUR_MS));
+        assert!(d.may_start(limits, free - 1).is_err() && d.may_start(limits, free).is_ok());
+        assert!(d.may_start(limits.with_hour(4), 10).is_ok(), "raised, it goes on at once");
+        // A lowered limit waits for more of them to pass.
+        assert_eq!(d.may_start(limits.with_hour(1), 10).unwrap_err().1, HOUR_MS + 2);
+        for n in [HOUR_MS, 2 * HOUR_MS] {
+            d.working(&item, "p".into(), String::new(), n);
         }
-        assert!(d.may_start(2 * HOUR_MS).is_err());
+        assert_eq!(d.may_start(limits, 3 * HOUR_MS).unwrap_err().1, 24 * HOUR_MS);
+        // What the user asks for doesn't count.
+        let mut d = Desk::default();
+        d.working(&Item { wanted: true, ..item }, "p".into(), String::new(), 0);
+        assert!(d.may_start(Limits { hour: 1, day: 1 }, 1).is_ok());
+    }
+
+    #[test]
+    fn the_limits_fit_each_other() {
+        let l = Limits { hour: 10, day: 20 };
+        assert_eq!(l.with_hour(25), Limits { hour: 25, day: 25 });
+        assert_eq!(l.with_day(5), Limits { hour: 5, day: 5 });
+        assert_eq!((l.with_hour(0).hour, l.with_hour(999).hour, l.with_day(999).day), (1, Limits::MAX.hour, Limits::MAX.day));
     }
 
     #[test]
@@ -937,7 +987,7 @@ mod tests {
         assert!(d.sending(&id, "x").is_err());
         d.unsure(&id, "timeout".into());
         assert!(d.sending(&id, "x").is_err(), "it may have arrived");
-        assert!(d.redo(&id, 0).is_none());
+        assert!(d.redo(&id).is_none());
     }
 
     #[test]
