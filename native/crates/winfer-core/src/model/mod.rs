@@ -604,7 +604,11 @@ pub struct AppState {
     pub providers: Vec<AgentProvider>,
     pub workspaces: Vec<Workspace>,
     pub active_workspace_id: String,
+    /// The selected tile: a pane, or a thread's tile ([`THREAD_TILE_PREFIX`]).
     pub focused_pane_id: Option<String>,
+    /// The selected tile and the pane it shows, when it's drawn as a thread: its agent, or the
+    /// sub-thread opened in it. The app keeps it, as it knows the threads (`Root::sync_tile_pane`).
+    pub tile_pane: Option<(String, String)>,
     pub sidebar_open: bool,
     pub expanded_workspaces: Vec<String>,
     pub browser_open: bool,
@@ -1590,7 +1594,7 @@ impl AppState {
     }
 
     pub fn set_pane_status(&mut self, id: &str, status: AgentStatus, window_focused: bool) {
-        let visible = self.focused_pane_id.as_deref() == Some(id) && window_focused;
+        let visible = self.looked_at_pane_id() == Some(id) && window_focused;
         let was = self.pane(id).filter(|p| p.race_id.is_some() && p.status != status).map(|p| p.status);
         if let Some(was) = was {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -1605,10 +1609,17 @@ impl AppState {
         }
     }
 
+    /// The pane the user looks at while the main window has the focus: the selected one, or the one
+    /// the selected thread's tile shows.
+    pub fn looked_at_pane_id(&self) -> Option<&str> {
+        let selected = self.focused_pane_id.as_deref()?;
+        Some(self.tile_pane.as_ref().filter(|(tile, _)| tile == selected).map_or(selected, |(_, pane)| pane))
+    }
+
     /// The main window has the focus again: what the selected pane reported meanwhile is on screen
     /// now. `true` if there was something.
     pub fn see_focused_pane(&mut self) -> bool {
-        let Some(id) = self.focused_pane_id.clone() else { return false };
+        let Some(id) = self.looked_at_pane_id().map(str::to_string) else { return false };
         self.pane_mut(&id).is_some_and(|p| std::mem::take(&mut p.unseen))
     }
 
@@ -1790,6 +1801,37 @@ mod tests {
         assert!(s.see_focused_pane());
         assert_eq!(unseen(&s), [false, true], "only the selected pane is looked at");
         assert_eq!(s.pane(&selected).unwrap().status, AgentStatus::Done);
+    }
+
+    #[test]
+    fn a_selected_thread_tile_counts_as_looking_at_the_pane_it_shows() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let agent = s.add_pane("claude", AddPane::default());
+        let sub = s.add_pane("claude", AddPane::default());
+        let tile = format!("{THREAD_TILE_PREFIX}t1");
+        s.focus_pane(&tile);
+        let done_unseen = |s: &mut AppState, id: &str| {
+            s.set_pane_status(id, AgentStatus::Done, true);
+            s.pane(id).unwrap().unseen
+        };
+        assert!(done_unseen(&mut s, &agent), "not known to be in the tile");
+
+        s.tile_pane = Some((tile.clone(), agent.clone()));
+        assert!(s.see_focused_pane());
+        assert!(!done_unseen(&mut s, &agent));
+        assert!(done_unseen(&mut s, &sub));
+
+        // The project tab draws a thread under its agent's id, also while a sub-thread is open in it.
+        s.focus_pane(&agent);
+        s.tile_pane = Some((agent.clone(), sub.clone()));
+        assert!(done_unseen(&mut s, &agent));
+        assert!(!done_unseen(&mut s, &sub));
+
+        s.focus_pane(&sub);
+        assert_eq!(s.looked_at_pane_id(), Some(sub.as_str()));
+        s.focus_pane(&tile);
+        assert_eq!(s.looked_at_pane_id(), Some(tile.as_str()), "what another tile showed doesn't count");
     }
 
     #[test]

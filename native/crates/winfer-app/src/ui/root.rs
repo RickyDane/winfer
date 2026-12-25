@@ -764,6 +764,7 @@ impl Root {
         status::track_focus(backend::app(), status::MAIN_WINDOW, window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                this.sync_tile_pane(cx);
                 this.state.update(cx, |s, cx| {
                     if s.see_focused_pane() {
                         cx.notify();
@@ -3079,6 +3080,7 @@ impl Render for Root {
             self.handle_setup_action(crate::ui::setup_view::SetupActionEvent::Cancel(pane_id), window, cx);
         }
         self.sync_mobile(cx);
+        self.sync_tile_pane(cx);
         self.sync_focus(window, cx);
         self.leave_closed_thread(cx);
         self.load_home(cx);
