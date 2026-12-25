@@ -776,6 +776,7 @@ impl Root {
                 let picker = &self.welcome.picker;
                 let panel = ModelPanel {
                     models: &catalog,
+                    loading: models_loading,
                     current: &effective_owned,
                     favorites: &favorites,
                     query: search.read(cx).value().trim().to_lowercase(),
@@ -843,7 +844,7 @@ impl Root {
                     .when(is_default, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent))),
             );
             if models_loading && filtered.is_empty() {
-                list = list.child(div().px_2p5().py_2().text_size(px(11.5)).text_color(c.subtle).child(format!("Loading {selected_name} models…")));
+                list = list.child(crate::ui::model_skeleton::model_skeleton(c, "wm-skeleton", 4, 30.0));
             }
             for (i, m) in filtered.into_iter().enumerate() {
                 let on = self.welcome.model.as_deref() == Some(m.id.as_str());

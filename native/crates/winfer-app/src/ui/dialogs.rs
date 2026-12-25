@@ -487,9 +487,6 @@ impl Root {
                     rows.push((format!("Use “{query}”"), Some(query.clone()), false));
                 }
                 let mut list = div().id("model-list").overflow_y_scroll().max_h(px(360.0)).p_1p5().flex().flex_col();
-                if loading {
-                    list = list.child(div().px_3().py_2().text_xs().text_color(c.subtle).child(format!("Asking {} for its models…", provider.name)));
-                }
                 for (i, (label, id, active)) in rows.into_iter().enumerate() {
                     let pick = id.clone();
                     list = list.child(
@@ -501,6 +498,10 @@ impl Root {
                             .when_some(id.filter(|x| *x != label), |d, x| d.child(div().truncate().text_size(T_XS).text_color(c.subtle).child(x)))
                             .when(active, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent))),
                     );
+                }
+                // Under "CLI default", which can be picked before the list arrives.
+                if loading {
+                    list = list.child(crate::ui::model_skeleton::model_skeleton(c, "model-skeleton", 5, 32.0));
                 }
                 let how = if provider.model_command.is_some() { "switches in place" } else { "restarts and resumes the session" };
                 content = content

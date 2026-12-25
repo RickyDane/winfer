@@ -277,6 +277,8 @@ pub struct CodeState {
     /// The model actually answering, when the backend resolved an alias.
     pub actual_model: Option<String>,
     pub models: Vec<ModelInfo>,
+    /// The session has sent its model list (which may be empty).
+    pub models_listed: bool,
     /// The `@` mention list; None until the composer first asks for it.
     pub files: Option<Vec<String>>,
     pub cwd: Option<String>,
@@ -357,7 +359,7 @@ impl Default for CodeState {
     fn default() -> Self {
         Self {
             clears: 0,
-            session: None, model: String::new(), actual_model: None, models: Vec::new(), files: None, cwd: None, backend_session: None,
+            session: None, model: String::new(), actual_model: None, models: Vec::new(), models_listed: false, files: None, cwd: None, backend_session: None,
             title: None, branch: None, trim_at: 0, compact_at: 0, mcp: Vec::new(), sessions: None, breakdown: None, btw: Vec::new(),
             sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, bg_tails: Default::default(), swarm_posts: Vec::new(), swarm_asked: None, swarm_view: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
             items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), subs: Default::default(), pane_spots: Default::default(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
@@ -540,6 +542,11 @@ pub fn shown_text<'a>(text: &str, skill: Option<&str>, files: impl Iterator<Item
 }
 
 impl CodeState {
+    /// Whether the session's model list is still to come.
+    pub fn models_loading(&self) -> bool {
+        !self.models_listed && self.models.is_empty() && self.exited.is_none()
+    }
+
     pub fn notice(&mut self, text: impl Into<String>) {
         self.items.push(Item::Notice { key: key(), text: text.into(), error: false });
     }
@@ -1110,7 +1117,10 @@ impl CodeState {
                     }
                 }
             }
-            Ev::Models { models } => self.models = models,
+            Ev::Models { models } => {
+                self.models = models;
+                self.models_listed = true;
+            }
             Ev::Files { files } => self.files = Some(files),
             Ev::User { text, images } => self.push_user(without_note(text), images),
             Ev::Answered { id } => self.approvals.retain(|a| a.id != id),
@@ -1418,6 +1428,17 @@ mod tests {
 
     fn ev(v: Value) -> Ev {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn models_load_until_the_session_lists_them_or_ends() {
+        let mut s = CodeState::default();
+        assert!(s.models_loading());
+        feed(&mut s, serde_json::json!({ "type": "models", "models": [] }));
+        assert!(!s.models_loading(), "an empty list is an answer, not a wait");
+        let mut s = CodeState::default();
+        feed(&mut s, serde_json::json!({ "type": "exited", "text": "gone" }));
+        assert!(!s.models_loading(), "nothing more comes from an ended session");
     }
 
     fn feed(s: &mut CodeState, line: Value) {
