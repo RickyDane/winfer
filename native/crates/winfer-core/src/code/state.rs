@@ -473,7 +473,8 @@ fn restored_item(e: Restored) -> Item {
         "assistant" => Item::Text { key: key(), text: e.text, streaming: false },
         "tool" => {
             let (name, title) = e.text.split_once('\t').unwrap_or((&e.text, ""));
-            Item::Tool { key: key(), name: name.to_string(), title: title.to_string(), input: Value::Null, output: String::new(), ok: Some(e.state.as_deref() != Some("failed")), diff: None, started: 0, ended: Some(0) }
+            let input = if e.input.is_null() { input_from_title(name, title) } else { e.input };
+            Item::Tool { key: key(), name: name.to_string(), title: title.to_string(), input, output: e.output.unwrap_or_default(), ok: Some(e.state.as_deref() != Some("failed")), diff: None, started: 0, ended: Some(0) }
         }
         "handoff" => match (e.from_model, e.to_model) {
             (Some(from_model), Some(to_model)) => Item::Handoff { key: key(), from_model, from_actual: e.from_actual, to_model },
@@ -481,6 +482,12 @@ fn restored_item(e: Restored) -> Item {
         },
         _ => Item::Notice { key: key(), text: e.text, error: false },
     }
+}
+
+/// Chats saved without tool inputs: a `show_image` row titled by its picture still shows it.
+fn input_from_title(name: &str, title: &str) -> Value {
+    let picture = [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|ext| title.to_ascii_lowercase().ends_with(ext));
+    if picture && winfer_backend::media::is_show_image(name) { serde_json::json!({ "path": title }) } else { Value::Null }
 }
 
 fn close_reasoning(items: &mut [Item]) {
@@ -1689,6 +1696,18 @@ mod tests {
         assert!(s.only_compacting() && !s.compacting(), "until the agent says it's free");
         go(&mut s, &[r#"{"type":"turn_done"}"#]);
         assert!(!s.busy && s.turn_times.values().all(|ms| ms.is_some_and(|ms| (5_000..6_000).contains(&ms))), "{:?}", s.turn_times);
+    }
+
+    #[test]
+    fn restored_pictures_keep_what_they_are_drawn_from() {
+        let mut s = CodeState::default();
+        s.apply(ev(json!({ "type": "restore", "transcript": [
+            { "role": "tool", "text": "winfer · show_image\tA", "input": { "path": "a.png" }, "output": "Stored at: /data/a.png" },
+            { "role": "tool", "text": "winfer · show_image\t/tmp/old.png", "input": null, "output": null },
+            { "role": "tool", "text": "Read\t/tmp/old.png" }
+        ] })));
+        let drawn: Vec<(Value, &str)> = s.items.iter().filter_map(|i| match i { Item::Tool { input, output, .. } => Some((input.clone(), output.as_str())), _ => None }).collect();
+        assert_eq!(drawn, [(json!({ "path": "a.png" }), "Stored at: /data/a.png"), (json!({ "path": "/tmp/old.png" }), ""), (Value::Null, "")]);
     }
 
     #[test]
