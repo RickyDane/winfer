@@ -30,13 +30,38 @@ struct DraggedTranscript {
     c: Colors,
 }
 
+/// A group dragged by its heading, and its place in the list.
+#[derive(Clone)]
+struct DraggedGroup {
+    id: String,
+    name: String,
+    at: usize,
+    c: Colors,
+}
+
+/// What follows the pointer.
+fn dragged_label(icon: IconName, name: &str, c: Colors) -> Div {
+    div().flex().items_center().gap(SP_3).max_w(px(240.0)).px(SP_4).py(SP_2).rounded(R_SM).border_1().border_color(c.accent).bg(c.float).opacity(0.95).text_size(T_SM).text_color(c.fg)
+        .child(Icon::new(icon).size(ICON_XS).text_color(c.accent))
+        .child(div().min_w_0().truncate().child(name.to_string()))
+}
+
 impl Render for DraggedTranscript {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let c = self.c;
-        div().flex().items_center().gap(SP_3).max_w(px(240.0)).px(SP_4).py(SP_2).rounded(R_SM).border_1().border_color(c.accent).bg(c.float).opacity(0.95).text_size(T_SM).text_color(c.fg)
-            .child(Icon::new(IconName::Captions).size(ICON_XS).text_color(c.accent))
-            .child(div().min_w_0().truncate().child(self.name.clone()))
+        dragged_label(IconName::Captions, &self.name, self.c)
     }
+}
+
+impl Render for DraggedGroup {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        dragged_label(IconName::Folder, &self.name, self.c)
+    }
+}
+
+/// How far a group at `from` moves when it's dropped on the one at `onto`: it takes that place.
+/// On "Ungrouped" (`None`), which stays on top, it becomes the first group.
+fn drop_distance(from: usize, onto: Option<usize>) -> isize {
+    onto.unwrap_or(0) as isize - from as isize
 }
 
 impl Root {
@@ -54,7 +79,7 @@ impl Root {
                 .child(div().flex_1().child("Ungrouped"))
                 .when(!loose.is_empty(), |d| d.child(div().text_size(T_XS).child(loose.len().to_string())));
             let rows = loose.drain(..).map(|r| self.transcript_row(r, open, c, cx)).collect();
-            out.push(self.transcript_section("ungrouped".into(), None, head.into_any_element(), rows, c, cx));
+            out.push(self.transcript_section(None, head.into_any_element(), rows, c, cx));
         }
         let last = groups.len() - 1;
         for (at, group) in groups.into_iter().enumerate() {
@@ -66,7 +91,7 @@ impl Root {
             let count = mine.len();
             // A search shows what it finds, folded or not.
             let folded = group.folded && !searching;
-            let head = self.group_head(&group, count, folded, (at == 0, at == last), can_record, c, window, cx);
+            let head = self.group_head(&group, count, folded, (at, last), can_record, c, window, cx);
             let mut rows: Vec<AnyElement> = Vec::new();
             if !folded {
                 rows.extend(mine.into_iter().map(|r| self.transcript_row(r, open, c, cx)));
@@ -74,23 +99,34 @@ impl Root {
                     rows.push(div().px(SP_4).py(SP_3).text_size(T_SM).text_color(c.subtle).child("Drag transcripts here").into_any_element());
                 }
             }
-            out.push(self.transcript_section(group.id.clone(), Some(group.id), head, rows, c, cx));
+            out.push(self.transcript_section(Some((at, group.id)), head, rows, c, cx));
         }
         out
     }
 
-    /// A heading and its rows; a transcript dropped anywhere on it joins the group.
-    fn transcript_section(&mut self, key: String, group: Option<String>, head: AnyElement, rows: Vec<AnyElement>, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        div().id(SharedString::from(format!("transcripts-in-{key}"))).flex_shrink_0().flex().flex_col().gap(SP_1).pb(SP_2).rounded(R_SM)
+    /// A heading and its rows; a transcript dropped anywhere on it joins the group, and a group
+    /// dropped on it takes its place, which a line shows.
+    fn transcript_section(&mut self, group: Option<(usize, String)>, head: AnyElement, rows: Vec<AnyElement>, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let (at, group) = group.unzip();
+        div().id(SharedString::from(format!("transcripts-in-{}", group.as_deref().unwrap_or("ungrouped")))).flex_shrink_0().flex().flex_col().gap(SP_1).rounded(R_SM)
+            // Room for the line, so nothing moves when it shows.
+            .border_t_2().border_b_2().border_color(gpui::transparent_black())
             .drag_over::<DraggedTranscript>(move |d, _, _, _| d.bg(alpha(c.accent, 0.1)))
             .on_drop(cx.listener(move |this, t: &DraggedTranscript, _, cx| this.group_transcript(&t.id, group.as_deref(), cx)))
+            .drag_over::<DraggedGroup>(move |d, g, _, _| match drop_distance(g.at, at) {
+                0 => d,
+                // Moving up it lands above this one, but always below "Ungrouped".
+                by if by < 0 && at.is_some() => d.rounded(px(0.0)).border_b_0().pb(px(2.0)).border_color(c.accent),
+                _ => d.rounded(px(0.0)).border_t_0().pt(px(2.0)).border_color(c.accent),
+            })
+            .on_drop(cx.listener(move |this, g: &DraggedGroup, _, cx| this.move_group(&g.id, drop_distance(g.at, at), cx)))
             .child(head)
             .children(rows)
             .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn group_head(&mut self, group: &Group, count: usize, folded: bool, (first, last): (bool, bool), can_record: bool, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn group_head(&mut self, group: &Group, count: usize, folded: bool, (at, last): (usize, usize), can_record: bool, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(n) = self.transcripts.naming.as_ref().filter(|n| n.group == group.id) {
             let field = kit::field_box(c, false).child(div().flex_1().min_w_0().child(Input::new(&n.input).appearance(false).text_size(T_SM)));
             let on = n.input.read(cx).focus_handle(cx).is_focused(window);
@@ -102,11 +138,14 @@ impl Root {
                 .child(kit::focused(field, c, on))
                 .into_any_element();
         }
+        let (first, last) = (at == 0, at == last);
+        let dragged = DraggedGroup { id: group.id.clone(), name: group.name.clone(), at, c };
         let hover = SharedString::from(format!("group-{}", group.id));
         let (fold, menu, more) = (group.id.clone(), group.clone(), group.clone());
         div().id(SharedString::from(format!("transcript-group-{}", group.id))).group(hover.clone())
             .h(px(26.0)).flex_shrink_0().flex().items_center().gap(SP_2).px(SP_4).rounded(R_SM).cursor_pointer().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.muted)
             .hover(move |d| d.text_color(c.fg))
+            .on_drag(dragged, |g, _, _, cx| cx.new(|_| g.clone()))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 if e.click_count() == 2 {
                     // The first click folded or unfolded it.
@@ -291,5 +330,24 @@ impl Root {
             self.group_transcript(&id, Some(group), cx);
             self.open_transcript(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drop_distance;
+    use winfer_core::transcripts::Store;
+
+    #[test]
+    fn a_dropped_group_takes_the_place_of_the_one_under_it() {
+        let dir = std::env::temp_dir().join(format!("winfer-transcript-group-drop-{}", std::process::id()));
+        for (from, onto, order) in [(0, Some(2), "bcad"), (3, Some(1), "adbc"), (2, None, "cabd"), (1, Some(1), "abcd"), (0, None, "abcd")] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut store = Store::open(&dir);
+            let ids = ["a", "b", "c", "d"].map(|name| store.add_group(name, 5).unwrap());
+            store.move_group(&ids[from], drop_distance(from, onto)).unwrap();
+            assert_eq!(store.groups().iter().map(|g| g.name.as_str()).collect::<String>(), order);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
