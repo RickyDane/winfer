@@ -53,6 +53,38 @@ pub(super) fn progress(m: &Message) -> Option<(bool, String)> {
 }
 
 /// One answer from the user's own AI provider, without tools.
+/// Whether an item waits for the user, and not for winfer.
+fn waits(step: &Step) -> bool {
+    matches!(step, Step::Draft | Step::ForUser | Step::Failed(_) | Step::Unsure(_))
+}
+
+/// The sidebar's Teams row: how many replies wait for the user, whether winfer is at one, and the
+/// words. What waits for the user goes first. None when there's nothing.
+fn nav_words(items: &[Item]) -> Option<(usize, bool, String)> {
+    let waiting: Vec<&Item> = items.iter().filter(|i| waits(&i.step)).collect();
+    let busy: Vec<&Item> = items.iter().filter(|i| !waits(&i.step)).collect();
+    let from = |i: &Item| i.messages.last().map_or("Someone".to_string(), |m| m.from.clone());
+    let words = match (waiting.as_slice(), busy.as_slice()) {
+        ([], []) => return None,
+        ([i], _) => match i.step {
+            _ if i.newer => format!("{} wrote more", from(i)),
+            Step::Draft => format!("Reply to {} ready", from(i)),
+            Step::ForUser => format!("{} needs your answer", from(i)),
+            Step::Unsure(_) => format!("Check reply to {}", from(i)),
+            _ => format!("No reply for {}", from(i)),
+        },
+        ([], [i]) => match i.step {
+            Step::Gathering => format!("New from {}", from(i)),
+            Step::Deciding => format!("Checking {}'s message", from(i)),
+            Step::Sending => format!("Sending to {}", from(i)),
+            _ => format!("Drafting for {}", from(i)),
+        },
+        ([], many) => format!("{} new messages", many.len()),
+        (many, _) => format!("{} chats need you", many.len()),
+    };
+    Some((waiting.len(), !busy.is_empty(), words))
+}
+
 fn ask(provider: String, input: String) -> Result<String, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -77,9 +109,29 @@ fn decide(providers: Vec<String>, item: &Item, projects: &[String]) -> Result<De
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Decision, decide};
+    use super::{Action, Decision, Item, Step, decide, nav_words};
     use winfer_core::teams::desk::Desk;
     use winfer_core::teams::{ChatKind, Message};
+
+    #[test]
+    fn the_sidebar_says_what_waits_for_the_user_first() {
+        let item = |from: &str, step: Step| -> Item {
+            let mut d = Desk::default();
+            let id = d.add(&Message { chat: format!("19:{from}"), id: "1".into(), kind: ChatKind::Direct, from: from.into(), text: "Hi".into(), external: false, at: 0 }, 0);
+            let mut i = d.get(&id).unwrap().clone();
+            i.step = step;
+            i
+        };
+        let says = |items: &[Item]| nav_words(items).map(|(n, busy, words)| (n, busy, words.to_string()));
+        assert_eq!(says(&[]), None);
+        assert_eq!(says(&[item("Ada", Step::Deciding)]), Some((0, true, "Checking Ada's message".into())));
+        assert_eq!(says(&[item("Ada", Step::Gathering), item("Bob", Step::ForUser)]), Some((1, true, "Bob needs your answer".into())));
+        assert_eq!(says(&[item("Ada", Step::Draft), item("Bob", Step::ForUser)]), Some((2, false, "2 chats need you".into())));
+        let mut more = item("Ada", Step::Draft);
+        assert_eq!(says(&[more.clone()]), Some((1, false, "Reply to Ada ready".into())));
+        more.newer = true;
+        assert_eq!(says(&[more]), Some((1, false, "Ada wrote more".into())));
+    }
 
     /// The prompt against real models: `WINFER_TEAMS_LIVE=claude cargo test -p winfer-app teams_replies -- --ignored --nocapture`.
     #[test]
@@ -149,6 +201,8 @@ impl Root {
         // "Local only": no cloud model sees anything, so there's only the notification.
         let Some(t) = teams::get().filter(|t| t.status().replies && !crate::local_tier::on()) else { return };
         let id = t.desk(|d| d.add(m, now_ms()));
+        // It joined a reply that's already waiting: nothing else would say so.
+        self.teams_say_waiting(&id, cx);
         self.teams_wait(id, cx);
     }
 
@@ -189,6 +243,7 @@ impl Root {
             Err(why) => {
                 log(&format!("no decision: {why}"));
                 t.desk(|d| d.fail(&item.id, why));
+                self.teams_say_waiting(&item.id, cx);
             }
             Ok(Decision { action: Action::Nothing, reason }) => {
                 log("decided: nothing to prepare");
@@ -199,6 +254,7 @@ impl Root {
             Ok(Decision { action: Action::ForUser, reason }) => {
                 log("decided: only the user can answer");
                 t.desk(|d| d.for_user(&item.id, reason));
+                self.teams_say_waiting(&item.id, cx);
             }
             Ok(Decision { action: Action::Reply(text), reason }) => {
                 log("decided: a short reply");
@@ -210,6 +266,7 @@ impl Root {
                 log("decided: an agent");
                 if let Err(why) = self.teams_start_agent(item, &project, reason, cx) {
                     t.desk(|d| d.fail(&item.id, why));
+                    self.teams_say_waiting(&item.id, cx);
                 }
             }
         }
@@ -267,6 +324,9 @@ impl Root {
     /// The agent in `pane` stopped.
     pub(super) fn teams_agent_ended(&mut self, pane: &str, cx: &mut Context<Self>) {
         if self.started_outside(pane, cx) && teams::get().is_some_and(|t| t.desk(|d| d.agent_ended(pane))) {
+            if let Some(i) = self.teams_items(None).into_iter().find(|i| i.pane.as_deref() == Some(pane)) {
+                self.teams_say_waiting(&i.id, cx);
+            }
             cx.notify();
         }
     }
@@ -277,7 +337,55 @@ impl Root {
         if crate::proactive::level(Source::Teams) >= Level::Info {
             super::schedule::desktop_notify(&format!("{NOTIFICATION}{id}"), &format!("Reply ready for {}", item.to()), &item.text);
         }
+        self.teams_say_waiting(id, cx);
         cx.notify();
+    }
+
+    /// A short notice in the app that an item waits for the user, unless they're looking at it.
+    fn teams_say_waiting(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(item) = teams::get().and_then(|t| t.look(|d| d.get(id).cloned())) else { return };
+        if !waits(&item.step) || (self.state.read(cx).view() == View::Home && self.home.thread.is_none()) {
+            return;
+        }
+        if let Some((_, _, words)) = nav_words(std::slice::from_ref(&item)) {
+            self.toast(format!("Teams: {words}. It's on Home."), cx);
+        }
+    }
+
+    /// The Teams row under Home in the sidebar (`rail`: collapsed, only the logo), seen from every
+    /// view while a message is looked at or a reply waits. A click shows them on Home.
+    pub(super) fn render_teams_nav(&self, rail: bool, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (waiting, busy, words) = nav_words(&self.teams_items(None))?;
+        let tip = SharedString::from(format!("Microsoft Teams: {words}"));
+        let row = div()
+            .id(if rail { "rail-teams" } else { "nav-teams" })
+            .relative()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .rounded(px(9.0))
+            .text_color(if waiting > 0 { c.fg } else { c.muted })
+            .hover(move |d| d.bg(c.hover))
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, window, cx| this.open_home_chat(window, cx)));
+        let count = || div().min_w(px(16.0)).h(px(16.0)).px_1().flex().items_center().justify_center().rounded_full().bg(c.warning).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.app).child(waiting.to_string());
+        if rail {
+            let mark = if waiting > 0 { Some(count().into_any_element()) } else { busy.then(|| spinner(c.muted, 11.0, "rail-teams-busy").into_any_element()) };
+            return Some(row.size(px(36.0)).justify_center().child(logo(&TEAMS, 17.0)).children(mark.map(|m| div().absolute().top(px(1.0)).right(px(1.0)).child(m))).into_any_element());
+        }
+        Some(
+            row.gap(crate::theme::SP_5)
+                .px(crate::theme::SP_5)
+                .h(crate::theme::H_NAV)
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .text_size(T_MD)
+                .child(logo(&TEAMS, 16.0))
+                .child(div().flex_1().min_w_0().truncate().child(SharedString::from(words)))
+                .when(busy, |d| d.child(spinner(c.muted, 12.0, "nav-teams-busy")))
+                .when(waiting > 0, |d| d.child(count()))
+                .into_any_element(),
+        )
     }
 
     /// A click on "Reply ready" shows the draft; it never sends. False when it isn't one.
