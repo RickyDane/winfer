@@ -437,7 +437,21 @@ const ENV: &[(&str, &str)] = &[
     ("CLAUDE_CODE_ENABLE_TODO_TOOLS", "true"),
 ];
 
-/// [`ENV`] plus the subagents' model: Claude Code's default for subagents a spawn (or an agent
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` for full compaction at `compact_at` percent (0 = off: only at
+/// the model's limit). Claude Code checks between requests, winfer only once a turn ends, and on its
+/// own "auto" it compacts 1M models near 367k. It compacts 33k tokens (20k for the summary, 13k
+/// spare) before the window. Counted on a 1M window, as it outlives model switches: Claude Code caps
+/// it at a smaller model's limit, where winfer's check at the end of a turn still applies the percent.
+fn auto_compact_window(compact_at: u8) -> u64 {
+    match compact_at {
+        0 => 1_000_000,
+        // Claude Code ignores less than 100k.
+        p => (u64::from(p) * 10_000 + 33_000).clamp(100_000, 1_000_000),
+    }
+}
+
+/// [`ENV`] plus the window Claude Code compacts at ([`auto_compact_window`]; read at startup, a
+/// live flag setting doesn't change it) and the subagents' model: Claude Code's default for subagents a spawn (or an agent
 /// definition) doesn't give one of their own.
 /// When Ultracode is on, `CLAUDE_CODE_WORKFLOWS=1` makes dynamic workflows available at startup
 /// (Pro plans default them off, which otherwise forces `ultracodeAvailable: false`).
@@ -445,6 +459,7 @@ const ENV: &[(&str, &str)] = &[
 /// so nothing before it overrides it.
 fn env(opts: &Opts) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    env.push(("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), auto_compact_window(opts.compact_at).to_string()));
     if let Some(m) = &opts.sub_model {
         env.push(("CLAUDE_CODE_SUBAGENT_MODEL".into(), m.clone()));
     }
@@ -511,6 +526,7 @@ fn prepare_resume_opts(b: &Bridge, opts: &mut Opts) {
     }
     opts.mode = b.mode;
     opts.ultracode = b.ultracode;
+    opts.compact_at = b.compact_at;
 }
 
 const FORWARD_SUBAGENT_TEXT: &str = "--forward-subagent-text";
@@ -733,6 +749,11 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     }
                     Cmd::SetSubagent { model, .. } if *model != opts.sub_model => {
                         opts.sub_model = model.clone();
+                        respawn = true;
+                    }
+                    // Claude Code reads its compaction window at startup.
+                    Cmd::SetCompaction { compact, .. } if *compact != opts.compact_at => {
+                        opts.compact_at = *compact;
                         respawn = true;
                     }
                     _ => {}
@@ -2166,6 +2187,22 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_compacts_at_winfers_percent() {
+        let window = |compact_at| {
+            let env = env(&Opts { compact_at, ..super::sleep_tests::test_opts() });
+            env.into_iter().find(|(k, _)| k == "CLAUDE_CODE_AUTO_COMPACT_WINDOW").unwrap().1
+        };
+        // 33k above the threshold: 60% compacts at 600k.
+        assert_eq!(window(60), "633000");
+        assert_eq!(window(20), "233000");
+        // Off, or beyond what the model's limit leaves: at the limit.
+        assert_eq!(window(0), "1000000");
+        assert_eq!(window(99), "1000000");
+        // Never below what Claude Code accepts.
+        assert_eq!(window(1), "100000");
+    }
+
+    #[test]
     fn entrypoint_defaults_to_winfer_and_host_value_wins() {
         use crate::env::{CLAUDE_ENTRYPOINT, claude_entrypoint_from};
         assert_eq!(claude_entrypoint_from(None), (CLAUDE_ENTRYPOINT, "winfer".to_string()));
@@ -3026,6 +3063,7 @@ mod sleep_tests {
         assert!(rx.try_iter().any(|e| matches!(e, Ev::Model(m) if m == "opus")), "the model still shows as changed");
         // Waking resumes the same session with every setting changed meanwhile.
         prepare_resume_opts(&b, &mut opts);
+        assert_eq!(opts.compact_at, 70);
         let a = args(&opts);
         let has = |flag: &str, value: &str| a.windows(2).any(|w| w[0] == flag && w[1] == value);
         assert!(has("--resume", "sess-1"));
