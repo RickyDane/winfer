@@ -188,9 +188,18 @@ impl Root {
         let t = teams::get().ok_or("The Teams connection isn't running.")?;
         t.desk(|d| d.may_start(now_ms()))?;
         let (workspace, _) = self.teams_projects(cx).into_iter().find(|(_, name)| name == project).ok_or("That project isn't open to Teams agents anymore.")?;
+        // A follow-up goes on in the chat's thread, unless that was closed or is about another
+        // project. It must be one of these restricted agents.
+        let thread = t.desk(|d| d.thread(&item.chat).map(str::to_string));
+        let thread = thread.filter(|id| self.state.read(cx).pane(id).is_some_and(|p| p.outside && !p.archived && p.workspace_id == workspace));
+        if let Some(pane) = thread {
+            // First, so that a quick draft finds its item.
+            t.desk(|d| d.working(item, pane.clone(), reason, now_ms()));
+            return self.send_text(&pane, &desk::agent_prompt(item, true), true, cx).map(|_| ());
+        }
         let opts = AddPane {
             workspace_id: Some(workspace),
-            prompt: Some(desk::agent_prompt(item)),
+            prompt: Some(desk::agent_prompt(item, false)),
             // It only reads, so it needs no copy of the project.
             worktree: Some(false),
             mode: Some("plan".into()),
@@ -206,7 +215,7 @@ impl Root {
             task.custom_name = true;
         }
         self.save_home(cx);
-        t.desk(|d| d.working(&item.id, pane, reason, now_ms()));
+        t.desk(|d| d.working(item, pane, reason, now_ms()));
         Ok(())
     }
 

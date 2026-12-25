@@ -186,19 +186,22 @@ the card). Off until the user turns on **Draft replies**, which signs in again t
   an hour. "Local only" pauses it.
 - The model and the agent also get up to 10 earlier lines of the chat, the user's own included, heard since winfer started.
   They're only in memory, except those that belong to a prepared reply.
+- A chat keeps its thread: a follow-up goes on there, also after a restart, and tells the agent only what's new to it, with the
+  reply as it was really sent. A new thread starts when that one was closed or the question is about another project.
 - **Nothing is sent but by the card's Send button**, and exactly the text shown. A notification's click only opens the draft.
   A send that may have worked is never repeated. Writing in the chat yourself withdraws its draft.
 - At most 5 agents an hour and 20 a day, none for people outside the organization.
 - **Plan mode isn't a barrier**: Claude Code runs shell commands in it without asking. So an agent is held to reading and
   searching the project's files (`winfer code --outside`: Claude Code's `--restricted`, only Read, Grep and Glob, only
   winfer's MCP server). No shell, web, browser or other servers, so it can't look at git history or CI. It only runs on
-  Claude; anything else refuses to start.
+  Claude; anything else refuses to start. `@path` in a message attaches nothing (winfer would, from anywhere on the disk).
 - `Pane::outside` marks it, also after a restart (`panes.outside`). Such a pane never gets auto-approve, nor any winfer tool
   but `submit_teams_draft`: `mcp.rs` refuses the others, and `bg` and `edit`, which winfer code runs itself, aren't offered.
 - A draft that looks like it holds a password, key or token gets a warning. That's a pattern check and can miss some.
 - Chats with a prepared reply are kept in `teams-drafts.json` until sent or discarded.
 - Checked in real Teams: a question started an agent, its draft came after about 50 s, and Send posted it. That agent still
-  had a shell. **Not checked there yet: the restricted agent, line breaks and follow-ups.**
+  had a shell. The restricted one answered too, line breaks arrive, and a follow-up knew what was said before (in a thread
+  of its own then). **Not checked there yet: a follow-up in the same thread, and the card for what only the user can answer.**
 - Not built from the settings above: notify only or ask before starting, own choice of agent and models, own limits.
 
 ## Open points

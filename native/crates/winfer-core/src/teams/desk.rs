@@ -48,6 +48,9 @@ pub enum Step {
 pub struct Line {
     from: String,
     text: String,
+    /// The chat's thread has it already.
+    #[serde(skip)]
+    told: bool,
 }
 
 /// How the user's own lines are signed for a model.
@@ -152,12 +155,14 @@ pub fn parse_decision(answer: &str, projects: &[String]) -> Decision {
 
 /// The agent's first prompt, which the user sees on top of the thread: only the conversation. How to
 /// work is in its system prompt (`winfer_backend::pty::OUTSIDE_PROMPT`).
-pub fn agent_prompt(item: &Item) -> String {
+/// `follow_up`: for the thread that prepared the chat's last reply, so only what's new to it.
+pub fn agent_prompt(item: &Item, follow_up: bool) -> String {
     let from = item.messages.last().map_or("someone", |m| m.from.as_str());
     let mut parts = Vec::new();
-    if !item.before.is_empty() {
-        parts.push("Earlier in the chat:".to_string());
-        parts.extend(item.before.iter().map(|l| quoted(&l.from, &l.text)));
+    let before: Vec<String> = item.before.iter().filter(|l| !(follow_up && l.told)).map(|l| quoted(&l.from, &l.text)).collect();
+    if !before.is_empty() {
+        parts.push(if follow_up { "Since then in the chat:" } else { "Earlier in the chat:" }.to_string());
+        parts.extend(before);
     }
     parts.push(format!("Draft a reply to {} in Microsoft Teams:", unmarked(from)));
     parts.extend(item.messages.iter().map(|m| quoted(&m.from, &m.text)));
@@ -217,6 +222,8 @@ pub struct Desk {
     decisions: Vec<i64>,
     /// Messages sent from here: their own notifications don't mean the user answered.
     sent: Vec<String>,
+    /// The pane of each chat's thread: a follow-up goes on there.
+    threads: HashMap<String, String>,
     /// The last lines of each chat, only in memory.
     #[serde(skip)]
     said: HashMap<String, Vec<Line>>,
@@ -248,6 +255,7 @@ impl Desk {
     pub fn clear(&mut self) {
         self.items.clear();
         self.said.clear();
+        self.threads.clear();
     }
 
     fn say(&mut self, chat: &str, from: &str, text: &str) {
@@ -258,7 +266,7 @@ impl Desk {
             self.said.clear();
         }
         let lines = self.said.entry(chat.to_string()).or_default();
-        lines.push(Line { from: from.to_string(), text: text.chars().take(2000).collect() });
+        lines.push(Line { from: from.to_string(), text: text.chars().take(2000).collect(), told: false });
         let extra = lines.len().saturating_sub(KEEP);
         lines.drain(..extra);
     }
@@ -345,10 +353,26 @@ impl Desk {
         }
     }
 
-    pub fn working(&mut self, id: &str, pane: String, reason: String, now: i64) {
+    /// The pane that prepared the chat's last reply.
+    pub fn thread(&self, chat: &str) -> Option<&str> {
+        self.threads.get(chat).map(String::as_str)
+    }
+
+    /// The agent in `pane` was asked about `item`, as it was then: more may have come since.
+    pub fn working(&mut self, item: &Item, pane: String, reason: String, now: i64) {
         self.agents.retain(|at| now - at < 24 * HOUR_MS);
         self.agents.push(now);
-        if let Some(i) = self.get_mut(id) {
+        if self.threads.len() >= 200 && !self.threads.contains_key(&item.chat) {
+            self.threads.clear();
+        }
+        self.threads.insert(item.chat.clone(), pane.clone());
+        if let (Some(lines), Some(last)) = (self.said.get_mut(&item.chat), item.messages.last()) {
+            let text: String = last.text.chars().take(2000).collect();
+            let upto = lines.iter().rposition(|l| l.from == last.from && l.text == text).map_or(0, |n| n + 1);
+            lines[..upto].iter_mut().for_each(|l| l.told = true);
+        }
+        if let Some(i) = self.get_mut(&item.id) {
+            i.before.iter_mut().for_each(|l| l.told = true);
             (i.step, i.pane, i.reason, i.text) = (Step::Working, Some(pane), reason, String::new());
         }
     }
@@ -474,7 +498,7 @@ mod tests {
         assert_eq!(input["earlier"], json!([{ "from": "Ada", "text": "text 1" }, { "from": USER, "text": "my reply" }]));
         assert_eq!((input["messages"][0]["text"].as_str(), input["draftWanted"].as_bool()), (Some("text 2"), Some(false)));
         assert_eq!(
-            agent_prompt(&item),
+            agent_prompt(&item, false),
             format!("Earlier in the chat:\n\n> **Ada:** text 1\n\n> **{USER}:** my reply\n\nDraft a reply to Ada in Microsoft Teams:\n\n> **Ada:** text 2")
         );
         // Left to the user, who can ask for a draft; a new message is decided again.
@@ -484,6 +508,36 @@ mod tests {
         d.add(&message("c", "3"), 50_000);
         assert_eq!(d.take_ready(&id, 50_000 + QUIET_MS).unwrap().messages.len(), 2);
         assert!(!serde_json::to_string(&Desk { items: Vec::new(), ..d }).unwrap().contains("my reply"), "kept in memory only");
+    }
+
+    #[test]
+    fn a_follow_up_goes_on_in_the_chats_thread() {
+        let mut d = Desk::default();
+        let id = d.add(&message("c", "1"), 0);
+        let item = d.take_ready(&id, QUIET_MS).unwrap();
+        assert_eq!(d.thread("c"), None);
+        // Written while the agent was being started: not in its prompt.
+        d.add(&message("c", "2"), QUIET_MS);
+        d.working(&item, "p1".into(), String::new(), 0);
+        d.submit("p1", "draft").unwrap();
+        d.sending(&id, "what I really sent").unwrap();
+        d.sent(&id, None);
+        assert_eq!((d.thread("c"), d.thread("other")), (Some("p1"), None));
+        assert!(d.submit("p1", "late").is_err(), "nothing is open for it");
+        let id = d.add(&message("c", "3"), 100_000);
+        let item = d.take_ready(&id, 100_000 + QUIET_MS).unwrap();
+        assert_eq!(
+            agent_prompt(&item, true),
+            format!("Since then in the chat:\n\n> **Ada:** text 2\n\n> **{USER}:** what I really sent\n\nDraft a reply to Ada in Microsoft Teams:\n\n> **Ada:** text 3")
+        );
+        assert!(agent_prompt(&item, false).contains("text 1"), "a new thread hears everything");
+        d.working(&item, "p1".into(), String::new(), 0);
+        // Asked for again: nothing but the message.
+        d.submit("p1", "again").unwrap();
+        let item = d.redo(&id, 200_000).unwrap();
+        assert_eq!(agent_prompt(&item, true), "Draft a reply to Ada in Microsoft Teams:\n\n> **Ada:** text 3");
+        let d: Desk = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(d.thread("c"), Some("p1"), "also after a restart");
     }
 
     #[test]
@@ -497,14 +551,15 @@ mod tests {
     fn agents_are_limited_per_hour_and_day() {
         let mut d = Desk::default();
         let id = deciding(&mut d);
+        let item = d.get(&id).unwrap().clone();
         for n in 0..AGENTS_PER_HOUR {
             assert!(d.may_start(n as i64).is_ok());
-            d.working(&id, "p".into(), String::new(), n as i64);
+            d.working(&item, "p".into(), String::new(), n as i64);
         }
         assert!(d.may_start(10).is_err());
         assert!(d.may_start(HOUR_MS + 10).is_ok());
         for n in 0..AGENTS_PER_DAY {
-            d.working(&id, "p".into(), String::new(), n as i64);
+            d.working(&item, "p".into(), String::new(), n as i64);
         }
         assert!(d.may_start(2 * HOUR_MS).is_err());
     }
@@ -513,7 +568,8 @@ mod tests {
     fn an_agent_only_reaches_its_own_item() {
         let mut d = Desk::default();
         let id = deciding(&mut d);
-        d.working(&id, "p1".into(), String::new(), 0);
+        let item = d.get(&id).unwrap().clone();
+        d.working(&item, "p1".into(), String::new(), 0);
         assert!(d.submit("p2", "hi").is_err());
         assert!(d.submit("p1", "  ").is_err());
         assert_eq!(d.submit("p1", "hi").unwrap().text, "hi");
