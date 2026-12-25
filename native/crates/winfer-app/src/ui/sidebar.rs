@@ -347,7 +347,7 @@ pub fn move_item<T>(items: &mut Vec<T>, from: usize, index: usize) {
     items.insert(index.min(items.len()), item);
 }
 
-fn reveal_label() -> &'static str {
+pub(super) fn reveal_label() -> &'static str {
     if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show in Explorer" }
 }
 

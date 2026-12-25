@@ -4,7 +4,7 @@
 //! of them.
 
 use super::machines::MachineView;
-use super::settings_kit::{badge, orow, rows, sect, section_head};
+use super::settings_kit::{badge, link_row, orow, row_chevron, rows, sect, section_head};
 use super::settings_system::{Look, button};
 use super::updates_ui::spinning_icon;
 use super::*;
@@ -552,7 +552,8 @@ impl Root {
         let news = !busy.is_empty() || !waiting.is_empty();
         let line = div().when(news, |d| d.text_color(c.accent)).child(entry_line(&busy, &waiting, self.checking_machines()));
         let row = orow(c, Some(icon), format!("{} paired machine{}", views.len(), if views.len() == 1 { "" } else { "s" }), None).sub_el(line)
-            .right(button(c, "mu-open", None, "Show updates", Look::Plain, true).h(H_BTN_SM).on_click(cx.listener(|this, _, _, cx| this.open_updates(cx))));
+            .right(row_chevron(c));
+        let row = link_row(c, "mu-open", row).on_click(cx.listener(|this, _, _, cx| this.open_updates(cx)));
         Some(sect(c, "Winfer Connect").hint("winfer and the coding agents on your paired machines.").child(rows(c).child(row)).into_any_element())
     }
 
