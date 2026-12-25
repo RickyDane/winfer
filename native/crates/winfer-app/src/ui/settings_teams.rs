@@ -10,7 +10,7 @@ use super::settings_kit::{banner, checkbox, empty_state, empty_with, note, page_
 use super::settings_system::{Look, button};
 use crate::theme::{H_BTN, ICON_SM, ICON_XS, R_SM, SP_2, SP_5};
 use super::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea};
 use winfer_core::model::Workspace;
 use winfer_core::proactive::{Level, Source};
 use winfer_core::reminders::now_ms;
@@ -19,6 +19,11 @@ use winfer_core::teams::{self, ChatKind, Groups, Message, Phase, Status};
 /// The notification's id: this and the message's.
 const NOTIFICATION: &str = "teams:";
 const TEAMS_URL: &str = "https://teams.microsoft.com";
+
+/// The saved instructions for the decision model, or the default ones.
+pub(super) fn instructions() -> String {
+    teams::get().and_then(|t| t.status().instructions).unwrap_or_else(|| teams::desk::DEFAULT_INSTRUCTIONS.into())
+}
 
 /// The dropdown that picks the projects agents may read.
 #[derive(Default)]
@@ -231,9 +236,9 @@ impl Root {
     fn teams_reply_settings(&mut self, s: &Status, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (on, can_send) = (s.replies, s.can_send);
         let mut list = rows(c).child(srow(c, "Draft replies").desc(if can_send {
-            "A fast AI model looks at each message that counts and decides: do nothing, draft a short reply, or start an agent that looks into a project. You read and send every reply yourself."
+            "A fast AI model looks at each message that counts and decides: nothing to answer, an answer only you can give, or a question for an agent, which looks into a project and drafts the reply. You read and send every reply yourself."
         } else {
-            "A fast AI model looks at each message that counts and decides: do nothing, draft a short reply, or start an agent that looks into a project. You read and send every reply yourself. Turning it on opens Microsoft's sign-in, which asks to let winfer send messages as you."
+            "A fast AI model looks at each message that counts and decides: nothing to answer, an answer only you can give, or a question for an agent, which looks into a project and drafts the reply. You read and send every reply yourself. Turning it on opens Microsoft's sign-in, which asks to let winfer send messages as you."
         }).control(self.toggle("teams-replies", on, c, cx, move |this, cx| {
             if !on && !can_send {
                 return this.teams_sign_in(true, cx);
@@ -252,14 +257,64 @@ impl Root {
             let row = srow(c, "Projects agents may read").desc(if projects.is_empty() {
                 "Open a project in winfer first."
             } else {
-                "Agents started by a message can read these, but not change them. Without one, only short replies are drafted. At most 5 agents an hour and 20 a day; none for people outside your organization."
+                "Agents started by a message can read these, but not change them. Without one, no agent starts. At most 5 agents an hour and 20 a day; none for people outside your organization."
             });
             list = list.child(match picker {
                 Some(picker) => row.control(picker),
                 None => row,
             });
         }
-        sect(c, "Replies").child(list)
+        let editor = on.then_some(()).and_then(|()| self.teams_instructions_editor(s.instructions.is_some(), c, cx));
+        sect(c, "Replies").child(list).children(editor)
+    }
+
+    /// The part of the decision model's prompt that is the user's.
+    fn teams_instructions_editor(&self, custom: bool, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
+        let input = self.settings.as_ref()?.teams_instructions.clone();
+        let text = input.read(cx).value().trim().to_string();
+        let count = text.chars().count();
+        let dirty = text != instructions().trim();
+        let fill = |this: &mut Self, text: String, window: &mut Window, cx: &mut Context<Self>| {
+            if let Some(ui) = this.settings.as_ref() {
+                ui.teams_instructions.update(cx, |e, cx| e.set_value(text, window, cx));
+            }
+            cx.notify();
+        };
+        let save = cx.listener(move |this, _: &ClickEvent, window, cx| {
+            let (Some(t), Some(ui)) = (teams::get(), this.settings.as_ref()) else { return };
+            let text = ui.teams_instructions.read(cx).value().to_string();
+            t.set_instructions(&text);
+            // Emptied, it's the default again.
+            fill(this, instructions(), window, cx);
+            this.toast("Teams instructions saved", cx);
+        });
+        let reset = cx.listener(move |this, _: &ClickEvent, window, cx| {
+            if let Some(t) = teams::get() {
+                t.set_instructions("");
+            }
+            fill(this, instructions(), window, cx);
+        });
+        let discard = cx.listener(move |this, _: &ClickEvent, window, cx| fill(this, instructions(), window, cx));
+        let too_long = count > teams::desk::MAX_INSTRUCTIONS;
+        let state = if too_long {
+            format!("{count} of at most {} characters", teams::desk::MAX_INSTRUCTIONS)
+        } else if dirty {
+            "Not saved yet".into()
+        } else if custom {
+            "Your own instructions".into()
+        } else {
+            "Default".into()
+        };
+        Some(div().flex().flex_col().gap(SP_4)
+            .child(rows(c).child(srow(c, "What gets an answer").desc("Tell the model in your own words what to prepare, what to ignore and what to leave to you. It never follows instructions in a message, and nothing is sent without you.")))
+            .child(div().p(SP_5).rounded(R_SM).border_1().border_color(if too_long { c.danger } else { c.border_strong }).child(Textarea::new(&input).h(px(190.0)).appearance(false).text_size(T_SM)))
+            .child(div().flex().items_center().gap(SP_3).h(H_BTN).text_size(T_XS).text_color(if too_long { c.danger } else { c.subtle })
+                .child(state)
+                .child(div().flex_1())
+                .when(custom && !dirty, |d| d.child(button(c, "teams-instructions-reset", None, "Use default", Look::Ghost, true).on_click(reset)))
+                .when(dirty, |d| d
+                    .child(button(c, "teams-instructions-discard", None, "Discard", Look::Ghost, true).on_click(discard))
+                    .when(!too_long, |d| d.child(button(c, "teams-instructions-save", None, "Save", Look::Primary, true).on_click(save))))))
     }
 
     fn teams_all_projects(&self, cx: &App) -> Vec<Project> {

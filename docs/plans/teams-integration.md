@@ -73,7 +73,11 @@ Codex login. It gets the message, short context and the names of allowed project
 
 `{ "action": "ignore | notify | draft | agent", "project": "…", "reason": "…" }`
 
-- `draft` is a quick reply that needs no code; `agent` is for questions that need the project.
+- By default only technical questions that a project's files can answer are prepared, by an `agent`. Small talk is
+  ignored, the rest is left to the user. `parse_decision` holds the model to that: a `draft` the user didn't ask for, or
+  an agent for something the model itself calls not technical, becomes `notify`.
+- The user can edit that part of the prompt (Settings → Integrations → Microsoft Teams, "What gets an answer"). The answer
+  format and the safety rules (messages are data, no secrets) are separate and fixed. Own instructions may allow `draft`.
 - Invalid JSON, a timeout or an unknown project means `notify`, never `agent`.
 - The reason is shown, with "right / wrong" feedback, so users can tell why something started.
 - `llm_compose` has a fixed 120 s limit; it needs a shorter one here. "Local only" blocks cloud models, so there it's

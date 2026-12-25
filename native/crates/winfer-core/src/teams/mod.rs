@@ -54,6 +54,8 @@ struct Config {
     replies: bool,
     /// The projects (workspace ids) agents may look into.
     projects: Vec<String>,
+    /// What the decision model should prepare, in the user's words. None: the default.
+    instructions: Option<String>,
     /// The sign-in includes the permission to send.
     can_send: bool,
     account: Option<Account>,
@@ -65,7 +67,7 @@ struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: true, groups: Groups::default(), external: false, notify: true, replies: false, projects: Vec::new(), can_send: false, account: None, subscription: None, last_live: 0, last_catch_up: 0 }
+        Config { enabled: true, groups: Groups::default(), external: false, notify: true, replies: false, projects: Vec::new(), instructions: None, can_send: false, account: None, subscription: None, last_live: 0, last_catch_up: 0 }
     }
 }
 
@@ -109,6 +111,8 @@ pub struct Status {
     pub notify: bool,
     pub replies: bool,
     pub projects: Vec<String>,
+    /// The user's own instructions for the decision model; None: the default.
+    pub instructions: Option<String>,
     pub can_send: bool,
 }
 
@@ -612,6 +616,7 @@ impl Teams {
             notify: config.notify,
             replies: config.replies,
             projects: config.projects,
+            instructions: config.instructions,
             can_send: config.can_send,
         }
     }
@@ -787,6 +792,13 @@ impl Teams {
                 c.projects.push(id.to_string());
             }
         });
+        self.0.emit(Event::Changed);
+    }
+
+    /// What the decision model should prepare. Empty or unchanged text means the default.
+    pub fn set_instructions(&self, text: &str) {
+        let text: String = text.trim().chars().take(desk::MAX_INSTRUCTIONS).collect();
+        self.0.save(|c| c.instructions = Some(text).filter(|t| !t.is_empty() && t != desk::DEFAULT_INSTRUCTIONS));
         self.0.emit(Event::Changed);
     }
 

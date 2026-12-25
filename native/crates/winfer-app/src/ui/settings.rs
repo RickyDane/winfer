@@ -363,6 +363,8 @@ pub struct SettingsUi {
     pub(super) install_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     open_select: Option<String>,
     pub(super) system_prompt: Entity<TextareaState>,
+    /// What the Teams decision model should prepare.
+    pub(super) teams_instructions: Entity<TextareaState>,
     editors: Vec<(String, String)>,
     pub(super) versions: HashMap<String, Value>,
     pub(super) checking: bool,
@@ -448,6 +450,9 @@ impl Root {
         let saved = self.state.read(cx).system_prompt_of();
         let system_prompt = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true).placeholder("Optional instructions given to every agent…").default_value(saved));
         cx.subscribe(&system_prompt, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        let saved = super::settings_teams::instructions();
+        let teams_instructions = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true).placeholder("What should get an answer, and what should be left to you…").default_value(saved));
+        cx.subscribe(&teams_instructions, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         let password = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(placeholder));
         let passphrase = password("Passphrase", window, cx);
         let confirm = password("Repeat", window, cx);
@@ -491,6 +496,7 @@ impl Root {
             install_bounds: Default::default(),
             open_select: None,
             system_prompt,
+            teams_instructions,
             editors: Vec::new(),
             versions: HashMap::new(),
             checking: false,
