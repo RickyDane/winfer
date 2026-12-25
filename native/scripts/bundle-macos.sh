@@ -142,7 +142,12 @@ STAGE="$OUT/dmg-$ARCH"
 rm -rf "$STAGE" "$DMG" && mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname winfer -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+# On CI it sometimes fails with "Resource busy", which passes on its own.
+for try in 1 2 3 4 5; do
+  hdiutil create -volname winfer -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null && break
+  [ "$try" -lt 5 ] || exit 1
+  sleep 10
+done
 rm -rf "$STAGE"
 echo "$APP"
 echo "$OUT/$NAME.app.tar.gz"
