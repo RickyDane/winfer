@@ -33,6 +33,7 @@ const GROUPS: [(&str, &[Page]); 6] = [
         ("ai", "Smart features", IconName::Sparkles, "The model winfer uses for summaries, titles and progress."),
         ("voice", "Voice", IconName::Mic, "Talk to your agents, and have them talk back."),
         ("jarvis", "Jarvis", IconName::ShieldCheck, "What Jarvis observes and never touches, its permissions and what it did."),
+        ("teams", "Microsoft Teams", IconName::MessageSquare, "Hear about messages and mentions in your Teams chats."),
     ]),
     ("Add-ons", &[
         ("plugins", "Plugins", IconName::Puzzle, "Panels, tools and agents others built for winfer."),
@@ -1283,6 +1284,7 @@ impl Root {
             "winfer-code" => self.page_harness(c, window, cx).into_any_element(),
             "mobile" => self.page_mobile(c, window, cx).into_any_element(),
             "connect" => self.page_connect(c, window, cx).into_any_element(),
+            "teams" => self.page_teams(c, cx).into_any_element(),
             "usage" => {
                 if self.usage_page.machine.is_some() {
                     // A paired server's numbers, drawn as this machine's are.
@@ -1670,7 +1672,7 @@ mod settings_search_tests {
     fn pages_sit_in_six_groups_in_order() {
         let groups: Vec<&str> = GROUPS.iter().map(|g| g.0).collect();
         assert_eq!(groups, ["App", "Coding agents", "Assistant", "Add-ons", "Devices", "System"]);
-        assert_eq!(settings_pages().len(), 18);
+        assert_eq!(settings_pages().len(), 19);
         for (page, group) in [("browser", "App"), ("accounts", "Coding agents"), ("usage", "Coding agents"), ("home", "Assistant"), ("skills", "Add-ons"), ("connect", "Devices"), ("updates", "System")] {
             assert_eq!(page_info(page).0, group);
         }
@@ -1701,7 +1703,7 @@ mod settings_search_tests {
         assert_eq!(nav_index("general"), 0);
         assert_eq!(nav_index("browser"), 2);
         assert_eq!(nav_index("agents"), 4);
-        assert_eq!(nav_index("diagnostics"), 18 + 5 - 1);
+        assert_eq!(nav_index("diagnostics"), 19 + 5 - 1);
         let groups = search_groups("browser");
         assert!(groups.len() > 1);
         assert_eq!(hit_index(&groups, 0), 1);

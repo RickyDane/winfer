@@ -118,6 +118,8 @@ mod settings_skills;
 mod settings_harness;
 #[path = "settings_connect.rs"]
 mod settings_connect;
+#[path = "settings_teams.rs"]
+mod settings_teams;
 #[path = "connect_ui.rs"]
 mod connect_ui;
 #[path = "machines.rs"]
@@ -769,7 +771,7 @@ impl Root {
 
         let forward = tx.clone();
         backend::app().listen_any(move |event, payload| {
-            if matches!(event, "pty://exit" | "agent://status" | "notification://action" | "mobile://request" | "mobile://changed" | "connect://changed" | "connect://peer" | "connect://message" | "mcp://call" | "bg://note" | "bg://task" | "usage://report") || event.starts_with("browser://") {
+            if matches!(event, "pty://exit" | "agent://status" | "notification://action" | "mobile://request" | "mobile://changed" | "connect://changed" | "connect://peer" | "connect://message" | "teams://changed" | "teams://message" | "teams://missed" | "mcp://call" | "bg://note" | "bg://task" | "usage://report") || event.starts_with("browser://") {
                 let _ = forward.try_send(SessionEvent::Backend(event.to_string(), payload.clone()));
             }
         });
@@ -1073,6 +1075,9 @@ impl Root {
                 "connect://changed" => self.on_connect_changed(window, cx),
                 "connect://peer" => self.on_connect_peer(&payload, cx),
                 "connect://message" => self.on_connect_message(&payload, window, cx),
+                "teams://changed" => self.on_teams_changed(cx),
+                "teams://message" => self.on_teams_message(&payload, cx),
+                "teams://missed" => self.on_teams_missed(&payload, cx),
                 "usage://report" => {
                     self.note_pane_report(&payload);
                     self.on_usage_report(&payload, cx);
@@ -1520,7 +1525,7 @@ impl Root {
 
     /// Runs what the user chose in an actionable notification.
     fn on_notification_action(&mut self, payload: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        if self.on_connect_notification(payload, window, cx) || self.on_remote_notification(payload, cx) {
+        if self.on_connect_notification(payload, window, cx) || self.on_teams_notification(payload, cx) || self.on_remote_notification(payload, cx) {
             return;
         }
         let id = payload["paneId"].as_str().unwrap_or_default().to_string();

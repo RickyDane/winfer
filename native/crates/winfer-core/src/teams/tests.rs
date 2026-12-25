@@ -1,0 +1,183 @@
+//! The whole flow against stand-ins for Microsoft and the relay: sign in, receive, sign out.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::time::Instant;
+
+use super::*;
+
+/// What the stand-ins saw, "METHOD path body".
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn respond(mut stream: TcpStream, log: &Log) {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let (head, body) = loop {
+        let n = stream.read(&mut buf).unwrap_or(0);
+        data.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&data).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("content-length")).map_or(0, |(_, v)| v.trim().parse().unwrap());
+            let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
+            if if chunked { body.ends_with("0\r\n\r\n") } else { body.len() >= length } {
+                break (head.to_string(), body.to_string());
+            }
+        }
+        if n == 0 {
+            return;
+        }
+    };
+    let mut first = head.lines().next().unwrap().split(' ');
+    let (method, path) = (first.next().unwrap(), first.next().unwrap());
+    // Without whitespace: ureq pretty-prints JSON in debug builds.
+    log.lock().push(format!("{method} {path} {}", body.split_whitespace().collect::<String>()));
+    let (status, json) = match (method, path.split('?').next().unwrap()) {
+        ("POST", "/organizations/oauth2/v2.0/token") => {
+            // {"tid":"home"}
+            (200, json!({ "access_token": "x.eyJ0aWQiOiJob21lIn0.x", "refresh_token": "r2", "expires_in": 3600 }))
+        }
+        ("GET", "/v1.0/me") => (200, json!({ "id": "me", "displayName": "Me", "userPrincipalName": "me@example.com" })),
+        ("POST", "/v1.0/subscriptions") => (201, json!({ "id": "sub-1" })),
+        ("GET", p) if p.starts_with("/v1.0/chats/") => {
+            let from = if p.ends_with("/own") { "me" } else { "ada" };
+            (200, json!({
+                "id": "1", "messageType": "message", "createdDateTime": "2026-12-25T09:51:00Z",
+                "from": { "user": { "id": from, "displayName": "Ada", "userIdentityType": "aadUser", "tenantId": "home" } },
+                "body": { "contentType": "text", "content": "Can you check the login bug?" },
+            }))
+        }
+        ("DELETE", _) => (204, Value::Null),
+        _ => (404, json!({ "error": { "message": "unknown" } })),
+    };
+    let body = if json.is_null() { String::new() } else { json.to_string() };
+    let _ = write!(stream, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+}
+
+fn microsoft(log: Log) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || respond(stream, &log));
+        }
+    });
+    url
+}
+
+/// Takes connections and passes on the frames given to it.
+fn relay(frames: async_channel::Receiver<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    tauri::async_runtime::spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        while let Ok((stream, _)) = listener.accept().await {
+            let frames = frames.clone();
+            tauri::async_runtime::spawn(async move {
+                // The inbox's DELETE isn't a websocket: dropped.
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
+                let _ = ws.send(Frame::text(r#"{"t":"ready"}"#)).await;
+                loop {
+                    tokio::select! {
+                        frame = frames.recv() => match frame {
+                            Ok(frame) => ws.send(Frame::text(frame)).await.unwrap(),
+                            Err(_) => return,
+                        },
+                        got = ws.next() => if !matches!(got, Some(Ok(_))) { return },
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < until, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn notification(message: &str) -> String {
+    json!({ "t": "notifications", "items": [{ "changeType": "created", "resource": format!("chats('19:a_b@unq.gbl.spaces')/messages('{message}')") }] }).to_string()
+}
+
+#[test]
+fn signs_in_receives_and_signs_out() {
+    let dir = std::env::temp_dir().join(format!("winfer-teams-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let log = Log::default();
+    let (frames, rx) = async_channel::unbounded();
+    let url = microsoft(log.clone());
+    let at = Endpoints { login: url.clone(), graph: url, relay: relay(rx), client_id: "app".into() };
+    let (tx, events) = mpsc::channel();
+    let teams = Teams::new(at, dir.join("teams.json"), SecretStore::memory(), Box::new(move |e| {
+        if let Event::Message(m) = e {
+            tx.send(m).unwrap();
+        }
+    }));
+    teams.restart();
+    assert_eq!(teams.status().phase, Phase::Off);
+
+    // The browser comes back with a code.
+    let page = url::Url::parse(&teams.sign_in().unwrap()).unwrap();
+    assert!(teams.status().signing_in);
+    let get = |key: &str| page.query_pairs().find(|(k, _)| k == key).unwrap().1.into_owned();
+    let back = get("redirect_uri").replace("localhost", "127.0.0.1");
+    assert!(ureq::get(&format!("{back}/?code=c&state=wrong")).call().is_err());
+    ureq::get(&format!("{back}/?code=c&state={}", get("state"))).call().unwrap();
+    wait_for("live", || teams.status().phase == Phase::Live);
+    let status = teams.status();
+    assert_eq!(status.account.unwrap(), Account { id: "me".into(), tenant: "home".into(), name: "Me".into(), email: "me@example.com".into() });
+    assert!(!status.signing_in && status.sign_in_error.is_none());
+
+    // The subscription never asks for content, and the relay's token stays out of it.
+    let secrets = teams.0.secrets().unwrap();
+    let made = log.lock().iter().find(|l| l.starts_with("POST /v1.0/subscriptions")).unwrap().clone();
+    assert!(made.contains(r#""includeResourceData":false"#) && made.contains("/users/me/chats/getAllMessages"), "{made}");
+    assert!(!made.contains(&secrets.auth));
+
+    // The user's own message is dropped, and one that arrives twice counts once.
+    for message in ["own", "1", "1"] {
+        frames.send_blocking(notification(message)).unwrap();
+    }
+    let got = events.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!((got.from.as_str(), got.text.as_str()), ("Ada", "Can you check the login bug?"));
+    assert!(events.recv_timeout(Duration::from_millis(400)).is_err());
+    assert_eq!(teams.recent().len(), 1);
+
+    // Neither tokens nor messages are in the file.
+    let saved = std::fs::read_to_string(dir.join("teams.json")).unwrap();
+    assert!(saved.contains("sub-1"));
+    for private in ["r2", &secrets.auth, "login bug"] {
+        assert!(!saved.contains(private), "{private}");
+    }
+
+    teams.sign_out();
+    wait_for("signed out", || teams.0.secrets().is_none() && teams.recent().is_empty());
+    assert_eq!(teams.status().phase, Phase::Off);
+    assert!(teams.status().account.is_none());
+    assert!(log.lock().iter().any(|l| l.starts_with("DELETE /v1.0/subscriptions/sub-1")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn times_are_written_as_graph_wants_them() {
+    for ms in [0, 951_782_400_000, 1_798_192_260_000, 1_835_308_799_000] {
+        assert_eq!(crate::usage_auth::parse_rfc3339_ms(&iso(ms)), Some(ms));
+    }
+    assert_eq!(iso(951_782_400_000), "2000-02-29T00:00:00Z");
+}
+
+#[test]
+fn secrets_survive_being_split() {
+    let store = SecretStore::memory();
+    save_secret(&store, "a refresh token").unwrap();
+    assert_eq!(load_secret(&store).as_deref(), Some("a refresh token"));
+    delete_secret(&store);
+    assert_eq!(load_secret(&store), None);
+}

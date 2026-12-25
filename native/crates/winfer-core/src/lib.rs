@@ -42,6 +42,7 @@ pub mod usage_auth;
 pub mod usage_share;
 pub mod standby;
 pub mod status;
+pub mod teams;
 pub mod terminal;
 pub mod theme;
 pub mod version;

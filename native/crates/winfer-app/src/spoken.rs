@@ -64,6 +64,8 @@ pub enum Kind {
     Reminder,
     /// A calendar event about to start.
     Calendar,
+    /// Someone wrote to the user in Teams: who, never what.
+    Teams,
     /// A watcher Home started reported, with no conductor to answer it.
     Watcher,
     /// An agent's own watcher reported.
@@ -117,6 +119,7 @@ impl Kind {
             Self::TaskReport => Source::TaskReport,
             Self::Reminder => Source::Reminder,
             Self::Calendar => Source::Calendar,
+            Self::Teams => Source::Teams,
             Self::Watcher => Source::Watcher,
             Self::AgentWatcher => Source::AgentWatcher,
             Self::CiFailed => Source::CiFailed,
@@ -136,6 +139,7 @@ impl Kind {
             Self::TaskReport => "a task's orchestrator reported progress or a result",
             Self::Reminder => "a reminder the user set is due (say what it's about)",
             Self::Calendar => "a calendar event is about to start",
+            Self::Teams => "someone wrote to the user in Teams",
             Self::Watcher => "something the user waited for happened (a watcher reported)",
             Self::AgentWatcher => "an agent's watcher reported",
             Self::CiFailed => "a CI run failed",
@@ -557,13 +561,14 @@ fn sentence(e: &Event, lang: &str) -> String {
         (Kind::TaskFailed, true) => format!("{task} ist fehlgeschlagen."),
         (Kind::TaskReport, false) => format!("There's news on {task}."),
         (Kind::TaskReport, true) => format!("Es gibt Neuigkeiten zu {task}."),
-        (Kind::Calendar | Kind::Watcher | Kind::AgentWatcher | Kind::CiFailed | Kind::CiPassed, _) => {
+        (Kind::Calendar | Kind::Teams | Kind::Watcher | Kind::AgentWatcher | Kind::CiFailed | Kind::CiPassed, _) => {
             // An invitation's title or a watcher's name: made speakable.
             let about: String = e.detail.as_deref().map(sanitize).unwrap_or_default().chars().take(140).collect();
             let about = about.trim().trim_end_matches(['.', '!', '?']);
             let lead = match (e.kind, de) {
                 (Kind::Calendar, false) => "Calendar",
                 (Kind::Calendar, true) => "Termin",
+                (Kind::Teams, _) => "Teams",
                 (Kind::CiFailed, false) => "CI failed",
                 (Kind::CiFailed, true) => "Die CI ist fehlgeschlagen",
                 (Kind::CiPassed, false) => "CI passed",
@@ -728,11 +733,11 @@ fn clock() -> String {
     format!("{:02}:{:02}:{:02}.{:03}", s / 3600, s / 60 % 60, s % 60, ms % 1000)
 }
 
-/// The batch as one text. Calendar titles come from strangers' invitations: no model reads them,
-/// they're said by the template.
+/// The batch as one text. Calendar titles come from strangers' invitations, and names in Teams from
+/// whoever writes: no model reads them, they're said by the template.
 fn words(batch: &[Event], config: &Config) -> (String, String) {
-    let (calendar, rest): (Vec<Event>, Vec<Event>) = batch.iter().cloned().partition(|e| e.kind == Kind::Calendar);
-    let mut said = vec![template(&calendar, config.lang)];
+    let (strangers, rest): (Vec<Event>, Vec<Event>) = batch.iter().cloned().partition(|e| matches!(e.kind, Kind::Calendar | Kind::Teams));
+    let mut said = vec![template(&strangers, config.lang)];
     let mut by = "template".to_string();
     if !rest.is_empty() {
         let (text, writer) = rewrite(&rest, config).unwrap_or_else(|e| {
@@ -2252,7 +2257,9 @@ mod tests {
         let event = Event { kind: Kind::Calendar, source: "c".into(), agent: None, pane: None, task: None, detail: Some("in 10 Minuten, Planung".into()) };
         // A configured writer isn't asked: there's nothing else in the batch.
         let config = Config { llm: vec!["claude".into()], lang: "de", ..Default::default() };
-        assert_eq!(words(&[event], &config), ("Termin: in 10 Minuten, Planung.".to_string(), "template".to_string()));
+        assert_eq!(words(&[event.clone()], &config), ("Termin: in 10 Minuten, Planung.".to_string(), "template".to_string()));
+        let teams = Event { kind: Kind::Teams, detail: Some("Nachricht von Ada".into()), ..event };
+        assert_eq!(words(&[teams], &config), ("Teams: Nachricht von Ada.".to_string(), "template".to_string()));
     }
 
     fn pane(kind: Kind, source: &str, n: usize) -> Event {

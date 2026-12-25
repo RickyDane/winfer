@@ -1,8 +1,9 @@
 # Microsoft Teams: messages that can start an agent
 
 Status (2026-12-25): research done; the phase 0 spike (`spikes/teams`, `relay/src/teams.ts`) works with real Teams in one
-tenant, see [Spike results](#spike-results). Signing in without an admin's approval is still untested. Other Microsoft
-facts come from its docs, linked below.
+tenant, see [Spike results](#spike-results). Phase 1 is built, see [Phase 1](#phase-1-as-built), but not yet tried with
+real Teams. Signing in without an admin's approval is still untested. Other Microsoft facts come from its docs, linked
+below.
 
 Decided: for all winfer users from the start, so one multi-tenant Entra app.
 
@@ -155,7 +156,25 @@ Closing those gaps costs more than a module in `winfer-core`, which can also mov
   about users without an admin's approval. The portal also warns that users can't approve new multi-tenant apps from
   unverified publishers.
 
+## Phase 1 as built
+
+`native/crates/winfer-core/src/teams` (connection, sign-in, rules) and `winfer-app/src/ui/settings_teams.rs` (Settings →
+Microsoft Teams, notifications). It reads and notifies; it asks for `Chat.Read` only, not for sending.
+
+- A message shows as a desktop notification; a click opens it in Teams. By default it isn't spoken (Settings → Voice), and
+  if it is, only the sender's name. No model reads anything.
+- The refresh token and the relay inbox's token are in the keychain, messages only in memory.
+- The subscription lasts 55 minutes, is renewed 15 minutes before it ends and reused after a restart.
+- Catching up: only when the subscription had run out, one request, **at most once a day**, to stay within the polling
+  rule. It reads each chat's last message, so in groups it doesn't see mentions.
+- Debug builds use the staging relay. **Release builds use the production relay, which doesn't have `/teams` yet: deploy it
+  before a release.**
+- Left for later: publisher verification, a proper page for admins to land on after approving, and the 20 s bundling, which
+  belongs to the decision model.
+
 ## Open points
+
+- Two computers signed in as the same user: each makes its own subscription. Whether Graph allows that isn't tested.
 
 - What a user without admin rights sees in a tenant that hasn't approved the app.
 - Subscription renewal and catching up after sleep or a lost connection, with real Teams.
