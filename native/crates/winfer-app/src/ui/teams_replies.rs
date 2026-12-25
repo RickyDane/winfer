@@ -75,7 +75,7 @@ fn nav_words(items: &[Item]) -> Option<(usize, bool, String)> {
         },
         ([], [i]) => match i.step {
             Step::Gathering => format!("New from {}", from(i)),
-            Step::Deciding => format!("Checking {}'s message", from(i)),
+            Step::Deciding => format!("Checking: {}", from(i)),
             Step::Sending => format!("Sending to {}", from(i)),
             _ => format!("Drafting for {}", from(i)),
         },
@@ -124,7 +124,7 @@ mod tests {
         };
         let says = |items: &[Item]| nav_words(items).map(|(n, busy, words)| (n, busy, words.to_string()));
         assert_eq!(says(&[]), None);
-        assert_eq!(says(&[item("Ada", Step::Deciding)]), Some((0, true, "Checking Ada's message".into())));
+        assert_eq!(says(&[item("Ada", Step::Deciding)]), Some((0, true, "Checking: Ada".into())));
         assert_eq!(says(&[item("Ada", Step::Gathering), item("Bob", Step::ForUser)]), Some((1, true, "Bob needs your answer".into())));
         assert_eq!(says(&[item("Ada", Step::Draft), item("Bob", Step::ForUser)]), Some((2, false, "2 chats need you".into())));
         let mut more = item("Ada", Step::Draft);
