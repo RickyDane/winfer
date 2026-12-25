@@ -9,6 +9,8 @@ use crate::pairing::{Kind, Me, Paired};
 use crate::store::SecretStore;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_RELAY_URL: &str = "https://winfer.danehub.com";
 
@@ -150,8 +152,32 @@ impl Persist {
     }
 }
 
-/// The computer's name (macOS ComputerName, else the host name).
+/// How long a read computer name is used before it's read again (it can be renamed meanwhile).
+const NAME_TTL: Duration = Duration::from_secs(60);
+/// The computer's name and when it was read (or its re-read started).
+static NAME: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// The computer's name (macOS ComputerName, else the host name). Reading it runs a command, and
+/// `Connect::status` asks for it many times a frame: it's kept, and re-read in the background.
 pub fn computer_name() -> String {
+    let mut kept = NAME.lock().unwrap();
+    if let Some((name, read)) = kept.as_mut() {
+        if read.elapsed() >= NAME_TTL {
+            *read = Instant::now();
+            std::thread::spawn(|| {
+                if let Some(name) = read_computer_name() {
+                    *NAME.lock().unwrap() = Some((name, Instant::now()));
+                }
+            });
+        }
+        return name.clone();
+    }
+    let name = read_computer_name().unwrap_or_else(|| "winfer".into());
+    *kept = Some((name.clone(), Instant::now()));
+    name
+}
+
+fn read_computer_name() -> Option<String> {
     let run = |cmd: &str, args: &[&str]| {
         std::process::Command::new(cmd).args(args).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
     };
@@ -159,12 +185,29 @@ pub fn computer_name() -> String {
     let name = run("scutil", &["--get", "ComputerName"]).or_else(|| run("hostname", &["-s"]));
     #[cfg(not(target_os = "macos"))]
     let name = std::env::var("COMPUTERNAME").ok().or_else(|| run("hostname", &[]));
-    name.unwrap_or_else(|| "winfer".into())
+    name
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_computer_name_is_kept_and_re_read_once_old() {
+        let real = computer_name();
+        // What's kept is used, not read again.
+        *NAME.lock().unwrap() = Some(("kept".into(), Instant::now()));
+        assert_eq!(computer_name(), "kept");
+        // Once old it's still answered at once, and replaced in the background.
+        let Some(old) = Instant::now().checked_sub(NAME_TTL) else { return };
+        *NAME.lock().unwrap() = Some(("kept".into(), old));
+        assert_eq!(computer_name(), "kept");
+        let since = Instant::now();
+        while computer_name() != real {
+            assert!(since.elapsed() < Duration::from_secs(20), "never re-read");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn config_gets_an_id_once_and_peers_persist() {
