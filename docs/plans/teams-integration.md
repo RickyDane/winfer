@@ -172,6 +172,26 @@ Microsoft Teams, notifications). It reads and notifies; it asks for `Chat.Read` 
 - Left for later: publisher verification, a proper page for admins to land on after approving, and the 20 s bundling, which
   belongs to the decision model.
 
+## Phase 2 as built
+
+`teams/desk.rs` (bookkeeping, prompts, limits) and `winfer-app/src/ui/teams_replies.rs` (asking the model, starting the agent,
+the card). Off until the user turns on **Draft replies**, which signs in again to add `ChatMessage.Send`.
+
+- Messages of a chat are gathered until 20 s of quiet, or 60 s at most. Then a fast model of the user's own provider chooses:
+  nothing, a short reply, or an agent in one of the chosen projects. An unclear answer or an unknown project means nothing.
+  At most 30 decisions an hour. "Local only" pauses it.
+- **Nothing is sent but by the card's Send button**, and exactly the text shown. A notification's click only opens the draft.
+  A send that may have worked is never repeated. Writing in the chat yourself withdraws its draft.
+- An agent runs in plan mode in the project itself, at most 5 an hour and 20 a day, none for people outside the organization.
+- `Pane::outside` marks it. Such a pane never gets auto-approve (`--yolo` would beat plan mode), the workspace browser, or
+  any winfer tool but `submit_teams_draft`: `mcp.rs` refuses the others, since `list_chats` and `read_chat` are
+  answered without the app.
+- A draft that looks like it holds a password, key or token gets a warning. That's a pattern check and can miss some.
+- Chats with a prepared reply are kept in `teams-drafts.json` until sent or discarded.
+- Checked: tests against a simulated Microsoft, six example messages with Claude (all decided as intended), and the look of
+  the card. **Not checked yet: a real agent's draft, and sending from the card in real Teams.**
+- Not built from the settings above: notify only or ask before starting, own choice of agent and models, own limits.
+
 ## Open points
 
 - Two computers signed in as the same user: each makes its own subscription. Whether Graph allows that isn't tested.
