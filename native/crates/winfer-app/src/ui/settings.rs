@@ -1602,6 +1602,7 @@ impl Root {
             self.harness_page.ui.tab = super::settings_code::CodeTab::Local;
             return self.open_settings_page("winfer-code", window, cx);
         }
+        self.close_teams_projects(cx);
         if let Some(s) = self.settings.as_ref() {
             s.page_scroll.set_offset(point(px(0.0), px(0.0)));
         }

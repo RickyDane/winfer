@@ -6,9 +6,12 @@ use crate::theme::{SP_1, SP_3, SP_4, T_MD, T_SM, T_XS};
 use crate::ui::code_view::spinner;
 use super::settings_harness::ago;
 use super::settings_integrations::{Health, TEAMS, logo, open_in};
-use super::settings_kit::{banner, empty_state, empty_with, note, page_col, rows, sect, srow};
+use super::settings_kit::{banner, checkbox, empty_state, empty_with, note, page_col, rows, sect, srow};
 use super::settings_system::{Look, button};
+use crate::theme::{H_BTN, ICON_SM, ICON_XS, R_SM, SP_2, SP_5};
 use super::*;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use winfer_core::model::Workspace;
 use winfer_core::proactive::{Level, Source};
 use winfer_core::reminders::now_ms;
 use winfer_core::teams::{self, ChatKind, Groups, Message, Phase, Status};
@@ -16,6 +19,47 @@ use winfer_core::teams::{self, ChatKind, Groups, Message, Phase, Status};
 /// The notification's id: this and the message's.
 const NOTIFICATION: &str = "teams:";
 const TEAMS_URL: &str = "https://teams.microsoft.com";
+
+/// The dropdown that picks the projects agents may read.
+#[derive(Default)]
+pub(super) struct ProjectPicker {
+    open: Option<OpenPicker>,
+    /// When a click elsewhere closed it: the same click on its button must not open it again.
+    dismissed: Option<std::time::Instant>,
+}
+
+struct OpenPicker {
+    search: Entity<InputState>,
+    /// The projects allowed when it opened: listed first, and rows don't jump while ticking.
+    first: Vec<String>,
+    _events: Subscription,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Project {
+    id: String,
+    name: String,
+    /// The folder it's in, for projects of the same name.
+    parent: Option<String>,
+}
+
+/// The projects matching `query`: those in `first` on top, each part by name.
+fn find_projects(all: &[Project], first: &[String], query: &str) -> Vec<Project> {
+    let query = query.trim().to_lowercase();
+    let mut found: Vec<Project> = all.iter().filter(|p| p.name.to_lowercase().contains(&query)).cloned().collect();
+    found.sort_by_key(|p| (!first.contains(&p.id), p.name.to_lowercase()));
+    found
+}
+
+/// What the closed dropdown says.
+fn projects_label(all: &[Project], allowed: &[String]) -> String {
+    let on: Vec<&Project> = all.iter().filter(|p| allowed.contains(&p.id)).collect();
+    match on.as_slice() {
+        [] => "None".to_string(),
+        [one] => one.name.clone(),
+        many => format!("{} of {} projects", many.len(), all.len()),
+    }
+}
 
 /// For the list of integrations.
 pub(super) fn health() -> Health {
@@ -203,24 +247,113 @@ impl Root {
             if crate::local_tier::on() {
                 list = list.child(srow(c, "Paused").desc("“Local only” is on, so no AI provider gets your messages."));
             }
-            let projects: Vec<(String, String)> = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| (w.id.clone(), w.name.clone())).collect();
-            list = list.child(srow(c, "Projects agents may read").desc(if projects.is_empty() {
+            let projects = self.teams_all_projects(cx);
+            let picker = (!projects.is_empty()).then(|| self.teams_project_picker(&projects, &s.projects, c, cx));
+            let row = srow(c, "Projects agents may read").desc(if projects.is_empty() {
                 "Open a project in winfer first."
             } else {
                 "Agents started by a message can read these, but not change them. Without one, only short replies are drafted. At most 5 agents an hour and 20 a day; none for people outside your organization."
-            }));
-            for (id, name) in projects {
-                let allowed = s.projects.contains(&id);
-                let key = SharedString::from(format!("teams-project-{id}"));
-                list = list.child(srow(c, name).control(self.toggle(key, allowed, c, cx, move |_, cx| {
-                    if let Some(t) = teams::get() {
-                        t.set_project(&id, !allowed);
-                    }
-                    cx.notify();
-                })));
-            }
+            });
+            list = list.child(match picker {
+                Some(picker) => row.control(picker),
+                None => row,
+            });
         }
         sect(c, "Replies").child(list)
+    }
+
+    fn teams_all_projects(&self, cx: &App) -> Vec<Project> {
+        let all: Vec<&Workspace> = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).collect();
+        let twice = |w: &Workspace| all.iter().filter(|o| o.name.eq_ignore_ascii_case(&w.name)).count() > 1;
+        let parent = |w: &Workspace| std::path::Path::new(&w.root_dir).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        all.iter().map(|w| Project { id: w.id.clone(), name: w.name.clone(), parent: twice(w).then(|| parent(w)).flatten() }).collect()
+    }
+
+    pub(super) fn close_teams_projects(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.teams_projects.open.take().is_some();
+        if open {
+            cx.notify();
+        }
+        open
+    }
+
+    fn toggle_teams_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let just_closed = self.teams_projects.dismissed.take().is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(300));
+        if just_closed || self.close_teams_projects(cx) {
+            return;
+        }
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects…"));
+        let events = cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify());
+        search.read(cx).focus_handle(cx).focus(window, cx);
+        let first = teams::get().map(|t| t.status().projects).unwrap_or_default();
+        self.teams_projects.open = Some(OpenPicker { search, first, _events: events });
+        cx.notify();
+    }
+
+    fn teams_project_picker(&self, all: &[Project], allowed: &[String], c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.teams_projects.open.as_ref();
+        let trigger = div().id("teams-projects").w(px(220.0)).h(H_BTN).flex().items_center().gap(SP_4).rounded(R_SM).border_1()
+            .border_color(if open.is_some() { c.accent } else { c.border_strong })
+            .when(open.is_some(), |d| d.bg(c.hover))
+            .pl(SP_5).pr(SP_4).text_size(T_SM).text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_teams_projects(window, cx)))
+            .child(div().flex_1().min_w_0().truncate().child(projects_label(all, allowed)))
+            .child(Icon::new(IconName::ChevronDown).size(ICON_XS).flex_shrink_0().text_color(c.subtle));
+        let wrap = div().relative().child(trigger);
+        let Some(open) = open else { return wrap.into_any_element() };
+
+        let query = open.search.read(cx).value().to_string();
+        let found = find_projects(all, &open.first, &query);
+        let mut list = div().id("teams-projects-list").max_h(px(280.0)).overflow_y_scroll().p(SP_2).flex().flex_col();
+        if found.is_empty() {
+            list = list.child(div().px(SP_4).py(SP_4).text_size(T_SM).text_color(c.subtle).child(format!("No project matches “{}”.", query.trim())));
+        }
+        for p in found {
+            let on = allowed.contains(&p.id);
+            list = list.child(
+                div().id(SharedString::from(format!("teams-project-{}", p.id))).h(px(30.0)).flex_shrink_0().flex().items_center().gap(SP_4).px(SP_4).rounded(px(5.0))
+                    .text_size(T_SM).text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(t) = teams::get() {
+                            t.set_project(&p.id, !on);
+                        }
+                        cx.notify();
+                    }))
+                    .child(checkbox(c, on))
+                    .child(div().flex_1().min_w_0().truncate().child(p.name))
+                    .children(p.parent.map(|dir| div().flex_shrink_0().max_w(px(110.0)).truncate().text_size(T_XS).text_color(c.subtle).child(dir))),
+            );
+        }
+        let chosen: Vec<String> = all.iter().filter(|p| allowed.contains(&p.id)).map(|p| p.id.clone()).collect();
+        let count = chosen.len();
+        let foot = div().flex().items_center().h(px(34.0)).px(SP_5).border_t_1().border_color(c.border).text_size(T_XS).text_color(c.subtle)
+            .child(div().flex_1().child(format!("{count} of {} allowed", all.len())))
+            .when(count > 0, |d| d.child(
+                div().id("teams-projects-clear").px(SP_3).py(SP_1).rounded(R_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(t) = teams::get() {
+                            for id in &chosen {
+                                t.set_project(id, false);
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child("Clear"),
+            ));
+        let panel = div().id("teams-projects-pop").mt(SP_1).w(px(300.0)).flex().flex_col().overflow_hidden().rounded(px(10.0)).bg(c.float).border_1().border_color(c.border_strong).shadow_lg()
+            // It can hang outside the settings window: a click there must not reach what's behind.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.teams_projects.dismissed = Some(std::time::Instant::now());
+                this.close_teams_projects(cx);
+            }))
+            .child(div().flex().items_center().gap(SP_3).h(px(36.0)).px(SP_5).border_b_1().border_color(c.border)
+                .child(Icon::new(IconName::Search).size(ICON_SM).flex_shrink_0().text_color(c.subtle))
+                .child(div().flex_1().min_w_0().text_color(c.fg).child(Input::new(&open.search).appearance(false).text_size(T_SM))))
+            .child(list)
+            .child(foot);
+        wrap.child(deferred(anchored().snap_to_window_with_margin(px(8.0)).child(panel)).with_priority(5)).into_any_element()
     }
 
     fn teams_rules(&mut self, s: &Status, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -297,7 +430,21 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{message_words, missed_words, names_line};
+    use super::{Project, find_projects, message_words, missed_words, names_line, projects_label};
+
+    #[test]
+    fn allowed_projects_come_first_and_the_search_narrows_them() {
+        let all: Vec<Project> = ["webshop", "API", "docs", "web-api"].iter().map(|n| Project { id: format!("id-{n}"), name: n.to_string(), parent: None }).collect();
+        let first = ["id-webshop".to_string(), "id-docs".to_string()];
+        let names = |q: &str| find_projects(&all, &first, q).into_iter().map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(names(""), ["docs", "webshop", "API", "web-api"]);
+        assert_eq!(names(" api "), ["API", "web-api"]);
+        assert!(names("nope").is_empty());
+        assert_eq!(projects_label(&all, &[]), "None");
+        // A project that was removed since doesn't count.
+        assert_eq!(projects_label(&all, &["id-docs".into(), "id-gone".into()]), "docs");
+        assert_eq!(projects_label(&all, &first), "2 of 4 projects");
+    }
 
     #[test]
     fn names_and_words() {
