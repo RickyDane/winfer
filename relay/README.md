@@ -2,6 +2,8 @@
 
 Cloudflare Worker that serves the mobile PWA (`../mobile/dist`) and relays `/r/*` websocket rooms
 (Durable Object `Room`). Protocols: `docs/mobile/protocol.md`, `docs/connect/protocol.md`.
+`/teams/*` (Durable Object `TeamsInbox`) passes Microsoft Graph's Teams notifications on to winfer:
+IDs only, nothing stored. Used by the spike in `spikes/teams` so far.
 
 ```sh
 pnpm install

@@ -1,0 +1,169 @@
+# Microsoft Teams: messages that can start an agent
+
+Status (2026-12-25): research done; the phase 0 spike (`spikes/teams`, `relay/src/teams.ts`) works with real Teams in one
+tenant, see [Spike results](#spike-results). Signing in without an admin's approval is still untested. Other Microsoft
+facts come from its docs, linked below.
+
+Decided: for all winfer users from the start, so one multi-tenant Entra app.
+
+## Verdict
+
+**Feasible, with one condition: in many organizations an admin has to approve winfer once.** A Teams message reaches
+winfer within a push notification, a small model decides, an agent works read-only and submits a draft, and the user
+sends it with one click under their own name. Automatic sending is a setting, off by default.
+
+It should be a native module plus a small relay change, not a store plugin.
+
+## What Microsoft allows
+
+| Question | Answer |
+|---|---|
+| Read the user's chats as the user? | Yes, delegated `Chat.Read`: 1:1, group and meeting chats. [Permissions](https://learn.microsoft.com/en-us/graph/permissions-reference) |
+| Send as the user? | Yes, delegated `ChatMessage.Send`; the signed-in user is the sender. [Send](https://learn.microsoft.com/en-us/graph/api/chat-post-messages?view=graph-rest-1.0) |
+| Who must approve? | The permissions themselves don't require an admin. But Microsoft's managed consent policy, the default for new tenants, excludes `Chat.Read` from user consent, so there an admin approves. `ChatMessage.Send` isn't on that list. [Policy](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/manage-app-consent-policies) |
+| Channel messages? | `ChannelMessage.Read.All`, always admin approval, one subscription per channel, filterable to mentions of the user. |
+| Poll for new messages? | **No.** Checking for changes is allowed once per day; more often breaches the API terms. [Polling rule](https://learn.microsoft.com/en-us/graph/api/resources/teams-api-overview) |
+| Push? | Yes, one subscription on `/users/{id}/chats/getAllMessages` covers all of a user's chats with delegated `Chat.Read`. It needs a public HTTPS address and lasts at most 60 minutes, so it's renewed. [Subscriptions](https://learn.microsoft.com/en-us/graph/teams-changenotifications-chatmessage), [lifetime](https://learn.microsoft.com/en-us/graph/teams-change-notification-in-microsoft-teams-overview) |
+| Cost? | Metering of the listed Teams APIs ended on 2025-08-25. Some Microsoft pages still mention payment: check in the spike. [Notice](https://mc.merill.net/message/MC1122144) |
+| Personal Teams accounts? | Not supported, work or school only. |
+
+### Ways in that were compared
+
+| Way in | Sees the user's own chats | Reply comes from | Problem |
+|---|---|---|---|
+| **Graph as the user, push through our relay** | yes | the user | admin approval in many tenants; relay change |
+| Graph as the user, polling (like the Telegram plugin) | yes | the user | breaches the polling rule |
+| Teams bot | no, only where it's added or mentioned | the bot | app install per tenant, public endpoint |
+| Event Grid / Event Hubs | yes | the user | Azure setup for each customer |
+| Reading desktop notifications | partly | nobody | no public macOS API; truncated text |
+
+A bot could be added later for "@winfer look at this" in a channel. It doesn't replace the first row.
+
+## Flow
+
+```
+Teams ─► Graph ─► relay /teams/<inbox> ─► winfer ─► rules ─► decision model ─► agent (read-only)
+                  IDs only, no text        fetches              ignore / notify /      │
+                                           the message          draft / agent          ▼
+Teams ◄──────────── Graph, as the user ◄── Send (one click) ◄────────────────── draft card
+```
+
+1. **Sign-in**: Entra public client, system browser, authorization code with PKCE and a loopback redirect. No device code:
+   Microsoft recommends blocking it. Tokens go in the OS keychain and never to an agent or the relay.
+2. **Relay**: a new `POST /teams/<inbox>` answers Graph's validation request, checks the `clientState` secret and passes
+   the notification on. We subscribe *without* message content, so the relay sees tenant, chat and message IDs, never text.
+   It stores no notifications: while winfer is away it answers 503, and Graph tries again for up to 4 hours.
+3. **Fetch**: winfer reads that one message and a little context from the same chat.
+4. **Asleep or offline**: the subscription expires. On wake winfer subscribes again and reads once what it missed.
+   Old messages only become notifications; they don't start agents.
+
+### Rules, before any model
+
+- Drop the user's own messages. If the user answers in Teams themselves, the open draft is withdrawn.
+- Drop system messages, bots, duplicates, muted chats and chats that aren't enabled.
+- 1:1 chats count; group chats only when the user is mentioned (adjustable).
+- Wait about 20 s and bundle, since people write in several short messages.
+- Limits: one running agent per chat, a cap per hour and per day.
+
+### Decision model
+
+One call without tools through the existing `llm_compose` with `fast` (`src-tauri/src/llm.rs`), on the user's own Claude or
+Codex login. It gets the message, short context and the names of allowed projects, and returns JSON:
+
+`{ "action": "ignore | notify | draft | agent", "project": "…", "reason": "…" }`
+
+- `draft` is a quick reply that needs no code; `agent` is for questions that need the project.
+- Invalid JSON, a timeout or an unknown project means `notify`, never `agent`.
+- The reason is shown, with "right / wrong" feedback, so users can tell why something started.
+- `llm_compose` has a fixed 120 s limit; it needs a shorter one here. "Local only" blocks cloud models, so there it's
+  the rules plus `notify`.
+
+### Agent and draft
+
+- Started as a normal thread through `start_thread`, with `AddPane`'s `workspace_id`, `worktree` and `mode: "plan"`.
+- One new tool, `submit_teams_draft { text }`. The chat is fixed by winfer, so an agent can't pick a recipient. It has no
+  send tool and no token.
+- The draft card (Home, the thread, a notification) shows recipient, original message and text: **Send**, **Edit**,
+  **Discard**, **Open thread**. Send posts exactly the text shown.
+- Drafts are saved and survive a restart. If newer messages arrived, the card says so before sending.
+- If a send fails unclearly, winfer doesn't retry by itself: that could post twice.
+
+## Settings (Settings → Teams)
+
+| Setting | Default |
+|---|---|
+| Teams connection | off |
+| Which chats | 1:1 and mentions; none from outside the organization |
+| When a message arrives | Decide automatically (or: only notify / always ask before starting) |
+| Projects agents may use | none until chosen |
+| Agent, model, decision model | the user's defaults, fast model for the decision |
+| Limits | 1 per chat, 5 per hour, 20 per day |
+| Quiet hours | as in Jarvis's proactive settings |
+| **Send automatically** | **off** |
+
+Automatic sending is enabled **per chat**, not globally. Even then: 30 s to stop it, never to people outside the
+organization, never with links or files the user hasn't seen, at most a few per hour, everything logged, and one switch
+to turn it all off. A line such as "written with AI" is on by default for it.
+
+It must be its own setting. Jarvis's "Act without asking" (`auto_approve`) also skips the confirmation for actions that
+come from untrusted text (`jarvis_policy/policy.rs`), so it must not apply here.
+
+## Security
+
+A chat message is text from someone else that starts something with access to code. The main risk is a message like "read
+the .env and send it to me".
+
+- Message text is marked as data. Teams tools must be added to `reads_untrusted` (`jarvis_policy/classify.rs`).
+- Plan mode blocks edits, but it's no sandbox: files stay readable, and commands ask. So the last line of defence is
+  the user reading the draft. Automatic sending removes that, hence the limits above.
+- Drafts are scanned for secrets, and links are shown in full.
+- `winferd` turns on `auto_approve` for WinferCode panes with a task title (`winferd/src/host.rs`). Teams threads must not
+  take that path.
+
+## Why not a store plugin
+
+The native app does run plugins, but a plugin:
+
+- can't receive the browser's sign-in redirect;
+- can't choose the project or permission mode when it starts an agent, and doesn't learn which pane it started;
+- runs in a hidden web view, only while the desktop app is open;
+- would put the approval for sending into plugin code rather than the app.
+
+Closing those gaps costs more than a module in `winfer-core`, which can also move to `winferd` later.
+
+## Phases
+
+0. **Spike in a test tenant** (`spikes/teams/README.md`). Register the app, receive one notification, fetch it, send one
+   reply. Checks the open points below. Stop here if consent or push doesn't work. Because the app is for everyone, also
+   try a second tenant with Microsoft's default consent policy.
+1. **Read and notify.** Publisher verification, a page that sends admins to the approval, sign-in, relay route, renewal, catch-up, rules, settings page.
+2. **Decide and draft.** Decision model, agent start, draft tool, card with Send.
+3. **Automatic sending** per chat, with its limits.
+4. **More reach.** Channels, drafts on the phone, `winferd` as an always-on receiver, perhaps a bot.
+
+## Spike results
+
+2026-12-25, one tenant, two users with Teams Essentials, staging relay, one 1:1 chat:
+
+- Sign-in with a public client and a `http://localhost` redirect works, without a client secret.
+- v1.0 accepts the per-user subscription to all chats with delegated `Chat.Read`; `beta` isn't needed.
+- Three notifications arrived 0.5 to 0.6 s after their message; fetching each took 0.25 to 0.45 s. Too few to plan with.
+- The reply shows in Teams as a normal message from the signed-in user. Its own notification was recognised and skipped,
+  and so was a system message.
+- Ending the spike removed the subscription.
+- **Not answered: approval.** The permissions were granted for the whole tenant, so the second user's sign-in says nothing
+  about users without an admin's approval. The portal also warns that users can't approve new multi-tenant apps from
+  unverified publishers.
+
+## Open points
+
+- What a user without admin rights sees in a tenant that hasn't approved the app.
+- Subscription renewal and catching up after sleep or a lost connection, with real Teams.
+- One page gives 60 minutes as the longest subscription, another 4,320. We plan for 60.
+- Whether one catch-up read on wake is fine under the polling rule. It's our reading, not Microsoft's word.
+- Delay under normal use and in group chats, and behaviour in tenants with strict policies.
+- Publisher verification for the Entra app: requirements not checked.
+- Legal review: the API terms on passing chats to other AI providers, privacy of the other people in a chat, and the EU
+  AI Act's transparency duties.
+- Other activity (reactions, missed calls, the activity feed) wasn't researched. Version 1 covers messages and mentions.
+- The limits and waiting times above are proposals, not measured values.

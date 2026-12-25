@@ -2,7 +2,11 @@
 // - mobile: one winfer desktop and its paired phones (docs/mobile/protocol.md)
 // - peer: two paired winfer instances, Winfer Connect (docs/connect/protocol.md)
 // Frames are end-to-end encrypted; the relay never sees plaintext.
+// Beside them, `/teams/<inbox>` takes Microsoft Graph's notifications (teams.ts).
 import { DurableObject } from "cloudflare:workers";
+import { teamsRequest } from "./teams";
+
+export { TeamsInbox } from "./teams";
 
 type Role = "desktop" | "phone" | "peer";
 type Kind = "mobile" | "peer";
@@ -71,6 +75,8 @@ export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/install.sh") return installScript();
+    const teams = url.pathname.match(/^\/teams\/([^/]+)\/?$/);
+    if (teams) return teamsRequest(request, env, teams[1]);
     const match = url.pathname.match(/^\/r\/([^/]+)\/?$/);
     if (!match) return env.ASSETS.fetch(request);
 

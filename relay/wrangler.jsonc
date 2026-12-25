@@ -7,17 +7,17 @@
   // Stable home of the phone app and relay. workers.dev stays on so phones paired before keep working.
   "routes": [{ "pattern": "winfer.danehub.com", "custom_domain": true }],
   "workers_dev": true,
-  // PWA build output (mobile/). Only /r/* hits the Worker; everything else is static.
+  // PWA build output (mobile/). Only /r/*, /teams/* and the installer hit the Worker; everything else is static.
   "assets": {
     "directory": "../mobile/dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/r/*", "/install.sh"]
+    "run_worker_first": ["/r/*", "/teams/*", "/install.sh"]
   },
   "durable_objects": {
-    "bindings": [{ "name": "ROOM", "class_name": "Room" }]
+    "bindings": [{ "name": "ROOM", "class_name": "Room" }, { "name": "TEAMS", "class_name": "TeamsInbox" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }, { "tag": "v2", "new_sqlite_classes": ["TeamsInbox"] }],
   "observability": { "enabled": true, "head_sampling_rate": 1 },
   "env": {
     // Separate Worker (own Room namespace, so no shared rooms with prod) for testing the PWA
@@ -28,9 +28,9 @@
       "routes": [{ "pattern": "winfer-staging.danehub.com", "custom_domain": true }],
       "workers_dev": true,
       "durable_objects": {
-        "bindings": [{ "name": "ROOM", "class_name": "Room" }]
+        "bindings": [{ "name": "ROOM", "class_name": "Room" }, { "name": "TEAMS", "class_name": "TeamsInbox" }]
       },
-      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }]
+      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }, { "tag": "v2", "new_sqlite_classes": ["TeamsInbox"] }]
     }
   }
 }
