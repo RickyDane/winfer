@@ -22,6 +22,7 @@ const ANSWERS = {
   answer: { noul: 0.97 },
   expects: { noul: 0.95 },
   unsafe: { noul: 0.01 },
+  quick: { noul: 0.8 },
   project: { choice: "shop", probabilities: { shop: 0.8, website: 0.2 } },
 };
 
@@ -48,7 +49,7 @@ describe("teams decision", () => {
     const seen: unknown[] = [];
     const res = await ask(inbox, { ...ASK, extra: "dropped" }, { seen });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ route: { agent: 0.9, ignore: 0.04, user: 0.06 }, answer: 0.97, expects: 0.95, unsafe: 0.01, project: "shop" });
+    expect(await res.json()).toEqual({ route: { agent: 0.9, ignore: 0.04, user: 0.06 }, answer: 0.97, expects: 0.95, unsafe: 0.01, project: "shop", quick: 0.8 });
     expect(seen).toEqual([[MODEL, modelInput(readAsk(JSON.stringify(ASK))!)]]);
     expect(JSON.stringify(seen)).not.toContain("dropped");
   });

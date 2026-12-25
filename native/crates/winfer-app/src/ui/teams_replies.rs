@@ -200,7 +200,7 @@ mod tests {
                 Ok(Decision { action: Action::Nothing, .. }) => "nothing",
                 Ok(Decision { action: Action::ForUser, .. }) => "user",
                 Ok(Decision { action: Action::Reply(_), .. }) => "reply",
-                Ok(Decision { action: Action::Agent(_), .. }) => "agent",
+                Ok(Decision { action: Action::Agent { .. }, .. }) => "agent",
                 Err(_) => "error",
             };
             let ok = want == is;
@@ -290,9 +290,9 @@ impl Root {
                     self.teams_reply_ready(&item.id, cx);
                 }
             }
-            Ok(Decision { action: Action::Agent(project), reason }) => {
-                log("decided: an agent");
-                if let Err(why) = self.teams_start_agent(item, &project, reason, cx) {
+            Ok(Decision { action: Action::Agent { project, quick }, reason }) => {
+                log(if quick { "decided: a quick question for Home" } else { "decided: an agent" });
+                if let Err(why) = self.teams_start_agent(item, &project, quick, reason, cx) {
                     t.desk(|d| d.fail(&item.id, why));
                     self.teams_say_waiting(&item.id, cx);
                 }
@@ -301,7 +301,7 @@ impl Root {
         cx.notify();
     }
 
-    fn teams_start_agent(&mut self, item: &Item, project: &str, reason: String, cx: &mut Context<Self>) -> Result<(), String> {
+    fn teams_start_agent(&mut self, item: &Item, project: &str, quick: bool, reason: String, cx: &mut Context<Self>) -> Result<(), String> {
         let t = teams::get().ok_or("The Teams connection isn't running.")?;
         if !item.wanted {
             let limits = t.status().limits;
@@ -311,6 +311,13 @@ impl Root {
             })?;
         }
         let (workspace, _) = self.teams_projects(cx).into_iter().find(|(_, name)| name == project).ok_or("That project isn't open to Teams agents anymore.")?;
+        let root = self.state.read(cx).workspaces.iter().find(|w| w.id == workspace).map(|w| w.root_dir.clone());
+        if quick
+            && let Some(root) = root
+            && self.teams_ask_home(item, project, root, reason.clone(), cx)
+        {
+            return Ok(());
+        }
         // A follow-up goes on in the chat's thread, unless that was closed or is about another
         // project. It must be one of these restricted agents.
         let thread = t.desk(|d| d.thread(&item.chat).map(str::to_string));
@@ -412,7 +419,7 @@ impl Root {
         }
     }
 
-    fn teams_reply_ready(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn teams_reply_ready(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(item) = teams::get().and_then(|t| t.desk(|d| d.get(id).cloned())) else { return };
         crate::proactive::set_settings(self.proactive_settings(cx));
         if crate::proactive::level(Source::Teams) >= Level::Info {
@@ -423,7 +430,7 @@ impl Root {
     }
 
     /// A short notice in the app that an item waits for the user, unless they're looking at it.
-    fn teams_say_waiting(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn teams_say_waiting(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(item) = teams::get().and_then(|t| t.look(|d| d.get(id).cloned())) else { return };
         if !waits(&item.step) || (self.state.read(cx).view() == View::Home && self.home.thread.is_none()) {
             return;

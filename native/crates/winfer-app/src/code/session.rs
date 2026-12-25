@@ -518,6 +518,16 @@ impl CodeModel {
         cx.notify();
     }
 
+    /// Someone else's words, with winfer's `note` for the model. Not what a message of the user's
+    /// brings along: their @mentions, and what was kept for their next one.
+    pub fn submit_from_others(&mut self, text: &str, note: &str, cx: &mut Context<Self>) {
+        let items = self.state.items.len();
+        self.state.submit_noted(text, Some(note), &[], None);
+        self.note_new_user_messages(items, cx);
+        self.flush(cx);
+        cx.notify();
+    }
+
     /// Keys typed into the pane from outside it, read like its terminal UI reads them (see `type_into`).
     fn input(&mut self, data: &str, cx: &mut Context<Self>) {
         let mut draft = std::mem::take(&mut self.draft);

@@ -88,7 +88,7 @@ fn the_relay_is_asked_for_a_decision() {
 }
 
 /// The shipped questions, defaults and limits against the real model, through a relay. The file has
-/// `[[want, message, [[from, text]]], ...]`; want: any of a(gent), i(gnore), u(ser). At most 60 an hour.
+/// `[[want, message, [[from, text]]], ...]`; want: any of a(gent), q(uick, for Home), i(gnore), u(ser). At most 60 an hour.
 /// `WINFER_TEAMS_CASES=cases.json cargo test -p winfer-core --lib decides_sensibly -- --ignored --nocapture`
 #[test]
 #[ignore = "asks the real model"]
@@ -113,7 +113,8 @@ fn decides_sensibly() {
         ask["earlier"] = earlier.iter().map(|(from, text)| json!({ "from": from, "text": text })).collect();
         let got = graph::decide(&hook, &auth, &ask).map(|a| judge(&a, &projects, false));
         let is = match got.as_ref().map(|d| &d.action) {
-            Ok(Action::Agent(_)) => 'a',
+            Ok(Action::Agent { quick: true, .. }) => 'q',
+            Ok(Action::Agent { .. }) => 'a',
             Ok(Action::Nothing) => 'i',
             Ok(_) => 'u',
             Err(_) => 'x',

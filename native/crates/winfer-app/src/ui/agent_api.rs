@@ -187,6 +187,10 @@ impl Root {
         if let Some(why) = self.listen_refuses(&pane_id, &tool, &args) {
             return respond(&id, false, why);
         }
+        // Home on a quick question from Teams.
+        if let Some(result) = self.teams_home_call(&pane_id, &tool, &args, cx) {
+            return respond(&id, result.is_ok(), result.unwrap_or_else(|e| e));
+        }
         // The caller's own: they need no workspace, and another machine's agent can't reach them.
         let scheduled = match tool.as_str() {
             "remind" => Some(self.tool_remind(&pane_id, &args, cx)),

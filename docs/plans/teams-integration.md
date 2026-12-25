@@ -99,6 +99,21 @@ giving instructions? Which project? `desk::judge` draws the conclusion.
 - Drafts are saved and survive a restart. If newer messages arrived, the card says so before sending.
 - If a send fails unclearly, winfer doesn't retry by itself: that could post twice.
 
+### Quick questions stay in Home
+
+The decision model also says whether a question is small (`quick` in `relay/src/decide.ts`: one fact or a short
+explanation). Those go into Home's own chat instead of a thread (`ui/teams_home.rs`), one at a time, when Home is free. On
+40 made-up messages it called none of 12 bigger questions quick.
+
+- Home can do far more than an outsider may ask for. So for that turn its session asks before each tool and winfer answers:
+  lookups (commands, reading, the web) and `draft_teams_message` pass, everything else is refused, both at the session's
+  question and when a winfer tool is called. Whatever recipient Home names, the draft goes to the chat of the message.
+- `@path` in the message attaches nothing, and the user's mentions and memory excerpt aren't added to it.
+- What stays: the message is part of Home's conversation afterwards, when Home may do everything again. It's quoted and
+  marked as someone else's words, which is an instruction and no barrier.
+- A thread is used when Home has no draft tool yet (Teams was connected after its chat began), can't start, or "Local only"
+  is on. Quick questions count towards the limits like agents.
+
 ### Messages the user asks for
 
 While Teams is connected, the user's own agents (threads and Home) have `draft_teams_message { to, text }`. It only drafts:
