@@ -258,6 +258,7 @@ fn view(name: &str) -> Option<ViewTarget> {
         "overview" => ViewTarget::Set(View::Overview),
         "archive" => ViewTarget::Set(View::Archive),
         "branches" => ViewTarget::Set(View::Branches),
+        "transcripts" => ViewTarget::Set(View::Transcripts),
         page => ViewTarget::Set(View::Page(page.strip_prefix("page:")?.to_string())),
     })
 }

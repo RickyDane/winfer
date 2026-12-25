@@ -33,6 +33,7 @@ Done:
 - [x] Shell: title bar, sidebar, tiles, gutters, pane drag and drop, zoom, archive, overview
 - [x] Agent status from hooks and output; worktree per pane
 - [x] Browser panel: tabs with favicons, address bar, screencast, input; phone view and page resize handles, console, element picker, agent cursor, undock into its own window
+- [x] Background transcripts (`ui/transcripts_ui.rs`, `winfer_core::transcripts`; macOS): ⇧⌘L starts and stops, on-device recognition through the wake listener, summaries, chats and threads from them, Jarvis's `transcripts` and `transcribe` tools. `WINFER_NATIVE_VIEW=transcripts:demo` shows made-up ones
 - [x] Command bus and full keymap (user overrides honored), command palette, shortcut sheet
 - [x] winfer MCP tools for agents: `list_panes`, `read_pane`, `send_to_pane`, `spawn_agent`, `open_url`, `notify_user`,
   `ask_user` (dialog), `bg` notes. Exercised end to end through `mcp-stdio` except `open_url` and `ask_user`

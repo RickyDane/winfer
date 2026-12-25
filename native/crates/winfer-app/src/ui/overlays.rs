@@ -168,6 +168,8 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     add("Settings", C::Settings(None));
     add("Check for updates", C::CheckUpdates);
     add("Live voice conversation", C::LiveVoice);
+    add("Transcribe in the background: start or stop", C::Transcribe);
+    add("Transcripts", C::View(ViewTarget::Set(View::Transcripts)));
     add("Keyboard shortcuts", C::CheatSheet);
     add("Interrupt agent", C::Interrupt(focused()));
     add("Stop all agents", C::InterruptAll);

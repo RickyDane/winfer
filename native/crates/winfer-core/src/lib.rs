@@ -37,6 +37,7 @@ pub mod scrcpy;
 pub mod settle;
 pub mod setup;
 pub mod thread_share;
+pub mod transcripts;
 pub mod usage;
 pub mod usage_auth;
 pub mod usage_share;

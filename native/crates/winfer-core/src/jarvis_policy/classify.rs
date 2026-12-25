@@ -52,6 +52,7 @@ pub fn reads_untrusted(tool: &str) -> bool {
             | "memory_list"
             | "memory_recall"
             | "memory_get"
+            | "transcripts"
     ) || ["web_", "calendar_", "mail_", "observation_"].iter().any(|p| tool.starts_with(p))
 }
 
@@ -84,6 +85,7 @@ const READ_TOOLS: &[&str] = &[
     "computer_apps",
     "calendar_events",
     "observation_recent",
+    "transcripts",
 ];
 
 /// Tools that only move around winfer or show things.
@@ -144,6 +146,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "new_remote_workspace",
     "recording_start",
     "recording_stop",
+    "transcribe",
     // Home's task tools: they start and steer work on the user's request.
     "start_task",
     "fork_task",

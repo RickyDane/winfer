@@ -88,6 +88,14 @@ impl Ears {
         }
     }
 
+    /// The microphone closes: what was being said, as far as it was recognized.
+    pub(crate) fn flush(&mut self) -> Option<Action> {
+        match self {
+            Ears::Wake { .. } => None,
+            Ears::Continuous(s) => s.finish(),
+        }
+    }
+
     /// A wake-phrase request is actively being heard (playback should give way).
     pub(crate) fn capturing(&self) -> bool {
         matches!(self, Ears::Wake { detector, mid_turn: false, .. } if detector.capturing())
@@ -125,17 +133,19 @@ pub fn supported() -> bool {
 /// Starts listening for `phrase` in `language` (see `dictation::language`), ending a listener
 /// that is still running. `input_device` is the microphone's name (`None`, or one that isn't
 /// connected: the system's default). `pause`: the quiet that ends a request. `continuous`: no
-/// phrase to wait for, every utterance is reported.
-pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, continuous: bool, tx: async_channel::Sender<Event>) {
+/// phrase to wait for, every utterance is reported. `recording`: for a transcript the user asked
+/// for, so it keeps listening while another app (a call) has the microphone too, and the sentence
+/// it's stopped or paused in is reported as far as it was heard.
+pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, continuous: bool, recording: bool, tx: async_channel::Sender<Event>) {
     if crate::voice::mic::muted() {
         let _ = tx.try_send(Event::Ended);
         return;
     }
     #[cfg(target_os = "macos")]
-    macos::start(phrase, language, input_device, pause, continuous, tx);
+    macos::start(phrase, language, input_device, pause, continuous, recording, tx);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (phrase, language, input_device, pause, continuous);
+        let _ = (phrase, language, input_device, pause, continuous, recording);
         let _ = tx.try_send(Event::Error("Listening for a wake phrase isn't available on this system.".into()));
         let _ = tx.try_send(Event::Ended);
     }
@@ -194,6 +204,20 @@ fn set_paused(paused: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closing_microphone_hands_over_the_sentence_so_far() {
+        let mut ears = Ears::new("Hey Jarvis", Duration::from_secs(1), false, true);
+        for _ in 0..20 {
+            ears.level(0.002, 0.1, false, false);
+        }
+        for _ in 0..8 {
+            ears.level(0.05, 0.1, false, false);
+        }
+        assert_eq!(ears.text(1, "and the last thing is", false), None);
+        assert!(matches!(ears.flush(), Some(Action::Utterance(u)) if u.text == "and the last thing is"));
+        assert_eq!(ears.flush(), None);
+    }
 
     #[test]
     fn wake_ears_segments_mid_turn_steers_without_wake_phrase_and_returns_to_strict_wake() {

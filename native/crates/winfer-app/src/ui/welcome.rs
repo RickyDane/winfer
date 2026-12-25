@@ -537,6 +537,23 @@ impl Root {
         cx.notify();
     }
 
+    /// The start page with `file` (called `name`) in the task box, for the user to add what they
+    /// want to know. WinferCode takes it as an attachment; the others get its path.
+    pub(super) fn start_page_about(&mut self, name: &str, file: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_start_page(cx);
+        let input = self.welcome_input(window, cx);
+        let draft = if self.welcome_provider(cx) == "winfer" {
+            self.attach_welcome_paths(&[file.into()], cx);
+            format!("About the attached transcript “{name}”: ")
+        } else {
+            format!("About the transcript “{name}” in {file}: ")
+        };
+        input.update(cx, |i, cx| {
+            i.set_value(draft, window, cx);
+            i.focus(window, cx);
+        });
+    }
+
     fn pick_welcome_files(&mut self, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
         cx.spawn(async move |this, cx| {

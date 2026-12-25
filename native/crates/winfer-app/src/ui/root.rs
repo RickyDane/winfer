@@ -130,6 +130,8 @@ mod connect_folder;
 mod memory_ui;
 #[path = "observe_ui.rs"]
 mod observe_ui;
+#[path = "transcripts_ui.rs"]
+mod transcripts_ui;
 #[path = "settings_code.rs"]
 mod settings_code;
 #[path = "settings_kit.rs"]
@@ -328,12 +330,16 @@ fn snapshot_loop(window: AnyWindowHandle, cx: &mut App) {
             match shot {
                 Ok(Ok(image)) => {
                     let tmp = format!("{path}.tmp.png");
-                    if image.save(&tmp).is_ok() {
-                        let _ = std::fs::rename(&tmp, &path);
+                    match image.save(&tmp) {
+                        Ok(()) => drop(std::fs::rename(&tmp, &path)),
+                        Err(e) => eprintln!("snapshot: {e}"),
                     }
                 }
                 Ok(Err(e)) => eprintln!("snapshot: {e}"),
-                _ => break,
+                Err(e) => {
+                    eprintln!("snapshot: {e}");
+                    break;
+                }
             }
         }
     })
@@ -667,6 +673,7 @@ pub struct Root {
     schedule: schedule::Schedule,
     memory: memory_ui::Memory,
     observing: observe_ui::Observing,
+    transcripts: transcripts_ui::TranscriptsUi,
     review: review::ReviewStore,
     review_opened: bool,
     history: Option<review::HistoryUi>,
@@ -820,6 +827,7 @@ impl Root {
                     this.tick_prs(cx);
                     this.tick_memory(cx);
                     this.tick_observe(cx);
+                    this.tick_transcripts(cx);
                     this.mark_local_chats(cx);
                     this.tick_proactive(cx);
                     this.tick_spoken(cx);
@@ -863,7 +871,7 @@ impl Root {
                 // Development aid: start on this view ("start", "workspace", "home", "overview", "branches[:remote|prs]").
                 #[cfg(debug_assertions)]
                 if let Ok(view) = std::env::var("WINFER_NATIVE_VIEW") {
-                    s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, "workspace" => View::Workspace, "start" => View::Start, v if v.starts_with("branches") => View::Branches, _ => View::Overview });
+                    s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, "workspace" => View::Workspace, "start" => View::Start, v if v.starts_with("branches") => View::Branches, v if v.starts_with("transcripts") => View::Transcripts, _ => View::Overview });
                 }
                 // Development aid: give the spawned panes these statuses (working:64:Writing tests,
                 // needs::Run prisma migrate?, done:100, …) to check how the UI shows them.
@@ -926,7 +934,7 @@ impl Root {
         cx.subscribe(&viewer, |this, _, _: &crate::ui::viewer::DockViewer, cx| this.dock_panel(SidePanel::Viewer, cx)).detach();
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), branches_page: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), panel_windows: HashMap::new(), panels_restored: false, main_window: Some(window.window_handle()), panels_opening: Default::default(), hovered_header: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), branches_page: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), transcripts: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, standby: Default::default(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), panel_windows: HashMap::new(), panels_restored: false, main_window: Some(window.window_handle()), panels_opening: Default::default(), hovered_header: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -1849,18 +1857,18 @@ impl Root {
             return;
         }
         // The Archived view's list shows no pane: only one open full size there takes the keys.
-        // Nor the Branches page, which shows none.
+        // Nor the Branches and Transcripts pages, which show none.
         let view = self.state.read(cx).view();
         let focused = self.state.read(cx).focused_pane_id.clone().filter(|id| match view {
             View::Archive => self.thread_ui.archive_open.as_ref() == Some(id),
-            View::Branches => false,
+            View::Branches | View::Transcripts => false,
             _ => true,
         });
         if focused == self.focused_view {
             return;
         }
         self.focused_view = focused.clone();
-        if matches!(view, View::Archive | View::Branches) && focused.is_none() {
+        if matches!(view, View::Archive | View::Branches | View::Transcripts) && focused.is_none() {
             self.focus.focus(window, cx);
         }
         // Not a pane: Home's chats focus their own composer; thread tiles in Overview focus
@@ -2295,6 +2303,14 @@ impl Root {
                             .tooltip(crate::ui::code_view::tip("Branches, worktrees & pull requests (⇧⌘G)"))
                             .on_click(cx.listener(|this, _, window, cx| this.execute(Command::View(commands::ViewTarget::Set(View::Branches)), window, cx))),
                     )
+                    // What was transcribed in the background; only where that works.
+                    .when(crate::wake::supported(), |d| {
+                        d.child(
+                            tab("tab-transcripts", IconName::Captions, "Transcripts".into(), workspace_tab::lit_tab(&view, in_group) == Some(workspace_tab::TitleTab::Transcripts))
+                                .tooltip(crate::ui::code_view::tip("Transcribe in the background, then summarize it or ask about it"))
+                                .on_click(cx.listener(|this, _, window, cx| this.execute(Command::View(commands::ViewTarget::Set(View::Transcripts)), window, cx))),
+                        )
+                    })
                     .children(self.render_page_tabs(c, cx)),
             )
             .child(
@@ -2303,6 +2319,7 @@ impl Root {
                     // Persistent watchers whose pane is gone.
                     .children(self.render_bg_chip(schedule::ORPHANS, c, cx))
                     .child(self.with_shared_usage(|this| this.render_usage_meter(c, cx)))
+                    .children(self.render_transcribing_badge(c, cx))
                     .children(self.render_wake_badge(c, cx))
                     .child(voice_pill.unwrap_or_else(|| {
                         icon_btn("live-voice", IconName::AudioLines)
@@ -3112,6 +3129,7 @@ impl Render for Root {
             View::Home => self.render_home(&threads, &c, window, cx),
             View::Archive => self.render_archive(&threads, &c, window, cx),
             View::Branches => self.render_branches_page(&c, window, cx),
+            View::Transcripts => self.render_transcripts_page(&c, window, cx),
             View::Page(key) => self.render_plugin_page(&key, &c, cx),
             _ => self.render_tiles(tree, zoomed, &threads, &c, window, cx),
         };

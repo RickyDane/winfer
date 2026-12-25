@@ -235,6 +235,7 @@ impl Root {
                     tools.extend(super::desktop_ui::agent_tools());
                     tools.extend(super::proactive_ui::agent_tools());
                     tools.extend(super::observe_ui::agent_tools());
+                    tools.extend(super::transcripts_ui::agent_tools());
                 }
                 // An orchestrator works with these all the time, and answers by voice: none of
                 // them waits behind a tool search.
@@ -284,6 +285,9 @@ impl Root {
         }
         if super::observe_ui::is_tool(tool) {
             return Outcome::Done(self.observe_tool(pane_id, a, cx));
+        }
+        if super::transcripts_ui::is_tool(tool) {
+            return Outcome::Done(self.transcripts_tool(pane_id, tool, a, window, cx));
         }
         if super::proactive_ui::is_tool(tool) {
             return self.proactive_tool(call, pane_id, tool, a, cx).map_or(Outcome::Later, Outcome::Done);
