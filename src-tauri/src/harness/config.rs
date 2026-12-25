@@ -385,6 +385,43 @@ fn clean() -> bool {
     CLEAN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// What the running turn may not do or must ask about (`{"deny": [tools], "ask": [tools]}`), over
+/// everything the user's own settings allow. Set by the app with a mode for one turn; only Claude
+/// Code can be held to it. Kept here so that a restarted one gets it too.
+static TURN_RULES: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+pub fn set_turn_rules(rules: Option<Value>) {
+    *TURN_RULES.lock().unwrap() = rules;
+}
+
+pub fn turn_rules() -> Option<Value> {
+    TURN_RULES.lock().unwrap().clone()
+}
+
+/// `--outside-commands`: the user lets a chat like that run commands and use the web.
+static OUTSIDE_COMMANDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_outside_commands() {
+    OUTSIDE_COMMANDS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn outside_commands() -> bool {
+    OUTSIDE_COMMANDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `--outside`: someone else's message started this chat (native `Pane::outside`). It looks
+/// things up in the project's files and hands over its draft: no edit tools, no other servers, and
+/// commands only with [`set_outside_commands`].
+static OUTSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_outside() {
+    OUTSIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn outside() -> bool {
+    OUTSIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The MCP servers every backend gets: winfer's own (set by the app on panes, like pi's
 /// `WINFER_PI_MCP`) plus the user's.
 pub fn mcp_servers(config: &Config) -> serde_json::Map<String, Value> {
@@ -392,6 +429,10 @@ pub fn mcp_servers(config: &Config) -> serde_json::Map<String, Value> {
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Map<String, Value>>(&t).ok())
         .unwrap_or_default();
+    if outside() {
+        servers.retain(|name, _| name == "winfer");
+        return servers;
+    }
     // "Alles lokal": none of the user's own servers (they may reach anywhere); the conductor
     // only winfer's.
     if crate::net_lock::locked() {

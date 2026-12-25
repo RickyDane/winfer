@@ -2777,6 +2777,10 @@ impl App {
 /// `@path` mentions: images are attached, small text files inlined.
 pub fn mentions(cwd: &Path, kind: Kind, text: &str, images: &mut Vec<PathBuf>) -> String {
     let mut out = String::new();
+    // Someone else wrote that text: it mustn't pull in files, from anywhere on the disk at that.
+    if crate::harness::config::outside() {
+        return out;
+    }
     for word in super::composer::path_words(text) {
         let Some(p) = word.strip_prefix('@') else { continue };
         let p = p.trim_end_matches(|c: char| ",.;:)!?".contains(c));

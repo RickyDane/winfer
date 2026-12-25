@@ -158,6 +158,9 @@ pub fn start() -> Result<(), String> {
     hooks::start(app.clone(), &data_dir).map_err(|e| e.to_string())?;
     mobile::start(app.clone(), &data_dir);
     crate::connect::start(app.clone(), &data_dir);
+    if !profile().server {
+        crate::teams::start(app.clone(), &data_dir);
+    }
     browser::kill_orphans(&app);
     // Development aid: where a test client can reach the hook server.
     #[cfg(debug_assertions)]

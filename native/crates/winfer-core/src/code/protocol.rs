@@ -407,7 +407,10 @@ pub enum Cmd {
     SetMode(Mode),
     /// A temporary [`Cmd::SetMode`] (narrowing a turn): not saved with the chat.
     SetModeOnce(Mode),
-    /// Ends [`Cmd::SetModeOnce`]: back to what ran before, which winfer code reports.
+    /// The same, with tools that are denied or asked about whatever the user's settings allow.
+    /// Only Claude Code holds a turn to that.
+    SetRulesOnce { mode: Mode, deny: &'static [&'static str], ask: &'static [&'static str] },
+    /// Ends [`Cmd::SetModeOnce`] and [`Cmd::SetRulesOnce`]: back to what ran before, which winfer code reports.
     EndModeOnce,
     Compact,
     Undo { files: bool },
@@ -459,6 +462,7 @@ impl Cmd {
             Cmd::SetSubagent { model, effort } => json!({ "type": "set_subagent", "model": model, "effort": effort }),
             Cmd::SetMode(m) => json!({ "type": "set_mode", "mode": m.id() }),
             Cmd::SetModeOnce(m) => json!({ "type": "set_mode", "mode": m.id(), "persist": false }),
+            Cmd::SetRulesOnce { mode, deny, ask } => json!({ "type": "set_mode", "mode": mode.id(), "persist": false, "rules": { "deny": deny, "ask": ask } }),
             Cmd::EndModeOnce => json!({ "type": "set_mode", "persist": false }),
             Cmd::Compact => json!({ "type": "compact" }),
             Cmd::Undo { files } => json!({ "type": "undo", "files": files }),

@@ -847,7 +847,17 @@ impl Serve {
                 self.send(Cmd::SetSubagent { model, effort });
                 self.ready();
             }
-            "set_mode" => self.set_mode(serde_json::from_value::<Mode>(v["mode"].clone()).ok(), v["persist"] != false),
+            "set_mode" => {
+                // They come and go with the mode of one turn; a mode the user picks leaves them.
+                if v["persist"] == false {
+                    let rules = Some(v["rules"].clone()).filter(Value::is_object);
+                    if rules != config::turn_rules() {
+                        config::set_turn_rules(rules.clone());
+                        self.send(Cmd::SetTurnRules(rules));
+                    }
+                }
+                self.set_mode(serde_json::from_value::<Mode>(v["mode"].clone()).ok(), v["persist"] != false)
+            }
             "compact" => self.compact(),
             "set_compaction" => {
                 let pct = |k: &str| v.get(k).and_then(Value::as_u64).map(|p| p.min(99) as u8);
@@ -1331,6 +1341,14 @@ mod tests {
         assert_eq!((s.mode, kept()), (Mode::Ask, Some(Mode::Yolo)));
         s.on_line(r#"{"type":"set_mode","persist":false}"#);
         assert_eq!(s.mode, Mode::Yolo);
+        // With rules, which last as long as the narrowing, whatever mode is picked meanwhile.
+        let rules = json!({ "deny": ["Bash"], "ask": ["Read"] });
+        s.on_line(&json!({ "type": "set_mode", "mode": "ask", "persist": false, "rules": rules }).to_string());
+        assert_eq!(config::turn_rules(), Some(rules.clone()));
+        s.on_line(r#"{"type":"set_mode","mode":"yolo"}"#);
+        assert_eq!(config::turn_rules(), Some(rules));
+        s.on_line(r#"{"type":"set_mode","persist":false}"#);
+        assert_eq!(config::turn_rules(), None);
         // Nothing narrowed: ending it changes nothing.
         s.on_line(r#"{"type":"set_mode","mode":"plan"}"#);
         s.on_line(r#"{"type":"set_mode","persist":false}"#);

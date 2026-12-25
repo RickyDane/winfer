@@ -352,7 +352,7 @@ impl Root {
             None => (None, Some(false), Some(pane.cwd.clone())),
         };
         // The agent taking over is a thread of its own, beside the one it continues.
-        let opts = AddPane { workspace_id: Some(pane.workspace_id.clone()), split_from: Some(pane.id.clone()).filter(|_| !pane.headless), prompt: Some(prompt), existing_worktree: existing, worktree, cwd, ..Default::default() };
+        let opts = AddPane { workspace_id: Some(pane.workspace_id.clone()), split_from: Some(pane.id.clone()).filter(|_| !pane.headless), prompt: Some(prompt), existing_worktree: existing, worktree, cwd, outside: pane.outside, mode: pane.outside.then(|| "plan".into()), ..Default::default() };
         if let Err(e) = self.start_session(&to, opts, cx) {
             self.toast(e, cx);
         }

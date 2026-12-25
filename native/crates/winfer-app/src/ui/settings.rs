@@ -35,6 +35,7 @@ const GROUPS: [(&str, &[Page]); 6] = [
         ("jarvis", "Jarvis", IconName::ShieldCheck, "What Jarvis observes and never touches, its permissions and what it did."),
     ]),
     ("Add-ons", &[
+        ("integrations", "Integrations", IconName::Plug, "Connect winfer to the services you work with."),
         ("plugins", "Plugins", IconName::Puzzle, "Panels, tools and agents others built for winfer."),
         ("skills", "Skills", IconName::WandSparkles, "Reusable instructions every agent can load."),
     ]),
@@ -78,7 +79,10 @@ struct IndexEntry {
 /// `scripts/gen-settings-index.mjs`) plus searchIndex.json (words people use for a setting that
 /// its page doesn't). Entries with the same page and label are merged. Shared with the Tauri app.
 static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'static str)>> = std::sync::LazyLock::new(|| {
-    let mut merged: Vec<(String, String, String)> = Vec::new();
+    // The integrations are only in this app, so they aren't in the shared files.
+    let mut merged: Vec<(String, String, String)> = super::settings_integrations::search_entries()
+        .map(|(label, words)| (super::settings_integrations::PAGE.to_string(), label.to_string(), words.to_string()))
+        .collect();
     for json in [include_str!("../../../../../src/features/settings/searchIndex.json"), include_str!("../../../../../src/features/settings/searchIndex.generated.json")] {
         let entries: Vec<IndexEntry> = serde_json::from_str(json).expect("settings search index");
         for e in entries {
@@ -359,6 +363,9 @@ pub struct SettingsUi {
     pub(super) install_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     open_select: Option<String>,
     pub(super) system_prompt: Entity<TextareaState>,
+    /// Which Teams messages go where, in the order of `settings_teams::texts`.
+    pub(super) teams_rules: [Entity<TextareaState>; 3],
+    pub(super) teams_rules_open: bool,
     editors: Vec<(String, String)>,
     pub(super) versions: HashMap<String, Value>,
     pub(super) checking: bool,
@@ -444,6 +451,11 @@ impl Root {
         let saved = self.state.read(cx).system_prompt_of();
         let system_prompt = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true).placeholder("Optional instructions given to every agent…").default_value(saved));
         cx.subscribe(&system_prompt, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        let teams_rules = super::settings_teams::texts(super::settings_teams::saved_rules()).map(|saved| {
+            let state = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true).placeholder("Empty: the default").default_value(saved));
+            cx.subscribe(&state, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+            state
+        });
         let password = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(placeholder));
         let passphrase = password("Passphrase", window, cx);
         let confirm = password("Repeat", window, cx);
@@ -487,6 +499,8 @@ impl Root {
             install_bounds: Default::default(),
             open_select: None,
             system_prompt,
+            teams_rules,
+            teams_rules_open: false,
             editors: Vec::new(),
             versions: HashMap::new(),
             checking: false,
@@ -1284,6 +1298,7 @@ impl Root {
             "winfer-code" => self.page_harness(c, window, cx).into_any_element(),
             "mobile" => self.page_mobile(c, window, cx).into_any_element(),
             "connect" => self.page_connect(c, window, cx).into_any_element(),
+            "integrations" => self.page_integrations(c, cx).into_any_element(),
             "usage" => {
                 if self.usage_page.machine.is_some() {
                     // A paired server's numbers, drawn as this machine's are.
@@ -1598,6 +1613,7 @@ impl Root {
             self.harness_page.ui.tab = super::settings_code::CodeTab::Local;
             return self.open_settings_page("winfer-code", window, cx);
         }
+        self.close_teams_projects(cx);
         if let Some(s) = self.settings.as_ref() {
             s.page_scroll.set_offset(point(px(0.0), px(0.0)));
         }
@@ -1671,7 +1687,7 @@ mod settings_search_tests {
     fn pages_sit_in_six_groups_in_order() {
         let groups: Vec<&str> = GROUPS.iter().map(|g| g.0).collect();
         assert_eq!(groups, ["App", "Coding agents", "Assistant", "Add-ons", "Devices", "System"]);
-        assert_eq!(settings_pages().len(), 18);
+        assert_eq!(settings_pages().len(), 19);
         for (page, group) in [("browser", "App"), ("accounts", "Coding agents"), ("usage", "Coding agents"), ("home", "Assistant"), ("skills", "Add-ons"), ("connect", "Devices"), ("updates", "System")] {
             assert_eq!(page_info(page).0, group);
         }
@@ -1702,7 +1718,7 @@ mod settings_search_tests {
         assert_eq!(nav_index("general"), 0);
         assert_eq!(nav_index("browser"), 2);
         assert_eq!(nav_index("agents"), 4);
-        assert_eq!(nav_index("diagnostics"), 18 + 5 - 1);
+        assert_eq!(nav_index("diagnostics"), 19 + 5 - 1);
         let groups = search_groups("browser");
         assert!(groups.len() > 1);
         assert_eq!(hit_index(&groups, 0), 1);
@@ -1766,6 +1782,7 @@ mod settings_search_tests {
         assert!(search_settings("approve").iter().any(|h| h.0 == "agents"));
         assert!(search_settings("nebula").iter().any(|h| h.0 == "updates"));
         assert_eq!(search_settings("text size")[0].1, "Text size");
+        assert!(search_settings("teams").iter().any(|h| h.0 == "integrations" && h.1 == "Microsoft Teams"));
         assert!(search_settings("   ").is_empty());
         assert!(search_settings("local").iter().any(|h| h.0 == "winfer-code" && h.1 == "Use custom / local API"));
         assert!(search_settings("endpoint").iter().any(|h| h.0 == "winfer-code" && h.1 == "Endpoint URL"));

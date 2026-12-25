@@ -216,7 +216,8 @@ impl Root {
         }
         let s = self.state.read(cx);
         let Some(pane) = s.pane(pane_id) else { return Caller::SubAgent };
-        if pane.parent_pane.is_some() || pane.remote.is_some() || pane.provider != "winfer" {
+        // Someone else's message started it: it starts nothing itself.
+        if pane.outside || pane.parent_pane.is_some() || pane.remote.is_some() || pane.provider != "winfer" {
             return Caller::SubAgent;
         }
         match self.home.tasks.iter().find(|t| t.panes.iter().any(|p| p == pane_id)) {

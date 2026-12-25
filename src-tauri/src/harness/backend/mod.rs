@@ -560,6 +560,12 @@ pub fn start(kind: Kind, mut opts: Opts, events: Events) -> Handle {
             let _ = events.send(super::event::Ev::Exited(format!("“Alles lokal” is on: {} isn't started, only a local model (local/…).", kind.id())));
             return;
         }
+        // Only Claude Code can be held to reading files (see `claude::restrict`).
+        let outside = super::config::outside();
+        if outside && kind != Kind::Claude {
+            let _ = events.send(super::event::Ev::Exited(format!("Someone else's message started this chat, so it only runs on Claude, not on {}.", kind.id())));
+            return;
+        }
         match kind {
         Kind::ChatGpt => chatgpt::run(opts, rx, events),
         Kind::Local => local::run(opts, rx, events),
@@ -567,7 +573,8 @@ pub fn start(kind: Kind, mut opts: Opts, events: Events) -> Handle {
             // The CLIs reach `bg` through winfer's MCP server; send those calls here, so the
             // tasks show in winfer code's task list and end with this backend.
             let owner = format!("code-{:016x}", rand::random::<u64>());
-            if crate::harness::tools::bg_enabled() {
+            // `bg` and `edit` run right here, past the app's check of what such a chat may use.
+            if crate::harness::tools::bg_enabled() && !outside {
                 crate::harness::bg::route_mcp(&mut opts.mcp, &owner);
                 opts.bg_owner = owner.clone();
                 let sink = events.clone();

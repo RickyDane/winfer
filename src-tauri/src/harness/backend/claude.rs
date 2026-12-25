@@ -469,6 +469,13 @@ fn ultracode_settings(on: bool) -> Value {
     }
 }
 
+/// [`Cmd::SetTurnRules`] as flag settings. They win over whatever the user's own settings allow, and
+/// over the read-only commands Claude Code otherwise runs without asking. Empty lists lift them.
+fn rules_settings(rules: Option<&Value>) -> Value {
+    let list = |name: &str| rules.map(|r| r[name].clone()).filter(Value::is_array).unwrap_or_else(|| json!([]));
+    json!({ "permissions": { "deny": list("deny"), "ask": list("ask") } })
+}
+
 /// Claude Code's plan files on `account`: `<config dir>/plans`.
 fn plans_dir(account: Option<&str>) -> Option<PathBuf> {
     crate::accounts::config_dir("claude", account).map(|d| d.join("plans"))
@@ -520,13 +527,34 @@ fn forwards_subagent_text() -> bool {
     })
 }
 
+/// What a chat someone else's message started has: reading the project's files (`--restricted` holds
+/// the tools to its folder), but no tool that edits any, none of the user's MCP servers, and no
+/// settings of theirs that allow more. With `commands`, the user's choice, also commands and the web:
+/// then it's no barrier anymore, as a command can change and send anything. A version that doesn't
+/// know `--restricted` refuses to start, which is right here.
+fn restrict(args: &mut Vec<String>, commands: bool) {
+    let tools = match commands {
+        false => "Read,Grep,Glob",
+        true if cfg!(windows) => "Read,Grep,Glob,Bash,PowerShell,WebFetch,WebSearch",
+        true => "Read,Grep,Glob,Bash,WebFetch,WebSearch",
+    };
+    args.retain(|a| a != "--allow-dangerously-skip-permissions");
+    args.extend(["--restricted", "--strict-mcp-config", "--tools", tools].map(String::from));
+}
+
 fn spawn_claude(opts: &Opts, me: &Sender<In>) -> Result<LineProcess, String> {
     let mut args = args(opts);
+    if crate::harness::config::outside() {
+        restrict(&mut args, crate::harness::config::outside_commands());
+    }
     if forwards_subagent_text() {
         args.push(FORWARD_SUBAGENT_TEXT.into());
     }
     let mut proc = LineProcess::spawn("claude", &args, &super::env_pairs(&env(opts)), &opts.cwd, me.clone())?;
     let _ = proc.write(&json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }));
+    if let Some(rules) = crate::harness::config::turn_rules() {
+        let _ = proc.write(&json!({ "type": "control_request", "request_id": "init-rules", "request": { "subtype": "apply_flag_settings", "settings": rules_settings(Some(&rules)) } }));
+    }
     if opts.ultracode {
         let _ = proc.write(&json!({ "type": "control_request", "request_id": "init-ultracode", "request": { "subtype": "apply_flag_settings", "settings": ultracode_settings(true) } }));
     }
@@ -547,7 +575,9 @@ fn wake_claude(b: &mut Bridge, proc: &mut Option<LineProcess>, opts: &mut Opts, 
 
 pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     let mut opts = opts;
-    offer_batch_edit(&mut opts);
+    if !crate::harness::config::outside() {
+        offer_batch_edit(&mut opts);
+    }
     // Declared before `proc`, so it drops after the process has been killed and reaped.
     let session_slot = Arc::new(Mutex::new(None));
     let _exit_sweep = screenshots::ExitSweep::new(opts.account.clone(), session_slot.clone());
@@ -1059,6 +1089,8 @@ impl Bridge {
                 crate::harness::bg::set_mode(&self.bg_owner, mode);
                 SleepCmd::Handled
             }
+            // The next start reads them itself.
+            Cmd::SetTurnRules(_) => SleepCmd::Handled,
             Cmd::SetUltracode(on) => {
                 self.ultracode = on;
                 opts.ultracode = on;
@@ -1160,6 +1192,7 @@ impl Bridge {
                 self.ultracode = on;
                 self.control(proc, json!({ "subtype": "apply_flag_settings", "settings": ultracode_settings(on) }));
             }
+            Cmd::SetTurnRules(rules) => self.control(proc, json!({ "subtype": "apply_flag_settings", "settings": rules_settings(rules.as_ref()) })),
             // Applied by `run`, which restarts Claude Code with it.
             Cmd::SetSubagent { .. } => {}
             Cmd::Compact => {
@@ -2661,6 +2694,26 @@ mod tests {
         b.on_line(&ev(json!({ "type": "message_delta", "usage": { "output_tokens": 400 } })));
         b.on_line(&ev(json!({ "type": "message_stop" })));
         assert_eq!((b.live.turn.streamed_total(), b.live.turn.active_ms()), (0, 0));
+    }
+
+    #[test]
+    fn a_chat_started_from_outside_has_no_edit_tools_or_servers() {
+        for commands in [false, true] {
+            let mut a = args(&super::sleep_tests::test_opts());
+            restrict(&mut a, commands);
+            assert!(!a.iter().any(|x| x.contains("dangerously")));
+            assert!(a.iter().any(|x| x == "--restricted") && a.iter().any(|x| x == "--strict-mcp-config"));
+            let tools = &a[a.iter().position(|x| x == "--tools").unwrap() + 1];
+            assert!(!tools.contains("Edit") && !tools.contains("Write"));
+            assert!(if commands { tools.starts_with("Read,Grep,Glob,Bash,") } else { tools == "Read,Grep,Glob" }, "{tools}");
+        }
+    }
+
+    #[test]
+    fn a_turns_rules_are_lifted_with_empty_lists() {
+        let rules = json!({ "deny": ["Bash"], "ask": ["Read"] });
+        assert_eq!(rules_settings(Some(&rules)), json!({ "permissions": rules }));
+        assert_eq!(rules_settings(None), json!({ "permissions": { "deny": [], "ask": [] } }));
     }
 
     #[test]

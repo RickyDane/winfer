@@ -61,10 +61,12 @@ pub enum Source {
     CiFailed,
     CiPassed,
     Calendar,
+    /// A Microsoft Teams message.
+    Teams,
 }
 
 impl Source {
-    pub const ALL: [Source; 14] = [
+    pub const ALL: [Source; 15] = [
         Source::AgentFinished,
         Source::AgentNeedsYou,
         Source::AgentFailed,
@@ -79,6 +81,7 @@ impl Source {
         Source::CiFailed,
         Source::CiPassed,
         Source::Calendar,
+        Source::Teams,
     ];
 
     pub fn key(self) -> &'static str {
@@ -97,6 +100,7 @@ impl Source {
             Source::CiFailed => "ciFailed",
             Source::CiPassed => "ciPassed",
             Source::Calendar => "calendar",
+            Source::Teams => "teams",
         }
     }
 
@@ -120,12 +124,13 @@ impl Source {
             Source::CiFailed => "CI failed",
             Source::CiPassed => "CI passed",
             Source::Calendar => "Calendar events",
+            Source::Teams => "Teams messages",
         }
     }
 
     pub fn default_level(self) -> Level {
         match self {
-            Source::AgentWatcher | Source::CiPassed => Level::Info,
+            Source::AgentWatcher | Source::CiPassed | Source::Teams => Level::Info,
             _ => Level::Wichtig,
         }
     }

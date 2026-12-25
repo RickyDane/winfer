@@ -774,6 +774,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                         }
                     }
                     Cmd::Shutdown => return,
+                    Cmd::SetTurnRules(_) => {}
                     Cmd::SetModel(_) | Cmd::SetEffort(_) | Cmd::SetUltracode(_) | Cmd::SetMode(_) | Cmd::SetCompaction { .. } | Cmd::SetSubagent { .. } => unreachable!(),
                 }
             }

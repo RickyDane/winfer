@@ -135,6 +135,8 @@ const NAVIGATE_TOOLS: &[&str] = &[
 const CHANGE_TOOLS: &[&str] = &[
     "orchestrate",
     "remind",
+    // Only a draft: the user sends it.
+    "draft_teams_message",
     "mute_updates",
     "approve_agent",
     "interrupt_agent",

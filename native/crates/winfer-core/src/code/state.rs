@@ -526,12 +526,16 @@ pub const MACHINE_NOTE: &str = "\n\n[winfer] The user mentioned these machines";
 /// How the note carrying Jarvis's memory excerpt starts (see `memory::tools::prompt_note`).
 pub const MEMORY_NOTE: &str = "\n\n[winfer] Memory";
 
+/// How the note on the user's own words in a thread a Teams message started begins
+/// (`teams::desk::OWN_WORDS`).
+pub const TEAMS_NOTE: &str = "\n\n[winfer] Teams:";
+
 /// How the note on a request overheard in continuous listening starts (`listen::gate::NOTE`).
 pub const LISTEN_NOTE: &str = "\n\n[winfer] Overheard";
 
 /// A user message as the transcript shows it: without the notes added for the model.
 pub fn without_note(text: String) -> String {
-    match [MENTION_NOTE, MODEL_NOTE, MACHINE_NOTE, MEMORY_NOTE, LISTEN_NOTE].iter().filter_map(|n| text.find(n)).min() {
+    match [MENTION_NOTE, MODEL_NOTE, MACHINE_NOTE, MEMORY_NOTE, TEAMS_NOTE, LISTEN_NOTE].iter().filter_map(|n| text.find(n)).min() {
         Some(i) => text[..i].to_string(),
         None => text,
     }
@@ -774,7 +778,7 @@ impl CodeState {
                     h.turn_sent(&self.model, &self.effort, self.ultracode, self.surface, *steer);
                 }
             }
-            Cmd::SetMode(m) | Cmd::SetModeOnce(m) => self.mode = *m,
+            Cmd::SetMode(m) | Cmd::SetModeOnce(m) | Cmd::SetRulesOnce { mode: m, .. } => self.mode = *m,
             Cmd::SetModel(m) => {
                 self.model = m.clone();
                 self.actual_model = None;

@@ -294,8 +294,38 @@ pub fn bg_stop(id: String) -> bool {
     crate::harness::bg::stop(&id)
 }
 
+/// Panes whose agent was started by someone else's message (native `Pane::outside`).
+fn outside() -> &'static Mutex<std::collections::HashSet<String>> {
+    static PANES: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    PANES.get_or_init(Mutex::default)
+}
+
+/// Set as a pane's agent starts: from then on it reaches only what [`outside_may`] allows.
+pub fn set_outside(pane: &str, on: bool) {
+    let mut panes = outside().lock().unwrap();
+    if on {
+        panes.insert(pane.to_string());
+    } else {
+        panes.remove(pane);
+    }
+}
+
+/// It may hand over its draft and look up the project's state (and list its tools). Everything else could show it, or make it do,
+/// what the message's sender has no business with: other chats, panes, secrets.
+fn outside_may(tool: &str) -> bool {
+    matches!(tool, crate::media::TEAMS_DRAFT | crate::media::PROJECT_STATUS | LIST_PLUGIN_TOOLS)
+}
+
+/// The tools it isn't even offered.
+pub fn hidden_outside() -> Vec<String> {
+    tools().as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).filter(|t| !outside_may(t)).map(String::from).collect()
+}
+
 /// Forwards a call to the webview and waits for its reply.
 pub fn dispatch(app: &AppHandle, mut call: Call) -> Reply {
+    if !outside_may(&call.tool) && outside().lock().unwrap().contains(&call.pane_id) {
+        return Reply { ok: false, text: format!("{} isn't available here: a message from someone else started this thread.", call.tool) };
+    }
     if call.tool == "bg" {
         return bg_call(&call);
     }
@@ -1158,6 +1188,20 @@ pub fn agent_env(provider_id: &str, servers: &[Server], plugin: Option<&str>, au
 
 #[cfg(test)]
 mod tests {
+    /// An agent a Teams message started must not read other chats or use secrets.
+    #[test]
+    fn an_agent_started_from_outside_only_hands_over_its_draft() {
+        assert!(super::outside_may(crate::media::TEAMS_DRAFT) && super::outside_may(crate::media::PROJECT_STATUS));
+        let hidden = super::hidden_outside();
+        for tool in ["list_chats", "read_chat", "spawn_agent", "send_to_pane", "read_pane"] {
+            assert!(!super::outside_may(tool) && hidden.iter().any(|h| h == tool), "{tool}");
+        }
+        // The app adds these; it offers such a pane only its draft tool, and they're refused here too.
+        for tool in ["run_with_secrets", "list_secrets", "start_thread", "draft_teams_message", "bg", "edit"] {
+            assert!(!super::outside_may(tool), "{tool}");
+        }
+    }
+
 
     /// What Claude models (`claude -p --mcp-config`) and Gemini models (`agy`, `.agents/mcp_config.json`)
     /// under WinferCode talk to: winfer's MCP stdio server. A screenshot the app answers with

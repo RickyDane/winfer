@@ -227,9 +227,17 @@ impl Root {
 
         // The conductor runs while Home's own chat shows (a thread's full page doesn't start it).
         let started = self.conductor(cx).map(|_| ());
+        let mut replies = None;
         let body: AnyElement = match started.and_then(|_| self.home_view_for(CONDUCTOR, window, cx).ok_or_else(|| "Couldn't open the chat.".to_string())) {
-            Ok(view) => div().flex_1().min_h_0().child(view).into_any_element(),
-            Err(e) => div().flex_1().flex().items_center().justify_center().p_6().text_size(T_MD).text_color(c.muted).child(e).into_any_element(),
+            Ok(view) => {
+                let tail = self.teams_tail(None, c, cx);
+                view.update(cx, |v, cx| v.set_tail(tail, cx));
+                div().flex_1().min_h_0().child(view).into_any_element()
+            }
+            Err(e) => {
+                replies = self.render_teams_replies(None, c, cx);
+                div().flex_1().flex().items_center().justify_center().p_6().text_size(T_MD).text_color(c.muted).child(e).into_any_element()
+            }
         };
         let step = self.orchestrator_step(cx);
         // The conductor's running subagents and background shells (e.g. a release it watches), as on agent panes.
@@ -259,7 +267,7 @@ impl Root {
                     .child(Icon::new(IconName::RotateCcw).size(ICON_SM))
                     .child("New chat"),
             );
-        panel(div()).child(header).children(self.render_waiting(&waiting, c, cx)).child(body)
+        panel(div()).child(header).children(replies).children(self.render_waiting(&waiting, c, cx)).child(body)
     }
 
     /// What a task's chat shows: its picked agent, else its main chat. A remote task's
@@ -375,6 +383,10 @@ impl Root {
             }
         }
         out.extend(threads_combo.map(IntoElement::into_any_element));
+        // In the conversation itself where winfer draws it (`render_task_body`).
+        if !matches!(who, Who::Pane(_)) || !inline_hosted {
+            out.extend(self.render_teams_replies(Some(&t.panes), c, cx));
+        }
         out.extend(self.render_waiting(waiting, c, cx).map(IntoElement::into_any_element));
         out.push(self.render_task_body(t, &who, &label, sub_card, c, window, cx));
         out
@@ -617,10 +629,12 @@ impl Root {
                 if self.uses_code(&provider, id, cx)
                     && let Some(view) = self.code_view(id, window, cx)
                 {
+                    let tail = self.teams_tail(Some(id), c, cx);
                     view.update(cx, |v, cx| {
                         v.set_host_tile(None);
                         v.set_placeholder(&hint, window, cx);
                         v.set_sub_threads(sub_card, cx);
+                        v.set_tail(tail, cx);
                     });
                     if self.thread_ui.pending_code_focus.as_deref() == Some(id.as_str())
                         || self.thread_ui.pending_code_focus.as_deref() == Some(t.id.as_str())

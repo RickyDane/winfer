@@ -48,6 +48,9 @@ pub struct PaneRecord {
     /// The Claude Code / Codex account the agent runs on (see accounts.rs).
     #[serde(default)]
     pub account_id: Option<String>,
+    /// Started by someone else's message (native `Pane::outside`): stays restricted after a restart.
+    #[serde(default)]
+    pub outside: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -139,6 +142,9 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE panes ADD COLUMN account_id TEXT;
 "#,
+    r#"
+    ALTER TABLE panes ADD COLUMN outside INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 /// A merged feature in the history (from the review inbox, the pane menu, voice or a race).
@@ -222,7 +228,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut panes = conn.prepare(
-            "SELECT id, provider, title, cwd, worktree, race_id, model, agent_title, custom_title, session_id, plain, archived, account_id FROM panes WHERE workspace_id = ?1 ORDER BY sort",
+            "SELECT id, provider, title, cwd, worktree, race_id, model, agent_title, custom_title, session_id, plain, archived, account_id, outside FROM panes WHERE workspace_id = ?1 ORDER BY sort",
         )?;
         for ws in &mut workspaces {
             ws.panes = panes
@@ -241,6 +247,7 @@ impl Store {
                         plain: r.get(10)?,
                         archived: r.get(11)?,
                         account_id: r.get(12)?,
+                        outside: r.get(13)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -279,8 +286,8 @@ impl Store {
             )?;
             for (j, pane) in ws.panes.iter().enumerate() {
                 tx.execute(
-                    "INSERT INTO panes (id, workspace_id, provider, title, cwd, worktree, sort, race_id, model, agent_title, custom_title, session_id, plain, archived, account_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    "INSERT INTO panes (id, workspace_id, provider, title, cwd, worktree, sort, race_id, model, agent_title, custom_title, session_id, plain, archived, account_id, outside)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                     params![
                         pane.id,
                         ws.id,
@@ -297,6 +304,7 @@ impl Store {
                         pane.plain,
                         pane.archived,
                         pane.account_id,
+                        pane.outside,
                     ],
                 )?;
             }
@@ -469,7 +477,7 @@ mod tests {
             "workspaces": [{ "id": "ws-1", "name": "api", "rootDir": "~", "layout": null, "zoomedPaneId": null,
                 "presetIndex": 0, "useWorktrees": true,
                 "panes": [{ "id": "p-1", "provider": "claude", "title": "api", "cwd": "~", "worktree": null,
-                            "agentTitle": "Fix the login redirect", "customTitle": "Login bug", "archived": true }] }],
+                            "agentTitle": "Fix the login redirect", "customTitle": "Login bug", "archived": true, "outside": true }] }],
             "ui": null
         }))
         .unwrap();
@@ -478,6 +486,7 @@ mod tests {
         assert_eq!(pane.agent_title.as_deref(), Some("Fix the login redirect"));
         assert_eq!(pane.custom_title.as_deref(), Some("Login bug"));
         assert!(pane.archived);
+        assert!(pane.outside, "a restart must not lift its restrictions");
     }
 
     #[test]
