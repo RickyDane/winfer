@@ -13,7 +13,7 @@
 use crate::theme::{H_BTN, H_BTN_SM, H_NAV, ICON, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, T_MD, T_SM, T_XS};
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Stage, TaskMode};
-use super::menu::{Badge, MenuChoice, MenuItem};
+use super::menu::{Badge, MenuChoice, MenuItem, arrange, with_icons};
 use super::model_badge::{ModelBadge, model_badge, pane_mark};
 use super::review::ReviewStatus;
 use super::threads::{self, LifecycleBucket, ThreadItem, ThreadKind, ThreadModel, ThreadStatus};
@@ -1203,7 +1203,7 @@ impl Root {
             let restart = pane.id.clone();
             let resumable = (pane.session_id.is_some() && provider.is_some_and(|p| !p.resume_session_args.is_empty()))
                 || provider.is_some_and(|p| !p.resume_args.is_empty());
-            items.push(MenuItem::run("Restart agent (resume session)", move |this, _, cx| {
+            items.push(MenuItem::run("Restart agent", move |this, _, cx| {
                 this.update_state(cx, |s| {
                     if let Some(p) = s.pane_mut(&restart) {
                         p.resume = resumable;
@@ -1211,7 +1211,7 @@ impl Root {
                     }
                 });
                 this.restart_pane(&restart, cx);
-            }));
+            }).tip(resumable.then(|| "Starts the agent again and resumes its session".into())));
             if provider.is_some_and(|p| p.model_arg.is_some()) {
                 items.push(MenuItem::commands("Change model…", vec![Command::Focus(target.clone()), Command::Overlay { overlay: Overlay::Model, provider: None }]));
             }
@@ -1229,8 +1229,10 @@ impl Root {
                 items.push(editor);
                 let (reveal, path, branch) = (wt.path.clone(), wt.path.clone(), wt.branch.clone());
                 items.push(MenuItem::run(reveal_label(), move |_, _, _| reveal_path(&reveal)));
-                items.push(MenuItem::run("Copy worktree path", move |this, _, cx| this.copy_with_toast(path.clone(), cx)));
-                items.push(MenuItem::run("Copy branch name", move |this, _, cx| this.copy_with_toast(branch.clone(), cx)));
+                items.push(MenuItem::choice("Copy", vec![
+                    MenuChoice::new("Worktree path", move |this, _, cx| this.copy_with_toast(path.clone(), cx)).tip(wt.path.clone()),
+                    MenuChoice::new("Branch name", move |this, _, cx| this.copy_with_toast(branch.clone(), cx)).tip(wt.branch.clone()),
+                ]));
             }
             None => {
                 items.push(editor);
@@ -1359,10 +1361,9 @@ impl Root {
     pub(super) fn thread_menu(&self, item: &ThreadItem, cx: &App) -> (Option<String>, Vec<MenuItem>) {
         let (title, mut items) = self.thread_menu_base(item, cx);
         if let Some(settle) = self.settle_menu_item(item).filter(|_| !items.is_empty()) {
-            items.push(MenuItem::Separator);
             items.push(settle);
         }
-        (title, items)
+        (title, arrange(items))
     }
 
     fn thread_menu_base(&self, item: &ThreadItem, cx: &App) -> (Option<String>, Vec<MenuItem>) {
@@ -1763,7 +1764,7 @@ impl Root {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    let items = this.pane_menu(&menu_pane, cx);
+                    let items = arrange(this.pane_menu(&menu_pane, cx));
                     let title = menu_pane.worktree.as_ref().map_or(menu_pane.cwd.clone(), |t| t.branch.clone());
                     this.open_menu(e.position, Some(title), items, cx);
                 }),
@@ -2255,14 +2256,14 @@ impl Root {
                         }))
                         .when_some(local_ws.clone(), |d, ws| {
                             d.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                let items = this.workspace_menu(&ws, cx);
+                                let items = with_icons(this.workspace_menu(&ws, cx));
                                 this.open_menu(e.position, Some(ws.root_dir.clone()), items, cx);
                             }))
                         })
                         .when_some(remote_ws.filter(|_| machine.as_ref().is_some_and(|m| m.1)), |d, rw| {
                             let title = sec.name.clone();
                             d.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                let items = this.machine_menu(&rw.peer, Some(&rw.workspace));
+                                let items = with_icons(this.machine_menu(&rw.peer, Some(&rw.workspace)));
                                 this.open_menu(e.position, Some(title.clone()), items, cx);
                             }))
                         })
@@ -2628,7 +2629,7 @@ impl Root {
                     }
                 }))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    let items = this.workspace_menu(&menu_ws, cx);
+                    let items = with_icons(this.workspace_menu(&menu_ws, cx));
                     this.open_menu(e.position, Some(menu_ws.root_dir.clone()), items, cx);
                 }))
                 .child(monogram_tile(&ws.name))
