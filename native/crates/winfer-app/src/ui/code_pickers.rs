@@ -5,6 +5,7 @@
 use crate::theme::{R_LG, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
 use super::code_view::{CodeView, rise};
 use super::nebula;
+use super::model_skeleton::{model_skeleton, rail_skeleton};
 use crate::code::names::{BACKENDS, backend_of, base_spec, fast_spec, is_fast, model_name, supports_ultracode};
 use crate::code::protocol::*;
 use crate::code::state::Sheet;
@@ -1059,6 +1060,7 @@ impl CodeView {
     }
 
     pub(super) fn model_popover(&mut self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let loading = self.model.read(cx).state.models_loading();
         let (models, current, effort, model_label, ultra_backend, ultra_on) = {
             let st = &self.model.read(cx).state;
             let effort = if st.effort.is_empty() { "default".to_string() } else { st.effort.clone() };
@@ -1069,6 +1071,7 @@ impl CodeView {
         let ultra = ultra_backend.map(|b| self.ultracode_button(c, b, ultra_on, cx));
         let panel = ModelPanel {
             models: &models,
+            loading,
             current: &current,
             favorites: &self.favorites(cx),
             query: self.picker.search.as_ref().map(|i| i.read(cx).value().trim().to_lowercase()).unwrap_or_default(),
@@ -1204,6 +1207,8 @@ impl CodeView {
 /// list, and the Reasoning column. Shared by WinferCode's chat and the Welcome composer.
 pub(super) struct ModelPanel<'a> {
     pub models: &'a [ModelInfo],
+    /// The list is still being fetched: placeholders stand in for it.
+    pub loading: bool,
     /// The model in use (or picked), as a spec or model name.
     pub current: &'a str,
     pub favorites: &'a [String],
@@ -1271,7 +1276,7 @@ pub(super) fn model_panel_tab(models: &[ModelInfo], current: &str, tab: Option<&
 
 /// Builds the picker panel, and the specs on screen in order (for ⌘1–9 and the arrow keys).
 pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPanelActions<T>, cx: &mut Context<T>) -> (Div, Vec<String>) {
-    let ModelPanel { models, current, favorites: fav, query, tab, show_all, selected, effort, model_label, search, shortcuts, ultra } = p;
+    let ModelPanel { models, loading, current, favorites: fav, query, tab, show_all, selected, effort, model_label, search, shortcuts, ultra } = p;
     let listed: Vec<&ModelInfo> = models.iter().filter(|m| !is_fast(&m.spec)).collect();
     let backends: Vec<(&str, &str)> = BACKENDS.into_iter().filter(|(id, _)| listed.iter().any(|m| backend_of(&m.spec).map(|b| b.0) == Some(*id))).collect();
     let tab = model_panel_tab(models, current, tab.as_deref());
@@ -1296,9 +1301,16 @@ pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPane
             .child(if id == FAVORITES { star_icon(c.warning, 15.0) } else { mark(c, &id, 15.0, if on { 1.0 } else { 0.7 }) }));
     }
 
+    let loading = loading && listed.is_empty();
+    if loading {
+        rail = rail.children(rail_skeleton(c, 3));
+    }
+
     let mut list = div().id("pk-list").flex_grow(1.0).min_h_0().overflow_y_scroll().px(SP_3).pt(SP_2).pb(SP_3).flex().flex_col().gap(SP_1);
-    if rows.is_empty() {
-        let text = if !query.is_empty() { "No model matches" } else if tab == FAVORITES { "Star models to pin them here" } else { "No models listed yet. They appear once the session has started." };
+    if loading {
+        list = list.child(model_skeleton(c, "pk-skeleton", 6, 36.0));
+    } else if rows.is_empty() {
+        let text = if !query.is_empty() { "No model matches" } else if tab == FAVORITES { "Star models to pin them here" } else { "No models available." };
         list = list.child(div().px_3().py_4().text_size(T_SM).text_color(c.subtle).child(text));
     }
     let mut last_backend: Option<&str> = None;

@@ -2,7 +2,7 @@
 //! diagnostics.html): Export / Import, and Overview / Logs / Crashes.
 
 use crate::theme::{H_BTN_SM, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XL, T_XS};
-use super::settings_kit::{PageTab, SECTION_GAP, alpha, badge, banner, empty_full, field, orow, page_col, plain_icon, rows, sect, srow, tab_count, tab_dot};
+use super::settings_kit::{PageTab, SECTION_GAP, alpha, badge, banner, empty_full, field, link_row, orow, page_col, plain_icon, row_mark, rows, sect, srow, tab_count, tab_dot};
 use super::*;
 use gpui_kit::component::input::{Input, InputState};
 use serde_json::{Value, json};
@@ -525,7 +525,10 @@ impl Root {
             list = list.child(orow(c, Some(plain_icon(c.muted, icon).into_any_element()), name, Some(sub.into())).meta(meta));
         }
         let folder = srow(c, "Log folder").desc_el(div().min_w_0().truncate().font_family(mono).text_size(T_XS).child(log_dir))
-            .control(button(c, "diag-open", Some(IconName::FolderOpen), "Show in Finder", Look::Plain, true).on_click(cx.listener(move |_, _, _, _| sidebar::reveal_path(&reveal_dir))));
+            .control(row_mark(c, IconName::FolderOpen));
+        let folder = link_row(c, "diag-open", folder)
+            .tooltip(crate::ui::kit::tip(sidebar::reveal_label()))
+            .on_click(move |_, _, _| sidebar::reveal_path(&reveal_dir));
         let verbose = self.settings.as_ref().is_some_and(|s| s.verbose);
         let verbose_toggle = self.toggle("verbose-log", verbose, c, cx, |this, cx| {
             if let Some(s) = this.settings.as_mut() {
@@ -581,11 +584,13 @@ impl Root {
                 let name = d["name"].as_str().unwrap_or_default().to_string();
                 let path = std::path::Path::new(info["logDir"].as_str().unwrap_or_default()).join(&name).display().to_string();
                 let mut row = orow(c, Some(plain_icon(c.muted, IconName::FileArchive).into_any_element()), name, Some(format!("{} · {}", date_of(d["modified"].as_i64().unwrap_or(0)), bytes_label(d["bytes"].as_f64().unwrap_or(0.0))).into()))
-                    .right(button(c, SharedString::from(format!("dump-show-{i}")), Some(IconName::FolderOpen), "Show", Look::Ghost, true).on_click(cx.listener(move |_, _, _, _| sidebar::reveal_path(&path))));
+                    .right(row_mark(c, IconName::FolderOpen));
                 if i == 0 {
                     row = row.badge(badge(c.warning, "newest"));
                 }
-                list = list.child(row);
+                list = list.child(link_row(c, SharedString::from(format!("dump-show-{i}")), row)
+                    .tooltip(crate::ui::kit::tip(sidebar::reveal_label()))
+                    .on_click(move |_, _, _| sidebar::reveal_path(&path)));
             }
             minis = minis.child(list);
         }

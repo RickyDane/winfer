@@ -2,7 +2,7 @@
 
 use crate::theme::{H_BTN, H_NAV, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, alpha, SP_2, SP_3, SP_4, SP_5, T_MD, T_SM, T_XL, T_XS};
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
-use super::settings_kit::{CONTENT_MAX_W, anchor_key, begin_frame, card_grid, flash_level, frame_count, take_anchor, grid_cols, kbd_key, page_col, rows, sect, Sect, seg_item, seg_track, srow, switch};
+use super::settings_kit::{CONTENT_MAX_W, anchor_key, begin_frame, card_grid, flash_level, frame_count, take_anchor, grid_cols, kbd_key, link_row, page_col, row_chevron, rows, sect, Sect, seg_item, seg_track, srow, switch};
 use super::*;
 use crate::model::{
     BROWSER_QUALITY_STEP, BROWSER_SETTINGS_GROUP, MAX_BROWSER_QUALITY, MIN_BROWSER_QUALITY,
@@ -776,14 +776,15 @@ impl Root {
                     .child(srow(c, "Settle after").desc("How long a thread sits untouched first.").reset(self.reset_button("sidebar.autoSettleHours", c, cx)).control(settle_after).disabled(!settle_on, "Turn on “Settle idle threads” to change this")),
             ))
             .child(sect(c, "Keyboard")
-                .child(rows(c).child(srow(c, "Keyboard shortcuts").desc("See every shortcut and change any of them.").reset(self.reset_button("shortcuts", c, cx)).control(
-                    plain_button(c, "edit-shortcuts", "Edit shortcuts").on_click(cx.listener(|this, _, _, cx| {
-                        this.update_state(cx, |s| {
-                            s.cheat_sheet_open = true;
-                            s.settings_open = false;
-                        });
-                    })),
-                )))
+                .child(rows(c).child(
+                    link_row(c, "edit-shortcuts", srow(c, "Keyboard shortcuts").desc("See every shortcut and change any of them.").reset(self.reset_button("shortcuts", c, cx)).control(row_chevron(c)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_state(cx, |s| {
+                                s.cheat_sheet_open = true;
+                                s.settings_open = false;
+                            });
+                        })),
+                ))
                 .child(kbds))
     }
 

@@ -309,8 +309,8 @@ impl Root {
                     };
                     let tile = menu_tile.clone();
                     let leave = MenuItem::run("Remove from group", move |this, _, cx| this.leave_group(&tile, cx));
-                    items.splice(0..0, [leave, MenuItem::Separator]);
-                    this.open_menu(e.position, title, items, cx);
+                    items.push(leave);
+                    this.open_menu(e.position, title, super::menu::arrange(items), cx);
                 }),
             )
             // Compact: the agent's mark and one status icon, like a compact thread row.

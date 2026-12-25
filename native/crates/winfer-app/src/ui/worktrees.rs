@@ -506,7 +506,7 @@ impl Root {
                         if this.worktrees.selecting.is_some() {
                             return;
                         }
-                        let items = this.worktree_menu(&w_menu, &t_menu, cx);
+                        let items = super::menu::with_icons(this.worktree_menu(&w_menu, &t_menu, cx));
                         let title = t_menu["info"]["path"].as_str().map(str::to_string);
                         this.open_menu(e.position, title, items, cx);
                     }))

@@ -202,6 +202,12 @@ fn status_text(status: AgentStatus) -> &'static str {
     agent_api::status_name(status)
 }
 
+/// Whether the end of a chat's turn makes its pane done: not if it's settled already (the hook came
+/// first), it still asks something, or the next turn is running.
+fn turn_end_finishes(current: AgentStatus, asking: bool, busy: bool) -> bool {
+    !asking && !busy && matches!(current, AgentStatus::Working | AgentStatus::NeedsInput)
+}
+
 fn cut_reply(text: Option<&String>) -> Option<String> {
     let text = text?;
     Some(if text.chars().count() > MAX_REPLY { format!("{}…", text.chars().take(MAX_REPLY).collect::<String>()) } else { text.clone() })
@@ -354,6 +360,29 @@ impl Root {
         } else {
             self.mobile_broadcast(id, true, cx);
         }
+    }
+
+    /// The chat's turn ended: its pane is done. The harness's `turn_done` hook says so too, but it
+    /// comes on its own way: it can get lost (a busy machine), or overtake the chat's last lines,
+    /// which then put the pane back to working and on to idle. Its thread would stay in "Working".
+    pub(super) fn on_code_turn_done(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(model) = self.chat(id) else { return };
+        // Another machine's chat: that machine says how it's doing (and a replay ends old turns).
+        let Some(current) = self.state.read(cx).pane(id).filter(|p| p.remote.is_none()).map(|p| p.status) else { return };
+        let asking = self.questions.iter().any(|q| q.pane_id == id);
+        let st = &model.read(cx).state;
+        if !turn_end_finishes(current, asking || !st.approvals.is_empty(), st.busy) {
+            return;
+        }
+        let reply = st.items.iter().rev().find_map(|i| match i {
+            crate::code::state::Item::Text { text, .. } => Some(winfer_backend::hooks::cap_reply(text.clone())),
+            _ => None,
+        });
+        let payload = json!({ "paneId": id, "status": "done", "reply": reply });
+        if crate::status::hook(&self.state, &payload, cx) {
+            self.agent_finished(id, cx);
+        }
+        cx.notify();
     }
 
     /// The chat changed: tell the phones if what it waits on did, and stream the thread to the
@@ -1428,10 +1457,22 @@ fn request_pane_id(req: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::agent_api::{Ask, AskOption, PendingQuestions};
-    use super::{HomeAsk, Root, SetupPhase, from_task, model_efforts, orchestrator_pane_stub, provider_models_json, question_request, questions_form, queue_asks, setup_json, task_json};
+    use super::{HomeAsk, Root, SetupPhase, from_task, model_efforts, orchestrator_pane_stub, provider_models_json, question_request, questions_form, queue_asks, setup_json, task_json, turn_end_finishes};
     use serde_json::json;
     use crate::code::protocol::ModelInfo;
     use std::time::Instant;
+
+    #[test]
+    fn a_turns_end_makes_a_working_pane_done_without_the_hook() {
+        use crate::model::AgentStatus::*;
+        assert!(turn_end_finishes(Working, false, false));
+        assert!(turn_end_finishes(NeedsInput, false, false), "its question went with the turn");
+        assert!(!turn_end_finishes(Done, false, false), "the hook came first");
+        assert!(!turn_end_finishes(Error, false, false));
+        assert!(!turn_end_finishes(Idle, false, false), "a restored chat's old turns");
+        assert!(!turn_end_finishes(Working, true, false));
+        assert!(!turn_end_finishes(Working, false, true), "the next turn runs already");
+    }
 
     #[test]
     fn home_questions_keep_their_turn() {

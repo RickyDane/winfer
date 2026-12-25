@@ -376,7 +376,7 @@ impl Root {
                 .child(div().id("connect-m-menu").size(px(28.0)).flex().items_center().justify_center().rounded(R_SM).cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg))
                     .child(Icon::new(IconName::Ellipsis).size(ICON_SM))
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                        let items = this.machine_menu(&menu_peer, None);
+                        let items = super::menu::with_icons(this.machine_menu(&menu_peer, None));
                         if items.is_empty() {
                             this.toast("Its menu shows once it's online.", cx);
                         } else {
