@@ -142,4 +142,39 @@ mod tests {
         assert!(!complete(&dir, &assets));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// The real files from the real server into WINFER_SPEECH_MODEL, with the connection lost in
+    /// the middle of the big one. A `.part` from a run that was killed is gone on with too.
+    #[test]
+    #[ignore = "downloads 672 MB"]
+    fn the_real_model_downloads_after_an_interruption() {
+        struct Cut(Box<dyn std::io::Read>, usize);
+        impl std::io::Read for Cut {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 = self.1.checked_sub(n).ok_or_else(|| std::io::Error::other("connection lost"))?;
+                Ok(n)
+            }
+        }
+        let dir = PathBuf::from(std::env::var("WINFER_SPEECH_MODEL").unwrap());
+        let cut = |url: &str, from: u64| {
+            let body = http_fetch(url, from)?;
+            println!("{} from {from}, the server from {}", url.rsplit('/').next().unwrap(), body.from);
+            Ok(if url.contains("encoder") { Body { from: body.from, read: Box::new(Cut(Box::new(body.read), 60_000_000)) } } else { body })
+        };
+        let err = install(&dir, ASSETS, &cut, &mut |_| {}).unwrap_err();
+        assert!(err.contains("connection lost"), "{err}");
+        assert!(!complete(&dir, ASSETS));
+
+        let resumed = |url: &str, from: u64| {
+            let body = http_fetch(url, from)?;
+            println!("{} from {from}, the server from {}", url.rsplit('/').next().unwrap(), body.from);
+            assert!(url.contains("encoder") && from > 0 && body.from == from);
+            Ok(body)
+        };
+        let mut last = 0;
+        assert_eq!(install(&dir, ASSETS, &resumed, &mut |n| last = n), Ok(()));
+        assert_eq!(last, size());
+        assert!(complete(&dir, ASSETS));
+    }
 }

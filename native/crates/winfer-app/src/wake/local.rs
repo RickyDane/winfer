@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::error::TryRecvError;
 
 const RATE: usize = io::RATE as usize;
@@ -35,8 +36,10 @@ const POLL: Duration = Duration::from_millis(40);
 /// The room's noise is the softest of this many frames: nobody speaks 10 s without a gap, while a
 /// fan that starts is noise soon after.
 const ROOM: usize = 100;
-/// Speech is this much above it, and at least this loud.
-const ABOVE: f32 = 2.5;
+/// Speech is this much above it, and at least this loud. Low on purpose: at 2.5 a third of the
+/// words were lost in a loud room (whoever sat further away), and noise that gets through is
+/// nothing to the model.
+const ABOVE: f32 = 1.5;
 const MIN_LEVEL: f32 = 0.003;
 
 // ───────────────────────── cutting ─────────────────────────
@@ -156,12 +159,12 @@ fn recognize(recognizer: &OfflineRecognizer, samples: &[f32]) -> String {
     stream.get_result().map(|r| r.text.trim().to_string()).unwrap_or_default()
 }
 
-/// Runs until the capture is over and its last clip is text; then says so.
-fn write_down(session: &Session, clips: mpsc::Receiver<Clip>, tx: &async_channel::Sender<Event>) {
-    match load(&speech_model::dir()) {
-        Some(recognizer) => {
+/// Runs until the capture is over and its last clip is text. `load` opens the model.
+fn write_down<R: FnMut(&[f32]) -> String>(session: &Session, load: impl FnOnce() -> Option<R>, clips: mpsc::Receiver<Clip>, tx: &async_channel::Sender<Event>) {
+    match load() {
+        Some(mut recognize) => {
             for clip in clips {
-                let text = recognize(&recognizer, &clip.samples);
+                let text = recognize(&clip.samples);
                 if text.chars().any(char::is_alphanumeric) {
                     let elapsed = clip.began.elapsed().as_secs_f32();
                     let _ = tx.try_send(Event::Utterance(Utterance { text, elapsed, rms: clip.rms, playback: clip.playback, gap: None }));
@@ -186,12 +189,22 @@ struct Session {
 
 static CURRENT: parking_lot::Mutex<Option<Arc<Session>>> = parking_lot::Mutex::new(None);
 
-fn listen(session: &Session, device: Option<String>, pause: Duration, clips: &mpsc::Sender<Clip>, tx: &async_channel::Sender<Event>) {
+/// Where the sound comes from; tests bring their own.
+struct Source<O, H> {
+    /// Opens the microphone: it's closed when what this returns is dropped.
+    open: O,
+    /// The microphone has to be let go of for now.
+    held: H,
+    /// [`STALLED`].
+    stalled: Duration,
+}
+
+fn listen<A>(session: &Session, source: &Source<impl Fn(UnboundedSender<Vec<f32>>) -> Result<A, String>, impl Fn() -> bool>, pause: Duration, clips: &mpsc::Sender<Clip>, tx: &async_channel::Sender<Event>) {
     let mut cutter = Cutter::new(pause);
     let mut stalls = 0;
     let mut told_paused = false;
     while !session.stop.load(Ordering::SeqCst) {
-        if super::paused() || mic::muted() {
+        if (source.held)() {
             if !std::mem::replace(&mut told_paused, true) {
                 let _ = tx.try_send(Event::Paused(String::new()));
             }
@@ -200,12 +213,12 @@ fn listen(session: &Session, device: Option<String>, pause: Duration, clips: &mp
         }
         let (send, mut heard) = tokio::sync::mpsc::unbounded_channel();
         session.open.store(true, Ordering::SeqCst);
-        let audio = match io::start(device.clone(), send) {
+        let audio = match (source.open)(send) {
             Ok(audio) => audio,
             Err(e) => {
                 session.open.store(false, Ordering::SeqCst);
                 // Muted in between isn't a failure.
-                if mic::muted() {
+                if (source.held)() {
                     continue;
                 }
                 let _ = tx.try_send(Event::Error(e));
@@ -215,7 +228,7 @@ fn listen(session: &Session, device: Option<String>, pause: Duration, clips: &mp
         told_paused = false;
         let _ = tx.try_send(Event::Waiting);
         let mut last = Instant::now();
-        while !session.stop.load(Ordering::SeqCst) && !super::paused() && last.elapsed() < STALLED {
+        while !session.stop.load(Ordering::SeqCst) && !(source.held)() && last.elapsed() < source.stalled {
             match heard.try_recv() {
                 Ok(samples) => {
                     last = Instant::now();
@@ -228,7 +241,7 @@ fn listen(session: &Session, device: Option<String>, pause: Duration, clips: &mp
                 Err(TryRecvError::Disconnected) => break,
             }
         }
-        let stalled = last.elapsed() >= STALLED;
+        let stalled = last.elapsed() >= source.stalled;
         drop(audio);
         session.open.store(false, Ordering::SeqCst);
         while let Ok(samples) = heard.try_recv() {
@@ -254,12 +267,25 @@ pub fn start(input_device: Option<&str>, pause: Duration, tx: async_channel::Sen
     let session = Arc::new(Session::default());
     *CURRENT.lock() = Some(session.clone());
     let device = input_device.map(str::to_string);
+    let source = Source { open: move |send| io::start(device.clone(), send), held: || super::paused() || mic::muted(), stalled: STALLED };
+    let load = || load(&speech_model::dir()).map(|r| move |samples: &[f32]| recognize(&r, samples));
+    run(session, source, load, pause, tx);
+}
+
+/// Both threads; the last thing from them is `Ended`.
+fn run<A, R: FnMut(&[f32]) -> String>(
+    session: Arc<Session>,
+    source: Source<impl Fn(UnboundedSender<Vec<f32>>) -> Result<A, String> + Send + 'static, impl Fn() -> bool + Send + 'static>,
+    load: impl FnOnce() -> Option<R> + Send + 'static,
+    pause: Duration,
+    tx: async_channel::Sender<Event>,
+) {
     let (clips_tx, clips) = mpsc::channel();
     let (own, events) = (session.clone(), tx.clone());
-    let spawned = std::thread::Builder::new().name("winfer-transcribe".into()).spawn(move || listen(&own, device, pause, &clips_tx, &events)).and_then(|_| {
+    let spawned = std::thread::Builder::new().name("winfer-transcribe".into()).spawn(move || listen(&own, &source, pause, &clips_tx, &events)).and_then(|_| {
         let (session, tx) = (session.clone(), tx.clone());
         std::thread::Builder::new().name("winfer-speech-text".into()).spawn(move || {
-            write_down(&session, clips, &tx);
+            write_down(&session, load, clips, &tx);
             let _ = tx.try_send(Event::Ended);
         })
     });
@@ -347,15 +373,221 @@ mod tests {
         assert_eq!(c.push(&sound(0.01, 12), false).len(), 1);
     }
 
+    // ── the whole recorder, with a microphone of our own ──
+
+    /// What the made-up microphone does each time it's opened.
+    enum Mic {
+        Plays(Vec<f32>),
+        Fails(&'static str),
+    }
+
+    #[derive(Default)]
+    struct Desk {
+        opens: parking_lot::Mutex<VecDeque<Mic>>,
+        opened: std::sync::atomic::AtomicUsize,
+        closed: std::sync::atomic::AtomicUsize,
+        held: AtomicBool,
+    }
+
+    /// An open one. The sender stays with it, as with a real one that just goes quiet.
+    struct Open(Arc<Desk>, #[allow(dead_code)] UnboundedSender<Vec<f32>>);
+
+    impl Drop for Open {
+        fn drop(&mut self) {
+            self.0.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Starts the recorder at `desk`; clips "are heard" as their number of loud frames.
+    fn record(desk: &Arc<Desk>, stalled: Duration, model: bool, slow: Duration) -> (Arc<Session>, async_channel::Receiver<Event>) {
+        let (tx, rx) = async_channel::unbounded();
+        let session = Arc::new(Session::default());
+        let (d, h) = (desk.clone(), desk.clone());
+        let open = move |send: UnboundedSender<Vec<f32>>| {
+            d.opened.fetch_add(1, Ordering::SeqCst);
+            match d.opens.lock().pop_front() {
+                Some(Mic::Fails(e)) => return Err(e.to_string()),
+                Some(Mic::Plays(sound)) => sound.chunks(700).for_each(|s| send.send(s.to_vec()).unwrap()),
+                None => {}
+            }
+            Ok(Open(d.clone(), send))
+        };
+        let source = Source { open, held: move || h.held.load(Ordering::SeqCst), stalled };
+        let load = move || {
+            model.then_some(move |s: &[f32]| {
+                std::thread::sleep(slow);
+                s.chunks(FRAME).filter(|f| f[0].abs() > 0.04).count().to_string()
+            })
+        };
+        run(session.clone(), source, load, Duration::from_millis(1200), tx);
+        (session, rx)
+    }
+
+    fn next(rx: &async_channel::Receiver<Event>) -> String {
+        let since = Instant::now();
+        loop {
+            match rx.try_recv() {
+                Ok(Event::Utterance(u)) => return u.text,
+                Ok(Event::Error(e)) => return format!("error: {e}"),
+                Ok(ev) => return format!("{ev:?}"),
+                Err(async_channel::TryRecvError::Closed) => return "closed".into(),
+                Err(_) => assert!(since.elapsed() < Duration::from_secs(10), "nothing came"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn desk(opens: Vec<Mic>) -> Arc<Desk> {
+        Arc::new(Desk { opens: parking_lot::Mutex::new(opens.into()), ..Default::default() })
+    }
+
+    /// `n` loud frames after a second of the room.
+    fn says(n: usize) -> Vec<f32> {
+        [sound(0.001, 12), sound(0.05, n)].concat()
+    }
+
+    const NEVER: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn stopping_closes_the_microphone_and_still_writes_down_all_that_was_said() {
+        // Two sentences, the second cut off by the stop, and a model that's slower than the speaker.
+        let desk = desk(vec![Mic::Plays([says(10), sound(0.001, 14), says(7)].concat())]);
+        let (session, rx) = record(&desk, NEVER, true, Duration::from_millis(150));
+        assert_eq!(next(&rx), "Waiting");
+        assert_eq!(next(&rx), "10");
+        session.stop.store(true, Ordering::SeqCst);
+        assert_eq!([next(&rx), next(&rx), next(&rx)], ["7", "Ended", "closed"]);
+        assert_eq!(desk.closed.load(Ordering::SeqCst), 1);
+        assert!(!session.open.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_pause_lets_go_of_the_microphone_and_goes_on_after_it() {
+        let desk = desk(vec![Mic::Plays(says(6)), Mic::Plays(says(8))]);
+        let (session, rx) = record(&desk, NEVER, true, Duration::ZERO);
+        assert_eq!(next(&rx), "Waiting");
+        desk.held.store(true, Ordering::SeqCst);
+        // The half sentence, and that it's paused (once), in either order.
+        let mut both = [next(&rx), next(&rx)];
+        both.sort();
+        assert_eq!(both, ["6", "Paused(\"\")"]);
+        std::thread::sleep(POLL * 4);
+        assert!(rx.is_empty() && !session.open.load(Ordering::SeqCst));
+        assert_eq!((desk.opened.load(Ordering::SeqCst), desk.closed.load(Ordering::SeqCst)), (1, 1));
+        desk.held.store(false, Ordering::SeqCst);
+        assert_eq!(next(&rx), "Waiting");
+        session.stop.store(true, Ordering::SeqCst);
+        assert_eq!([next(&rx), next(&rx), next(&rx)], ["8", "Ended", "closed"]);
+    }
+
+    #[test]
+    fn stopped_while_paused_it_ends() {
+        let desk = desk(vec![]);
+        desk.held.store(true, Ordering::SeqCst);
+        let (session, rx) = record(&desk, NEVER, true, Duration::ZERO);
+        assert_eq!(next(&rx), "Paused(\"\")");
+        session.stop.store(true, Ordering::SeqCst);
+        assert_eq!([next(&rx), next(&rx)], ["Ended", "closed"]);
+        assert_eq!(desk.opened.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_microphone_that_goes_silent_is_opened_anew_and_given_up_on_in_the_end() {
+        // The first drops out after a sentence, the second works again, then nothing any more.
+        let desk = desk(vec![Mic::Plays(says(5)), Mic::Plays(says(9))]);
+        let (_session, rx) = record(&desk, Duration::from_millis(300), true, Duration::ZERO);
+        let heard: Vec<String> = std::iter::from_fn(|| Some(next(&rx)).filter(|e| e != "closed")).collect();
+        let words: Vec<&str> = heard.iter().map(String::as_str).filter(|e| e.parse::<u32>().is_ok()).collect();
+        assert_eq!(words, ["5", "9"]);
+        assert_eq!(heard.iter().filter(|e| e.starts_with("error")).collect::<Vec<_>>(), ["error: The microphone stopped sending sound."]);
+        assert_eq!(heard.last().unwrap(), "Ended");
+        // Sound in between starts the count anew: 1 (silent), 2 (works, then silent), 3, 4.
+        assert_eq!((desk.opened.load(Ordering::SeqCst), desk.closed.load(Ordering::SeqCst)), (4, 4));
+    }
+
+    #[test]
+    fn without_a_microphone_or_a_model_it_says_why_and_ends() {
+        let desk1 = desk(vec![Mic::Fails("No microphone found.")]);
+        let (_s, rx) = record(&desk1, NEVER, true, Duration::ZERO);
+        assert_eq!([next(&rx), next(&rx), next(&rx)], ["error: No microphone found.", "Ended", "closed"]);
+
+        let desk2 = desk(vec![Mic::Plays(says(10))]);
+        let (session, rx) = record(&desk2, NEVER, false, Duration::ZERO);
+        let heard: Vec<String> = std::iter::from_fn(|| Some(next(&rx)).filter(|e| e != "closed")).filter(|e| e != "Waiting").collect();
+        assert!(heard.len() == 2 && heard[0].starts_with("error: The speech model") && heard[1] == "Ended", "{heard:?}");
+        assert!(session.stop.load(Ordering::SeqCst));
+    }
+
+    fn wav(path: &str) -> Vec<f32> {
+        let wav = std::fs::read(path).unwrap();
+        let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
+        wav[data..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect()
+    }
+
+    /// The whole recorder on a real recording with the real model, paused and dropping out on the
+    /// way: prints the transcript. Variables as below.
+    #[test]
+    #[ignore = "needs the downloaded model and a recording"]
+    fn records_a_recording() {
+        let sound = wav(&std::env::var("WINFER_SPEECH_WAV").unwrap());
+        let model = std::path::PathBuf::from(std::env::var("WINFER_SPEECH_MODEL").unwrap());
+        // Given out in thirds: after the first the microphone drops out, after the second it's paused.
+        let third = sound.len() / 3;
+        let desk = desk(sound.chunks(third + 1).map(|s| Mic::Plays(s.to_vec())).collect());
+        let (tx, rx) = async_channel::unbounded();
+        let session = Arc::new(Session::default());
+        let (d, h) = (desk.clone(), desk.clone());
+        let open = move |send: UnboundedSender<Vec<f32>>| {
+            d.opened.fetch_add(1, Ordering::SeqCst);
+            if let Some(Mic::Plays(sound)) = d.opens.lock().pop_front() {
+                sound.chunks(700).for_each(|s| send.send(s.to_vec()).unwrap());
+            }
+            Ok(Open(d.clone(), send))
+        };
+        let source = Source { open, held: move || h.held.load(Ordering::SeqCst), stalled: Duration::from_secs(1) };
+        let began = Instant::now();
+        run(session.clone(), source, move || load(&model).map(|r| move |s: &[f32]| recognize(&r, s)), Duration::from_millis(1200), tx);
+        while desk.opened.load(Ordering::SeqCst) < 2 {
+            std::thread::sleep(POLL);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        desk.held.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        desk.held.store(false, Ordering::SeqCst);
+        while desk.opened.load(Ordering::SeqCst) < 3 {
+            std::thread::sleep(POLL);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        session.stop.store(true, Ordering::SeqCst);
+        let mut last = None;
+        while let Ok(ev) = rx.recv_blocking() {
+            match &ev {
+                Event::Utterance(u) => println!("{}", u.text),
+                Event::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+            last = Some(ev);
+        }
+        assert_eq!(last, Some(Event::Ended));
+        println!("{:.0}s of sound in {:?}", sound.len() as f32 / RATE as f32, began.elapsed());
+    }
+
+    #[test]
+    fn someone_further_away_in_a_loud_room_is_heard() {
+        let mut c = cutter();
+        c.push(&sound(0.02, ROOM * 3), false);
+        c.finish();
+        assert!(c.push(&sound(0.035, 10), false).is_empty());
+        assert_eq!(c.push(&sound(0.021, 12), false).len(), 1);
+    }
+
     /// The real model on a real recording (mono 16-bit 24 kHz WAV):
     /// WINFER_SPEECH_MODEL=<dir> WINFER_SPEECH_WAV=<file> cargo test -p winfer-app local::tests::hears -- --ignored --nocapture
     #[test]
     #[ignore = "needs the downloaded model and a recording"]
     fn hears_a_recording() {
         let recognizer = load(Path::new(&std::env::var("WINFER_SPEECH_MODEL").unwrap())).expect("the model loads");
-        let wav = std::fs::read(std::env::var("WINFER_SPEECH_WAV").unwrap()).unwrap();
-        let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
-        let samples: Vec<f32> = wav[data..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
+        let samples = wav(&std::env::var("WINFER_SPEECH_WAV").unwrap());
         let mut c = Cutter::new(Duration::from_millis(1200));
         let mut clips: Vec<Clip> = samples.chunks(700).flat_map(|s| c.push(s, false)).collect();
         clips.extend(c.finish());

@@ -80,6 +80,11 @@ impl Root {
         if want == self.wake.running {
             return;
         }
+        // A recording that failed is still writing down what it heard: its `Ended` ends the
+        // transcript, and would count as an old listener's after the epoch changes.
+        if recording && self.wake.failed.is_some() && self.wake.failed == self.wake.running {
+            return;
+        }
         self.wake.epoch += 1;
         self.wake.woke = false;
         self.wake.barged = false;
