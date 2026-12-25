@@ -365,6 +365,7 @@ pub struct SettingsUi {
     pub(super) system_prompt: Entity<TextareaState>,
     /// Which Teams messages go where, in the order of `settings_teams::texts`.
     pub(super) teams_rules: [Entity<TextareaState>; 3],
+    pub(super) teams_rules_open: bool,
     editors: Vec<(String, String)>,
     pub(super) versions: HashMap<String, Value>,
     pub(super) checking: bool,
@@ -499,6 +500,7 @@ impl Root {
             open_select: None,
             system_prompt,
             teams_rules,
+            teams_rules_open: false,
             editors: Vec::new(),
             versions: HashMap::new(),
             checking: false,

@@ -270,13 +270,15 @@ impl Root {
                 None => row,
             });
         }
-        let editor = on.then_some(()).and_then(|()| self.teams_rules_editor(&s.rules, c, cx));
-        sect(c, "Replies").child(list).children(editor)
+        let (rules, buttons) = on.then(|| self.teams_rules_editor(&s.rules, c, cx)).unwrap_or_default();
+        sect(c, "Replies").child(list.children(rules)).children(buttons)
     }
 
-    /// Which messages go where: the descriptions the decision model chooses from.
-    fn teams_rules_editor(&self, saved: &Rules, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
-        let inputs = self.settings.as_ref()?.teams_rules.clone();
+    /// Which messages go where: the descriptions the decision model chooses from, behind a row that
+    /// opens them. The rows, and the buttons under them.
+    fn teams_rules_editor(&self, saved: &Rules, c: Colors, cx: &mut Context<Self>) -> (Vec<AnyElement>, Option<Div>) {
+        let Some(ui) = self.settings.as_ref() else { return Default::default() };
+        let (inputs, open) = (ui.teams_rules.clone(), ui.teams_rules_open);
         let now = inputs.each_ref().map(|i| i.read(cx).value().trim().to_string());
         let dirty = now != texts(saved.clone());
         let long = now.each_ref().map(|t| t.encode_utf16().count() > MAX_RULE);
@@ -314,21 +316,37 @@ impl Root {
         } else {
             "Default".into()
         };
-        let mut list = rows(c).child(srow(c, "What gets an answer").desc("The decision model picks the description that fits a message best. Say which kinds of messages belong there rather than giving orders. “The developer” is you. Requests for passwords or keys are always left to you."));
-        for ((label, input), long) in ["An agent drafts a reply", "Ignore", "Leave to me"].into_iter().zip(inputs).zip(long) {
-            list = list.child(div().flex().flex_col().gap(SP_3).py(px(10.0))
-                .child(div().text_size(T_SM).text_color(c.muted).child(label))
-                .child(div().p(SP_3).rounded(R_SM).border_1().border_color(if long { c.danger } else { c.border_strong }).child(Textarea::new(&input).h(px(76.0)).appearance(false).text_size(T_SM))));
+        // Also while it's closed: whether something is unsaved.
+        let state = div().flex().items_center().gap(SP_3).text_size(T_SM).text_color(if too_long { c.danger } else { c.muted }).child(state)
+            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(ICON_SM).text_color(c.subtle));
+        let toggle = cx.listener(|this, _: &ClickEvent, _, cx| {
+            if let Some(ui) = this.settings.as_mut() {
+                ui.teams_rules_open = !ui.teams_rules_open;
+            }
+            cx.notify();
+        });
+        let head = div().id("teams-rules-open").mx(px(-10.0)).px(px(10.0)).rounded(px(9.0)).cursor_pointer().hover(move |d| d.bg(c.hover)).on_click(toggle)
+            .child(srow(c, "What gets an answer").desc(if open {
+                "The decision model picks the description that fits a message best. Say which kinds of messages belong there rather than giving orders. “The developer” is you. Requests for passwords or keys are always left to you."
+            } else {
+                "Which messages an agent answers, which are ignored and which are left to you."
+            }).control(state));
+        let mut list = vec![head.into_any_element()];
+        if !open {
+            return (list, None);
         }
-        Some(div().mt(SP_4).flex().flex_col().gap(SP_4)
-            .child(list)
-            .child(div().flex().items_center().gap(SP_3).h(H_BTN).text_size(T_XS).text_color(if too_long { c.danger } else { c.subtle })
-                .child(state)
-                .child(div().flex_1())
-                .when(custom && !dirty, |d| d.child(button(c, "teams-rules-reset", None, "Use default", Look::Ghost, true).on_click(reset)))
-                .when(dirty, |d| d
-                    .child(button(c, "teams-rules-discard", None, "Discard", Look::Ghost, true).on_click(discard))
-                    .when(!too_long, |d| d.child(button(c, "teams-rules-save", None, "Save", Look::Primary, true).on_click(save))))))
+        for ((label, input), long) in ["An agent drafts a reply", "Ignore", "Leave to me"].into_iter().zip(inputs).zip(long) {
+            list.push(div().flex().flex_col().gap(SP_3).py(px(10.0))
+                .child(div().text_size(T_SM).text_color(c.muted).child(label))
+                .child(div().p(SP_3).rounded(R_SM).border_1().border_color(if long { c.danger } else { c.border_strong }).child(Textarea::new(&input).h(px(76.0)).appearance(false).text_size(T_SM)))
+                .into_any_element());
+        }
+        let buttons = (custom || dirty).then(|| div().mt(SP_3).flex().items_center().justify_end().gap(SP_3).h(H_BTN)
+            .when(!dirty, |d| d.child(button(c, "teams-rules-reset", None, "Use default", Look::Ghost, true).on_click(reset)))
+            .when(dirty, |d| d
+                .child(button(c, "teams-rules-discard", None, "Discard", Look::Ghost, true).on_click(discard))
+                .when(!too_long, |d| d.child(button(c, "teams-rules-save", None, "Save", Look::Primary, true).on_click(save)))));
+        (list, buttons)
     }
 
     fn teams_all_projects(&self, cx: &App) -> Vec<Project> {
