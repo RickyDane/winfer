@@ -318,7 +318,7 @@ impl Root {
         for ((label, input), long) in ["An agent drafts a reply", "Ignore", "Leave to me"].into_iter().zip(inputs).zip(long) {
             list = list.child(div().flex().flex_col().gap(SP_3).py(px(10.0))
                 .child(div().text_size(T_SM).text_color(c.muted).child(label))
-                .child(div().p(SP_3).rounded(R_SM).border_1().border_color(if long { c.danger } else { c.border_strong }).child(Textarea::new(&input).h(px(58.0)).appearance(false).text_size(T_SM))));
+                .child(div().p(SP_3).rounded(R_SM).border_1().border_color(if long { c.danger } else { c.border_strong }).child(Textarea::new(&input).h(px(76.0)).appearance(false).text_size(T_SM))));
         }
         Some(div().mt(SP_4).flex().flex_col().gap(SP_4)
             .child(list)

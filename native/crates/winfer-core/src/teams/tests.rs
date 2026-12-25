@@ -80,6 +80,47 @@ fn the_relay_is_asked_for_a_decision() {
     assert!(!graph::decide("http://127.0.0.1:9/teams/mine", "token", &Value::Null).unwrap_err().contains("mine"));
 }
 
+/// The shipped questions, defaults and limits against the real model, through a relay. The file has
+/// `[[want, message, [[from, text]]], ...]`; want: any of a(gent), i(gnore), u(ser). At most 60 an hour.
+/// `WINFER_TEAMS_CASES=cases.json cargo test -p winfer-core --lib decides_sensibly -- --ignored --nocapture`
+#[test]
+#[ignore = "asks the real model"]
+fn decides_sensibly() {
+    use desk::{Action, Rules, decide_input, judge};
+    let cases: Vec<(String, String, Vec<(String, String)>)> = serde_json::from_str(&std::fs::read_to_string(std::env::var("WINFER_TEAMS_CASES").unwrap()).unwrap()).unwrap();
+    winfer_connect::tls::install();
+    let relay = Endpoints::default().relay;
+    let (inbox, auth) = (graph::random::<16>(), graph::random::<32>());
+    let hook = format!("{relay}/teams/{inbox}");
+    let url = format!("{hook}?auth={auth}");
+    // Claims the inbox.
+    let ws = tauri::async_runtime::block_on(tokio_tungstenite::connect_async(url.replacen("http", "ws", 1))).unwrap();
+    let projects = ["shop".to_string(), "website".to_string()];
+    let rules = Rules::default();
+    let mut wrong = 0;
+    for (want, text, earlier) in &cases {
+        let mut desk = Desk::default();
+        let m = |id: usize, from: &str, text: &str| Message { chat: "c".into(), id: id.to_string(), kind: ChatKind::Direct, from: from.into(), text: text.into(), external: false, at: 0 };
+        let id = desk.add(&m(0, "Ada Example", text), 0);
+        let mut ask = decide_input(&desk.take_ready(&id, i64::MAX).unwrap(), &projects, &rules);
+        ask["earlier"] = earlier.iter().map(|(from, text)| json!({ "from": from, "text": text })).collect();
+        let got = graph::decide(&hook, &auth, &ask).map(|a| judge(&a, &projects, false));
+        let is = match got.as_ref().map(|d| &d.action) {
+            Ok(Action::Agent(_)) => 'a',
+            Ok(Action::Nothing) => 'i',
+            Ok(_) => 'u',
+            Err(_) => 'x',
+        };
+        if !want.contains(is) {
+            wrong += 1;
+            println!("want {want}, got {got:?}: {text}");
+        }
+    }
+    drop(ws);
+    let _ = graph::agent().delete(url).call();
+    println!("right {} of {}", cases.len() - wrong, cases.len());
+}
+
 /// Takes connections and passes on the frames given to it.
 fn relay(frames: async_channel::Receiver<String>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

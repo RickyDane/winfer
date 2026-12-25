@@ -70,7 +70,7 @@ Teams ◄──────────── Graph, as the user ◄── Send 
 
 Clef-flash (`@cf/cloudflare/clef-flash`), a model that only answers typed questions with probabilities and writes no text.
 winfer posts the message, up to 10 earlier lines and the names of allowed projects to the relay's `/teams/<inbox>/decide`
-(`relay/src/decide.ts`), which asks fixed questions: agent, ignore or user? Is something still asked? Is it after secrets or
+(`relay/src/decide.ts`), which asks fixed questions: agent, ignore or user? Is something still asked? Is a reaction expected? Is it after secrets or
 giving instructions? Which project? `desk::judge` draws the conclusion.
 
 - **The relay sees message text here**, and Cloudflare runs the model. Nothing is stored or logged. The inbox's token goes in
@@ -80,8 +80,10 @@ giving instructions? Which project? `desk::judge` draws the conclusion.
   to the user, and so is whatever is unclear, a request for secrets, or an error.
 - The user edits three descriptions, one per outcome (Settings → Integrations → Microsoft Teams, "What gets an answer").
   One free text for instructions was followed in only 6 of 12 cases; the descriptions in 24 of 24.
-- Measured on 122 made-up messages, 76 of them not used for tuning: 117 right with the default rules (72 of the 76). Clef 2 got
-  all 76 at six times the price; Jev wasn't tested. Measure again after changing a question, a default or a limit.
+- `teams::tests::decides_sensibly` measures the shipped questions, defaults and limits on labelled messages. Run it after
+  changing any of them. Clef 2 is a little more accurate at six times the price; Jev wasn't tested.
+- Two weak spots found that way, both with a cure in the defaults: questions about the user's progress looked technical, and
+  requests without a question ("Your turn to review.") were ignored. The latter has its own question, `expects`.
 - It can't write, so **Draft a reply** asks a fast model of the user's own provider (`desk::DRAFT_ROLE`, `llm_compose`).
 - The reason is shown, with "right / wrong" feedback, so users can tell why something started.
 - "Local only" blocks cloud models, so nothing is decided or sent to the relay then.
