@@ -316,7 +316,7 @@ impl Root {
         };
         let mut list = rows(c).child(srow(c, "What gets an answer").desc("The decision model picks the description that fits a message best. Say which kinds of messages belong there rather than giving orders. “The developer” is you. Requests for passwords or keys are always left to you."));
         for ((label, input), long) in ["An agent drafts a reply", "Ignore", "Leave to me"].into_iter().zip(inputs).zip(long) {
-            list = list.child(div().flex().flex_col().gap(SP_3).px(px(14.0)).py(px(10.0))
+            list = list.child(div().flex().flex_col().gap(SP_3).py(px(10.0))
                 .child(div().text_size(T_SM).text_color(c.muted).child(label))
                 .child(div().p(SP_3).rounded(R_SM).border_1().border_color(if long { c.danger } else { c.border_strong }).child(Textarea::new(&input).h(px(58.0)).appearance(false).text_size(T_SM))));
         }
