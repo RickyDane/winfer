@@ -63,6 +63,8 @@ pub(super) struct MachineUpdates {
     peers: HashMap<String, PeerUpdates>,
     /// Steps asked for and not yet answered: request id → peer.
     requests: HashMap<String, String>,
+    /// "Update all" took this machine along: it installs and restarts once the others are through.
+    pub(super) then_here: bool,
 }
 
 /// "winfer" on a desktop, "winferd" on a server.
@@ -142,8 +144,10 @@ impl Root {
     }
 
     /// Every few seconds, from the machines' own tick.
-    pub(super) fn machine_updates_tick(&mut self) {
+    pub(super) fn machine_updates_tick(&mut self, cx: &mut Context<Self>) {
         self.ask_updates(FRESH_IDLE, false);
+        // (A machine that went offline with steps left says nothing more.)
+        self.update_here_when_through(cx);
     }
 
     /// `updates`: what a machine can update.
@@ -174,6 +178,7 @@ impl Root {
 
     /// Another release channel: what was on offer for winfer no longer counts, everyone's asked again.
     pub(super) fn machines_channel_changed(&mut self) {
+        self.connect.updates.then_here = false;
         for u in self.connect.updates.peers.values_mut() {
             (u.asked, u.answered) = (None, None);
             if let Some(r) = u.report.as_mut() {
@@ -248,19 +253,54 @@ impl Root {
 
     /// Updates these machines; asks first when that stops agents at work there.
     pub(super) fn update_machines(&mut self, plan: Vec<(MachineView, Vec<Step>)>, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_machine_updates(plan, false, window, cx);
+    }
+
+    /// Whether this machine installs once the paired ones are through.
+    pub(super) fn updates_here_next(&self) -> bool {
+        self.connect.updates.then_here
+    }
+
+    /// `update_machines`, and with `here` this machine's update after theirs.
+    fn confirm_machine_updates(&mut self, plan: Vec<(MachineView, Vec<Step>)>, here: bool, window: &mut Window, cx: &mut Context<Self>) {
         let stopped = self.stopped_by(&plan);
         if stopped.is_empty() {
-            return self.start_machine_updates(plan, cx);
+            return self.start_updates_of(plan, here, cx);
         }
-        let title = if let [(m, _)] = plan.as_slice() { format!("Update {}?", m.name) } else { format!("Update {} machines?", plan.len()) };
-        let detail = format!("Updating winfer restarts it, which stops agents that are working or waiting for you: {}.", stopped.join(", "));
+        let count = plan.len() + usize::from(here);
+        let title = if let ([(m, _)], false) = (plan.as_slice(), here) { format!("Update {}?", m.name) } else { format!("Update {count} machines?") };
+        let mut detail = format!("Updating winfer restarts it, which stops agents that are working or waiting for you: {}.", stopped.join(", "));
+        if here {
+            detail.push_str(" This machine restarts last, which stops the agents in its panes.");
+        }
         let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), &[PromptButton::Ok("Update".into()), PromptButton::Cancel("Cancel".into())], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |this, cx| this.start_machine_updates(plan, cx));
+                let _ = this.update(cx, |this, cx| this.start_updates_of(plan, here, cx));
             }
         })
         .detach();
+    }
+
+    fn start_updates_of(&mut self, plan: Vec<(MachineView, Vec<Step>)>, here: bool, cx: &mut Context<Self>) {
+        self.start_machine_updates(plan, cx);
+        if here {
+            self.connect.updates.then_here = true;
+            self.update_here_when_through(cx);
+        }
+    }
+
+    /// This machine's turn in "Update all": restarting earlier would drop the others' steps.
+    fn update_here_when_through(&mut self, cx: &mut Context<Self>) {
+        if !self.connect.updates.then_here {
+            return;
+        }
+        let connect = crate::connect::get();
+        let going = self.connect.updates.peers.iter().any(|(peer, u)| u.plan.running().is_some() || (u.plan.is_busy() && connect.as_ref().is_some_and(|c| c.is_up(peer))));
+        if !going {
+            self.connect.updates.then_here = false;
+            self.install_update(cx);
+        }
     }
 
     /// Updates everything there is to update on one machine.
@@ -288,6 +328,7 @@ impl Root {
                 let name = crate::connect::peer_name(peer).unwrap_or_else(|| "The machine".into());
                 self.toast_ok(format!("Updated {name}: {}", done.join(", ")), cx);
             }
+            self.update_here_when_through(cx);
             return;
         }
         if !crate::connect::get().is_some_and(|c| c.is_up(peer)) {
@@ -572,15 +613,15 @@ impl Root {
             .child(list).into_any_element())
     }
 
-    /// The updates dialog's "Update all" for its footer, when several paired machines have something newer.
+    /// The updates dialog's "Update all" for its footer, when several machines, this one included,
+    /// have something newer.
     pub(super) fn update_all_button(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::ui::kit::{Look, Size, btn};
         let waiting = self.machines_to_update();
-        let n = waiting.len();
-        // (This machine's own update is the dialog's main action when there is one.)
-        let look = if self.updates.available.is_some() { Look::Line } else { Look::Primary };
-        (n > 1).then(|| btn(c, "mu-all", look, Size::Md, true)
-            .on_click(cx.listener(move |this, _, window, cx| this.update_machines(waiting.clone(), window, cx)))
+        let here = self.updates.available.is_some() && !self.updates.is_installing() && !self.updates_here_next();
+        let n = waiting.len() + usize::from(here);
+        (n > 1).then(|| btn(c, "mu-all", Look::Primary, Size::Md, true)
+            .on_click(cx.listener(move |this, _, window, cx| this.confirm_machine_updates(waiting.clone(), here, window, cx)))
             .child(Icon::new(IconName::Download).size(crate::theme::ICON_XS))
             .child(format!("Update all {n}")).into_any_element())
     }

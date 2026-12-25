@@ -597,7 +597,7 @@ impl Root {
         for peer in ask {
             self.connect_request(&peer, json!({"t": "machine.get"}), None);
         }
-        self.machine_updates_tick();
+        self.machine_updates_tick(cx);
         // This machine's own numbers, while its page shows them.
         let m = &mut self.connect.machines;
         if watched && !m.me_reading && m.me_read_at.is_none_or(|t| t.elapsed() >= ASK_WATCHED) {
