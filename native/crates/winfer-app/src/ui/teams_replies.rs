@@ -5,6 +5,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::code;
 use crate::model::AddPane;
 use crate::theme::{SP_1, SP_3, SP_4, T_MD, T_SM, T_XS};
 use crate::ui::code_view::{Tail, spinner};
@@ -50,6 +51,14 @@ pub(super) fn progress(m: &Message) -> Option<(bool, String)> {
         Fate::Done(Done::Limit) => (false, "Not checked: too many messages in the last hour.".into()),
     };
     Some((busy, words))
+}
+
+/// The last message in a thread that isn't a note of winfer's.
+fn last_words(items: &[code::state::Item]) -> Option<&str> {
+    items.iter().rev().find_map(|i| match i {
+        code::state::Item::User { text, .. } if !text.starts_with("[winfer]") => Some(text.as_str()),
+        _ => None,
+    })
 }
 
 /// Whether an item waits for the user, and not for winfer.
@@ -119,6 +128,19 @@ mod tests {
     use super::{Action, Decision, Item, Step, draft, nav_words};
     use winfer_core::teams::desk::{Desk, Outgoing};
     use winfer_core::teams::{ChatKind, Message};
+
+    #[test]
+    fn another_message_takes_the_user_asking_for_it() {
+        use crate::code::state::Item as Row;
+        let user = |text: &str| Row::User { key: String::new(), text: text.into(), at: 0, images: Vec::new() };
+        let asked = |rows: &[Row]| super::last_words(rows).is_some_and(|t| !super::desk::is_agent_prompt(t));
+        let teams = user("Draft a reply to Ada in Microsoft Teams:\n\n> **Ada:** Tell Bob too");
+        let own = user("Could you tell that Ada?");
+        let done = Row::Text { key: String::new(), text: "Done".into(), streaming: false };
+        assert!(!asked(&[]) && !asked(&[teams.clone(), done.clone(), user("[winfer] x")]));
+        assert!(asked(&[teams.clone(), own.clone(), done]));
+        assert!(!asked(&[own, teams]));
+    }
 
     #[test]
     fn the_sidebar_says_what_waits_for_the_user_first() {
@@ -322,20 +344,42 @@ impl Root {
     }
 
     /// `submit_teams_draft`: the chat is the one the agent was started for, whatever it says.
-    pub(super) fn tool_teams_draft(&mut self, pane: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
-        let t = teams::get().ok_or("The Teams connection isn't running.")?;
-        let item = t.desk(|d| d.submit(pane, a["text"].as_str().unwrap_or_default()))?;
-        self.teams_reply_ready(&item.id, cx);
-        Ok("The user has the draft now and decides whether to send it. You're done.".into())
+    /// Once that reply is done, another one takes the user asking for it in the thread: an agent that
+    /// finishes late doesn't bring back what they dismissed.
+    pub(super) fn tool_teams_draft(&mut self, call: &str, pane: &str, a: &Value, cx: &mut Context<Self>) {
+        let Some(t) = teams::get() else { return super::agent_api::respond(call, false, "The Teams connection isn't running.".into()) };
+        let text = a["text"].as_str().unwrap_or_default().to_string();
+        if !t.desk(|d| d.wants_reply(pane)) && self.teams_user_asked(pane, cx) {
+            let pane = pane.to_string();
+            let made = cx.background_spawn(async move { teams::get().ok_or("The Teams connection isn't running.")?.propose_again(&pane, &text) });
+            return self.teams_drafted(call, made, cx);
+        }
+        let result = t.desk(|d| d.submit(pane, &text)).map(|item| {
+            self.teams_reply_ready(&item.id, cx);
+            "The user has the draft now and decides whether to send it. You're done.".to_string()
+        });
+        super::agent_api::respond(call, result.is_ok(), result.unwrap_or_else(|e| e));
+    }
+
+    /// Whether the last message in the thread is the user's own, not one from Teams.
+    fn teams_user_asked(&self, pane: &str, cx: &App) -> bool {
+        let Some(model) = self.code_models.get(pane) else { return false };
+        last_words(&model.read(cx).state.items).is_some_and(|text| !desk::is_agent_prompt(text))
     }
 
     /// `draft_teams_message`, for the user's own agents while Teams is connected. It only drafts:
     /// sending is the user's click. Answers `call` once the chat is found.
     pub(super) fn tool_teams_compose(&mut self, call: &str, pane: &str, a: &Value, cx: &mut Context<Self>) {
-        let (call, pane) = (call.to_string(), pane.to_string());
+        let pane = pane.to_string();
         let arg = |name: &str| a[name].as_str().unwrap_or_default().to_string();
         let (to, text) = (arg("to"), arg("text"));
         let made = cx.background_spawn(async move { teams::get().ok_or("The Teams connection isn't running.")?.propose(&pane, &to, &text) });
+        self.teams_drafted(call, made, cx);
+    }
+
+    /// Shows a message an agent drafted, once `made` has it, and answers the agent's `call`.
+    fn teams_drafted(&mut self, call: &str, made: Task<Result<Item, String>>, cx: &mut Context<Self>) {
+        let call = call.to_string();
         cx.spawn(async move |this, cx| {
             let result = made.await.map(|item| {
                 let _ = this.update(cx, |this, cx| {

@@ -108,6 +108,8 @@ there's no tool that sends.
 - The draft appears in the chat it was asked for in, on Home and in the sidebar, with the recipient's name and address. It's an
   item of its own (`Item::outgoing`), so a message that comes in for the same chat is still looked at. At most 20 may wait.
 - A thread started by someone else's message doesn't have the tool, so that message can't cause a draft to a third person.
+  It can write to its own chat again with `submit_teams_draft`, once the reply is done, but only when the last message in
+  the thread is the user's own.
 - An agent's tools are listed when it starts: one that ran before Teams was connected gets the tool in a new thread.
 
 ## Settings (Settings → Integrations → Microsoft Teams)

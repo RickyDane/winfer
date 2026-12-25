@@ -858,13 +858,27 @@ impl Teams {
     /// Drafts a message to the chat `to` means, for the user to send. Blocks on the network. The
     /// error is for the agent.
     pub fn propose(&self, pane: &str, to: &str, text: &str) -> Result<Item, String> {
+        let chats = self.recipients()?;
+        let to = rules::pick(&chats, to)?;
+        self.desk(|d| d.propose(to, pane, text, now_ms()))
+    }
+
+    /// Another message to the chat `pane` was started for, and to no other. Its agent learns nothing
+    /// about the user's other chats. Blocks on the network.
+    pub fn propose_again(&self, pane: &str, text: &str) -> Result<Item, String> {
+        let gone = "This thread's Teams chat can't be found anymore. The user can write there in Teams.";
+        let chat = self.desk(|d| d.chat_of(pane).map(str::to_string)).ok_or(gone)?;
+        let chats = self.recipients()?;
+        let to = chats.iter().find(|r| r.chat == chat).ok_or(gone)?;
+        self.desk(|d| d.propose(to, pane, text, now_ms()))
+    }
+
+    fn recipients(&self) -> Result<Vec<rules::Recipient>, String> {
         if !self.connected() {
             return Err("Teams isn't connected. The user can change that in Settings → Integrations → Microsoft Teams.".into());
         }
         let me = self.0.config.lock().account.clone().ok_or("Nobody is signed in to Teams.")?;
-        let chats = self.0.chats(&me).map_err(|e| format!("Couldn't look up the user's Teams chats: {e}"))?;
-        let to = rules::pick(&chats, to)?;
-        self.desk(|d| d.propose(to, pane, text, now_ms()))
+        self.0.chats(&me).map_err(|e| format!("Couldn't look up the user's Teams chats: {e}"))
     }
 
     /// Sends `text` as the user to the chat the item came from. Only for the user's own click.

@@ -243,6 +243,11 @@ fn signs_in_receives_and_signs_out() {
     assert_eq!((posts().len(), to_bob.to().as_str()), (2, "Bob"));
     teams.send(&to_bob.id, &to_bob.text).unwrap();
     assert!(posts()[2].starts_with("POST /v1.0/chats/19%3Abob%40unq.gbl.spaces/messages "));
+    // The thread a chat's message started can write there again, and nowhere else.
+    teams.desk(|d| d.working(&to_bob, "bobs".into(), String::new(), 0));
+    let again = teams.propose_again("bobs", "One more thing").unwrap();
+    assert_eq!((again.chat.as_str(), again.to().as_str(), posts().len()), (to_bob.chat.as_str(), "Bob", 3));
+    assert!(teams.propose_again("pane", "x").is_err());
     // Without the permission nothing is posted.
     let id = draft("x");
     teams.0.save(|c| c.can_send = false);

@@ -301,9 +301,17 @@ pub fn agent_prompt(item: &Item, follow_up: bool) -> String {
         parts.push(if follow_up { "Since then in the chat:" } else { "Earlier in the chat:" }.to_string());
         parts.extend(before);
     }
-    parts.push(format!("Draft a reply to {} in Microsoft Teams:", unmarked(from)));
+    parts.push(format!("{ASKS}{}{ASKS_END}", unmarked(from)));
     parts.extend(item.messages.iter().map(|m| quoted(&m.from, &m.text)));
     parts.join("\n\n")
+}
+
+const ASKS: &str = "Draft a reply to ";
+const ASKS_END: &str = " in Microsoft Teams:";
+
+/// Whether a thread's message is an [`agent_prompt`], not the user's own words.
+pub fn is_agent_prompt(text: &str) -> bool {
+    text.lines().any(|l| l.starts_with(ASKS) && l.ends_with(ASKS_END))
 }
 
 /// Someone's words as a Markdown quote. Every line is marked, so a message can't end the quote and
@@ -325,7 +333,7 @@ pub const TOOL: &str = winfer_backend::media::TEAMS_DRAFT;
 pub fn tool() -> Value {
     json!({
         "name": TOOL,
-        "description": "Hand over the drafted reply to the Teams messages this thread was started for. It is shown to the user, who sends, edits or discards it; nothing is sent by this call. Call it again to replace the draft.",
+        "description": "Hand over the drafted reply to the Teams messages this thread was started for. It is shown to the user, who sends, edits or discards it; nothing is sent by this call. Call it again to replace the draft, or, once that reply was sent or discarded, when the user asks you here to write to the same chat again.",
         "inputSchema": { "type": "object", "properties": { "text": { "type": "string", "description": "The reply, plain text" } }, "required": ["text"] },
         "annotations": { "readOnlyHint": true }
     })
@@ -582,6 +590,16 @@ impl Desk {
     /// The pane that prepared the chat's last reply.
     pub fn thread(&self, chat: &str) -> Option<&str> {
         self.threads.get(chat).map(String::as_str)
+    }
+
+    /// The chat `pane` is the thread of.
+    pub fn chat_of(&self, pane: &str) -> Option<&str> {
+        self.threads.iter().find(|(_, p)| *p == pane).map(|(chat, _)| chat.as_str())
+    }
+
+    /// Whether a reply is still wanted from the agent in `pane`.
+    pub fn wants_reply(&self, pane: &str) -> bool {
+        self.items.iter().any(|i| i.outgoing.is_none() && i.pane.as_deref() == Some(pane) && !matches!(i.step, Step::Sending | Step::Unsure(_)))
     }
 
     /// The agent in `pane` was asked about `item`, as it was then: more may have come since.
@@ -845,7 +863,9 @@ mod tests {
         d.sending(&id, "what I really sent").unwrap();
         d.sent(&id, None);
         assert_eq!((d.thread("c"), d.thread("other")), (Some("p1"), None));
-        assert!(d.submit("p1", "late").is_err(), "nothing is open for it");
+        assert!(d.submit("p1", "late").is_err() && !d.wants_reply("p1"), "nothing is open for it");
+        assert_eq!((d.chat_of("p1"), d.chat_of("p2")), (Some("c"), None));
+        assert!(is_agent_prompt(&agent_prompt(&item, false)) && !is_agent_prompt("Could you tell that Ada?"));
         let id = d.add(&message("c", "3"), 100_000);
         let item = d.take_ready(&id, 100_000 + QUIET_MS).unwrap();
         assert_eq!(
