@@ -33,9 +33,9 @@ const GROUPS: [(&str, &[Page]); 6] = [
         ("ai", "Smart features", IconName::Sparkles, "The model winfer uses for summaries, titles and progress."),
         ("voice", "Voice", IconName::Mic, "Talk to your agents, and have them talk back."),
         ("jarvis", "Jarvis", IconName::ShieldCheck, "What Jarvis observes and never touches, its permissions and what it did."),
-        ("teams", "Microsoft Teams", IconName::MessageSquare, "Hear about messages and mentions in your Teams chats."),
     ]),
     ("Add-ons", &[
+        ("integrations", "Integrations", IconName::Plug, "Connect winfer to the services you work with."),
         ("plugins", "Plugins", IconName::Puzzle, "Panels, tools and agents others built for winfer."),
         ("skills", "Skills", IconName::WandSparkles, "Reusable instructions every agent can load."),
     ]),
@@ -79,7 +79,10 @@ struct IndexEntry {
 /// `scripts/gen-settings-index.mjs`) plus searchIndex.json (words people use for a setting that
 /// its page doesn't). Entries with the same page and label are merged. Shared with the Tauri app.
 static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'static str)>> = std::sync::LazyLock::new(|| {
-    let mut merged: Vec<(String, String, String)> = Vec::new();
+    // The integrations are only in this app, so they aren't in the shared files.
+    let mut merged: Vec<(String, String, String)> = super::settings_integrations::search_entries()
+        .map(|(label, words)| (super::settings_integrations::PAGE.to_string(), label.to_string(), words.to_string()))
+        .collect();
     for json in [include_str!("../../../../../src/features/settings/searchIndex.json"), include_str!("../../../../../src/features/settings/searchIndex.generated.json")] {
         let entries: Vec<IndexEntry> = serde_json::from_str(json).expect("settings search index");
         for e in entries {
@@ -1284,7 +1287,7 @@ impl Root {
             "winfer-code" => self.page_harness(c, window, cx).into_any_element(),
             "mobile" => self.page_mobile(c, window, cx).into_any_element(),
             "connect" => self.page_connect(c, window, cx).into_any_element(),
-            "teams" => self.page_teams(c, cx).into_any_element(),
+            "integrations" => self.page_integrations(c, cx).into_any_element(),
             "usage" => {
                 if self.usage_page.machine.is_some() {
                     // A paired server's numbers, drawn as this machine's are.
@@ -1767,6 +1770,7 @@ mod settings_search_tests {
         assert!(search_settings("approve").iter().any(|h| h.0 == "agents"));
         assert!(search_settings("nebula").iter().any(|h| h.0 == "updates"));
         assert_eq!(search_settings("text size")[0].1, "Text size");
+        assert!(search_settings("teams").iter().any(|h| h.0 == "integrations" && h.1 == "Microsoft Teams"));
         assert!(search_settings("   ").is_empty());
         assert!(search_settings("local").iter().any(|h| h.0 == "winfer-code" && h.1 == "Use custom / local API"));
         assert!(search_settings("endpoint").iter().any(|h| h.0 == "winfer-code" && h.1 == "Endpoint URL"));

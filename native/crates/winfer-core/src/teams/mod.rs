@@ -112,6 +112,11 @@ pub struct Status {
     pub can_send: bool,
 }
 
+/// Plain text for a message: sent as text, Teams drops its line breaks. Nothing in it is markup.
+fn html(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\n', "<br>")
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Changed,
@@ -405,7 +410,7 @@ impl Inner {
             return;
         }
         let checked = rules::check(&msg, &chat, &me, config.groups, config.external);
-        if checked == Err(rules::Skip::Own) && self.on_desk(|d| d.answered(&chat, &id)) {
+        if checked == Err(rules::Skip::Own) && self.on_desk(|d| d.answered(&chat, &id, &rules::plain(&msg["body"]))) {
             self.emit(Event::Changed);
         }
         if let Ok(message) = checked {
@@ -802,7 +807,7 @@ impl Teams {
     /// Blocks on the network; how it went is also in the item's step.
     pub fn send(&self, id: &str, text: &str) -> Result<(), String> {
         if !self.0.config.lock().can_send {
-            return Err("winfer may not send yet. Turn replies on in Settings → Microsoft Teams.".into());
+            return Err("winfer may not send yet. Turn replies on in Settings → Integrations → Microsoft Teams.".into());
         }
         let chat = self.desk(|d| d.sending(id, text))?;
         // Before the message goes out: a failure here means it wasn't sent.
@@ -812,7 +817,7 @@ impl Teams {
         }
         // As cleaned: exactly what's saved is sent.
         let text = self.0.desk.lock().get(id).map(|i| i.text.clone()).ok_or("That draft is gone.")?;
-        let body = json!({ "body": { "contentType": "text", "content": text } });
+        let body = json!({ "body": { "contentType": "html", "content": html(&text) } });
         match self.0.graph("POST", &format!("/chats/{}/messages", rules::encode(&chat)), Some(&body)) {
             Ok(made) => {
                 self.desk(|d| d.sent(id, made["id"].as_str()));

@@ -1,9 +1,10 @@
-//! Settings → Microsoft Teams, and what happens in the app when a message arrives
+//! Settings → Integrations → Microsoft Teams, and what happens in the app when a message arrives
 //! (docs/plans/teams-integration.md). The connection itself is `winfer_core::teams`.
 
 use crate::spoken::{Event, Kind};
 use crate::theme::{SP_1, SP_3, SP_4, T_MD, T_SM, T_XS};
 use super::settings_harness::ago;
+use super::settings_integrations::Health;
 use super::settings_kit::{banner, empty_full, empty_state, note, page_col, rows, sect, srow};
 use super::settings_system::{Look, button};
 use super::*;
@@ -14,6 +15,23 @@ use winfer_core::teams::{self, ChatKind, Groups, Message, Phase, Status};
 /// The notification's id: this and the message's.
 const NOTIFICATION: &str = "teams:";
 const TEAMS_URL: &str = "https://teams.microsoft.com";
+
+/// For the list of integrations.
+pub(super) fn health() -> Health {
+    let Some(s) = teams::get().map(|t| t.status()) else { return Health::Problem };
+    if s.signing_in {
+        return Health::Connecting;
+    }
+    if s.account.is_none() {
+        return Health::New;
+    }
+    match s.phase {
+        Phase::Live => Health::Connected,
+        Phase::Connecting => Health::Connecting,
+        Phase::Off => Health::Off,
+        Phase::Waiting(_) | Phase::Stopped(_) => Health::Problem,
+    }
+}
 
 /// "Ada", "Ada and Bob", "Ada, Bob and 3 others".
 fn names_line(names: &[String]) -> String {

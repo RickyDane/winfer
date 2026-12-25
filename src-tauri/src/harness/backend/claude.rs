@@ -520,8 +520,18 @@ fn forwards_subagent_text() -> bool {
     })
 }
 
+/// Holds Claude Code to reading and searching the project, for a chat someone else's message
+/// started. A version that doesn't know `--restricted` refuses to start, which is right here.
+fn restrict(args: &mut Vec<String>) {
+    args.retain(|a| a != "--allow-dangerously-skip-permissions");
+    args.extend(["--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob"].map(String::from));
+}
+
 fn spawn_claude(opts: &Opts, me: &Sender<In>) -> Result<LineProcess, String> {
     let mut args = args(opts);
+    if crate::harness::config::outside() {
+        restrict(&mut args);
+    }
     if forwards_subagent_text() {
         args.push(FORWARD_SUBAGENT_TEXT.into());
     }
@@ -547,7 +557,9 @@ fn wake_claude(b: &mut Bridge, proc: &mut Option<LineProcess>, opts: &mut Opts, 
 
 pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     let mut opts = opts;
-    offer_batch_edit(&mut opts);
+    if !crate::harness::config::outside() {
+        offer_batch_edit(&mut opts);
+    }
     // Declared before `proc`, so it drops after the process has been killed and reaped.
     let session_slot = Arc::new(Mutex::new(None));
     let _exit_sweep = screenshots::ExitSweep::new(opts.account.clone(), session_slot.clone());
@@ -2661,6 +2673,15 @@ mod tests {
         b.on_line(&ev(json!({ "type": "message_delta", "usage": { "output_tokens": 400 } })));
         b.on_line(&ev(json!({ "type": "message_stop" })));
         assert_eq!((b.live.turn.streamed_total(), b.live.turn.active_ms()), (0, 0));
+    }
+
+    #[test]
+    fn a_chat_started_from_outside_only_reads() {
+        let mut a = args(&super::sleep_tests::test_opts());
+        restrict(&mut a);
+        assert!(!a.iter().any(|x| x.contains("dangerously")));
+        assert!(a.iter().any(|x| x == "--restricted") && a.iter().any(|x| x == "--strict-mcp-config"));
+        assert!(a.windows(2).any(|w| w[0] == "--tools" && w[1] == "Read,Grep,Glob"));
     }
 
     #[test]

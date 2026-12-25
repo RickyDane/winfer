@@ -385,6 +385,19 @@ fn clean() -> bool {
     CLEAN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `--outside`: someone else's message started this chat (native `Pane::outside`). It reads and
+/// searches the project's files and hands over its draft: no commands, no web, no other servers.
+/// Plan mode alone doesn't do that, Claude Code runs commands in it without asking.
+static OUTSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_outside() {
+    OUTSIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn outside() -> bool {
+    OUTSIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The MCP servers every backend gets: winfer's own (set by the app on panes, like pi's
 /// `WINFER_PI_MCP`) plus the user's.
 pub fn mcp_servers(config: &Config) -> serde_json::Map<String, Value> {
@@ -392,6 +405,10 @@ pub fn mcp_servers(config: &Config) -> serde_json::Map<String, Value> {
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Map<String, Value>>(&t).ok())
         .unwrap_or_default();
+    if outside() {
+        servers.retain(|name, _| name == "winfer");
+        return servers;
+    }
     // "Alles lokal": none of the user's own servers (they may reach anywhere); the conductor
     // only winfer's.
     if crate::net_lock::locked() {

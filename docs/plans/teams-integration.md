@@ -89,7 +89,7 @@ Codex login. It gets the message, short context and the names of allowed project
 - Drafts are saved and survive a restart. If newer messages arrived, the card says so before sending.
 - If a send fails unclearly, winfer doesn't retry by itself: that could post twice.
 
-## Settings (Settings → Teams)
+## Settings (Settings → Integrations → Microsoft Teams)
 
 | Setting | Default |
 |---|---|
@@ -174,22 +174,31 @@ Microsoft Teams, notifications). It reads and notifies; it asks for `Chat.Read` 
 
 ## Phase 2 as built
 
+Teams is the first entry of **Settings → Integrations** (`settings_integrations.rs`); another integration is one more entry
+in its table and a page.
+
 `teams/desk.rs` (bookkeeping, prompts, limits) and `winfer-app/src/ui/teams_replies.rs` (asking the model, starting the agent,
 the card). Off until the user turns on **Draft replies**, which signs in again to add `ChatMessage.Send`.
 
 - Messages of a chat are gathered until 20 s of quiet, or 60 s at most. Then a fast model of the user's own provider chooses:
-  nothing, a short reply, or an agent in one of the chosen projects. An unclear answer or an unknown project means nothing.
-  At most 30 decisions an hour. "Local only" pauses it.
+  nothing, a short reply, an agent in one of the chosen projects, or that only the user can answer. The last one, which also
+  covers an unclear answer or an unknown project, shows a card with the reason and **Draft a reply**. At most 30 decisions
+  an hour. "Local only" pauses it.
+- The model and the agent also get up to 10 earlier lines of the chat, the user's own included, heard since winfer started.
+  They're only in memory, except those that belong to a prepared reply.
 - **Nothing is sent but by the card's Send button**, and exactly the text shown. A notification's click only opens the draft.
   A send that may have worked is never repeated. Writing in the chat yourself withdraws its draft.
-- An agent runs in plan mode in the project itself, at most 5 an hour and 20 a day, none for people outside the organization.
-- `Pane::outside` marks it. Such a pane never gets auto-approve (`--yolo` would beat plan mode), the workspace browser, or
-  any winfer tool but `submit_teams_draft`: `mcp.rs` refuses the others, since `list_chats` and `read_chat` are
-  answered without the app.
+- At most 5 agents an hour and 20 a day, none for people outside the organization.
+- **Plan mode isn't a barrier**: Claude Code runs shell commands in it without asking. So an agent is held to reading and
+  searching the project's files (`winfer code --outside`: Claude Code's `--restricted`, only Read, Grep and Glob, only
+  winfer's MCP server). No shell, web, browser or other servers, so it can't look at git history or CI. It only runs on
+  Claude; anything else refuses to start.
+- `Pane::outside` marks it, also after a restart (`panes.outside`). Such a pane never gets auto-approve, nor any winfer tool
+  but `submit_teams_draft`: `mcp.rs` refuses the others, and `bg` and `edit`, which winfer code runs itself, aren't offered.
 - A draft that looks like it holds a password, key or token gets a warning. That's a pattern check and can miss some.
 - Chats with a prepared reply are kept in `teams-drafts.json` until sent or discarded.
-- Checked: tests against a simulated Microsoft, six example messages with Claude (all decided as intended), and the look of
-  the card. **Not checked yet: a real agent's draft, and sending from the card in real Teams.**
+- Checked in real Teams: a question started an agent, its draft came after about 50 s, and Send posted it. That agent still
+  had a shell. **Not checked there yet: the restricted agent, line breaks and follow-ups.**
 - Not built from the settings above: notify only or ask before starting, own choice of agent and models, own limits.
 
 ## Open points

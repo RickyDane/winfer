@@ -118,6 +118,8 @@ mod settings_skills;
 mod settings_harness;
 #[path = "settings_connect.rs"]
 mod settings_connect;
+#[path = "settings_integrations.rs"]
+mod settings_integrations;
 #[path = "settings_teams.rs"]
 mod settings_teams;
 #[path = "teams_replies.rs"]

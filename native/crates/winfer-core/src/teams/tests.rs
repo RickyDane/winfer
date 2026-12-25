@@ -162,11 +162,12 @@ fn signs_in_receives_and_signs_out() {
     let posts = || log.lock().iter().filter(|l| l.starts_with("POST /v1.0/chats/")).cloned().collect::<Vec<_>>();
     let id = draft("Draft");
     assert!(posts().is_empty());
-    teams.send(&id, "Edited").unwrap();
+    teams.send(&id, "Edited <b> & so\n- on").unwrap();
     assert!(teams.send(&id, "Edited").is_err());
     assert_eq!(posts().len(), 1);
+    // The log is without whitespace.
     let sent = posts()[0].strip_prefix("POST /v1.0/chats/19%3Aa_b%40unq.gbl.spaces/messages ").map(|b| serde_json::from_str::<Value>(b).unwrap());
-    assert_eq!(sent, Some(json!({ "body": { "contentType": "text", "content": "Edited" } })));
+    assert_eq!(sent, Some(json!({ "body": { "contentType": "html", "content": "Edited&lt;b&gt;&amp;so<br>-on" } })));
     // An unclear answer isn't tried again.
     let id = draft("overloaded");
     assert!(teams.send(&id, "overloaded").is_err() && teams.send(&id, "overloaded").is_err());

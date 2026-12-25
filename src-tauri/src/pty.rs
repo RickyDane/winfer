@@ -426,6 +426,13 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
     let mut provider = providers::find(&req.provider_id)
         .ok_or_else(|| format!("unknown provider: {}", req.provider_id))?;
 
+    // Only winfer code can hold an agent to reading (`--outside`), and nothing may loosen that.
+    if req.outside && (provider.id != "winfer" || req.auto_approve) {
+        return Err("Someone else's message started this thread, so it only runs in WinferCode, without auto-approve.".into());
+    }
+    if req.outside {
+        provider.args.push("--outside".into());
+    }
     let local = local_pane(&req.provider_id, &req.pane_id, req.model.as_deref())?;
     let mut type_prompt = false;
     // Set after the login environment, which they'd otherwise be overwritten by.
@@ -945,6 +952,14 @@ mod pipe_tests {
         assert!(!argv(req(None, false)).iter().any(|a| a == "--mode"));
         assert!(!argv(req(Some("bogus"), false)).iter().any(|a| a == "--mode"));
         assert!(!argv(req(Some("plan"), true)).iter().any(|a| a == "--mode"), "a resumed chat keeps its own mode");
+        // Started by someone else's message: restricted at every start, a resumed one too.
+        for resume in [false, true] {
+            let outside = SpawnRequest { outside: true, ..req(Some("plan"), resume) };
+            assert!(argv(outside).iter().any(|a| a == "--outside"));
+        }
+        assert!(!argv(req(None, false)).iter().any(|a| a == "--outside"));
+        assert!(build_command(&SpawnRequest { outside: true, provider_id: "claude".into(), ..req(None, false) }, None).is_err());
+        assert!(build_command(&SpawnRequest { outside: true, auto_approve: true, ..req(None, false) }, None).is_err());
     }
 
     #[test]

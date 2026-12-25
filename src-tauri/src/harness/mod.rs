@@ -252,6 +252,7 @@ pub fn run(args: &[String]) {
             "--append-system-prompt" | "--system" => launch.system = it.next().cloned(),
             "--no-mouse" => mouse = false,
             "--clean" => config::set_clean(),
+            "--outside" => config::set_outside(),
             // Old scripts may still pass it; the full setup is the only one now.
             "--full-prompt" => {}
             "--list-models" => {

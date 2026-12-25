@@ -239,6 +239,7 @@ impl Root {
                 "Discover plugins" => "discover",
                 _ => "installed",
             })),
+            "integrations" => Some(("integrations", super::settings_integrations::tab_for_label(label))),
             "skills" => Some(("skills", if label == "Discover skills" { "discover" } else { "installed" })),
             "data" => Some(("data", if label.starts_with("Import") { "import" } else { "export" })),
             "diagnostics" => Some(("diagnostics", match label {
