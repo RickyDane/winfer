@@ -385,9 +385,8 @@ fn clean() -> bool {
     CLEAN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `--outside`: someone else's message started this chat (native `Pane::outside`). It reads and
-/// searches the project's files and hands over its draft: no commands, no web, no other servers.
-/// Plan mode alone doesn't do that, Claude Code runs commands in it without asking.
+/// `--outside`: someone else's message started this chat (native `Pane::outside`). It looks
+/// things up (files, commands, the web) and hands over its draft: no edit tools, no other servers.
 static OUTSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_outside() {

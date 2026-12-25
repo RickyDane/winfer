@@ -323,10 +323,11 @@ impl Root {
         let opts = AddPane {
             workspace_id: Some(workspace),
             prompt: Some(desk::agent_prompt(item, false)),
-            // It only reads, so it needs no copy of the project.
+            // It changes nothing, so it needs no copy of the project.
             worktree: Some(false),
-            mode: Some("plan".into()),
-            // The one that can be held to reading files (`--outside`).
+            // Autopilot plan: it looks things up with commands, without asking.
+            mode: Some("yolo-plan".into()),
+            // The one that knows `--outside`.
             model: Some("claude/sonnet".into()),
             outside: true,
             ..Default::default()

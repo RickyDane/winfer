@@ -520,11 +520,14 @@ fn forwards_subagent_text() -> bool {
     })
 }
 
-/// Holds Claude Code to reading and searching the project, for a chat someone else's message
-/// started. A version that doesn't know `--restricted` refuses to start, which is right here.
+/// What a chat someone else's message started has: reading, commands and the web, but no tool that
+/// edits files, none of the user's MCP servers, and no settings of theirs that allow more. This is no
+/// barrier: a command can change and send anything (the user's choice, see the plan). A version that
+/// doesn't know `--restricted` refuses to start, which is right here.
 fn restrict(args: &mut Vec<String>) {
+    let tools = if cfg!(windows) { "Read,Grep,Glob,Bash,PowerShell,WebFetch,WebSearch" } else { "Read,Grep,Glob,Bash,WebFetch,WebSearch" };
     args.retain(|a| a != "--allow-dangerously-skip-permissions");
-    args.extend(["--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob"].map(String::from));
+    args.extend(["--restricted", "--strict-mcp-config", "--tools", tools].map(String::from));
 }
 
 fn spawn_claude(opts: &Opts, me: &Sender<In>) -> Result<LineProcess, String> {
@@ -2676,12 +2679,12 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_started_from_outside_only_reads() {
+    fn a_chat_started_from_outside_has_no_edit_tools_or_servers() {
         let mut a = args(&super::sleep_tests::test_opts());
         restrict(&mut a);
         assert!(!a.iter().any(|x| x.contains("dangerously")));
         assert!(a.iter().any(|x| x == "--restricted") && a.iter().any(|x| x == "--strict-mcp-config"));
-        assert!(a.windows(2).any(|w| w[0] == "--tools" && w[1] == "Read,Grep,Glob"));
+        assert!(a.windows(2).any(|w| w[0] == "--tools" && w[1].starts_with("Read,Grep,Glob,Bash,") && !w[1].contains("Edit") && !w[1].contains("Write")));
     }
 
     #[test]

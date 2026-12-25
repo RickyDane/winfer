@@ -263,7 +263,7 @@ impl Root {
             let row = srow(c, "Projects agents may read").desc(if projects.is_empty() {
                 "Open a project in winfer first."
             } else {
-                "Agents started by a message can read these, but not change them. Without one, no agent starts, and none starts for people outside your organization."
+                "Agents started by a message look into these in Autopilot plan: they run commands and use the web without asking. They're told to change nothing, but a harmful message could mislead one. Without a project, no agent starts, and none starts for people outside your organization."
             });
             list = list.child(match picker {
                 Some(picker) => row.control(picker),

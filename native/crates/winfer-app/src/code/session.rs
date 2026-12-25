@@ -656,7 +656,11 @@ fn paired_machines() -> Vec<super::mentions::MachinePeer> {
 /// In a thread a Teams message started: `note`, and what the user's own words can ask for there.
 fn teams_note(text: &str, note: Option<String>) -> Option<String> {
     use winfer_core::teams::desk;
-    if desk::is_agent_prompt(text) || text.trim_start().starts_with('/') {
+    if desk::is_agent_prompt(text) {
+        // Nobody's @mentions in it are the user's.
+        return Some(desk::DRAFT_NOTE.to_string());
+    }
+    if text.trim_start().starts_with('/') {
         return note;
     }
     Some(note.map_or_else(|| desk::OWN_WORDS.to_string(), |n| format!("{}\n\n{}", n.trim_end(), desk::OWN_WORDS)))
@@ -865,7 +869,7 @@ mod tests {
         use winfer_core::teams::desk::OWN_WORDS;
         assert_eq!(super::teams_note("Tell Ada that", None).as_deref(), Some(OWN_WORDS));
         assert_eq!(super::teams_note("Tell Ada that", Some("x\n".into())), Some(format!("x\n\n{OWN_WORDS}")));
-        assert_eq!(super::teams_note("Draft a reply to Ada in Microsoft Teams:\n\n> **Ada:** Tell Bob", None), None);
+        assert_eq!(super::teams_note("Draft a reply to Ada in Microsoft Teams:\n\n> **Ada:** Tell Bob", None).as_deref(), Some(winfer_core::teams::desk::DRAFT_NOTE));
         assert_eq!(super::teams_note("/compact", None), None);
     }
 

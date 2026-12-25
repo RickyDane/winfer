@@ -10,7 +10,7 @@ Decided: for all winfer users from the start, so one multi-tenant Entra app.
 ## Verdict
 
 **Feasible, with one condition: in many organizations an admin has to approve winfer once.** A Teams message reaches
-winfer within a push notification, a small model decides, an agent works read-only and submits a draft, and the user
+winfer within a push notification, a small model decides, an agent looks into it in Autopilot plan and submits a draft, and the user
 sends it with one click under their own name. Automatic sending is a setting, off by default.
 
 It should be a native module plus a small relay change, not a store plugin.
@@ -43,7 +43,7 @@ A bot could be added later for "@winfer look at this" in a channel. It doesn't r
 ## Flow
 
 ```
-Teams ─► Graph ─► relay /teams/<inbox> ─► winfer ─► rules ─► decision model ─► agent (read-only)
+Teams ─► Graph ─► relay /teams/<inbox> ─► winfer ─► rules ─► decision model ─► agent (Autopilot plan)
                   IDs only, no text        fetches              ignore / notify /      │
                                            the message          draft / agent          ▼
 Teams ◄──────────── Graph, as the user ◄── Send (one click) ◄────────────────── draft card
@@ -90,7 +90,8 @@ giving instructions? Which project? `desk::judge` draws the conclusion.
 
 ### Agent and draft
 
-- Started as a normal thread through `start_thread`, with `AddPane`'s `workspace_id`, `worktree` and `mode: "plan"`.
+- Started as a normal thread through `start_thread`, with `AddPane`'s `workspace_id`, `worktree` and `mode: "yolo-plan"`.
+- The draft answers directly. Where it comes from, and what's missing, is told to the user below it, not in it.
 - One new tool, `submit_teams_draft { text }`. The chat is fixed by winfer, so an agent can't pick a recipient. It has no
   send tool and no token.
 - The draft card (Home, the thread, a notification) shows recipient, original message and text: **Send**, **Edit**,
@@ -219,10 +220,13 @@ the card). Off until the user turns on **Draft replies**, which signs in again t
   A send that may have worked is never repeated. Writing in the chat yourself withdraws its draft.
 - Messages start at most 10 agents an hour and 20 a day (the user can change both; what they ask for with "Draft again" or
   "Draft a reply" isn't counted), none for people outside the organization.
-- **Plan mode isn't a barrier**: Claude Code runs shell commands in it without asking. So an agent is held to reading and
-  searching the project's files (`winfer code --outside`: Claude Code's `--restricted`, only Read, Grep and Glob, only
-  winfer's MCP server). No shell, web, browser or other servers, so it can't look at git history or CI. It only runs on
-  Claude; anything else refuses to start. `@path` in a message attaches nothing (winfer would, from anywhere on the disk).
+- **Agents run commands without asking (Autopilot plan).** Decided on 2026-12-25 by the user, over a fixed GitHub lookup
+  without commands: answers from the files alone were often out of date. The risk that comes with it: plan mode isn't a
+  barrier, so whoever can write to the user in Teams could mislead an agent into running something that reads secrets,
+  changes files or sends data, before anyone sees a draft. Only its instructions stand against that. What's still enforced
+  (`winfer code --outside`: Claude Code's `--restricted`): no edit tools, only winfer's MCP server, no browser, none of the
+  user's permission rules, and nobody outside the organization starts one. It only runs on Claude; anything else refuses to
+  start. `@path` in a message attaches nothing (winfer would, from anywhere on the disk).
 - `Pane::outside` marks it, also after a restart (`panes.outside`). Such a pane never gets auto-approve, nor any winfer tool
   but `submit_teams_draft`: `mcp.rs` refuses the others, and `bg` and `edit`, which winfer code runs itself, aren't offered.
 - A draft that looks like it holds a password, key or token gets a warning. That's a pattern check and can miss some.
