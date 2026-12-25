@@ -2484,14 +2484,18 @@ impl Root {
             .tooltip(move |window, cx| Tooltip::new(settings_tip.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(None), window, cx)))
             .child(Icon::new(crate::assets::AppIcon::Gear).size(crate::theme::ICON_SM));
-        let connect_button = icon_button("connect-button")
-            .tooltip(move |window, cx| Tooltip::new("WinferConnect").build(window, cx))
-            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(Some("connect".into())), window, cx)))
-            .child(Icon::new(IconName::Network).size(ICON_SM));
+        let has_connected_machines = crate::connect::get()
+            .is_some_and(|connect| connect.status().peers.iter().any(|p| p.link.via.is_some()));
+        let connect_button = has_connected_machines.then(|| {
+            icon_button("connect-button")
+                .tooltip(move |window, cx| Tooltip::new("WinferConnect").build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(Some("connect".into())), window, cx)))
+                .child(Icon::new(IconName::Network).size(ICON_SM))
+        });
         let logo = img(LOGO.clone()).size(H_BTN).flex_shrink_0().rounded(R_MD).object_fit(ObjectFit::Cover);
         if rail {
             return div().flex().flex_col().items_center().gap_1().py_2()
-                .child(logo).children(update_button).child(connect_button).child(settings_button);
+                .child(logo).children(update_button).children(connect_button).child(settings_button);
         }
         // Three equal-width icon buttons (mockup `.foot .icons`).
         let strip_button = move |id: &'static str| icon_button(id).flex_1().w_auto();
@@ -2538,7 +2542,7 @@ impl Root {
                     .children(update_button.map(|b| b.ml(SP_3)))
                     .child(div().flex_1())
                     .child(theme_button)
-                    .child(connect_button)
+                    .children(connect_button)
                     .child(settings_button),
             )
     }
