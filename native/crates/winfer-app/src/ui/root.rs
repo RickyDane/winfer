@@ -1182,7 +1182,7 @@ impl Root {
         cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| match event {
             CodeEvent::Switched { from, to } => this.on_code_switched(&pane_id, from, to, cx),
             CodeEvent::Sent => this.bring_back_on_message(&pane_id, cx),
-            CodeEvent::TurnDone => {}
+            CodeEvent::TurnDone => this.on_code_turn_done(&pane_id, cx),
         })
         .detach();
         Some(model)
