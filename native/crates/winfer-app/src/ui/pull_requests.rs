@@ -17,11 +17,11 @@ use crate::model::{AppState, Pane};
 const REFRESH: Duration = Duration::from_secs(120);
 /// After a failure (offline, signed out, another host), the wait before asking again.
 const RETRY: Duration = Duration::from_secs(600);
-const GH_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const GH_TIMEOUT: Duration = Duration::from_secs(20);
 /// `az` is a Python program: its first start takes many seconds on a slow or virus-scanned disk.
-const AZ_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const AZ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Branches nobody opens a pull request from: a fork's `main` must not mark a thread on ours.
-const SHARED_BRANCHES: [&str; 3] = ["main", "master", "develop"];
+pub(super) const SHARED_BRANCHES: [&str; 3] = ["main", "master", "develop"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PrState {
@@ -223,15 +223,15 @@ fn parse_prs(json: &str) -> Option<Vec<Pr>> {
 
 /// An Azure DevOps repository, as its remote names it.
 #[derive(Debug, PartialEq, Eq)]
-struct AzureRepo {
-    org: String,
-    project: String,
-    repo: String,
+pub(super) struct AzureRepo {
+    pub org: String,
+    pub project: String,
+    pub repo: String,
 }
 
 /// The Azure DevOps repository a git remote points at, over https or ssh, on dev.azure.com or the
 /// older visualstudio.com; None for any other host.
-fn azure_repo(remote: &str) -> Option<AzureRepo> {
+pub(super) fn azure_repo(remote: &str) -> Option<AzureRepo> {
     // `git@host:path` is ssh's short form of a URL.
     let short = || remote.split_once(':').map(|(host, path)| format!("ssh://{host}/{path}"));
     let url = if remote.contains("://") { remote.to_string() } else { short()? };
@@ -271,7 +271,7 @@ pub(super) fn azure_web(remote: &str) -> Option<(String, String)> {
 }
 
 impl AzureRepo {
-    fn org_url(&self) -> String {
+    pub fn org_url(&self) -> String {
         format!("https://dev.azure.com/{}", self.org)
     }
 
@@ -500,7 +500,7 @@ pub(super) fn list(root: &str) -> Result<Vec<Pr>, String> {
 }
 
 /// Where `origin` points, else the first remote there is.
-fn remote_url(root: &str) -> Option<String> {
+pub(super) fn remote_url(root: &str) -> Option<String> {
     let git = |args: &[&str]| winfer_backend::worktree::git_with_timeout(std::path::Path::new(root), args, GH_TIMEOUT).ok();
     git(&["remote", "get-url", "origin"]).or_else(|| git(&["remote", "get-url", git(&["remote"])?.lines().next()?]))
 }
@@ -563,7 +563,7 @@ fn text(out: Vec<u8>) -> String {
 
 /// Runs `program` from the login PATH in `root` and returns what it printed, or why there's
 /// nothing. Blocks.
-fn run(root: &str, program: &str, args: &[&str], env: &[(&str, &str)], timeout: Duration) -> Result<String, String> {
+pub(super) fn run(root: &str, program: &str, args: &[&str], env: &[(&str, &str)], timeout: Duration) -> Result<String, String> {
     let path = winfer_backend::env::find_command(program).ok_or_else(|| format!("{program} isn't installed or not on the PATH"))?;
     let mut cmd = std::process::Command::new(path);
     cmd.args(args)

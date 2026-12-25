@@ -90,6 +90,8 @@ pub(super) mod pane_header;
 mod worktrees;
 #[path = "branches_page.rs"]
 mod branches_page;
+#[path = "pipelines.rs"]
+mod pipelines;
 #[path = "cleanup.rs"]
 mod cleanup;
 #[path = "landing.rs"]
@@ -818,6 +820,7 @@ impl Root {
                     this.tick_thread_diffs(cx);
                     this.tick_heads(cx);
                     this.tick_prs(cx);
+                    this.tick_pipelines(cx);
                     this.tick_memory(cx);
                     this.tick_observe(cx);
                     this.mark_local_chats(cx);
@@ -860,7 +863,7 @@ impl Root {
                         s.add_pane(provider, AddPane { prompt: std::env::var("WINFER_NATIVE_PROMPT").ok(), model: std::env::var("WINFER_NATIVE_MODEL").ok(), ..AddPane::default() });
                     }
                 }
-                // Development aid: start on this view ("start", "workspace", "home", "overview", "branches[:remote|prs]").
+                // Development aid: start on this view ("start", "workspace", "home", "overview", "branches[:remote|prs|pipelines]").
                 #[cfg(debug_assertions)]
                 if let Ok(view) = std::env::var("WINFER_NATIVE_VIEW") {
                     s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, "workspace" => View::Workspace, "start" => View::Start, v if v.starts_with("branches") => View::Branches, _ => View::Overview });
