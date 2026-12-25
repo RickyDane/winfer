@@ -5,7 +5,7 @@ use crate::spoken::{Event, Kind};
 use crate::theme::{SP_1, SP_3, SP_4, T_MD, T_SM, T_XS};
 use crate::ui::code_view::spinner;
 use super::settings_harness::ago;
-use super::settings_integrations::{Health, TEAMS, logo};
+use super::settings_integrations::{Health, TEAMS, logo, open_in};
 use super::settings_kit::{banner, empty_state, empty_with, note, page_col, rows, sect, srow};
 use super::settings_system::{Look, button};
 use super::*;
@@ -277,7 +277,7 @@ impl Root {
                     .children(progress.map(|(busy, words)| div().flex().items_center().gap(SP_3).min_w_0()
                         .children(busy.then(|| div().flex_shrink_0().child(spinner(c.accent, 12.0, SharedString::from(format!("teams-busy-{n}"))))))
                         .child(div().truncate().text_size(T_XS).text_color(if busy { c.fg } else { c.subtle }).child(words)))))
-                .child(button(c, SharedString::from(format!("teams-open-{n}")), None, "Open in Teams", Look::Ghost, true).on_click(move |_, _, cx| cx.open_url(&link))));
+                .child(open_in(c, SharedString::from(format!("teams-open-{n}")), &TEAMS, "Teams", link)));
         }
         section.child(list)
     }

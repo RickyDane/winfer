@@ -9,7 +9,7 @@ use crate::model::AddPane;
 use crate::theme::{SP_1, SP_3, SP_4, T_MD, T_SM, T_XS};
 use crate::ui::code_view::{Tail, spinner};
 use super::settings_harness::WINFER_PROVIDER;
-use super::settings_integrations::{TEAMS, logo};
+use super::settings_integrations::{TEAMS, logo, open_in};
 use super::settings_kit::banner;
 use super::settings_system::{Look, button};
 use super::thread_first::NewThread;
@@ -431,14 +431,15 @@ impl Root {
         if open && (editing.is_some() || !text.is_empty()) {
             let (label, look) = if secret { ("Send anyway", Look::DangerFill) } else { ("Send", Look::Primary) };
             let (id, sent, ready) = (id.clone(), text.clone(), !text.trim().is_empty());
-            actions = actions.child(button(c, key("send"), None, label, look, ready).on_click(cx.listener(move |this, _, _, cx| {
+            actions = actions.child(button(c, key("send"), Some(IconName::Send), label, look, ready).on_click(cx.listener(move |this, _, _, cx| {
                 if ready {
                     this.teams_send(&id, sent.clone(), cx);
                 }
             })));
             let item = item.clone();
             let on = editing.is_some();
-            actions = actions.child(button(c, key("edit"), None, if on { "Undo changes" } else { "Edit" }, Look::Plain, true).on_click(cx.listener(move |this, _, window, cx| {
+            let (icon, label) = if on { (IconName::RotateCcw, "Undo changes") } else { (IconName::Pencil, "Edit") };
+            actions = actions.child(button(c, key("edit"), Some(icon), label, Look::Plain, true).on_click(cx.listener(move |this, _, window, cx| {
                 if on {
                     this.teams_edit = None;
                     cx.notify();
@@ -449,8 +450,8 @@ impl Root {
         }
         if open && (item.newer || matches!(item.step, Step::Failed(_))) || item.step == Step::ForUser {
             let id = id.clone();
-            let label = if item.step == Step::ForUser { "Draft a reply" } else { "Draft again" };
-            actions = actions.child(button(c, key("redo"), None, label, Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
+            let (icon, label) = if item.step == Step::ForUser { (IconName::Sparkles, "Draft a reply") } else { (IconName::RefreshCw, "Draft again") };
+            actions = actions.child(button(c, key("redo"), Some(icon), label, Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
                 this.teams_edit = None;
                 match teams::get().and_then(|t| t.desk(|d| d.redo(&id, now_ms()))) {
                     Some(item) => this.teams_decide(item, cx),
@@ -459,9 +460,9 @@ impl Root {
             })));
         }
         if item.step != Step::Sending {
-            let label = if item.step == Step::Draft { "Discard" } else { "Dismiss" };
+            let (icon, label) = if item.step == Step::Draft { (IconName::Trash, "Discard") } else { (IconName::X, "Dismiss") };
             let id = id.clone();
-            actions = actions.child(button(c, key("discard"), None, label, Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
+            actions = actions.child(button(c, key("discard"), Some(icon), label, Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
                 this.teams_edit = None;
                 if let Some(t) = teams::get() {
                     t.desk(|d| d.finish(&id, Done::Dismissed));
@@ -471,10 +472,10 @@ impl Root {
         }
         actions = actions.child(div().flex_1());
         if thread_link && let Some(task) = item.pane.as_ref().and_then(|p| self.home.tasks.iter().find(|t| t.panes.contains(p))).map(|t| t.id.clone()) {
-            actions = actions.child(button(c, key("thread"), None, "Open thread", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| this.open_thread(&task, None, cx))));
+            actions = actions.child(button(c, key("thread"), Some(IconName::MessageSquareText), "Open thread", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| this.open_thread(&task, None, cx))));
         }
         if let Some(link) = item.messages.last().map(Message::link) {
-            actions = actions.child(button(c, key("open"), None, "Open in Teams", Look::Ghost, true).on_click(move |_, _, cx| cx.open_url(&link)));
+            actions = actions.child(open_in(c, key("open"), &TEAMS, "Teams", link));
         }
         card.child(actions)
     }

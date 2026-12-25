@@ -49,6 +49,14 @@ pub(super) fn logo(of: &Logo, size: f32) -> AnyElement {
     img((**of).clone()).size(px(size)).flex_shrink_0().into_any_element()
 }
 
+/// "Open in Teams" with the service's logo: opens `link` there.
+pub(super) fn open_in(c: Colors, id: impl Into<ElementId>, of: &Logo, service: &str, link: String) -> Stateful<Div> {
+    crate::ui::kit::button(c, id, crate::ui::kit::Look::Ghost)
+        .child(logo(of, 14.0))
+        .child(SharedString::from(format!("Open in {service}")))
+        .on_click(move |_, _, cx| cx.open_url(&link))
+}
+
 pub(super) struct Integration {
     id: &'static str,
     label: &'static str,
