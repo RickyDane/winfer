@@ -344,7 +344,7 @@ impl Root {
         let draw: Tail = Rc::new(move |app| {
             root.update(app, |this, cx| {
                 let items = this.teams_items(Some(&panes));
-                let cards: Vec<Div> = items.iter().filter(|i| i.step != Step::Working).map(|i| this.render_teams_reply(i, false, c, cx)).collect();
+                let cards: Vec<Div> = items.iter().filter(|i| i.step != Step::Working).map(|i| this.render_teams_reply(i, false, true, c, cx)).collect();
                 (!cards.is_empty()).then(|| div().id("teams-replies").w_full().pb_2().flex().flex_col().gap(SP_3).children(cards).into_any_element())
             })
             .ok()
@@ -360,11 +360,12 @@ impl Root {
         if items.is_empty() {
             return None;
         }
-        let cards: Vec<Div> = items.iter().map(|i| self.render_teams_reply(i, panes.is_none(), c, cx)).collect();
+        let cards: Vec<Div> = items.iter().map(|i| self.render_teams_reply(i, panes.is_none(), false, c, cx)).collect();
         Some(div().id("teams-replies").flex_shrink_0().max_h(px(420.0)).overflow_y_scroll().mx_3().mt_2().flex().flex_col().gap(SP_3).children(cards).into_any_element())
     }
 
-    fn render_teams_reply(&self, item: &Item, thread_link: bool, c: Colors, cx: &mut Context<Self>) -> Div {
+    /// `inline`: part of a conversation, so without a card around it.
+    fn render_teams_reply(&self, item: &Item, thread_link: bool, inline: bool, c: Colors, cx: &mut Context<Self>) -> Div {
         let id = item.id.clone();
         let key = |what: &str| SharedString::from(format!("teams-{what}-{}", item.id));
         let editing = self.teams_edit.as_ref().filter(|(of, _)| *of == item.id).map(|(_, input)| input.clone());
@@ -388,7 +389,9 @@ impl Root {
         if item.external {
             head = head.child(div().flex_shrink_0().text_size(T_XS).text_color(c.warning).child("outside your organization"));
         }
-        let mut card = div().flex().flex_col().gap(SP_3).p(px(12.0)).rounded_lg().border_1().border_color(c.edge).bg(c.raised).child(head);
+        let mut card = div().flex().flex_col().gap(SP_3)
+            .when(!inline, |d| d.p(px(12.0)).rounded_lg().border_1().border_color(c.edge).bg(c.raised))
+            .child(head);
 
         let mut said = div().flex().flex_col().gap(SP_1).pl(SP_4).border_l_2().border_color(c.edge).text_size(T_SM).text_color(c.muted);
         for m in item.messages.iter().rev().take(3).rev() {
@@ -411,7 +414,9 @@ impl Root {
         if let Some(input) = &editing {
             card = card.child(div().rounded_md().border_1().border_color(c.edge).bg(c.panel).p_1p5().child(Textarea::new(input).appearance(false)));
         } else if !text.is_empty() {
-            card = card.child(div().rounded_md().bg(c.panel).p(px(10.0)).text_size(T_MD).text_color(c.fg).child(text.clone()));
+            let draft = div().text_size(T_MD).text_color(c.fg).child(text.clone());
+            // The line marks what exactly is sent.
+            card = card.child(if inline { draft.pl(px(12.0)).py(px(2.0)).border_l_2().border_color(c.accent) } else { draft.rounded_md().bg(c.panel).p(px(10.0)) });
         }
         let secret = desk::looks_secret(&text);
         if secret {
