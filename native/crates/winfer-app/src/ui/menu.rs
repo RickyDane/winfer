@@ -2,7 +2,7 @@
 //! the pane header's "…" menu and the worktree list. Where a menu goes is `place_menu`; one
 //! taller than the window scrolls.
 
-use crate::theme::T_XS;
+use crate::theme::{ICON_SM, blend, R_LG, R_SM, T_SM, T_XS};
 use super::commands::Command;
 use crate::ui::menu_place::{place_menu, step_row};
 use super::*;
@@ -16,7 +16,7 @@ pub(super) enum MenuItem {
     Item { label: String, hint: Option<String>, danger: bool, disabled: bool, run: MenuRun, look: ItemLook },
     /// A step that asks how: clicked, it turns in place into its choices side by side (the
     /// menu stays open); a choice runs and closes the menu.
-    Choice { label: String, danger: bool, choices: Vec<MenuChoice> },
+    Choice { label: String, danger: bool, choices: Vec<MenuChoice>, icon: Option<IconName> },
     Separator,
 }
 
@@ -184,7 +184,7 @@ impl MenuItem {
     }
 
     pub fn choice(label: impl Into<String>, choices: Vec<MenuChoice>) -> Self {
-        Self::Choice { label: label.into(), danger: false, choices }
+        Self::Choice { label: label.into(), danger: false, choices, icon: None }
     }
 
     pub fn badge(mut self, badge: Badge) -> Self {
@@ -232,13 +232,143 @@ pub(super) struct OpenMenu {
     pub _keys: Option<Subscription>,
 }
 
-const MENU_WIDTH: f32 = 240.0;
+pub(super) const MENU_WIDTH: f32 = 248.0;
 // Every row has a fixed height, so the menu's height is known before it is laid out.
 const ROW_H: f32 = 28.0;
-const SEPARATOR_H: f32 = 9.0;
-const TITLE_H: f32 = 26.0;
+const SEPARATOR_H: f32 = 11.0;
+const TITLE_H: f32 = 28.0;
+const PAD: f32 = 5.0;
 /// Padding and border, top and bottom.
-const FRAME_H: f32 = 10.0;
+const FRAME_H: f32 = 2.0 * (PAD + 1.0);
+
+/// The parts of a thread's or pane's menu, top to bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    /// Where to see it.
+    View,
+    /// The agent itself.
+    Agent,
+    /// What it changed.
+    Changes,
+    /// Its folder.
+    Files,
+    /// Putting it away, the final step last.
+    Away,
+}
+
+/// The known steps: how their label starts, their icon and group. `arrange` puts a menu's steps
+/// in this order. The longest match wins, so "Open" is only what no other entry names.
+const STEPS: &[(&str, IconName, Group)] = &[
+    ("Open", IconName::ArrowUpRight, Group::View),
+    ("Focus", IconName::ArrowUpRight, Group::View),
+    ("Open thread", IconName::MessageSquare, Group::View),
+    ("Open full thread", IconName::MessageSquare, Group::View),
+    ("Back to Main", IconName::ArrowLeft, Group::View),
+    ("Open main chat", IconName::MessageSquareText, Group::View),
+    ("Open pane", IconName::AppWindow, Group::View),
+    ("Pop out", IconName::ExternalLink, Group::View),
+    ("Show in overview", IconName::LayoutGrid, Group::View),
+    ("Show in Overview", IconName::LayoutGrid, Group::View),
+    ("Show in its workspace", IconName::LayoutDashboard, Group::View),
+    ("Show all", IconName::LayoutDashboard, Group::View),
+    ("Zoom", IconName::Maximize2, Group::View),
+    ("Restore tile", IconName::Minimize2, Group::View),
+    ("Split right", IconName::Columns2, Group::View),
+    ("Fold back into thread", IconName::Undo2, Group::View),
+    ("Remove from group", IconName::Unlink, Group::View),
+    ("Approve", IconName::Check, Group::Agent),
+    ("Decline", IconName::CircleX, Group::Agent),
+    ("Interrupt", IconName::CircleStop, Group::Agent),
+    ("Restart agent", IconName::RotateCw, Group::Agent),
+    ("Change model", IconName::Cpu, Group::Agent),
+    ("Rename", IconName::Pencil, Group::Agent),
+    ("Reset name", IconName::RotateCcw, Group::Agent),
+    ("Pane note", IconName::StickyNote, Group::Agent),
+    ("Show changes", IconName::Diff, Group::Changes),
+    ("Open its review", IconName::GitPullRequest, Group::Changes),
+    ("Merge", IconName::GitMerge, Group::Changes),
+    ("Open in code editor", IconName::Code, Group::Files),
+    ("Reveal", IconName::FolderOpen, Group::Files),
+    ("Open worktree", IconName::FolderOpen, Group::Files),
+    ("Show worktree", IconName::FolderOpen, Group::Files),
+    ("Show in Explorer", IconName::FolderOpen, Group::Files),
+    ("Show in file manager", IconName::FolderOpen, Group::Files),
+    ("Browse files", IconName::FolderOpen, Group::Files),
+    ("Copy", IconName::Copy, Group::Files),
+    ("Settle", IconName::CircleCheck, Group::Away),
+    ("Move out of settled", IconName::Undo2, Group::Away),
+    ("Archive", IconName::Archive, Group::Away),
+    ("Restore from archive", IconName::ArchiveRestore, Group::Away),
+    ("Discard worktree", IconName::Trash, Group::Away),
+    ("Remove", IconName::Trash, Group::Away),
+    ("Delete", IconName::Trash, Group::Away),
+    ("Forget", IconName::Trash, Group::Away),
+    ("Close", IconName::Close, Group::Away),
+    // Only in the workspace, worktree and machine menus, which keep their own order.
+    ("New", IconName::Plus, Group::View),
+    ("New worktree", IconName::GitBranch, Group::View),
+    ("New workspace", IconName::FolderPlus, Group::View),
+    ("Open a shell here", IconName::SquareTerminal, Group::View),
+    ("Open terminal", IconName::SquareTerminal, Group::View),
+    ("Open an agent here", IconName::Bot, Group::View),
+    ("Resume", IconName::RotateCw, Group::View),
+    ("Show branches", IconName::GitBranch, Group::View),
+    ("Hide branches", IconName::GitBranch, Group::View),
+    ("Give every new agent a worktree", IconName::FolderGit2, Group::View),
+    ("Stop giving new agents a worktree", IconName::FolderGit2, Group::View),
+    ("Show its browser", IconName::Globe, Group::View),
+    ("Machine details", IconName::Server, Group::View),
+    ("Notifications", IconName::Bell, Group::View),
+    ("Update", IconName::CircleArrowUp, Group::View),
+    ("Select", IconName::ListChecks, Group::View),
+];
+
+/// The entry of `STEPS` for a label, matched by whole words.
+fn step_of(label: &str) -> Option<usize> {
+    let starts = |key: &str| label.strip_prefix(key).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
+    (0..STEPS.len()).filter(|&i| starts(STEPS[i].0)).max_by_key(|&i| STEPS[i].0.len())
+}
+
+/// Gives the known steps their icons (one set by hand stays). For menus of actions, not for
+/// pickers whose labels are names.
+pub(super) fn with_icons(mut items: Vec<MenuItem>) -> Vec<MenuItem> {
+    for item in &mut items {
+        match item {
+            MenuItem::Item { label, look, .. } if look.badge.is_none() => {
+                look.badge = step_of(label).map(|i| Badge::Icon(Icon::new(STEPS[i].1)));
+            }
+            MenuItem::Choice { label, icon, .. } if icon.is_none() => *icon = step_of(label).map(|i| STEPS[i].1),
+            _ => {}
+        }
+    }
+    items
+}
+
+/// A thread's or pane's menu in its one layout, wherever it opens and whatever added the steps:
+/// the groups in order with a line between them, every step with its icon.
+pub(super) fn arrange(items: Vec<MenuItem>) -> Vec<MenuItem> {
+    // A step not listed goes at the end of the agent's own.
+    let unknown = STEPS.iter().rposition(|s| s.2 == Group::Agent).unwrap_or(0);
+    let mut steps: Vec<(usize, MenuItem)> = items
+        .into_iter()
+        .filter_map(|item| match &item {
+            MenuItem::Item { label, .. } | MenuItem::Choice { label, .. } => Some((step_of(label).unwrap_or(unknown), item)),
+            MenuItem::Separator => None,
+        })
+        .collect();
+    steps.sort_by_key(|(at, _)| (STEPS[*at].2 as usize, *at));
+    let mut out = Vec::new();
+    let mut last = None;
+    for (at, item) in steps {
+        let group = STEPS[at].2;
+        if last.is_some_and(|l| l != group) {
+            out.push(MenuItem::Separator);
+        }
+        last = Some(group);
+        out.push(item);
+    }
+    with_icons(out)
+}
 
 /// Separators only between groups: none first, last or twice in a row.
 pub(super) fn tidy(items: Vec<MenuItem>) -> Vec<MenuItem> {
@@ -312,29 +442,36 @@ impl Root {
         let viewport = window.viewport_size();
         let height = menu.items.iter().map(|i| if matches!(i, MenuItem::Separator) { SEPARATOR_H } else { ROW_H }).sum::<f32>() + if menu.title.is_some() { TITLE_H } else { 0.0 } + FRAME_H;
         let at = place_menu((menu.at.x / px(1.0), menu.at.y / px(1.0)), (MENU_WIDTH, height), (viewport.width / px(1.0), viewport.height / px(1.0)));
-        let mut list = div().id("context-menu").absolute().left(px(at.x)).top(px(at.y)).w(px(MENU_WIDTH)).max_h(px(at.max_h)).overflow_y_scroll().track_scroll(&menu.scroll).flex().flex_col().rounded_lg().border_1().border_color(c.edge).bg(c.raised).p(px(4.0))
+        let mut list = div().id("context-menu").absolute().left(px(at.x)).top(px(at.y)).w(px(MENU_WIDTH)).max_h(px(at.max_h)).overflow_y_scroll().track_scroll(&menu.scroll).flex().flex_col().rounded(R_LG).border_1().border_color(c.edge).bg(c.raised).p(px(PAD)).shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         if let Some(title) = &menu.title {
-            list = list.child(div().h(px(TITLE_H)).flex_shrink_0().px_2().py_1().text_size(T_XS).text_color(c.subtle).truncate().child(title.clone()));
+            list = list.child(div().h(px(TITLE_H)).flex_shrink_0().flex().items_center().px_2().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.muted).child(div().min_w_0().truncate().child(title.clone())));
         }
+        // With icons in the menu, the labels line up: a row without one keeps its place free.
+        let column = menu.items.iter().any(|i| matches!(i, MenuItem::Item { look: ItemLook { badge: Some(_), .. }, .. } | MenuItem::Choice { icon: Some(_), .. }));
         for (i, item) in menu.items.iter().enumerate() {
+            let active = menu.active == Some(i);
             list = match item {
-                MenuItem::Separator => list.child(div().my(px((SEPARATOR_H - 1.0) / 2.0)).h(px(1.0)).flex_shrink_0().bg(c.border)),
+                MenuItem::Separator => list.child(div().my(px((SEPARATOR_H - 1.0) / 2.0)).mx_2().h(px(1.0)).flex_shrink_0().bg(c.border)),
                 MenuItem::Item { label, hint, danger, disabled, look, .. } => {
                     let off = *disabled;
-                    let badge = look.badge.clone().map(|b| menu_badge(c, b));
+                    let badge = look.badge.clone().map(|b| match b {
+                        Badge::Icon(icon) => row_icon(c, icon, *danger, active),
+                        b => menu_badge(c, b),
+                    });
+                    let badge = badge.or_else(|| column.then(|| div().size(px(16.0)).flex_shrink_0()));
                     let tip = look.tip.clone();
                     let checked = look.checked;
                     list.child(
-                        div().id(("menu-item", i)).h(px(ROW_H)).flex_shrink_0().flex().items_center().gap_2().rounded_md().px_2().text_xs()
+                        div().id(("menu-item", i)).h(px(ROW_H)).flex_shrink_0().flex().items_center().gap_2().rounded(R_SM).px_2().text_size(T_SM)
                             .text_color(if *danger { c.danger } else { c.fg })
                             .when(off, |d| d.opacity(0.4))
-                            .when(menu.active == Some(i), |d| d.bg(c.hover))
+                            .when(active, |d| d.bg(row_fill(c, *danger)))
                             .when(!off, |d| d.cursor_pointer().on_mouse_move(cx.listener(move |this, _, _, cx| this.hover_menu_row(i, cx))))
                             .when_some(badge, |d, b| d.child(b))
-                            .child(div().flex_1().truncate().child(label.clone()))
-                            .when_some(hint.clone(), |d, h| d.child(div().text_size(T_XS).text_color(c.subtle).child(h)))
+                            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                            .when_some(hint.clone(), |d, h| d.child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(h)))
                             .when(checked, |d| d.child(Icon::new(IconName::Check).size(px(12.0)).flex_shrink_0().text_color(c.accent)))
                             .when_some(tip, |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -345,7 +482,7 @@ impl Root {
                             })),
                     )
                 }
-                MenuItem::Choice { label, danger, choices } if menu.choosing == Some(i) => {
+                MenuItem::Choice { choices, .. } if menu.choosing == Some(i) => {
                     // The step turned into its choices, side by side, in its own place.
                     let mut row = div().id(("menu-item", i)).h(px(ROW_H)).flex_shrink_0().flex().items_center().gap_1();
                     for (k, choice) in choices.iter().enumerate() {
@@ -353,7 +490,7 @@ impl Root {
                         let color = if choice.danger { c.danger } else { c.fg };
                         let on = menu.active == Some(i) && menu.choice == k;
                         row = row.child(
-                            div().id(SharedString::from(format!("menu-choice-{i}-{k}"))).flex_1().min_w_0().h(px(26.0)).flex().items_center().justify_center().rounded_md().border_1()
+                            div().id(SharedString::from(format!("menu-choice-{i}-{k}"))).flex_1().min_w_0().h(px(26.0)).flex().items_center().justify_center().rounded(R_SM).border_1()
                                 .border_color(if choice.danger { Hsla { a: 0.4, ..c.danger } } else { c.edge })
                                 .bg(if choice.danger { Hsla { a: 0.08, ..c.danger } } else { c.panel })
                                 .when(on, |d| d.border_color(color))
@@ -369,17 +506,20 @@ impl Root {
                                 .child(div().truncate().child(choice.label.clone())),
                         );
                     }
-                    let _ = (label, danger);
                     list.child(row)
                 }
-                MenuItem::Choice { label, danger, .. } => list.child(
-                    div().id(("menu-item", i)).h(px(ROW_H)).flex_shrink_0().flex().items_center().gap_2().rounded_md().px_2().text_xs()
+                MenuItem::Choice { label, danger, icon, .. } => list.child(
+                    div().id(("menu-item", i)).h(px(ROW_H)).flex_shrink_0().flex().items_center().gap_2().rounded(R_SM).px_2().text_size(T_SM)
                         .text_color(if *danger { c.danger } else { c.fg })
                         .cursor_pointer()
-                        .when(menu.active == Some(i), |d| d.bg(c.hover))
+                        .when(active, |d| d.bg(row_fill(c, *danger)))
                         .on_mouse_move(cx.listener(move |this, _, _, cx| this.hover_menu_row(i, cx)))
-                        .child(div().flex_1().truncate().child(label.clone()))
-                        .child(Icon::new(IconName::ChevronRight).size(px(11.0)).text_color(c.subtle))
+                        .when(column, |d| d.child(match icon {
+                            Some(icon) => row_icon(c, Icon::new(*icon), *danger, active),
+                            None => div().size(px(16.0)).flex_shrink_0(),
+                        }))
+                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .child(Icon::new(IconName::ChevronRight).size(px(12.0)).flex_shrink_0().text_color(c.subtle))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(m) = this.menu.as_mut() {
                                 m.press(i);
@@ -401,6 +541,18 @@ impl Root {
                 .into_any_element(),
         )
     }
+}
+
+/// The active row's fill, mixed from the menu's own surface: `c.hover` hardly differs from it in
+/// the dark themes.
+fn row_fill(c: Colors, danger: bool) -> Hsla {
+    if danger { c.soft(c.danger) } else { blend(c.raised, c.fg, if c.light { 0.07 } else { 0.1 }) }
+}
+
+/// A row's plain icon: quiet until the row is active, red for a step that removes something.
+fn row_icon(c: Colors, icon: Icon, danger: bool, active: bool) -> Div {
+    let color = if danger { c.danger } else if active { c.fg } else { c.muted };
+    div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().child(icon.size(ICON_SM).text_color(color))
 }
 
 /// The 16px badge before a row: a monogram tile in the workspace's colour, like the sidebar's cards.
@@ -455,6 +607,28 @@ mod tests {
         m.key("left");
         assert_eq!(m.choosing, None);
         assert!(m.key("a").is_none());
+    }
+
+    #[test]
+    fn a_threads_menu_has_one_order_whatever_added_its_steps() {
+        let step = |l: &str| MenuItem::run(l, |_, _, _| {});
+        let items = super::arrange(vec![
+            step("Open thread"), step("Archive"), step("Rename…"), MenuItem::Separator, step("Something new"), step("Interrupt"), step("Merge into main…"), step("Show changes"),
+            MenuItem::choice("Copy", Vec::new()), step("Open in code editor"), step("Close").danger(), MenuItem::Separator, step("Settle"), step("Open api's pane"),
+        ]);
+        let labels: Vec<&str> = items
+            .iter()
+            .map(|i| match i {
+                MenuItem::Item { label, .. } | MenuItem::Choice { label, .. } => label.as_str(),
+                MenuItem::Separator => "-",
+            })
+            .collect();
+        assert_eq!(labels, [
+            "Open api's pane", "Open thread", "-", "Interrupt", "Rename…", "Something new", "-", "Show changes", "Merge into main…", "-", "Open in code editor", "Copy", "-", "Settle", "Archive", "Close",
+        ]);
+        // Whole words only, and the most specific entry.
+        assert!(super::step_of("Openrouter").is_none());
+        assert_eq!(super::step_of("Open worktree in Finder").map(|i| super::STEPS[i].0), Some("Open worktree"));
     }
 
     #[test]

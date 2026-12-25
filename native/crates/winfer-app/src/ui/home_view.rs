@@ -1405,6 +1405,27 @@ impl Root {
                 self.home_drill(&t.id, Some(pane), cx);
             }
         }
+        // `WINFER_NATIVE_MENU=1`: the right-click menu of that task's thread, its first pane given a
+        // worktree; `1/Copy` with that step showing its choices.
+        if let Ok(want) = std::env::var("WINFER_NATIVE_MENU")
+            && let (n, step) = want.split_once('/').unwrap_or((want.as_str(), ""))
+            && let Some(t) = super::home::find_task(&self.home.tasks, &serde_json::json!(n)).cloned()
+        {
+            self.update_state(cx, |s| {
+                if let Some(p) = t.panes.first().and_then(|p| s.pane_mut(p)) {
+                    p.worktree = Some(crate::model::WorktreeInfo { repo: "/tmp".into(), path: "/tmp/demo".into(), branch: "fix/login-flake".into(), base: "main".into() });
+                }
+            });
+            let item = self.threads(cx).items.into_iter().find(|i| matches!(&i.kind, super::threads::ThreadKind::Task { task_id, .. } if *task_id == t.id));
+            if let Some(item) = item {
+                let (title, items) = self.thread_menu(&item, cx);
+                self.open_menu(point(px(150.0), px(120.0)), title, items, cx);
+                if let Some(m) = self.menu.as_mut() {
+                    m.choosing = m.items.iter().position(|i| matches!(i, MenuItem::Choice { label, .. } if label == step));
+                    m.active = m.choosing.or(Some(1));
+                }
+            }
+        }
     }
 
     /// What winfer starts on: always the start page (the welcome screen of the last project),

@@ -1345,14 +1345,10 @@ impl Root {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let mut items = this.task_menu(&t_more, shown_more.as_deref(), cx);
                         if let Some(settle) = this.task_settle_menu_item(&t_more.id, t_more.stage.open(), cx) {
-                            let insert_at = items
-                                .iter()
-                                .rposition(|i| matches!(i, super::menu::MenuItem::Separator))
-                                .unwrap_or(items.len());
-                            items.insert(insert_at, settle);
+                            items.push(settle);
                         }
                         let at = window.mouse_position();
-                        this.open_menu(at, None, items, cx);
+                        this.open_menu(at, None, super::menu::arrange(items), cx);
                     }))
                     .child(Icon::new(IconName::Ellipsis).size(px(14.0))),
             )

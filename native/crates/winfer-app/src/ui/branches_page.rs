@@ -1058,7 +1058,7 @@ impl Root {
                     let pick = pick.clone();
                     move |this, _: &ClickEvent, _, cx| this.toggle_branch_pick(pick.clone(), cx)
                 }),
-                cx.listener(move |this, e: &ClickEvent, _, cx| this.open_menu(e.position(), None, items.clone(), cx)),
+                cx.listener(move |this, e: &ClickEvent, _, cx| this.open_menu(e.position(), None, super::menu::with_icons(items.clone()), cx)),
                 cx.listener(move |this, _: &ClickEvent, window, cx| this.delete_branch_picks(vec![pick.clone()], window, cx)),
                 cx,
             );
@@ -1084,7 +1084,7 @@ impl Root {
                     let pick = pick.clone();
                     move |this, _: &ClickEvent, _, cx| this.toggle_branch_pick(pick.clone(), cx)
                 }),
-                cx.listener(move |this, e: &ClickEvent, _, cx| this.open_menu(e.position(), None, items.clone(), cx)),
+                cx.listener(move |this, e: &ClickEvent, _, cx| this.open_menu(e.position(), None, super::menu::with_icons(items.clone()), cx)),
                 cx.listener(move |this, _: &ClickEvent, window, cx| this.delete_branch_picks(vec![pick.clone()], window, cx)),
                 cx,
             );
@@ -1159,7 +1159,7 @@ impl Root {
                     let pick = pick.clone();
                     move |this, _: &ClickEvent, _, cx| this.toggle_branch_pick(pick.clone(), cx)
                 }),
-                cx.listener(move |this, e: &ClickEvent, _, cx| this.open_menu(e.position(), None, items.clone(), cx)),
+                cx.listener(move |this, e: &ClickEvent, _, cx| this.open_menu(e.position(), None, super::menu::with_icons(items.clone()), cx)),
                 cx.listener(move |this, _: &ClickEvent, window, cx| this.delete_branch_picks(vec![pick.clone()], window, cx)),
                 cx,
             );

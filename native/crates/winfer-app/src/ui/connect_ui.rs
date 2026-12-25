@@ -2422,7 +2422,7 @@ impl Root {
                 .cursor_pointer().hover(move |d| d.bg(c.hover))
                 .hoverable_tooltip(move |_, cx| card.open(cx))
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                    let items = this.machine_menu(&peer, None);
+                    let items = super::menu::with_icons(this.machine_menu(&peer, None));
                     if ready && !items.is_empty() {
                         this.open_menu(e.position(), None, items, cx);
                     } else {
