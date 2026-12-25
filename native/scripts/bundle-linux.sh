@@ -10,6 +10,8 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 OUT="target/bundle"
 STAGE="$OUT/linux-${TARGET%%-*}"
 ARCHIVE="$OUT/winfer-native_${VERSION}_linux-${TARGET%%-*}.tar.gz"
+# sherpa-onnx's libraries, checked by SHA-256 (speech recognition for transcripts).
+. scripts/sherpa-onnx.sh "$TARGET"
 cargo build --release -p winfer-app --bin winfer-native --target "$TARGET"
 rm -rf "$STAGE" "$ARCHIVE" && mkdir -p "$STAGE"
 install -m 755 "target/$TARGET/release/winfer-native" "$STAGE/winfer"

@@ -313,6 +313,8 @@ impl Serve {
                 "role": e.role,
                 "text": e.text,
                 "state": e.state,
+                "input": e.input,
+                "output": e.output,
                 "from_model": e.from_model,
                 "from_actual": e.from_actual,
                 "to_model": e.to_model,
@@ -504,13 +506,17 @@ impl Serve {
                     self.saved.transcript.push(Entry { role: "assistant".into(), text, ..Default::default() });
                 }
             },
-            Ev::ToolStart { id, name, title, .. } => {
+            Ev::ToolStart { id, name, title, input } => {
                 let text = format!("{name}\t{title}");
+                let input = crate::media::only_shows(&name).then_some(input);
                 match self.tools.get(&id).copied() {
-                    Some(i) if i < self.saved.transcript.len() => self.saved.transcript[i].text = text,
+                    Some(i) if i < self.saved.transcript.len() => {
+                        self.saved.transcript[i].text = text;
+                        self.saved.transcript[i].input = input;
+                    }
                     _ => {
                         self.tools.insert(id, self.saved.transcript.len());
-                        self.saved.transcript.push(Entry { role: "tool".into(), text, state: Some("done".into()), ..Default::default() });
+                        self.saved.transcript.push(Entry { role: "tool".into(), text, state: Some("done".into()), input, ..Default::default() });
                     }
                 }
             }
@@ -518,6 +524,10 @@ impl Serve {
                 if let Some(&i) = self.tools.get(&id) {
                     if let Some(entry) = self.saved.transcript.get_mut(i) {
                         entry.state = Some(if ok { "done" } else { "failed" }.into());
+                        // The reply names the chat's copy of the picture or page.
+                        if entry.input.is_some() {
+                            entry.output = Some(output.clone());
+                        }
                     }
                     if !ok {
                         let snippet = output.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();

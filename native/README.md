@@ -33,6 +33,7 @@ Done:
 - [x] Shell: title bar, sidebar, tiles, gutters, pane drag and drop, zoom, archive, overview
 - [x] Agent status from hooks and output; worktree per pane
 - [x] Browser panel: tabs with favicons, address bar, screencast, input; phone view and page resize handles, console, element picker, agent cursor, undock into its own window
+- [x] Background transcripts (`ui/transcripts_ui.rs`, `winfer_core::transcripts`): ⇧⌘L (Ctrl+Shift+Alt+K) starts and stops, on-device recognition through the wake listener on macOS and with a downloaded speech model (Parakeet v3, 672 MB, `wake/local.rs`, `wake/speech_model.rs`) on Windows and Linux, summaries, chats and threads from them, Jarvis's `transcripts` and `transcribe` tools, and the phone (`transcripts.call` in docs/mobile/protocol.md), which can record too. `WINFER_NATIVE_VIEW=transcripts:demo` shows made-up ones, `WINFER_NATIVE_SPEECH_MODEL=1` the model's download on macOS
 - [x] Command bus and full keymap (user overrides honored), command palette, shortcut sheet
 - [x] winfer MCP tools for agents: `list_panes`, `read_pane`, `send_to_pane`, `spawn_agent`, `open_url`, `notify_user`,
   `ask_user` (dialog), `bg` notes. Exercised end to end through `mcp-stdio` except `open_url` and `ask_user`
@@ -142,8 +143,8 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_CONNECT_SELECT=first|<machine name>|@me|@pair` (with `WINFER_NATIVE_LAYER=settings:connect`): Settings → WinferConnect opens on that machine; `WINFER_NATIVE_CONNECT_CARD=1` also draws its hover card there; `WINFER_NATIVE_MACHINE_FILTER=<machine name>`: the sidebar shows that machine's threads (and its strip)
 - `WINFER_NATIVE_WORKSPACE=<dir>`: opens a workspace for this folder at launch
 - `WINFER_NATIVE_VIEW=start|workspace|overview|home|branches`: starts in this view instead of the start page;
-  `branches:remote`, `branches:prs` open that tab of the Branches page, `branches:select` picks two local branches
-- `WINFER_NATIVE_PR_DEMO=1`: made-up pull requests for the branches shown (sidebar, Branches page)
+  `branches:remote`, `branches:prs`, `branches:pipelines` open that tab of the Branches page, `branches:select` picks two local branches
+- `WINFER_NATIVE_PR_DEMO=1`: made-up pull requests for the branches shown (sidebar, Branches page), and pipeline runs of the provider the project's remote is on (Branches page)
 - `WINFER_NATIVE_VOICE=<state>`: shows voice mode's strip (Home's composer) or title bar pill (any other view) in that state with made-up content, without a microphone or a voice: `listening`, `partial`, `transcribing`, `thinking`, `speaking`, `followup`, `interrupted`, `muted`, `offer`, `nospeech`, `error`, `denied`, `modemenu` (listening with the mode menu open)
 - `WINFER_NATIVE_VOICE_LEVEL=sine|<dBFS>`: the voice strip's and pill's wave follow a made-up level instead of the microphone (listening) or the spoken voice (speaking): `sine` swells and falls like speech, a number (e.g. `-20`) holds that level. Combine with `WINFER_NATIVE_VOICE=listening` or `speaking`.
 - `WINFER_NATIVE_LAYER=keys:<shortcut id>,…`: runs those shortcuts in order once the agents are detected; extra

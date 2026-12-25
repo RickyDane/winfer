@@ -159,7 +159,7 @@ impl Segmenter {
 
     /// The utterance is over; `None` when the recognizer made no words of it (or `Released` if
     /// it had barged in over playback).
-    fn finish(&mut self) -> Option<Action> {
+    pub(super) fn finish(&mut self) -> Option<Action> {
         let s = self.segment.take()?;
         self.since = Some(0.0);
         let text = s.said();

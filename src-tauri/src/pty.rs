@@ -377,13 +377,13 @@ fn plain_args(provider_id: &str) -> Vec<String> {
     }
 }
 
-/// Claude Code's limits on a single tool result, lowered from its defaults (30k characters of
-/// shell output, 25k tokens per file read or MCP result): tool output is most of an agent's
-/// context, and the biggest results are a few percent of calls but almost a third of the tokens.
-/// Over the limit, shell output is cut and an oversized read fails asking for an offset and
-/// limit. `winfer code` passes them on to the Claude Code it runs.
-const OUTPUT_CAPS: [(&str, &str); 3] = [
-    ("BASH_MAX_OUTPUT_LENGTH", "15000"),
+/// Claude Code's limits on a single file read or MCP result, lowered from its default of 25k
+/// tokens: tool output is most of an agent's context, and the biggest results are a few percent
+/// of calls but almost a third of the tokens. An oversized read fails asking for an offset and
+/// limit. `winfer code` passes them on to the Claude Code it runs. Shell output keeps Claude
+/// Code's own limit (30k characters): over it, the agent gets only a ~2 KB preview and reads the
+/// rest with more calls.
+const OUTPUT_CAPS: [(&str, &str); 2] = [
     ("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "12000"),
     ("MAX_MCP_OUTPUT_TOKENS", "15000"),
 ];
@@ -1235,14 +1235,14 @@ mod tests {
     #[test]
     fn output_caps_leave_the_users_own_alone() {
         let none = HashMap::new();
-        assert_eq!(output_caps("claude", &none).len(), 3);
-        assert_eq!(output_caps("winfer", &none).len(), 3);
+        assert_eq!(output_caps("claude", &none).len(), 2);
+        assert_eq!(output_caps("winfer", &none).len(), 2);
         assert!(output_caps("codex", &none).is_empty());
         // Windows environment names ignore case.
-        let own = HashMap::from([("Bash_Max_Output_Length".to_string(), "50000".to_string())]);
+        let own = HashMap::from([("Max_Mcp_Output_Tokens".to_string(), "50000".to_string())]);
         let caps = output_caps("claude", &own);
-        assert_eq!(caps.len(), 2);
-        assert!(caps.iter().all(|(k, _)| k != "BASH_MAX_OUTPUT_LENGTH"));
+        assert_eq!(caps.len(), 1);
+        assert!(caps.iter().all(|(k, _)| k != "MAX_MCP_OUTPUT_TOKENS"));
     }
 
     #[test]

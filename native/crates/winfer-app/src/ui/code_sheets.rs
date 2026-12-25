@@ -373,8 +373,11 @@ impl CodeView {
                 this.set_sheet(None, cx);
             })).child(div().flex_1().child("Same as the main model")).when(main, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent))));
         }
+        if st.models_loading() {
+            return out.child(crate::ui::model_skeleton::model_skeleton(c, "sheet-skeleton", 6, 34.0)).into_any_element();
+        }
         if models.is_empty() {
-            return out.child(dim(c, "No models listed yet. They appear once the session has started.")).into_any_element();
+            return out.child(dim(c, "No models available.")).into_any_element();
         }
         for (backend, label) in BACKENDS {
             let list: Vec<&ModelInfo> = models.iter().filter(|m| backend_of(&m.spec).map(|b| b.0) == Some(backend) && !is_fast(&m.spec)).collect();

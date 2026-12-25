@@ -17,11 +17,11 @@ use crate::model::{AppState, Pane};
 const REFRESH: Duration = Duration::from_secs(120);
 /// After a failure (offline, signed out, another host), the wait before asking again.
 const RETRY: Duration = Duration::from_secs(600);
-const GH_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const GH_TIMEOUT: Duration = Duration::from_secs(20);
 /// `az` is a Python program: its first start takes many seconds on a slow or virus-scanned disk.
-const AZ_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const AZ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Branches nobody opens a pull request from: a fork's `main` must not mark a thread on ours.
-const SHARED_BRANCHES: [&str; 3] = ["main", "master", "develop"];
+pub(super) const SHARED_BRANCHES: [&str; 3] = ["main", "master", "develop"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PrState {
@@ -77,18 +77,67 @@ fn rollup(items: &[serde_json::Value]) -> Option<Checks> {
     if items.is_empty() { None } else { Some(if running { Checks::Running } else { Checks::Passed }) }
 }
 
+/// What a pull request's author still has to answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Waiting {
+    ChangesRequested,
+    Comments,
+}
+
+/// The colour a pull request's link takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tone {
+    Merged,
+    /// Merge conflicts or failed checks.
+    Blocked,
+    /// Waiting on its author.
+    Waiting,
+    Plain,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Checked {
     number: u64,
     #[serde(default)]
     status_check_rollup: Vec<serde_json::Value>,
+    #[serde(default)]
+    mergeable: String,
+    #[serde(default)]
+    review_decision: Option<String>,
 }
 
-/// What `gh pr list --json number,statusCheckRollup` printed: each pull request's checks.
-fn parse_checks(json: &str) -> Option<HashMap<u64, Checks>> {
+/// What `gh pr list --json number,statusCheckRollup,mergeable,reviewDecision` printed.
+fn parse_checks(json: &str) -> Option<HashMap<u64, Checked>> {
     let listed: Vec<Checked> = serde_json::from_str(json).ok()?;
-    Some(listed.into_iter().filter_map(|l| Some((l.number, rollup(&l.status_check_rollup)?))).collect())
+    Some(listed.into_iter().map(|l| (l.number, l)).collect())
+}
+
+/// The open pull requests' comments, which `gh pr list` can't tell are resolved.
+const COMMENTS_QUERY: &str = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number author{login} comments(last:1){nodes{author{login __typename}}} reviewThreads(last:50){nodes{isResolved comments(last:1){nodes{author{login __typename}}}}}}}}}";
+
+/// From [`COMMENTS_QUERY`]'s answer: the pull requests where someone else had the last word, in
+/// an unresolved review thread (true) or only in the conversation (false). Bots don't count.
+fn parse_comments(json: &str) -> Option<HashMap<u64, bool>> {
+    let answer: serde_json::Value = serde_json::from_str(json).ok()?;
+    let nodes = answer["data"]["repository"]["pullRequests"]["nodes"].as_array()?;
+    Some(
+        nodes
+            .iter()
+            .filter_map(|pr| {
+                let author = &pr["author"]["login"];
+                let other = |comments: &serde_json::Value| {
+                    let by = &comments["nodes"][0]["author"];
+                    by["login"].is_string() && by["login"] != *author && by["__typename"] != "Bot"
+                };
+                let thread = pr["reviewThreads"]["nodes"].as_array().is_some_and(|t| t.iter().any(|t| t["isResolved"] == false && other(&t["comments"])));
+                if !thread && !other(&pr["comments"]) {
+                    return None;
+                }
+                Some((pr["number"].as_u64()?, thread))
+            })
+            .collect(),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,9 +149,40 @@ pub(super) struct Pr {
     /// Its checks, as GitHub sums them up; None when it has none or they couldn't be read
     /// (only open pull requests are asked).
     pub checks: Option<Checks>,
+    /// It can't merge as it is (only known of open ones).
+    pub conflicts: bool,
+    pub waiting: Option<Waiting>,
     pub branch: String,
     /// Opened from a fork.
     fork: bool,
+}
+
+impl Pr {
+    fn running(&self) -> bool {
+        matches!(self.state, PrState::Open | PrState::Draft)
+    }
+
+    pub fn tone(&self) -> Tone {
+        match self.state {
+            PrState::Merged => Tone::Merged,
+            PrState::Closed => Tone::Plain,
+            _ if self.conflicts || self.checks == Some(Checks::Failed) => Tone::Blocked,
+            _ if self.waiting.is_some() => Tone::Waiting,
+            _ => Tone::Plain,
+        }
+    }
+
+    /// Why it has that colour, and how its checks stand.
+    pub fn notes(&self) -> Vec<&'static str> {
+        if !self.running() {
+            return Vec::new();
+        }
+        let waiting = self.waiting.map(|w| match w {
+            Waiting::ChangesRequested => "changes requested",
+            Waiting::Comments => "unanswered comments",
+        });
+        self.conflicts.then_some("merge conflicts").into_iter().chain(waiting).chain(self.checks.map(Checks::word)).collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -135,7 +215,7 @@ fn parse_prs(json: &str) -> Option<Vec<Pr>> {
                     _ if l.is_draft => PrState::Draft,
                     _ => PrState::Open,
                 };
-                Pr { number: l.number, url: l.url, title: l.title, state, checks: None, branch: l.head_ref_name, fork: l.is_cross_repository }
+                Pr { number: l.number, url: l.url, title: l.title, state, checks: None, conflicts: false, waiting: None, branch: l.head_ref_name, fork: l.is_cross_repository }
             })
             .collect(),
     )
@@ -143,15 +223,15 @@ fn parse_prs(json: &str) -> Option<Vec<Pr>> {
 
 /// An Azure DevOps repository, as its remote names it.
 #[derive(Debug, PartialEq, Eq)]
-struct AzureRepo {
-    org: String,
-    project: String,
-    repo: String,
+pub(super) struct AzureRepo {
+    pub org: String,
+    pub project: String,
+    pub repo: String,
 }
 
 /// The Azure DevOps repository a git remote points at, over https or ssh, on dev.azure.com or the
 /// older visualstudio.com; None for any other host.
-fn azure_repo(remote: &str) -> Option<AzureRepo> {
+pub(super) fn azure_repo(remote: &str) -> Option<AzureRepo> {
     // `git@host:path` is ssh's short form of a URL.
     let short = || remote.split_once(':').map(|(host, path)| format!("ssh://{host}/{path}"));
     let url = if remote.contains("://") { remote.to_string() } else { short()? };
@@ -191,7 +271,7 @@ pub(super) fn azure_web(remote: &str) -> Option<(String, String)> {
 }
 
 impl AzureRepo {
-    fn org_url(&self) -> String {
+    pub fn org_url(&self) -> String {
         format!("https://dev.azure.com/{}", self.org)
     }
 
@@ -215,6 +295,10 @@ struct AzureListed {
     source_ref_name: String,
     #[serde(default)]
     fork_source: Option<serde_json::Value>,
+    #[serde(default)]
+    merge_status: Option<String>,
+    #[serde(default)]
+    reviewers: Option<Vec<serde_json::Value>>,
 }
 
 /// What `az repos pr list` printed; None when it isn't that.
@@ -236,6 +320,9 @@ fn parse_azure_prs(json: &str, at: &AzureRepo) -> Option<Vec<Pr>> {
                     title: l.title.unwrap_or_default(),
                     state,
                     checks: None,
+                    conflicts: matches!(state, PrState::Open | PrState::Draft) && l.merge_status.as_deref() == Some("conflicts"),
+                    // A reviewer's vote: -5 waiting for the author, -10 rejected.
+                    waiting: l.reviewers.iter().flatten().any(|r| r["vote"].as_i64().is_some_and(|v| v < 0)).then_some(Waiting::ChangesRequested),
                     branch: l.source_ref_name.strip_prefix("refs/heads/")?.to_string(),
                     fork: l.fork_source.is_some(),
                 })
@@ -322,8 +409,9 @@ pub(super) fn demo_pr(row: &str) -> Option<Pr> {
     }
     let n = row.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
     let checks = [Some(Checks::Passed), Some(Checks::Running), Some(Checks::Failed), None][(n % 4) as usize];
-    let state = if n % 3 == 0 { PrState::Draft } else { PrState::Open };
-    Some(Pr { number: 400 + n % 100, url: "https://github.com/".into(), title: "Demo".into(), state, checks, branch: String::new(), fork: false })
+    let state = [PrState::Draft, PrState::Open, PrState::Open, PrState::Merged][(n / 4 % 4) as usize];
+    let waiting = (n % 4 == 1).then_some(Waiting::Comments);
+    Some(Pr { number: 400 + n % 100, url: "https://github.com/".into(), title: "Demo".into(), state, checks, conflicts: false, waiting, branch: String::new(), fork: false })
 }
 
 /// `WINFER_NATIVE_PR_DEMO=1` (debug builds): made-up pull requests from `branches`, for the
@@ -342,7 +430,7 @@ pub(super) fn demo_prs(branches: &[&str]) -> Option<Vec<Pr>> {
                 let title = b.rsplit('/').next().unwrap_or(b).replace('-', " ");
                 let mut chars = title.chars();
                 let title: String = chars.next().map(|f| f.to_uppercase().chain(chars).collect()).unwrap_or_default();
-                Pr { number: 412 - i as u64 * 7, url: "https://github.com/".into(), title, state: states[i % 5], checks: checks[i % 5], branch: b.to_string(), fork: false }
+                Pr { number: 412 - i as u64 * 7, url: "https://github.com/".into(), title, state: states[i % 5], checks: checks[i % 5], conflicts: false, waiting: (i % 5 == 0).then_some(Waiting::ChangesRequested), branch: b.to_string(), fork: false }
             })
             .collect(),
     )
@@ -412,7 +500,7 @@ pub(super) fn list(root: &str) -> Result<Vec<Pr>, String> {
 }
 
 /// Where `origin` points, else the first remote there is.
-fn remote_url(root: &str) -> Option<String> {
+pub(super) fn remote_url(root: &str) -> Option<String> {
     let git = |args: &[&str]| winfer_backend::worktree::git_with_timeout(std::path::Path::new(root), args, GH_TIMEOUT).ok();
     git(&["remote", "get-url", "origin"]).or_else(|| git(&["remote", "get-url", git(&["remote"])?.lines().next()?]))
 }
@@ -422,18 +510,29 @@ pub(super) fn github(root: &str, args: &[&str]) -> Result<String, String> {
     run(root, "gh", args, &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1")], GH_TIMEOUT)
 }
 
-/// `gh pr list`, then the open ones' checks (asked apart: a list with every check of 200 pull
-/// requests is slow and big, and without checks the links still show).
+/// `gh pr list`, then the open ones' checks, conflicts and reviews (asked apart: a list with every
+/// check of 200 pull requests is slow and big, and without them the links still show), then their
+/// comments.
 fn list_github(root: &str) -> Result<Vec<Pr>, String> {
     let gh = |args: &[&str]| github(root, args);
     let listed = gh(&["pr", "list", "--state", "all", "--limit", "200", "--json", "number,url,title,state,isDraft,headRefName,isCrossRepository"])?;
     let mut prs = parse_prs(&listed).ok_or("gh printed no list of pull requests")?;
-    if prs.iter().any(|p| matches!(p.state, PrState::Open | PrState::Draft))
-        && let Some(checks) = gh(&["pr", "list", "--state", "open", "--limit", "100", "--json", "number,statusCheckRollup"]).ok().as_deref().and_then(parse_checks)
-    {
-        for pr in &mut prs {
-            pr.checks = checks.get(&pr.number).copied();
-        }
+    let Some(host) = prs.iter().find(|p| p.running()).and_then(|p| url::Url::parse(&p.url).ok()?.host_str().map(str::to_string)) else { return Ok(prs) };
+    let checked = gh(&["pr", "list", "--state", "open", "--limit", "100", "--json", "number,statusCheckRollup,mergeable,reviewDecision"]).ok().as_deref().and_then(parse_checks).unwrap_or_default();
+    // `gh` fills `{owner}` and `{repo}` from the checkout, but not the host.
+    let query = format!("query={COMMENTS_QUERY}");
+    let comments = gh(&["api", "graphql", "--hostname", &host, "-f", &query, "-F", "owner={owner}", "-F", "name={repo}"]).ok().as_deref().and_then(parse_comments).unwrap_or_default();
+    for pr in prs.iter_mut().filter(|p| p.running()) {
+        let found = checked.get(&pr.number);
+        let review = found.and_then(|c| c.review_decision.as_deref());
+        pr.checks = found.and_then(|c| rollup(&c.status_check_rollup));
+        pr.conflicts = found.is_some_and(|c| c.mergeable == "CONFLICTING");
+        pr.waiting = if review == Some("CHANGES_REQUESTED") {
+            Some(Waiting::ChangesRequested)
+        } else {
+            // A remark under an approved one asks for nothing.
+            comments.get(&pr.number).filter(|&&thread| thread || review != Some("APPROVED")).map(|_| Waiting::Comments)
+        };
     }
     Ok(prs)
 }
@@ -469,7 +568,7 @@ fn text(out: Vec<u8>) -> String {
 
 /// Runs `program` from the login PATH in `root` and returns what it printed, or why there's
 /// nothing. Blocks.
-fn run(root: &str, program: &str, args: &[&str], env: &[(&str, &str)], timeout: Duration) -> Result<String, String> {
+pub(super) fn run(root: &str, program: &str, args: &[&str], env: &[(&str, &str)], timeout: Duration) -> Result<String, String> {
     let path = winfer_backend::env::find_command(program).ok_or_else(|| format!("{program} isn't installed or not on the PATH"))?;
     let mut cmd = std::process::Command::new(path);
     cmd.args(args)
@@ -591,14 +690,46 @@ mod tests {
             {"number":6,"statusCheckRollup":[]},
             {"number":7}
         ]"#).unwrap();
-        assert_eq!(checks.get(&1), Some(&Checks::Passed));
-        assert_eq!(checks.get(&2), Some(&Checks::Running));
-        assert_eq!(checks.get(&3), Some(&Checks::Failed));
-        assert_eq!(checks.get(&4), Some(&Checks::Running));
-        assert_eq!(checks.get(&5), Some(&Checks::Failed));
-        assert_eq!(checks.get(&6), None, "no checks, no colour");
-        assert_eq!(checks.get(&7), None);
-        assert_eq!(parse_checks("gh: not signed in"), None);
+        let sum = |n| rollup(&checks[&n].status_check_rollup);
+        assert_eq!(sum(1), Some(Checks::Passed));
+        assert_eq!(sum(2), Some(Checks::Running));
+        assert_eq!(sum(3), Some(Checks::Failed));
+        assert_eq!(sum(4), Some(Checks::Running));
+        assert_eq!(sum(5), Some(Checks::Failed));
+        assert_eq!(sum(6), None, "no checks");
+        assert_eq!(sum(7), None);
+        assert!(parse_checks("gh: not signed in").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_colour_says_merged_blocked_or_waiting_on_the_author() {
+        let mut pr = parse_prs(LISTED).unwrap().remove(1);
+        assert_eq!(pr.tone(), Tone::Plain);
+        pr.waiting = Some(Waiting::Comments);
+        assert_eq!(pr.tone(), Tone::Waiting);
+        pr.conflicts = true;
+        assert_eq!(pr.tone(), Tone::Blocked, "before waiting");
+        assert_eq!(pr.notes(), ["merge conflicts", "unanswered comments"]);
+        pr.state = PrState::Merged;
+        assert_eq!(pr.tone(), Tone::Merged);
+        assert!(pr.notes().is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn comments_wait_on_the_author_until_answered_or_resolved() {
+        let by = |login: &str, kind: &str| serde_json::json!({ "nodes": [{ "author": { "login": login, "__typename": kind } }] });
+        let pr = |number: u64, last: serde_json::Value, threads: Vec<(bool, &str)>| {
+            let threads: Vec<_> = threads.into_iter().map(|(resolved, who)| serde_json::json!({ "isResolved": resolved, "comments": by(who, "User") })).collect();
+            serde_json::json!({ "number": number, "author": { "login": "me" }, "comments": last, "reviewThreads": { "nodes": threads } })
+        };
+        let nodes = [
+            pr(1, by("me", "User"), vec![(false, "rev")]),
+            pr(2, by("rev", "User"), vec![(true, "rev"), (false, "me")]),
+            pr(3, by("ci", "Bot"), vec![(true, "rev")]),
+        ];
+        let answer = serde_json::json!({ "data": { "repository": { "pullRequests": { "nodes": nodes } } } });
+        assert_eq!(parse_comments(&answer.to_string()), Some(HashMap::from([(1, true), (2, false)])));
+        assert_eq!(parse_comments("gh: not signed in"), None);
     }
 
     #[::core::prelude::v1::test]

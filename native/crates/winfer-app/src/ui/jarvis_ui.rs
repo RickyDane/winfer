@@ -1045,6 +1045,7 @@ mod tests {
         tools.extend(super::super::schedule::agent_tools());
         tools.extend(super::super::memory_ui::agent_tools());
         tools.extend(super::super::observe_ui::agent_tools());
+        tools.extend(super::super::transcripts_ui::agent_tools());
         tools.extend(super::super::desktop_ui::agent_tools());
         tools.extend(super::super::proactive_ui::agent_tools());
         tools.extend(super::super::voice_tools::agent_tools());

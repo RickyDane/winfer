@@ -248,7 +248,7 @@ pub fn pick(state: &CodeState, answered: usize, n: usize, typed: &str) -> Option
 
 /// The protocol extensions this desktop answers (`welcome.features`, docs/mobile/protocol.md
 /// "Features"). A phone hides what a machine doesn't list, so older desktops keep working.
-pub const PHONE_FEATURES: [&str; 10] = ["pr", "mode", "ultracode", "start.worktree", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs"];
+pub const PHONE_FEATURES: [&str; 11] = ["pr", "mode", "ultracode", "start.worktree", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts"];
 
 /// One question of a form as the phone's `request.form` lists it.
 pub fn form_question(header: &str, question: &str, options: &[(&str, &str)], multi: bool) -> Value {

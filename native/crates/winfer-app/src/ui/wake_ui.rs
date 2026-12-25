@@ -30,6 +30,8 @@ struct Wanted {
     /// The quiet that ends a request.
     pause: std::time::Duration,
     continuous: bool,
+    /// For a transcript (`transcripts_ui`): it hears everything, whatever the listening mode.
+    recording: bool,
 }
 
 #[derive(Default)]
@@ -60,16 +62,27 @@ impl Root {
         }
         let muted = self.desktop_prefs(cx).muted;
         crate::voice::mic::set_muted(muted);
+        // Its last sentence is still on its way; `Ended` comes next.
+        if self.transcripts.stopping() {
+            return;
+        }
+        let recording = self.transcripts.recording();
         let mode = self.listen_mode(cx);
-        // Muted always wins; a call or screen sharing holds it back too.
-        let on = !muted && wake::supported() && mode != Mode::Push && self.listen_held().is_none();
+        // Muted always wins; a call or screen sharing holds it back too, unless the user has it
+        // transcribed.
+        let on = !muted && if recording { wake::can_record() } else { wake::supported() && mode != Mode::Push && self.listen_held().is_none() };
         let input_device = self.state.read(cx).rest.get("voice").and_then(|v| v["inputDevice"].as_str()).map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
-        let wanted = Wanted { phrase: self.wake_phrase(cx), language: self.speech_language(cx), input_device, pause: self.end_pause(cx), continuous: mode == Mode::Continuous };
+        let wanted = Wanted { phrase: self.wake_phrase(cx), language: self.speech_language(cx), input_device, pause: if recording { super::transcripts_ui::PAUSE } else { self.end_pause(cx) }, continuous: recording || mode == Mode::Continuous, recording };
         if !on || self.wake.failed.as_ref().is_some_and(|f| *f != wanted) {
             self.wake.failed = None;
         }
         let want = (on && self.wake.failed.is_none()).then_some(wanted);
         if want == self.wake.running {
+            return;
+        }
+        // A recording that failed is still writing down what it heard: its `Ended` ends the
+        // transcript, and would count as an old listener's after the epoch changes.
+        if recording && self.wake.failed.is_some() && self.wake.failed == self.wake.running {
             return;
         }
         self.wake.epoch += 1;
@@ -96,13 +109,14 @@ impl Root {
         }
         crate::dictation::set_context(&self.speech_terms(cx));
         self.warm_acks(cx);
-        wake::start(&wanted.phrase, wanted.language, wanted.input_device.as_deref(), wanted.pause, wanted.continuous, tx);
+        wake::start(&wanted.phrase, wanted.language, wanted.input_device.as_deref(), wanted.pause, wanted.continuous, wanted.recording, tx);
+        let recording = wanted.recording;
         self.wake.running = Some(wanted);
         self.wake.state = WakeState::Starting;
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(ev) = rx.recv().await {
                 let ended = ev == Event::Ended;
-                if this.update_in(cx, |this, window, cx| this.on_wake(epoch, ev, window, cx)).is_err() {
+                if this.update_in(cx, |this, window, cx| this.on_wake(epoch, recording, ev, window, cx)).is_err() {
                     wake::stop();
                     break;
                 }
@@ -114,8 +128,15 @@ impl Root {
         .detach();
     }
 
-    fn on_wake(&mut self, epoch: u64, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
+    /// `recording`: the listener was started for a transcript.
+    fn on_wake(&mut self, epoch: u64, recording: bool, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         if epoch != self.wake.epoch {
+            // Replaced (muted, another microphone): what it heard last still belongs to the transcript.
+            if let Event::Utterance(u) = &ev
+                && recording
+            {
+                self.transcript_add(u, cx);
+            }
             return;
         }
         // Development aid: follow the listener in the terminal.
@@ -163,11 +184,19 @@ impl Root {
             Event::Request(text) => self.wake_request(Some(text), window, cx),
             Event::Utterance(u) => {
                 self.wake.barged = false;
-                self.listen_heard(u, cx);
+                if recording {
+                    self.transcript_heard(u, cx);
+                } else {
+                    self.listen_heard(u, cx);
+                }
             }
             Event::Error(text) => {
                 self.wake.failed = self.wake.running.clone();
-                self.voice_failed("Couldn’t listen", text, cx);
+                if recording {
+                    self.toast_err("Transcribing stopped", text, cx);
+                } else {
+                    self.voice_failed("Couldn’t listen", text, cx);
+                }
             }
             Event::Ended => {
                 // Not stopped by us (that changes the epoch first): it gave up.
@@ -176,9 +205,26 @@ impl Root {
                 self.wake.state = WakeState::Off;
                 self.wake.woke = false;
                 self.wake.barged = false;
+                if recording {
+                    self.transcribing_ended(cx);
+                }
             }
         }
         cx.notify();
+    }
+
+    /// The listener that's running does so for a transcript.
+    pub(super) fn wake_recording(&self) -> bool {
+        self.wake.running.as_ref().is_some_and(|w| w.recording)
+    }
+
+    /// Why the listener hears nothing for now, if it's paused.
+    pub(super) fn wake_paused(&self) -> Option<String> {
+        match &self.wake.state {
+            WakeState::Paused(why) if why.is_empty() => Some("winfer is using the microphone for something else".into()),
+            WakeState::Paused(why) => Some(why.clone()),
+            _ => None,
+        }
     }
 
     /// "Try again" in the strip: a listener that gave up is started anew.
@@ -237,7 +283,8 @@ impl Root {
             let tip = format!("Not listening on its own: {why}");
             return Some(badge(c, "Paused".into(), tip, c.subtle, c.warning, cx));
         }
-        let running = self.wake.running.as_ref()?;
+        // A transcript has its own badge.
+        let running = self.wake.running.as_ref().filter(|w| !w.recording)?;
         let (phrase, continuous) = (running.phrase.clone(), running.continuous);
         let (label, tip, color, dot) = match &self.wake.state {
             WakeState::Off => return None,

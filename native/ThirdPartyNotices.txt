@@ -486,6 +486,12 @@ VOICES AND PRONUNCIATION DATA
 - de_DE-thorsten-medium (rhasspy/piper-voices): CC0 1.0, Thorsten-Voice, from the CC0 rdh base.
 - en_US-ljspeech-medium (rhasspy/piper-voices): public domain, trained from scratch on LJ Speech.
 
+SPEECH MODEL (Windows and Linux, downloaded on request from the Transcripts page)
+
+- Parakeet TDT 0.6B v3 by NVIDIA, https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3: CC BY 4.0,
+  https://creativecommons.org/licenses/by/4.0/. Converted to ONNX and quantized to 8 bits by the
+  sherpa-onnx project, https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8
+
 ------------------------------------------------------------------------------
 
 ipa-dict (German pronunciations), https://github.com/open-dict-data/ipa-dict

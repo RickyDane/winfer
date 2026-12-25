@@ -17,7 +17,8 @@
       "stats",
       "changes",
       "usage.accounts",
-      "push.prefs"
+      "push.prefs",
+      "transcripts"
     ],
     "welcome": {
       "t": "welcome",
@@ -36,7 +37,8 @@
         "stats",
         "changes",
         "usage.accounts",
-        "push.prefs"
+        "push.prefs",
+        "transcripts"
       ],
       "pushCategories": [
         "needs",

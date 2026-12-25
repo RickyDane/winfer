@@ -13,7 +13,7 @@
 use crate::theme::{H_BTN, H_BTN_SM, H_NAV, ICON, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, T_MD, T_SM, T_XS};
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Stage, TaskMode};
-use super::menu::{Badge, MenuChoice, MenuItem};
+use super::menu::{Badge, MenuChoice, MenuItem, arrange, with_icons};
 use super::model_badge::{ModelBadge, model_badge, pane_mark};
 use super::review::ReviewStatus;
 use super::threads::{self, LifecycleBucket, ThreadItem, ThreadKind, ThreadModel, ThreadStatus};
@@ -347,7 +347,7 @@ pub fn move_item<T>(items: &mut Vec<T>, from: usize, index: usize) {
     items.insert(index.min(items.len()), item);
 }
 
-fn reveal_label() -> &'static str {
+pub(super) fn reveal_label() -> &'static str {
     if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show in Explorer" }
 }
 
@@ -636,10 +636,10 @@ impl Root {
     }
 }
 
-/// What a pull request link says about itself: its icon, the colour of its checks (muted when
-/// unknown, merged or closed) and its tooltip.
+/// What a pull request link says about itself: its icon, its colour (green merged, red blocked,
+/// orange waiting on its author, else muted) and its tooltip.
 pub(super) fn pr_look(pr: &super::pull_requests::Pr, c: Colors) -> (AnyElement, Hsla, String) {
-    use super::pull_requests::{Checks, PrState};
+    use super::pull_requests::{PrState, Tone};
     let size = px(11.0);
     let icon = match pr.state {
         PrState::Draft => Icon::new(crate::assets::AppIcon::PrDraft).size(size).into_any_element(),
@@ -647,20 +647,20 @@ pub(super) fn pr_look(pr: &super::pull_requests::Pr, c: Colors) -> (AnyElement, 
         PrState::Merged => Icon::new(IconName::GitMerge).size(size).into_any_element(),
         PrState::Closed => Icon::new(IconName::GitPullRequestClosed).size(size).into_any_element(),
     };
-    let color = match pr.checks {
-        Some(Checks::Passed) => c.success,
-        Some(Checks::Running) => c.warning,
-        Some(Checks::Failed) => c.danger,
-        None => c.muted,
+    let color = match pr.tone() {
+        Tone::Merged => c.success,
+        Tone::Blocked => c.danger,
+        Tone::Waiting => c.warning,
+        Tone::Plain => c.muted,
     };
     let kind = if pr.state == PrState::Draft { "draft pull request".to_string() } else { format!("{} pull request", pr.state.word()) };
-    let checks = pr.checks.map(|k| format!(" · {}", k.word())).unwrap_or_default();
-    let tip = format!("Open {kind} #{}{checks}: {}", pr.number, pr.title);
+    let notes: String = pr.notes().iter().map(|n| format!(" · {n}")).collect();
+    let tip = format!("Open {kind} #{}{notes}: {}", pr.number, pr.title);
     (icon, color, tip)
 }
 
-/// "#123" top right on a row (mockup `.r1 .prl`): no frame, its colour shows the checks; opens it in
-/// the browser panel.
+/// "#123" top right on a row (mockup `.r1 .prl`): no frame, its colour shows how it stands; opens it
+/// in the browser panel.
 fn pr_chip(row: &str, pr: super::pull_requests::Pr, c: Colors, mono: SharedString, cx: &mut Context<Root>) -> Stateful<Div> {
     let (icon, color, tip) = pr_look(&pr, c);
     let draft = pr.state == super::pull_requests::PrState::Draft;
@@ -1203,7 +1203,7 @@ impl Root {
             let restart = pane.id.clone();
             let resumable = (pane.session_id.is_some() && provider.is_some_and(|p| !p.resume_session_args.is_empty()))
                 || provider.is_some_and(|p| !p.resume_args.is_empty());
-            items.push(MenuItem::run("Restart agent (resume session)", move |this, _, cx| {
+            items.push(MenuItem::run("Restart agent", move |this, _, cx| {
                 this.update_state(cx, |s| {
                     if let Some(p) = s.pane_mut(&restart) {
                         p.resume = resumable;
@@ -1211,7 +1211,7 @@ impl Root {
                     }
                 });
                 this.restart_pane(&restart, cx);
-            }));
+            }).tip(resumable.then(|| "Starts the agent again and resumes its session".into())));
             if provider.is_some_and(|p| p.model_arg.is_some()) {
                 items.push(MenuItem::commands("Change model…", vec![Command::Focus(target.clone()), Command::Overlay { overlay: Overlay::Model, provider: None }]));
             }
@@ -1229,8 +1229,10 @@ impl Root {
                 items.push(editor);
                 let (reveal, path, branch) = (wt.path.clone(), wt.path.clone(), wt.branch.clone());
                 items.push(MenuItem::run(reveal_label(), move |_, _, _| reveal_path(&reveal)));
-                items.push(MenuItem::run("Copy worktree path", move |this, _, cx| this.copy_with_toast(path.clone(), cx)));
-                items.push(MenuItem::run("Copy branch name", move |this, _, cx| this.copy_with_toast(branch.clone(), cx)));
+                items.push(MenuItem::choice("Copy", vec![
+                    MenuChoice::new("Worktree path", move |this, _, cx| this.copy_with_toast(path.clone(), cx)).tip(wt.path.clone()),
+                    MenuChoice::new("Branch name", move |this, _, cx| this.copy_with_toast(branch.clone(), cx)).tip(wt.branch.clone()),
+                ]));
             }
             None => {
                 items.push(editor);
@@ -1359,10 +1361,9 @@ impl Root {
     pub(super) fn thread_menu(&self, item: &ThreadItem, cx: &App) -> (Option<String>, Vec<MenuItem>) {
         let (title, mut items) = self.thread_menu_base(item, cx);
         if let Some(settle) = self.settle_menu_item(item).filter(|_| !items.is_empty()) {
-            items.push(MenuItem::Separator);
             items.push(settle);
         }
-        (title, items)
+        (title, arrange(items))
     }
 
     fn thread_menu_base(&self, item: &ThreadItem, cx: &App) -> (Option<String>, Vec<MenuItem>) {
@@ -1763,7 +1764,7 @@ impl Root {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    let items = this.pane_menu(&menu_pane, cx);
+                    let items = arrange(this.pane_menu(&menu_pane, cx));
                     let title = menu_pane.worktree.as_ref().map_or(menu_pane.cwd.clone(), |t| t.branch.clone());
                     this.open_menu(e.position, Some(title), items, cx);
                 }),
@@ -2257,14 +2258,14 @@ impl Root {
                         }))
                         .when_some(local_ws.clone(), |d, ws| {
                             d.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                let items = this.workspace_menu(&ws, cx);
+                                let items = with_icons(this.workspace_menu(&ws, cx));
                                 this.open_menu(e.position, Some(ws.root_dir.clone()), items, cx);
                             }))
                         })
                         .when_some(remote_ws.filter(|_| machine.as_ref().is_some_and(|m| m.1)), |d, rw| {
                             let title = sec.name.clone();
                             d.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                let items = this.machine_menu(&rw.peer, Some(&rw.workspace));
+                                let items = with_icons(this.machine_menu(&rw.peer, Some(&rw.workspace)));
                                 this.open_menu(e.position, Some(title.clone()), items, cx);
                             }))
                         })
@@ -2486,14 +2487,18 @@ impl Root {
             .tooltip(move |window, cx| Tooltip::new(settings_tip.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(None), window, cx)))
             .child(Icon::new(crate::assets::AppIcon::Gear).size(crate::theme::ICON_SM));
-        let connect_button = icon_button("connect-button")
-            .tooltip(move |window, cx| Tooltip::new("WinferConnect").build(window, cx))
-            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(Some("connect".into())), window, cx)))
-            .child(Icon::new(IconName::Network).size(ICON_SM));
+        let has_connected_machines = crate::connect::get()
+            .is_some_and(|connect| connect.status().peers.iter().any(|p| p.link.via.is_some()));
+        let connect_button = has_connected_machines.then(|| {
+            icon_button("connect-button")
+                .tooltip(move |window, cx| Tooltip::new("WinferConnect").build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(Some("connect".into())), window, cx)))
+                .child(Icon::new(IconName::Network).size(ICON_SM))
+        });
         let logo = img(LOGO.clone()).size(H_BTN).flex_shrink_0().rounded(R_MD).object_fit(ObjectFit::Cover);
         if rail {
             return div().flex().flex_col().items_center().gap_1().py_2()
-                .child(logo).children(update_button).child(connect_button).child(settings_button);
+                .child(logo).children(update_button).children(connect_button).child(settings_button);
         }
         // Three equal-width icon buttons (mockup `.foot .icons`).
         let strip_button = move |id: &'static str| icon_button(id).flex_1().w_auto();
@@ -2540,7 +2545,7 @@ impl Root {
                     .children(update_button.map(|b| b.ml(SP_3)))
                     .child(div().flex_1())
                     .child(theme_button)
-                    .child(connect_button)
+                    .children(connect_button)
                     .child(settings_button),
             )
     }
@@ -2627,7 +2632,7 @@ impl Root {
                     }
                 }))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    let items = this.workspace_menu(&menu_ws, cx);
+                    let items = with_icons(this.workspace_menu(&menu_ws, cx));
                     this.open_menu(e.position, Some(menu_ws.root_dir.clone()), items, cx);
                 }))
                 .child(monogram_tile(&ws.name))

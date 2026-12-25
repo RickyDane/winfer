@@ -735,6 +735,8 @@ impl Root {
         if self.updates.installing.is_some() {
             return;
         }
+        // (Restarting now takes this machine's turn in "Update all" with it.)
+        self.connect.updates.then_here = false;
         let admin = if cfg!(windows) { "Windows asks for administrator permission, then " } else { "" };
         self.toast(format!("Downloading winfer {}… {admin}it restarts once it's installed", a.version), cx);
         let version = a.version.clone();
@@ -1095,8 +1097,12 @@ impl Root {
         if latest.is_none() {
             return row.into_any_element();
         }
-        row.right(button(c, "own-update-install", Some(IconName::Download), "Install and restart", Look::Primary, true).h(crate::theme::H_BTN_SM)
-            .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))).into_any_element()
+        let next = self.updates_here_next();
+        let install = button(c, "own-update-install", Some(IconName::Download), if next { "Install now" } else { "Install and restart" }, if next { Look::Plain } else { Look::Primary }, true).h(crate::theme::H_BTN_SM)
+            .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)));
+        row.right(div().flex().items_center().gap_2()
+            .when(next, |d| d.child(div().text_size(T_SM).text_color(c.accent).child("After the other machines")))
+            .child(install)).into_any_element()
     }
 
     /// Settings → Updates: the status with its action, the release channel and the release notes.

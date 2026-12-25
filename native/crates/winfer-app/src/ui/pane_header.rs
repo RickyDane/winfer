@@ -7,7 +7,7 @@ use super::model_badge::pane_mark;
 use super::super::code_view::dot_spinner;
 use super::commands::{Command, PaneRef};
 use super::home::{HomeTask, TaskMode};
-use super::menu::MenuItem;
+use super::menu::{MENU_WIDTH, MenuItem, arrange};
 use super::orchestration::{format_cost, format_tokens};
 use super::review::DiffStats;
 use super::thread_overview::thread_merge_targets;
@@ -670,7 +670,7 @@ impl Root {
             }
             items.push(MenuItem::command("Archive", Command::Archive { target: target.clone(), restore: false }));
         }
-        items.push(MenuItem::command("Close", Command::Close(target)));
+        items.push(MenuItem::command("Close", Command::Close(target)).danger());
         items
     }
 
@@ -1364,8 +1364,8 @@ impl Root {
                 let menu_pane = (*pane).clone();
                 button(format!("menu-{id}"), IconName::Ellipsis, "More".into()).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    let items = this.header_menu(&menu_pane);
-                    let at = point(e.position().x - px(240.0), e.position().y + px(10.0));
+                    let items = arrange(this.header_menu(&menu_pane));
+                    let at = point(e.position().x - px(MENU_WIDTH), e.position().y + px(10.0));
                     this.open_menu(at, None, items, cx);
                 }))
             }
@@ -1391,8 +1391,8 @@ impl Root {
                         zoomed,
                         cx,
                     );
-                    let at = point(e.position().x - px(240.0), e.position().y + px(10.0));
-                    this.open_menu(at, None, items, cx);
+                    let at = point(e.position().x - px(MENU_WIDTH), e.position().y + px(10.0));
+                    this.open_menu(at, None, arrange(items), cx);
                 }))
             }
         };

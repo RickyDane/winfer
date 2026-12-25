@@ -9,7 +9,7 @@ type EventCallback = extern "C" fn(*mut c_void, i32, u64, *const c_char);
 type LevelCallback = extern "C" fn(*mut c_void, f32, f32) -> i32;
 
 unsafe extern "C" {
-    fn wf_wake_start(ctx: *mut c_void, on_event: EventCallback, on_level: LevelCallback, phrase: *const c_char, device: *const c_char);
+    fn wf_wake_start(ctx: *mut c_void, on_event: EventCallback, on_level: LevelCallback, phrase: *const c_char, device: *const c_char, recording: bool);
     fn wf_wake_stop();
     fn wf_wake_pause(paused: bool);
     fn wf_wake_cue();
@@ -23,10 +23,22 @@ struct Listener {
     twice: bool,
     pause: std::time::Duration,
     continuous: bool,
+    /// Transcribing: what was being said when the microphone closes counts.
+    recording: bool,
     ears: parking_lot::Mutex<Ears>,
 }
 
 impl Listener {
+    /// While transcribing, hands over the sentence the microphone closed on.
+    fn flush(&self) {
+        if self.recording {
+            let said = self.ears.lock().flush();
+            if let Some(a) = said {
+                self.act(a);
+            }
+        }
+    }
+
     fn act(&self, action: Action) {
         let ev = match action {
             Action::Woke(request) => {
@@ -68,16 +80,19 @@ extern "C" fn on_event(ctx: *mut c_void, kind: i32, task: u64, text: *const c_ch
             }
         }
         1 => {
+            l.flush();
             *l.ears.lock() = Ears::new(&l.phrase, l.pause, l.twice, l.continuous);
             let _ = l.tx.try_send(Event::Waiting);
         }
         2 => {
+            l.flush();
             let _ = l.tx.try_send(Event::Paused(text));
         }
         3 => {
             let _ = l.tx.try_send(Event::Error(text));
         }
         _ => {
+            l.flush();
             let _ = l.tx.try_send(Event::Ended);
             // Swift calls `ended` exactly once per listener, after which it drops the context.
             drop(unsafe { Box::from_raw(ctx as *mut Listener) });
@@ -114,16 +129,16 @@ extern "C" fn on_level(ctx: *mut c_void, rms: f32, secs: f32) -> i32 {
     }
 }
 
-pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, continuous: bool, tx: async_channel::Sender<Event>) {
+pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, continuous: bool, recording: bool, tx: async_channel::Sender<Event>) {
     crate::voice::mic::meter_native_captures();
     crate::dictation::set_language(language);
     let c_phrase = CString::new(phrase.replace('\0', "")).unwrap_or_default();
     let device = input_device.and_then(|d| CString::new(d).ok());
     let twice = language == crate::dictation::AUTO;
     let ears = parking_lot::Mutex::new(Ears::new(phrase, pause, twice, continuous));
-    let ctx = Box::into_raw(Box::new(Listener { tx, phrase: phrase.to_string(), twice, pause, continuous, ears })) as *mut c_void;
+    let ctx = Box::into_raw(Box::new(Listener { tx, phrase: phrase.to_string(), twice, pause, continuous, recording, ears })) as *mut c_void;
     // Swift copies the strings before returning.
-    unsafe { wf_wake_start(ctx, on_event, on_level, c_phrase.as_ptr(), device.as_ref().map_or(std::ptr::null(), |d| d.as_ptr())) };
+    unsafe { wf_wake_start(ctx, on_event, on_level, c_phrase.as_ptr(), device.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()), recording) };
 }
 
 pub fn stop() {

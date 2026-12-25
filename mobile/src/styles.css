@@ -652,3 +652,15 @@ html[data-nav="tab"]::view-transition-old(root),html[data-nav="tab"]::view-trans
 .media-card {padding:8px 0}
 .media-big {position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.92);display:grid;place-items:center;touch-action:pinch-zoom}
 .media-big img {max-width:100%;max-height:100%;object-fit:contain}
+/* transcripts */
+.recdot {width:9px;height:9px;margin:0 4px;border-radius:50%;background:var(--bad);flex:none;animation:recdot 1.8s ease-in-out infinite}
+@keyframes recdot {50% {opacity:.35}}
+@media (prefers-reduced-motion:reduce) {.recdot {animation:none}}
+.said {padding:8px 18px 14px;display:flex;flex-direction:column;gap:12px;-webkit-user-select:text;user-select:text}
+.said p {font-size:15px;line-height:1.5;overflow-wrap:anywhere}
+.said time {display:block;font:11.5px var(--mono);color:var(--subtle);margin-bottom:2px}
+.said .now {color:var(--subtle)}
+.summary {padding:10px 18px 14px}
+.foot.two {flex-direction:row}.foot.two .btn {flex:1;padding:0 10px}
+.field.txt {height:auto;min-height:50px;padding:12px 14px;font:15px var(--font)}
+.field.txt textarea {flex:1;min-width:0;resize:none;line-height:1.45}

@@ -320,11 +320,11 @@ impl Root {
     }
 
     /// The favourite models, shared with WinferCode's own picker.
-    fn welcome_favorites(&self, cx: &App) -> Vec<String> {
+    pub(super) fn welcome_favorites(&self, cx: &App) -> Vec<String> {
         self.state.read(cx).rest.get("codeWeb").and_then(|v| v["favModels"].as_array()).map_or(Vec::new(), |a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
     }
 
-    fn toggle_welcome_favorite(&mut self, spec: &str, cx: &mut Context<Self>) {
+    pub(super) fn toggle_welcome_favorite(&mut self, spec: &str, cx: &mut Context<Self>) {
         let mut favs = self.welcome_favorites(cx);
         match favs.iter().position(|f| f == spec) {
             Some(at) => {
@@ -535,6 +535,23 @@ impl Root {
             self.welcome.attachments.push((att, thumb));
         }
         cx.notify();
+    }
+
+    /// The start page with `file` (called `name`) in the task box, for the user to add what they
+    /// want to know. WinferCode takes it as an attachment; the others get its path.
+    pub(super) fn start_page_about(&mut self, name: &str, file: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_start_page(cx);
+        let input = self.welcome_input(window, cx);
+        let draft = if self.welcome_provider(cx) == "winfer" {
+            self.attach_welcome_paths(&[file.into()], cx);
+            format!("About the attached transcript “{name}”: ")
+        } else {
+            format!("About the transcript “{name}” in {file}: ")
+        };
+        input.update(cx, |i, cx| {
+            i.set_value(draft, window, cx);
+            i.focus(window, cx);
+        });
     }
 
     fn pick_welcome_files(&mut self, cx: &mut Context<Self>) {
@@ -776,6 +793,7 @@ impl Root {
                 let picker = &self.welcome.picker;
                 let panel = ModelPanel {
                     models: &catalog,
+                    loading: models_loading,
                     current: &effective_owned,
                     favorites: &favorites,
                     query: search.read(cx).value().trim().to_lowercase(),
@@ -843,7 +861,7 @@ impl Root {
                     .when(is_default, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent))),
             );
             if models_loading && filtered.is_empty() {
-                list = list.child(div().px_2p5().py_2().text_size(px(11.5)).text_color(c.subtle).child(format!("Loading {selected_name} models…")));
+                list = list.child(crate::ui::model_skeleton::model_skeleton(c, "wm-skeleton", 4, 30.0));
             }
             for (i, m) in filtered.into_iter().enumerate() {
                 let on = self.welcome.model.as_deref() == Some(m.id.as_str());

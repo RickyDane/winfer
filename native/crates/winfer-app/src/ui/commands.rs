@@ -86,6 +86,8 @@ pub enum Command {
     BrowserFocusUrl,
     BrowserPick,
     LiveVoice,
+    /// Starts or stops transcribing in the background.
+    Transcribe,
     CheckUpdates,
     DownloadUpdate,
     ShowUpdates,
@@ -221,7 +223,7 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     add("Mod+Shift+O", Some("Ctrl+Shift+Alt+O"), "Overview of all threads".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Toggle)));
     add("Mod+Shift+P", Some("Ctrl+Shift+Alt+P"), "Panes of this project".into(), "Workspaces", false, None, fixed(C::WorkspaceTab));
     add("Mod+Shift+Y", Some("Ctrl+Shift+Alt+Y"), "Archived sessions".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Archive))));
-    add("Mod+Shift+G", Some("Ctrl+Shift+Alt+G"), "Git: branches, worktrees & pull requests".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Branches))));
+    add("Mod+Shift+G", Some("Ctrl+Shift+Alt+G"), "Git: branches, worktrees, pull requests & pipelines".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Branches))));
     add("Mod+Shift+A", Some("Ctrl+Shift+Alt+A"), "Archive or restore pane".into(), "Threads and panes", false, None, fixed(C::ToggleArchiveFocused));
     let overlay = |overlay| C::Overlay { overlay, provider: None };
     add("Mod+O", None, "Session progress".into(), "Threads and panes", false, None, fixed(overlay(Overlay::Progress)));
@@ -246,6 +248,7 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     }
     add("Mod+K", None, "Command palette".into(), "App", false, None, fixed(C::Palette(None)));
     add("Mod+Alt+V", Some("Ctrl+Shift+Alt+V"), "Live voice conversation".into(), "App", false, None, fixed(C::LiveVoice));
+    add("Mod+Shift+L", Some("Ctrl+Shift+Alt+K"), "Transcribe in the background: start or stop".into(), "App", false, None, fixed(C::Transcribe));
     add("Mod+B", None, "Toggle sidebar".into(), "App", false, None, fixed(C::ToggleSidebar));
     add("Mod+Shift+B", Some("Ctrl+Shift+Alt+B"), "Toggle browser".into(), "App", false, None, fixed(C::ToggleBrowser));
     add("Ctrl+`", None, "Toggle side terminal".into(), "App", false, None, fixed(C::SidePanel { panel: SidePanel::Terminal, show: false }));
@@ -947,7 +950,7 @@ impl Root {
                     }
                     if is_no_project {
                         s.set_view(View::Overview);
-                    } else if matches!(s.view(), View::Archive | View::Start | View::Branches) {
+                    } else if matches!(s.view(), View::Archive | View::Start | View::Branches | View::Transcripts) {
                         // The start page has no tiles: the pane shows among its project's.
                         s.set_view(View::Workspace);
                     }
@@ -1197,6 +1200,7 @@ impl Root {
                 self.browser.update(cx, |b, cx| b.toggle_pick(cx));
             }
             C::LiveVoice => self.toggle_voice(window, cx),
+            C::Transcribe => self.toggle_transcribing(window, cx),
             C::CheckUpdates => self.check_updates(false, cx),
             C::DownloadUpdate => self.download_update(cx),
             C::ShowUpdates => self.open_updates(cx),

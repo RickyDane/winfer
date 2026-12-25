@@ -8,6 +8,7 @@ mod zoom_image;
 pub mod root;
 pub mod terminal_view;
 pub mod code_pickers;
+mod model_skeleton;
 pub mod nebula;
 pub mod code_sheets;
 pub mod code_usage_sheet;

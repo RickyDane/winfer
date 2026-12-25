@@ -60,7 +60,7 @@ fn build(input_device: Option<String>, capture: mpsc::UnboundedSender<Vec<f32>>)
     let mic = input_device
         .and_then(|name| host.input_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == name)))
         .or_else(|| host.default_input_device())
-        .ok_or("No microphone found. Check System Settings → Privacy → Microphone.")?;
+        .ok_or(if cfg!(target_os = "macos") { "No microphone found. Check System Settings → Privacy → Microphone." } else { "No microphone found. Connect one, and check that apps may use it in the system's settings." })?;
 
     let in_config = mic.default_input_config().map_err(|e| e.to_string())?;
     let (in_rate, in_channels) = (in_config.sample_rate().0, in_config.channels() as usize);

@@ -4,6 +4,9 @@
 //! that's safe, into SFSpeechRecognizer, on the device only, so no audio leaves the machine before the wake);
 //! elsewhere `supported()` is false. The decisions are in `detect`.
 //!
+//! Transcripts also work on Windows and Linux ([`can_record`]): there `local` listens, with a
+//! speech model the user downloads (`speech_model`).
+//!
 //! Continuous listening (plan 2.6) runs the same listener and recognizer without a phrase:
 //! `segment` cuts utterances, `crate::listen` decides about them.
 //!
@@ -11,9 +14,13 @@
 //! [`Pause`] (live voice, dictation), it lets go of the microphone.
 
 pub mod detect;
+#[cfg(all(feature = "local-asr", any(test, not(target_os = "macos"))))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod local;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod segment;
+pub mod speech_model;
 
 pub use segment::Utterance;
 
@@ -88,6 +95,14 @@ impl Ears {
         }
     }
 
+    /// The microphone closes: what was being said, as far as it was recognized.
+    pub(crate) fn flush(&mut self) -> Option<Action> {
+        match self {
+            Ears::Wake { .. } => None,
+            Ears::Continuous(s) => s.finish(),
+        }
+    }
+
     /// A wake-phrase request is actively being heard (playback should give way).
     pub(crate) fn capturing(&self) -> bool {
         matches!(self, Ears::Wake { detector, mid_turn: false, .. } if detector.capturing())
@@ -118,24 +133,45 @@ pub enum Event {
     Ended,
 }
 
+/// Listening for the wake phrase, and continuously.
 pub fn supported() -> bool {
     cfg!(target_os = "macos")
+}
+
+/// Transcripts are made with the downloaded [`speech_model`] here.
+pub const LOCAL_MODEL: bool = cfg!(all(feature = "local-asr", not(target_os = "macos")));
+
+/// Transcribing in the background.
+pub fn can_record() -> bool {
+    supported() || LOCAL_MODEL
+}
+
+/// How long a stopped recording may take for its last words. The local model may still be loading,
+/// or be behind.
+pub fn last_words() -> Duration {
+    Duration::from_secs(if LOCAL_MODEL { 60 } else { 4 })
 }
 
 /// Starts listening for `phrase` in `language` (see `dictation::language`), ending a listener
 /// that is still running. `input_device` is the microphone's name (`None`, or one that isn't
 /// connected: the system's default). `pause`: the quiet that ends a request. `continuous`: no
-/// phrase to wait for, every utterance is reported.
-pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, continuous: bool, tx: async_channel::Sender<Event>) {
+/// phrase to wait for, every utterance is reported. `recording`: for a transcript the user asked
+/// for, so it keeps listening while another app (a call) has the microphone too, and the sentence
+/// it's stopped or paused in is reported as far as it was heard.
+pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, continuous: bool, recording: bool, tx: async_channel::Sender<Event>) {
     if crate::voice::mic::muted() {
         let _ = tx.try_send(Event::Ended);
         return;
     }
     #[cfg(target_os = "macos")]
-    macos::start(phrase, language, input_device, pause, continuous, tx);
+    macos::start(phrase, language, input_device, pause, continuous, recording, tx);
+    #[cfg(all(feature = "local-asr", not(target_os = "macos")))]
+    if recording {
+        return local::start(input_device, pause, tx);
+    }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (phrase, language, input_device, pause, continuous);
+        let _ = (phrase, language, input_device, pause, continuous, recording);
         let _ = tx.try_send(Event::Error("Listening for a wake phrase isn't available on this system.".into()));
         let _ = tx.try_send(Event::Ended);
     }
@@ -146,6 +182,8 @@ pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: st
 pub fn settle() {
     #[cfg(target_os = "macos")]
     macos::settle();
+    #[cfg(all(feature = "local-asr", not(target_os = "macos")))]
+    local::settle();
 }
 
 /// The short sound for "heard you".
@@ -157,6 +195,8 @@ pub fn cue() {
 pub fn stop() {
     #[cfg(target_os = "macos")]
     macos::stop();
+    #[cfg(all(feature = "local-asr", not(target_os = "macos")))]
+    local::stop();
 }
 
 static PAUSES: parking_lot::Mutex<usize> = parking_lot::Mutex::new(0);
@@ -173,6 +213,12 @@ impl Drop for Pause {
             set_paused(false);
         }
     }
+}
+
+/// Something else needs the microphone.
+#[cfg(all(feature = "local-asr", any(test, not(target_os = "macos"))))]
+fn paused() -> bool {
+    *PAUSES.lock() > 0
 }
 
 pub fn pause() -> Pause {
@@ -194,6 +240,20 @@ fn set_paused(paused: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closing_microphone_hands_over_the_sentence_so_far() {
+        let mut ears = Ears::new("Hey Jarvis", Duration::from_secs(1), false, true);
+        for _ in 0..20 {
+            ears.level(0.002, 0.1, false, false);
+        }
+        for _ in 0..8 {
+            ears.level(0.05, 0.1, false, false);
+        }
+        assert_eq!(ears.text(1, "and the last thing is", false), None);
+        assert!(matches!(ears.flush(), Some(Action::Utterance(u)) if u.text == "and the last thing is"));
+        assert_eq!(ears.flush(), None);
+    }
 
     #[test]
     fn wake_ears_segments_mid_turn_steers_without_wake_phrase_and_returns_to_strict_wake() {

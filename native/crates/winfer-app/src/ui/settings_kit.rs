@@ -324,7 +324,11 @@ impl Root {
         changed.then(|| {
             reset_chip(c, SharedString::from(format!("reset-{id}")))
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("Put “{label}” back to its default")).build(window, cx))
-                .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| reset(s))))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // The row around it may open something itself ([`link_row`]).
+                    cx.stop_propagation();
+                    this.update_state(cx, |s| reset(s));
+                }))
                 .into_any_element()
         })
     }
@@ -841,6 +845,24 @@ impl IntoElement for ORow {
     }
 }
 
+/// Makes a whole row ([`srow`], [`orow`]) the click target of the one thing it opens: add the
+/// `on_click`, and end the row with [`row_chevron`] (or another [`row_mark`]) instead of a button.
+/// Its highlight reaches a little past the text on both sides, so don't clip the list around it.
+/// Anything else clickable in the row must call `cx.stop_propagation()`.
+pub(super) fn link_row(c: Colors, id: impl Into<ElementId>, row: impl IntoElement) -> Stateful<Div> {
+    div().id(id).mx(px(-10.0)).px(px(10.0)).rounded(px(9.0)).cursor_pointer().hover(move |d| d.bg(c.hover)).child(row)
+}
+
+/// The end of a [`link_row`] that opens something in winfer.
+pub(super) fn row_chevron(c: Colors) -> Icon {
+    row_mark(c, IconName::ChevronRight)
+}
+
+/// A quiet icon at the end of a [`link_row`], for one that leads elsewhere (a folder in Finder).
+pub(super) fn row_mark(c: Colors, icon: IconName) -> Icon {
+    Icon::new(icon).size(ICON_SM).text_color(c.subtle)
+}
+
 /// The box of a text field in a row (28px, raised, hairline): add an `Input` with `appearance(false)`.
 pub(super) fn field(c: Colors, width: f32) -> Div {
     div().w(px(width)).h(H_BTN).flex_shrink_0().flex().items_center().px(SP_1).rounded(R_SM).bg(c.raised).border_1().border_color(c.border_strong).text_size(T_MD).text_color(c.fg).overflow_hidden()
@@ -983,7 +1005,40 @@ pub(super) fn loading(c: Colors, text: impl Into<SharedString>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::grid_cols;
+    use super::{grid_cols, link_row, row_chevron, srow};
+    use gpui_kit::{InteractiveElement, IntoElement, Modifiers, ParentElement, StatefulInteractiveElement, Styled, div, point, px};
+
+    /// A clickable row with a small button of its own, counting the clicks on each.
+    struct Clicks {
+        row: usize,
+        inner: usize,
+    }
+
+    impl gpui_kit::Render for Clicks {
+        fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+            let c = crate::theme::colors("dark");
+            let inner = div().id("inner").debug_selector(|| "inner".into()).size(px(20.0)).on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.inner += 1;
+            }));
+            let row = srow(c, "Row").reset(Some(inner.into_any_element())).control(row_chevron(c));
+            div().size_full().p(px(40.0)).child(link_row(c, "row", row).debug_selector(|| "row".into()).on_click(cx.listener(|this, _, _, _| this.row += 1)))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_link_row_opens_from_anywhere_but_its_own_buttons(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::component::init);
+        let (view, vcx) = cx.add_window_view(|_, _| Clicks { row: 0, inner: 0 });
+        vcx.run_until_parked();
+        let row = vcx.debug_bounds("row").expect("row drawn");
+        let inner = vcx.debug_bounds("inner").expect("button drawn");
+        vcx.simulate_click(point(row.left() + px(3.0), row.center().y), Modifiers::none());
+        vcx.simulate_click(point(row.right() - px(3.0), row.center().y), Modifiers::none());
+        assert_eq!(view.read_with(vcx, |v, _| (v.row, v.inner)), (2, 0), "both ends of the row open it");
+        vcx.simulate_click(inner.center(), Modifiers::none());
+        assert_eq!(view.read_with(vcx, |v, _| (v.row, v.inner)), (2, 1), "its button acts alone");
+    }
 
     #[test]
     fn grid_fits_columns_of_a_minimum_width() {

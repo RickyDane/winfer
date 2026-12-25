@@ -117,7 +117,7 @@ impl Root {
             if expanded {
                 let mut models = div().id(SharedString::from(format!("new-list-{id}"))).ml_6().pl_1().max_h(px(192.0)).overflow_y_scroll().flex().flex_col();
                 match self.models.get(&id) {
-                    None => models = models.child(div().px_2().py_1().text_xs().text_color(c.subtle).child("Loading models…")),
+                    None => models = models.child(crate::ui::model_skeleton::model_skeleton(c, "new-skeleton", 3, 24.0)),
                     Some(list) => {
                         for (i, m) in list.iter().enumerate() {
                             let (model_id, provider_id) = (m.id.clone(), id.clone());

@@ -38,6 +38,9 @@ private final class Listener {
     let phrase: String
     /// The microphone asked for in the settings; nil: the system's default.
     let device: String?
+    /// For a transcript the user started: another app recording (a call) doesn't stop it, and
+    /// voice processing, which would duck that app's sound, stays off.
+    let recording: Bool
     var recognizers: [SFSpeechRecognizer] = []
     /// The microphone is on through one of these: the engine (voice processing) or the capture.
     var engine: AVAudioEngine?
@@ -70,12 +73,14 @@ private final class Listener {
     var observer: NSObjectProtocol?
     var ended = false
 
-    init(ctx: UnsafeMutableRawPointer?, onEvent: @escaping WfWakeEvent, onLevel: @escaping WfWakeLevel, phrase: String, device: String?) {
+    init(ctx: UnsafeMutableRawPointer?, onEvent: @escaping WfWakeEvent, onLevel: @escaping WfWakeLevel, phrase: String, device: String?, recording: Bool) {
         self.ctx = ctx
         self.onEvent = onEvent
         self.onLevel = onLevel
         self.phrase = phrase
         self.device = device
+        self.recording = recording
+        useProcessing = !recording
     }
 
     func emit(_ kind: Int32, _ task: UInt64 = 0, _ s: String = "") {
@@ -99,7 +104,7 @@ private final class Listener {
         if shouldRun { update() } else { emit(2, 0, otherApp.map { "\($0) is using the microphone" } ?? "") }
     }
 
-    var shouldRun: Bool { !ended && !appPaused && otherApp == nil }
+    var shouldRun: Bool { !ended && !appPaused && (recording || otherApp == nil) }
     var running: Bool { engine != nil || capture != nil }
 
     /// Starts or stops the microphone to match `shouldRun`.
@@ -486,14 +491,14 @@ private func otherAppRecording() -> String? {
 }
 
 @_cdecl("wf_wake_start")
-public func wfWakeStart(_ ctx: UnsafeMutableRawPointer?, _ onEvent: WfWakeEvent, _ onLevel: WfWakeLevel, _ phrase: UnsafePointer<CChar>?, _ device: UnsafePointer<CChar>?) {
+public func wfWakeStart(_ ctx: UnsafeMutableRawPointer?, _ onEvent: WfWakeEvent, _ onLevel: WfWakeLevel, _ phrase: UnsafePointer<CChar>?, _ device: UnsafePointer<CChar>?, _ recording: Bool) {
     let phrase = phrase.map { String(cString: $0) } ?? ""
     let device = device.map { String(cString: $0) }
     trace("start asked")
     wakeQueue.async {
         trace("start on the queue")
         listener?.finish()
-        let l = Listener(ctx: ctx, onEvent: onEvent, onLevel: onLevel, phrase: phrase, device: device)
+        let l = Listener(ctx: ctx, onEvent: onEvent, onLevel: onLevel, phrase: phrase, device: device, recording: recording)
         listener = l
         authorize { problem in
             trace("authorized: \(problem ?? "ok")")

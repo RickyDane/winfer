@@ -133,6 +133,11 @@ pub struct Entry {
     /// Tools: a background shell or subagent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
+    /// Tools that only draw in the chat (pictures, pages, charts): what a restored chat draws them from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     /// Handoff: source `backend/model` spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_model: Option<String>,

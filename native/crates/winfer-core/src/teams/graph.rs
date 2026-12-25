@@ -33,8 +33,9 @@ pub struct Endpoints {
 
 impl Default for Endpoints {
     fn default() -> Self {
-        // The production relay gets the /teams route with the release that ships this.
-        let relay = if cfg!(debug_assertions) { "https://winfer-staging.danehub.com" } else { winfer_connect::peers::DEFAULT_RELAY_URL };
+        // Every build, also released ones: only the staging relay has the /teams route so far. Once
+        // the production one does, keep staging's as long as released apps use it.
+        let relay = "https://winfer-staging.danehub.com";
         let or = |name: &str, default: &str| {
             let set = if cfg!(debug_assertions) { std::env::var(name).ok().filter(|v| !v.is_empty()) } else { None };
             set.unwrap_or_else(|| default.to_string()).trim_end_matches('/').to_string()

@@ -89,6 +89,9 @@ const LOCAL_TOOLS: &[&str] = &[
     "computer_screen_text",
     // what the user worked on, as observed on this computer
     "observation_recent",
+    // what was transcribed on this computer, and starting or stopping it
+    "transcripts",
+    "transcribe",
     // reminders
     "remind",
     // agents with a local model only; answering their questions with the user's words

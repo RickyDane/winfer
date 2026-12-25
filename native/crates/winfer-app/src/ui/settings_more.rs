@@ -4,7 +4,7 @@
 
 use crate::theme::{T_MD, T_SM, T_XS};
 use crate::listen::{Mode, Sensitivity};
-use super::settings_kit::{badge, badge_icon, card, card_grid, field, grid_cols, page_col, panel, picked, radio, rows, sect, srow};
+use super::settings_kit::{badge, badge_icon, card, card_grid, field, grid_cols, link_row, page_col, panel, picked, radio, row_chevron, rows, sect, srow};
 use super::*;
 use crate::audio;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -556,14 +556,14 @@ impl Root {
         let has_key = self.more.has_key.unwrap_or(false);
         let stt = speech_to_text(&self.voice_str("stt", cx).unwrap_or_default());
         let model = super::home::home_settings(self.state.read(cx)).conductor_model.unwrap_or_else(|| "its default model".into());
-        let brain = panel(c).overflow_hidden().child(card_row(
+        let brain = panel(c).child(link_row(c, "voice-home-settings", card_row(
             c,
             "Brain: Home's orchestrator",
             Some(format!("Everything you say goes to Home's chat as your message; Home answers, runs winfer's tools and works across workspaces. Model: {model}.")),
-            btn(c, "voice-home-settings", Some(IconName::LayoutDashboard), "Home settings", Btn::Plain, true).on_click(cx.listener(|this, _, window, cx| {
-                this.execute(super::commands::Command::Settings(Some("home".into())), window, cx);
-            })),
-        ));
+            div().flex().items_center().gap(crate::theme::SP_4).text_size(T_SM).text_color(c.muted).child("Home settings").child(row_chevron(c)),
+        )).on_click(cx.listener(|this, _, window, cx| {
+            this.execute(super::commands::Command::Settings(Some("home".into())), window, cx);
+        })));
         let set_stt = |v: &'static str| move |this: &mut Self, cx: &mut Context<Self>| this.set_rest("voice", "stt", if v == "device" { Value::Null } else { json!(v) }, cx);
         let device_note = if crate::dictation::supported() { "Recognized on this computer, in the speech language below; private and free." } else { "Not available on this system." };
         let cards = div().grid().grid_cols(2).gap(crate::theme::SP_4)
@@ -715,8 +715,9 @@ impl Root {
                         }))))))
             .child(sect(c, "Task agent").hint("What tasks start.").child(self.home_task_agent(c, cx)))
             .child(sect(c, "Memory").hint("What Jarvis remembers.").child(rows(c)
-                .child(srow(c, "Memory files").desc("Plain Markdown you can edit; your edits win. Say \"forget that\" to delete. Which machines it syncs with is set in Settings → WinferConnect.")
-                    .control(btn(c, "home-memory", Some(IconName::FileText), "Open memory", Btn::Plain, true).on_click(cx.listener(|this, _, _, cx| this.open_memory(cx)))))))
+                .child(link_row(c, "home-memory", srow(c, "Memory files").desc("Plain Markdown you can edit; your edits win. Say \"forget that\" to delete. Which machines it syncs with is set in Settings → WinferConnect.")
+                    .control(row_chevron(c)))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_memory(cx))))))
             // No "Open on Home": winfer always starts on the start page (thread-first).
             .child(sect(c, "Launch").child(rows(c)
                 .child(srow(c, "Brief when I'm back").desc("When you open Home after a while away and something happened, the orchestrator sums it up (uses a little of its model's usage).").control(brief_toggle))))

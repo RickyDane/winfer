@@ -9,6 +9,8 @@ export type Route =
   | { name: "task"; id: string; paneId?: string }
   | { name: "project"; workspaceId: string }
   | { name: "usage" }
+  // `id` "phone": the recording running on this phone.
+  | { name: "transcripts"; machine: string | null; id?: string }
   | { name: "pair"; step: "welcome" | "paste" }
   | { name: "browser"; workspaceId: string }
   | { name: "android"; workspaceId: string | null }
@@ -33,6 +35,8 @@ export function parseRoute(hash: string): Route {
   const project = h.match(/^\/project\/(.+)$/);
   if (project) return { name: "project", workspaceId: dec(project[1]) };
   if (h === "/usage") return { name: "usage" };
+  const said = h.match(/^\/transcripts(?:\/([^/]+)(?:\/([^/]+))?)?$/);
+  if (said) return { name: "transcripts", machine: said[1] ? dec(said[1]) : null, id: said[2] ? dec(said[2]) : undefined };
   const android = h.match(/^\/panel\/android(?:\/([^/]+))?$/);
   if (android) return { name: "android", workspaceId: android[1] ? dec(android[1]) : null };
   const file = h.match(/^\/panel\/files\/([^/]+)\/(.+)$/);
@@ -67,10 +71,10 @@ export function tabOf(r: Route): Tab | null {
 // slides out: deeper screens push in from the right, tabs cross-fade.
 export const DEPTH: Record<Route["name"], number> = {
   threads: 0, start: 0, overview: 0, settings: 0, pair: 0,
-  pane: 1, task: 1, project: 1, usage: 1, machine: 2,
+  pane: 1, task: 1, project: 1, usage: 1, transcripts: 1, machine: 2,
   browser: 2, android: 2, terminal: 2, files: 2, changes: 2,
 };
-export const depthOf = (r: Route) => DEPTH[r.name] + (r.name === "settings" && r.page !== "main" ? 1 : 0) + (r.name === "changes" && r.path ? 1 : 0);
+export const depthOf = (r: Route) => DEPTH[r.name] + (r.name === "settings" && r.page !== "main" ? 1 : 0) + ((r.name === "changes" && r.path) || (r.name === "transcripts" && r.id) ? 1 : 0);
 /** Pure: the trail after moving to `next` (a step back pops, anything else pushes). */
 export function stepTrail(t: string[], next: string): string[] {
   if (t.length > 1 && t[t.length - 2] === next) return t.slice(0, -1);

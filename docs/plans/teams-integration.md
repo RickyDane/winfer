@@ -211,8 +211,8 @@ Microsoft Teams, notifications). It reads and notifies; it asks for `Chat.Read` 
 - The subscription lasts 55 minutes, is renewed 15 minutes before it ends and reused after a restart.
 - Catching up: only when the subscription had run out, one request, **at most once a day**, to stay within the polling
   rule. It reads each chat's last message, so in groups it doesn't see mentions.
-- Debug builds use the staging relay. **Release builds use the production relay, which doesn't have `/teams` yet: deploy it
-  before a release.**
+- **All builds use the staging relay for Teams, released ones too** (decided on 2026-12-25): the production relay doesn't
+  have `/teams` yet. So staging must keep the route: deploy it only from a branch that has it.
 - Left for later: publisher verification, a proper page for admins to land on after approving, and the 20 s bundling, which
   belongs to the decision model.
 

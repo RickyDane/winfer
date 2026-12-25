@@ -257,6 +257,11 @@ pub struct Restored {
     pub text: String,
     #[serde(default)]
     pub state: Option<String>,
+    /// Tools that only draw in the chat: their call and reply.
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub output: Option<String>,
     #[serde(default)]
     pub from_model: Option<String>,
     #[serde(default)]
