@@ -56,6 +56,10 @@ fn winfer_summary(tool: &str, input: &Value) -> Option<String> {
         "set_task_model" => task(" → ", s("model")),
         "start_task" => s("goal"),
         "update_app" | "update_machines" => s("action"),
+        "install_winfer_os" => {
+            let on = if s("host").is_empty() { s("name") } else { s("host") };
+            if on.is_empty() { s("action") } else { format!("{} on {on}", s("action")) }
+        }
         "read_pane" | "send_to_pane" | "answer_agent" => {
             let pane = s("pane");
             if pane.is_empty() { pane } else { format!("pane {pane}") }
@@ -127,6 +131,8 @@ mod tests {
         assert_eq!(winfer("fork_task", json!({ "task": "1" })), "Task 1");
         assert_eq!(winfer("set_task_model", json!({ "task": "1", "model": "codex/x" })), "Task 1 → codex/x");
         assert_eq!(winfer("start_task", json!({ "workspace": "api", "goal": "Fix login" })), "Fix login");
+        assert_eq!(winfer("install_winfer_os", json!({ "action": "install", "name": "box" })), "install on box");
+        assert_eq!(winfer("install_winfer_os", json!({ "action": "status" })), "status");
         assert_eq!(winfer("read_pane", json!({ "pane": "winfer/1" })), "pane winfer/1");
         assert_eq!(winfer("send_to_pane", json!({ "pane": 1, "text": "hi" })), "pane 1");
         assert_eq!(winfer("bg", json!({ "action": "start", "cmd": "npm run dev", "name": "dev server" })), "start · dev server");

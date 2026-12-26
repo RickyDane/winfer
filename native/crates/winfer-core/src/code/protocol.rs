@@ -497,8 +497,8 @@ impl Cmd {
     }
 }
 
-/// Mirrors `tui::app::COMMANDS`.
-pub const COMMANDS: [(&str, &str); 24] = [
+/// Those of `tui::app::COMMANDS`, and what only the app can do (`/os`).
+pub const COMMANDS: [(&str, &str); 25] = [
     ("/model", "Switch model (ChatGPT, Claude, Codex, Muse)"),
     ("/subagent-model", "Model sub-agents run on while the main model orchestrates"),
     ("/effort", "Set reasoning effort"),
@@ -522,6 +522,7 @@ pub const COMMANDS: [(&str, &str); 24] = [
     ("/status", "Session, model and directory"),
     ("/sidebar", "Plan in a sidebar on wide panes (on/off)"),
     ("/login", "How to sign in to each backend"),
+    ("/os", "WinferOS: a machine for agents, in a VM or on a server (install [name])"),
     ("/help", "Keys and commands"),
 ];
 

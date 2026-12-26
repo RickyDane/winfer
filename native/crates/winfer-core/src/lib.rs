@@ -48,6 +48,7 @@ pub mod terminal;
 pub mod theme;
 pub mod version;
 pub mod watchers;
+pub mod winfer_os;
 pub mod worktree_cleanup;
 
 pub mod code {

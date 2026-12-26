@@ -201,6 +201,8 @@ pub(super) struct ConnectClient {
     pub machines: super::machines::Machines,
     /// What each can update, and the updates under way there.
     pub updates: super::machine_updates::MachineUpdates,
+    /// WinferOS being installed from here.
+    pub os: super::os_install::OsInstall,
     /// Sessions there whose thread was closed here (peer, pane): not listed again while they run.
     pub dismissed: HashMap<(String, String), Instant>,
     /// This machine's threads as the others were last told, and when.
@@ -328,6 +330,7 @@ pub(super) fn agent_tools() -> Vec<Value> {
             "text": {"type": "string", "description": "For send: what to tell the agent"}
         }, "required": ["review", "action"]}}),
         json!({"name": "machine_usage", "description": "A paired machine's agent usage limits: per agent and account, how much is left of each window and when it resets.", "inputSchema": {"type": "object", "properties": {"machine": machine}, "required": ["machine"]}}),
+        super::os_install::tool(),
         super::machine_updates::tool(),
         json!({"name": "update_server", "description": "Update a paired winfer server (winferd) to the newest release; it restarts. list_machines shows which have an update; update_machines updates several, desktops and agent CLIs too.", "inputSchema": {"type": "object", "properties": {"machine": machine}, "required": ["machine"]}}),
         json!({"name": "pair_machine", "description": "Pair another machine with this one. mode \"link\": make a one-time pair link (10 minutes) and the commands that install and pair a server with it (run one on the server; the pairing then completes by itself). \"join\": join a pair link another winfer made. \"nearby\": ask a machine on this network (list_machines shows them) to pair; \"address\": the same by host:port. Nearby and address pairings show a code on both screens that the user confirms.", "inputSchema": {"type": "object", "properties": {
@@ -1773,6 +1776,7 @@ impl Root {
                 Some(self.await_reply(call, &peer, &name, json!({"t": "server.update", "channel": self.updates.channel().id()}), "update", cx))
             }
             super::machine_updates::TOOL => Some(ToolOutcome::Done(self.update_machines_tool(a, cx))),
+            super::os_install::TOOL => Some(ToolOutcome::Done(self.install_os_tool(a, pane, cx))),
             "pair_machine" => Some(ToolOutcome::Done(self.pair_tool(a))),
             "list_sign_ins" => {
                 let call = call.to_string();

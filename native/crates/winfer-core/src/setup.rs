@@ -18,6 +18,7 @@ pub const MAX_STEP_OUTPUT_BYTES: usize = 16 * 1024;
 pub const MAX_STEP_OUTPUT_LINES: usize = 200;
 const TRUNCATED_PREFIX: &str = "(earlier output truncated)\n";
 const SETUP_SCRIPT_TIMEOUT: Duration = Duration::from_secs(300);
+const WORKTREE_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -695,8 +696,47 @@ fn drain_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHan
     })
 }
 
-/// Step 4 of worktree setup: runs the discovered setup script in `worktree_dir` off the UI thread.
+/// Step 4 of worktree setup, off the UI thread: the machine's own script for new worktrees
+/// (`WINFER_WORKTREE_HOOK`, which WinferOS sets to copy a sibling's dependencies), then the
+/// project's setup script.
 pub fn run_setup_script(
+    worktree_dir: &Path,
+    created: Option<&CreatedWorktree>,
+    configured: Option<&str>,
+    cancel: &AtomicBool,
+) -> ScriptOutcome {
+    let hook = std::env::var_os("WINFER_WORKTREE_HOOK").map(PathBuf::from).filter(|p| p.is_file());
+    run_setup_scripts(worktree_dir, created, configured, hook.as_deref(), cancel)
+}
+
+fn run_setup_scripts(
+    worktree_dir: &Path,
+    created: Option<&CreatedWorktree>,
+    configured: Option<&str>,
+    hook: Option<&Path>,
+    cancel: &AtomicBool,
+) -> ScriptOutcome {
+    // It only saves time, so the agent starts without it when it fails.
+    let hooked = hook.map(|hook| {
+        run_script(worktree_dir, created, format!("$ {}", hook.display()), Command::new(hook), WORKTREE_HOOK_TIMEOUT, cancel)
+    });
+    let hooked = match hooked {
+        Some(ScriptOutcome::Done { output } | ScriptOutcome::Failed { output, .. }) => Some(output),
+        _ => None,
+    };
+    let with_hook = |output: String| match &hooked {
+        Some(first) => format!("{first}\n{output}"),
+        None => output,
+    };
+    match run_project_script(worktree_dir, created, configured, cancel) {
+        ScriptOutcome::Skipped => hooked.map_or(ScriptOutcome::Skipped, |output| ScriptOutcome::Done { output }),
+        ScriptOutcome::Done { output } => ScriptOutcome::Done { output: with_hook(output) },
+        ScriptOutcome::Failed { error, output } => ScriptOutcome::Failed { error, output: with_hook(output) },
+        ScriptOutcome::Cancelled => ScriptOutcome::Cancelled,
+    }
+}
+
+fn run_project_script(
     worktree_dir: &Path,
     created: Option<&CreatedWorktree>,
     configured: Option<&str>,
@@ -709,7 +749,7 @@ pub fn run_setup_script(
         return ScriptOutcome::Skipped;
     };
 
-    let (header, mut cmd) = match &spec {
+    let (header, cmd) = match &spec {
         SetupScriptSpec::ScriptFile(path) => {
             let header = format!("$ sh {}", path.display());
             let mut c = Command::new(winfer_backend::env::program("sh"));
@@ -733,7 +773,21 @@ pub fn run_setup_script(
             (header, c)
         }
     };
+    run_script(worktree_dir, created, header, cmd, SETUP_SCRIPT_TIMEOUT, cancel)
+}
 
+/// Runs one script in a new worktree and collects its output, below `header`.
+fn run_script(
+    worktree_dir: &Path,
+    created: Option<&CreatedWorktree>,
+    header: String,
+    mut cmd: Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> ScriptOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return ScriptOutcome::Cancelled;
+    }
     no_window(&mut cmd);
     cmd.current_dir(worktree_dir)
         .envs(login_env())
@@ -759,7 +813,7 @@ pub fn run_setup_script(
 
     let stdout = drain_pipe(child.stdout.take());
     let stderr = drain_pipe(child.stderr.take());
-    let deadline = Instant::now() + SETUP_SCRIPT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut pause = Duration::from_millis(10);
 
     let status = loop {
@@ -774,7 +828,7 @@ pub fn run_setup_script(
                 let _ = child.kill();
                 let _ = child.wait();
                 return ScriptOutcome::Failed {
-                    error: format!("Setup script timed out after {}s.", SETUP_SCRIPT_TIMEOUT.as_secs()),
+                    error: format!("Setup script timed out after {}s.", timeout.as_secs()),
                     output: header,
                 };
             }
@@ -1124,6 +1178,43 @@ mod tests {
         assert!(repo.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_machines_hook_runs_first_and_cannot_stop_the_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("worktree-hook");
+        let cancel = AtomicBool::new(false);
+        let hook = dir.join("hook");
+        let write = |script: &str| {
+            std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let run = |project: Option<&str>| run_setup_scripts(&dir, None, project, Some(&hook), &cancel);
+
+        write("echo warm > warmed; echo copied; pwd");
+        match run(None) {
+            ScriptOutcome::Done { output } => assert!(output.contains("copied"), "{output}"),
+            other => panic!("expected Done, got {other:?}"),
+        }
+        // The project's own script finds what the hook made, and both are in the log.
+        match run(Some("cat warmed")) {
+            ScriptOutcome::Done { output } => assert!(output.contains("copied") && output.ends_with("warm"), "{output}"),
+            other => panic!("expected Done, got {other:?}"),
+        }
+        // A failing hook only shows in the log; a failing project script still counts.
+        write("echo no space >&2; exit 3");
+        match run(None) {
+            ScriptOutcome::Done { output } => assert!(output.contains("no space"), "{output}"),
+            other => panic!("expected Done, got {other:?}"),
+        }
+        assert!(matches!(run(Some("true")), ScriptOutcome::Done { .. }));
+        assert!(matches!(run(Some("false")), ScriptOutcome::Failed { .. }));
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(run(None), ScriptOutcome::Cancelled));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

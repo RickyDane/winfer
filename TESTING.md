@@ -222,10 +222,12 @@ Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it lin
   re-attach); `winferd update --check` / `winferd update` do the same from the server.
 - [ ] `docker build -f native/crates/winferd/Dockerfile -t winferd .` then `docker run -d -v winferd:/data -e
   WINFERD_PAIR='<link>' -e WINFERD_AGENTS=claude winferd`: pairs (code in `docker logs`), `claude` runs in a tile.
-- [ ] WinferOS (`native/crates/winferd/winfer-os/`): `./install.sh` in a terminal on a Mac asks for a name and pair link and
-  makes the VM; with `--yes --json` it asks nothing and prints one JSON line; without a terminal and `--yes` it exits with 3.
-  Run again: winferd keeps its pid. Login shows the logo and status. `winfer-check` after an edit in a TypeScript project. After a reboot the desktop shows the machine online before anyone logs in. SSH refuses
-  passwords and takes the key; a listener on port 5173 in the VM can't be reached from the host.
+- [ ] WinferOS (its own repo, RickyDane/WinferOS): `/os` in a chat explains itself; `/os install box` shows each step in a
+  toast, ends with a notice in the chat, and `box` is under Settings → WinferConnect with no code to confirm. Again: updates
+  it, doesn't pair again. The palette's entry asks first. An agent's `install_winfer_os` returns at once and it's told in its
+  chat when the machine is ready. `/os install user@server` on a Debian 13 server. With `WINFER_OS_INSTALLER=<path to
+  install.sh>` winfer uses that one instead of the released one.
+- [ ] A worktree made on a WinferOS machine has the project's `node_modules` and build folders from the start.
 
 - [ ] Server row "+" → "New workspace (folder or git clone)…": folders list with ".." and git marks; "Open as workspace"
   adds it (in the "+" menu); a git URL + Enter clones it there. The row's tooltip shows winferd's version and health.

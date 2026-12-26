@@ -1037,6 +1037,14 @@ impl Root {
         }
     }
 
+    /// Tells the agent in `pane` something: now, or when its turn is over.
+    pub(super) fn agent_told(&mut self, pane: String, text: String, cx: &mut Context<Self>) {
+        if !self.orchestrator_note(&pane, text.clone(), cx) {
+            self.bg_notes.entry(pane).or_default().push(text);
+            self.deliver_bg_notes(cx);
+        }
+    }
+
     /// Types queued background-task notes into panes whose agent is idle.
     pub(super) fn deliver_bg_notes(&mut self, cx: &mut Context<Self>) {
         if self.bg_notes.is_empty() {

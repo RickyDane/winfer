@@ -136,6 +136,8 @@ mod connect_ui;
 pub(crate) mod machines;
 #[path = "machine_updates.rs"]
 mod machine_updates;
+#[path = "os_install.rs"]
+mod os_install;
 #[path = "connect_folder.rs"]
 mod connect_folder;
 #[path = "memory_ui.rs"]
@@ -1118,10 +1120,7 @@ impl Root {
                 }
                 "bg://note" => {
                     let (id, text) = (payload["paneId"].as_str().unwrap_or_default().to_string(), payload["text"].as_str().unwrap_or_default().to_string());
-                    if !self.orchestrator_note(&id, text.clone(), cx) {
-                        self.bg_notes.entry(id).or_default().push(text);
-                        self.deliver_bg_notes(cx);
-                    }
+                    self.agent_told(id, text, cx);
                 }
                 "bg://task" => {
                     self.on_bg_task(&payload, cx);
@@ -1218,7 +1217,8 @@ impl Root {
         let pane_id = id.to_string();
         cx.observe(&model, move |this, _, cx| this.on_code_changed(&pane_id, cx)).detach();
         let pane_id = id.to_string();
-        cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| match event {
+        cx.subscribe(&model, move |this, chat, event: &CodeEvent, cx| match event {
+            CodeEvent::InstallOs(machine) => this.install_os_from_chat(machine.clone(), &chat, cx),
             CodeEvent::Switched { from, to } => this.on_code_switched(&pane_id, from, to, cx),
             CodeEvent::Sent => this.bring_back_on_message(&pane_id, cx),
             CodeEvent::TurnDone => this.on_code_turn_done(&pane_id, cx),

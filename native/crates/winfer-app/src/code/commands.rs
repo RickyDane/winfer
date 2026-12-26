@@ -4,6 +4,7 @@
 use super::protocol::*;
 use super::state::{CodeState, Item, Sheet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use winfer_core::winfer_os::{self, Machine};
 
 static BTW: AtomicU64 = AtomicU64::new(0);
 
@@ -14,6 +15,8 @@ pub enum Effect {
     Copy(String),
     /// Plan sidebar: Some(on/off), or None to toggle.
     Sidebar(Option<bool>),
+    /// A WinferOS machine is to be made (or updated).
+    InstallOs(Machine),
 }
 
 /// `/name args` → the skill call, when `name` is a known skill and not a built-in command (those win).
@@ -139,6 +142,14 @@ pub fn run_command(text: &str, s: &mut CodeState) -> Option<Effect> {
                 _ => None,
             }));
         }
+        // The bare command only explains itself: the help sheet runs it on a click.
+        "/os" => match arg.split_once(' ').unwrap_or((&arg, "")) {
+            ("install", machine) => match Machine::parse(machine) {
+                Ok(machine) => return Some(Effect::InstallOs(machine)),
+                Err(e) => s.notice(e),
+            },
+            _ => s.notice(winfer_os::USAGE),
+        },
         other => s.notice(format!("Unknown command {other} — try /help")),
     }
     Some(Effect::Done)
@@ -230,6 +241,17 @@ mod tests {
         run_command("/nope", &mut s);
         assert!(matches!(s.items.last(), Some(Item::Notice { text, .. }) if text.contains("/nope")));
         assert_eq!(run_command("/sidebar off", &mut s), Some(Effect::Sidebar(Some(false))));
+    }
+
+    #[test]
+    fn only_os_install_installs() {
+        let host = || Machine { host: Some("root@10.0.0.5".into()), ..Machine::default() };
+        for text in ["/os", "/os status", "/os installed", "/os install a;b", "/os install --remove"] {
+            let mut s = CodeState::default();
+            assert_eq!(run_command(text, &mut s), Some(Effect::Done), "{text}");
+            assert!(matches!(s.items.last(), Some(Item::Notice { .. })), "{text}");
+        }
+        assert_eq!(run_command("/os install  root@10.0.0.5", &mut CodeState::default()), Some(Effect::InstallOs(host())));
     }
 
     #[test]

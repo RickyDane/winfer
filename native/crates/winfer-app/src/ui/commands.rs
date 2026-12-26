@@ -89,6 +89,8 @@ pub enum Command {
     /// Starts or stops transcribing in the background.
     Transcribe,
     CheckUpdates,
+    /// WinferOS in a VM on this Mac, after a question.
+    InstallWinferOs,
     DownloadUpdate,
     ShowUpdates,
     BrowserUndock,
@@ -1202,6 +1204,7 @@ impl Root {
             C::LiveVoice => self.toggle_voice(window, cx),
             C::Transcribe => self.toggle_transcribing(window, cx),
             C::CheckUpdates => self.check_updates(false, cx),
+            C::InstallWinferOs => self.ask_install_os(window, cx),
             C::DownloadUpdate => self.download_update(cx),
             C::ShowUpdates => self.open_updates(cx),
             C::BrowserUndock => self.toggle_browser_window(window, cx),

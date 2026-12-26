@@ -70,7 +70,8 @@ Done:
   size; native notifications for remote sessions; agent tools for all of it (`list_machines`, `list_remote_panes`,
   `spawn_remote_agent`, `remote_pane_action`, `machine:N` panes in `read_pane`/`send_to_pane`, `add_workspace`/`remove_workspace`,
   `new_remote_workspace`/`remove_remote_workspace` (servers and desktops alike),
-  `list_reviews`/`review_action`, `machine_usage`, `update_server`, `pair_machine`, `list_sign_ins`/`push_sign_in`;
+  `list_reviews`/`review_action`, `machine_usage`, `update_server`, `pair_machine`, `install_winfer_os`,
+  `list_sign_ins`/`push_sign_in`;
   a server's own agents reach paired machines the same way)
 - [x] Android mirror: live H.264 (openh264) with screenshot fallback, tap, swipe, scroll, keys, emulator start
 - [x] Limit handoff ("Continue in …"); banked resets (Codex: listed and redeemed from the usage popover and Limits page; Claude: opens Claude Code's `/limit-reset`)

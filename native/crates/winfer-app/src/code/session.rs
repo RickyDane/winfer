@@ -560,7 +560,11 @@ impl CodeModel {
             cx.notify();
             return true;
         }
-        if super::commands::run_command(text, &mut self.state).is_some() {
+        if let Some(effect) = super::commands::run_command(text, &mut self.state) {
+            // Only what the user types here makes machines; an agent has a tool for it.
+            if let super::commands::Effect::InstallOs(_) = effect {
+                self.state.notice("/os install only works typed into the chat itself.");
+            }
             self.flush(cx);
             cx.notify();
             return true;
@@ -592,6 +596,9 @@ impl CodeModel {
         }
         match super::commands::run_command(text, &mut self.state) {
             Some(effect) => {
+                if let super::commands::Effect::InstallOs(machine) = &effect {
+                    cx.emit(CodeEvent::InstallOs(machine.clone()));
+                }
                 self.flush(cx);
                 cx.notify();
                 Some(effect)
@@ -601,6 +608,12 @@ impl CodeModel {
                 None
             }
         }
+    }
+
+    /// A line of winfer's own in the chat.
+    pub fn notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.state.notice(text.into());
+        cx.notify();
     }
 
     fn export(&mut self, markdown: String, cx: &mut Context<Self>) {
@@ -682,6 +695,8 @@ fn chrono_stamp() -> String {
 }
 
 pub enum CodeEvent {
+    /// `/os install …` was typed here.
+    InstallOs(winfer_core::winfer_os::Machine),
     TurnDone,
     /// The session left an account that ran out of usage for another (their labels).
     Switched { from: String, to: String },
@@ -806,6 +821,27 @@ mod tests {
         }
         drain(cx, &model);
         assert_eq!(model.read_with(cx, |m, _| shown(&m.state)), applied_at_once(&history, None));
+    }
+
+    #[gpui_kit::test]
+    fn only_the_user_installs_winfer_os(cx: &mut gpui_kit::TestAppContext) {
+        let model = test_model(cx);
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = asked.clone();
+        let _heard = cx.update(|cx| {
+            cx.subscribe(&model, move |_, event: &CodeEvent, _| {
+                if let CodeEvent::InstallOs(_) = event {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        // From another agent's pane: not sent on to the model either.
+        assert!(model.update(cx, |m, cx| m.send_text("/os install root@10.0.0.5", true, cx)));
+        cx.run_until_parked();
+        assert_eq!(asked.get(), 0);
+        model.update(cx, |m, cx| m.run("/os install root@10.0.0.5", cx));
+        cx.run_until_parked();
+        assert_eq!(asked.get(), 1);
     }
 
     #[gpui_kit::test]

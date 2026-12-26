@@ -415,6 +415,7 @@ pub fn is_destructive_approval(approval: &Approval) -> bool {
         "update_app",
         "update_server",
         "update_machines",
+        "install_winfer_os",
         "delete_file",
         "remove_file",
         "rm",

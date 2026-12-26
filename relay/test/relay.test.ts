@@ -1,6 +1,6 @@
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { INSTALLERS, pickRelease, pinVersion } from "../src/index";
+import { pickRelease, pinVersion } from "../src/index";
 
 const b64 = (n: number, fill: number) =>
   btoa(String.fromCharCode(...new Uint8Array(n).fill(fill)))
@@ -66,19 +66,7 @@ describe("relay", () => {
     expect(pickRelease([r("v1", false, false)])).toBeUndefined();
   });
 
-  it("installs WinferOS only from a release that ships it", () => {
-    const winferd = ["install.sh", "winferd-linux-x86_64.tar.gz", "winferd-linux-aarch64.tar.gz", "winferd-version.txt"];
-    const os = [...winferd, "os.sh", "winfer-os.tar.gz", "winfer-os.tar.gz.sha256"];
-    const r = (tag_name: string, prerelease: boolean, names: string[]) => ({
-      tag_name, prerelease, draft: false, assets: names.map((name) => ({ name })),
-    });
-    const releases = [r("v3-1", true, os), r("v2", false, winferd)];
-    expect(pickRelease(releases, INSTALLERS["/os.sh"].needed)).toBe("v3-1");
-    expect(pickRelease(releases, INSTALLERS["/install.sh"].needed)).toBe("v2");
-  });
-
   it("pins the installer to its release", () => {
-    expect(pinVersion('RELEASE="${WINFER_OS_VERSION:-}"\n', "v0.1.120")).toBe('RELEASE="${WINFER_OS_VERSION:-v0.1.120}"\n');
     expect(pinVersion('VERSION="${WINFERD_VERSION:-}"\n', "v0.1.110-182")).toBe('VERSION="${WINFERD_VERSION:-v0.1.110-182}"\n');
   });
 

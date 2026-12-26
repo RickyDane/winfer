@@ -167,6 +167,9 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     }
     add("Settings", C::Settings(None));
     add("Check for updates", C::CheckUpdates);
+    if cfg!(target_os = "macos") {
+        add("Install WinferOS: a VM for agents on this Mac", C::InstallWinferOs);
+    }
     add("Live voice conversation", C::LiveVoice);
     add("Transcribe in the background: start or stop", C::Transcribe);
     add("Transcripts", C::View(ViewTarget::Set(View::Transcripts)));

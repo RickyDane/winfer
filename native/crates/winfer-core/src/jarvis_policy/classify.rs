@@ -173,6 +173,8 @@ fn classify_tool(t: &ToolCall) -> Assessment {
         "update_app" => Assessment::new(A::Safe, Read),
         "update_machines" if s("action") == "install" => Assessment::new(A::Safe, Change).with(A::Install, "updates paired machines"),
         "update_machines" => Assessment::new(A::Safe, Read),
+        "install_winfer_os" if s("action") == "install" => Assessment::new(A::Safe, Change).with(A::Install, "makes a machine for agents and pairs it"),
+        "install_winfer_os" => Assessment::new(A::Safe, Read),
         "update_server" => Assessment::new(A::Safe, Change).with(A::Install, "updates a winfer server"),
         "remove_workspace" | "remove_remote_workspace" => Assessment::new(A::Safe, Change).with(A::Disruptive, "removes a workspace"),
         "review_action" => match s("action") {
@@ -666,6 +668,8 @@ mod tests {
             ("update_app", json!({}), A::Safe),
             ("update_machines", json!({ "action": "install" }), A::Install),
             ("update_machines", json!({ "action": "check" }), A::Safe),
+            ("install_winfer_os", json!({ "action": "install" }), A::Install),
+            ("install_winfer_os", json!({ "action": "status" }), A::Safe),
             ("zoom_pane", json!({}), A::Safe),
             ("focus_pane", json!({ "target": "1" }), A::Safe),
         ];

@@ -153,12 +153,9 @@ Settings → WinferConnect, then:
 curl -fsSL https://winfer.danehub.com/install.sh | sh -s -- --pair '<pair link>'
 ```
 
-**[WinferOS](native/crates/winferd/winfer-os/README.md)** gives agents a whole machine of their own: a VM
-on your Mac, or a Debian 13 server, with winferd, the agents, a browser and a firewall.
-
-```sh
-curl -fsSL https://winfer.danehub.com/os.sh | sh
-```
+**[WinferOS](https://github.com/RickyDane/WinferOS)** gives agents a whole machine of their own: a VM on
+your Mac, or a Debian 13 server. Type `/os install` in a winfer code chat (`/os install user@server` for a
+server), or ask an agent to do it; the machine then shows up under Settings → WinferConnect.
 
 > [!TIP]
 > **Nebula channel** — every change on `main` ships right away as a pre-release (`vX.Y.Z-N`). Pick your

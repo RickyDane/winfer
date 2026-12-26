@@ -30,7 +30,10 @@ pub fn systemd_unit(exe: &str) -> String {
          [Service]\nExecStart={exe} run\nRestart=on-failure\nRestartSec=3\n\
          # Only winferd itself: what its terminals start in the background (screen, tmux, nohup) keeps\n\
          # running, as after an ssh session; its panes end with it (their terminal closes).\n\
-         KillMode=process\n\n\
+         KillMode=process\n\
+         # When the kernel kills an agent's command for memory, only that ends. By default systemd then\n\
+         # stops the whole service, and every terminal with it.\n\
+         OOMPolicy=continue\n\n\
          [Install]\nWantedBy=default.target\n"
     )
 }
@@ -93,7 +96,9 @@ pub fn uninstall() -> Result<String, String> {
 mod tests {
     #[test]
     fn units_run_the_daemon() {
-        assert!(super::systemd_unit("/home/u/.local/bin/winferd").contains("ExecStart=/home/u/.local/bin/winferd run"));
+        let unit = super::systemd_unit("/home/u/.local/bin/winferd");
+        assert!(unit.contains("ExecStart=/home/u/.local/bin/winferd run"));
+        assert!(unit.lines().any(|l| l == "OOMPolicy=continue"));
         let plist = super::launchd_plist("/usr/local/bin/winferd", "/tmp/w.log");
         assert!(plist.contains("<string>/usr/local/bin/winferd</string><string>run</string>"));
         assert!(plist.contains("<key>KeepAlive</key><true/>"));

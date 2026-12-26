@@ -1,0 +1,402 @@
+//! WinferOS (https://github.com/RickyDane/WinferOS), the small system for machines that only run
+//! agents: puts it in a VM on this Mac or on a server over SSH, and pairs that machine with this
+//! winfer. WinferOS's own installer does the work and says what it's doing; `/os install`, the
+//! palette and the `install_winfer_os` tool all come here.
+
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+use winfer_backend::env::{login_env, no_window};
+use winfer_connect::manager::PairStatus;
+
+const INSTALLER: &str = "https://github.com/RickyDane/WinferOS/releases/latest/download/install.sh";
+/// A path to use instead of [`INSTALLER`], for working on WinferOS itself.
+const INSTALLER_ENV: &str = "WINFER_OS_INSTALLER";
+/// Lima, the disk image and two agents over a slow line.
+const INSTALL_WAIT: Duration = Duration::from_secs(45 * 60);
+const PAIR_WAIT: Duration = Duration::from_secs(2 * 60);
+
+pub const USAGE: &str = "`/os install [name]` makes a WinferOS machine for agents in a VM on this Mac and pairs it with winfer; `/os install user@server` turns a Debian 13 server into one over SSH. Running it again updates the machine.";
+
+/// What to install: a VM on this Mac, or on `host`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Machine {
+    pub name: Option<String>,
+    pub host: Option<String>,
+    /// "claude,codex", "none"; unset: both.
+    pub agents: Option<String>,
+    pub cpus: Option<u64>,
+    pub memory_gb: Option<u64>,
+}
+
+impl Machine {
+    /// `/os install`'s argument: a name, or a server's address.
+    pub fn parse(arg: &str) -> Result<Self, String> {
+        let arg = arg.trim();
+        let machine = match arg {
+            "" => Self::default(),
+            a if a.contains(['@', '.', ':']) => Self { host: Some(a.into()), ..Self::default() },
+            a => Self { name: Some(a.into()), ..Self::default() },
+        };
+        machine.checked()
+    }
+
+    /// The tool's arguments.
+    pub fn from_args(a: &Value) -> Result<Self, String> {
+        let text = |k: &str| a[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let number = |k: &str| match &a[k] {
+            Value::Null => Ok(None),
+            v => v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|n| *n > 0).map(Some).ok_or(format!("{k} takes a whole number.")),
+        };
+        Self { name: text("name"), host: text("host"), agents: text("agents"), cpus: number("cpus")?, memory_gb: number("memory_gb")? }.checked()
+    }
+
+    fn checked(self) -> Result<Self, String> {
+        let word = |s: &str, more: &str| s.starts_with(|c: char| c.is_ascii_alphanumeric()) && s.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c));
+        if let Some(n) = &self.name
+            && (n.len() > 40 || !word(n, "-"))
+        {
+            return Err(format!("“{n}” can't be a machine's name: letters, digits and dashes."));
+        }
+        if let Some(h) = &self.host
+            && !word(h, "-_.@:")
+        {
+            return Err(format!("“{h}” isn't a server's address."));
+        }
+        if let Some(a) = &self.agents
+            && !(a == "none" || a.split(',').all(|x| matches!(x.trim(), "claude" | "codex")))
+        {
+            return Err("agents takes claude, codex, both separated by a comma, or none.".into());
+        }
+        if self.host.is_none() && !cfg!(target_os = "macos") {
+            return Err("The VM is for Macs. Here, name a Debian 13 server winfer reaches over SSH.".into());
+        }
+        Ok(self)
+    }
+
+    /// Which machine the installer is to work on.
+    fn place(&self) -> Vec<String> {
+        let mut out: Vec<String> = match &self.host {
+            Some(h) => vec!["--host".into(), h.clone()],
+            None => vec!["--vm".into()],
+        };
+        if let Some(n) = &self.name {
+            out.extend(["--name".into(), n.clone()]);
+        }
+        out
+    }
+
+    fn install_args(&self) -> Vec<String> {
+        let mut out = vec!["--yes".into(), "--json".into()];
+        out.extend(self.place());
+        for (flag, value) in [("--agents", self.agents.as_ref().map(|a| a.replace(' ', ""))), ("--cpus", self.cpus.map(|n| n.to_string())), ("--memory", self.memory_gb.map(|n| n.to_string()))] {
+            if let Some(v) = value {
+                out.extend([flag.into(), v]);
+            }
+        }
+        out
+    }
+
+    pub fn label(&self) -> &str {
+        self.name.as_deref().or(self.host.as_deref()).unwrap_or("winfer-os")
+    }
+}
+
+/// A machine that's ready.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Installed {
+    pub name: String,
+    pub ssh: String,
+    pub seconds: u64,
+    /// Whether winfer sees it now, or why not.
+    pub paired: Result<(), String>,
+    /// Agents nobody is signed in to there.
+    pub signed_out: Vec<String>,
+}
+
+impl Installed {
+    /// The installer's last word, and the names of who that machine is paired with.
+    fn parse(v: &Value) -> Result<(Self, Vec<String>), String> {
+        let status = &v["status"];
+        let name = status["name"].as_str().filter(|n| !n.is_empty()).ok_or("The installer didn't say how it went.")?;
+        let agents = status["agents"].as_object().cloned().unwrap_or_default();
+        let signed_out = agents.iter().filter(|(_, s)| *s != "signed in").map(|(a, _)| a.clone()).collect();
+        let peers = status["paired"].as_array().map(|p| p.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        Ok((Self { name: name.into(), ssh: v["ssh"].as_str().unwrap_or_default().into(), seconds: v["seconds"].as_u64().unwrap_or(0), paired: Ok(()), signed_out }, peers))
+    }
+
+    /// For the chat and the agent that asked.
+    pub fn summary(&self) -> String {
+        let mut out = format!("WinferOS is ready on {} ({} s).", self.name, self.seconds);
+        match &self.paired {
+            Ok(()) => out.push_str(" It's paired with this winfer: start agents there like here."),
+            Err(e) => out.push_str(&format!(" It isn't paired yet: {e}")),
+        }
+        if self.paired.is_ok() && !self.signed_out.is_empty() {
+            out.push_str(&format!(" Not signed in there yet: {}. Settings → Accounts sends your sign-ins to it.", self.signed_out.join(", ")));
+        }
+        if !self.ssh.is_empty() {
+            out.push_str(&format!(" Shell: `{}`", self.ssh));
+        }
+        out
+    }
+}
+
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct Running;
+
+impl Running {
+    fn start() -> Result<Self, String> {
+        if RUNNING.swap(true, Ordering::AcqRel) { Err("WinferOS is being installed already.".into()) } else { Ok(Self) }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::Release);
+    }
+}
+
+pub fn running() -> bool {
+    RUNNING.load(Ordering::Acquire)
+}
+
+/// Installs WinferOS (or updates it) and pairs the machine. Blocks for as long as that takes: some
+/// 20 seconds, and the download the first time. `step` hears what's being done.
+pub fn install(machine: &Machine, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
+    let _running = Running::start()?;
+    step("Getting the installer");
+    let script = Script::get()?;
+    let out = script.run(&machine.install_args(), INSTALL_WAIT, step)?;
+    let (mut done, peers) = Installed::parse(&out)?;
+    done.paired = pair(&script, machine, &done.name, &peers, step);
+    Ok(done)
+}
+
+/// Pairs the machine with this winfer, unless it is already. Comes last: a link is good for 10
+/// minutes, and making one ends a pairing the user has under way.
+fn pair(script: &Script, machine: &Machine, name: &str, peers: &[String], step: &mut dyn FnMut(&str)) -> Result<(), String> {
+    const LATER: &str = "Settings → WinferConnect makes a link for it.";
+    let connect = crate::connect::get().ok_or("Winfer Connect isn't running.")?;
+    let status = connect.status();
+    if !status.enabled {
+        return Err("Winfer Connect is off (Settings → WinferConnect).".into());
+    }
+    if status.peers.iter().any(|p| p.name == name) && peers.contains(&status.name) {
+        return Ok(());
+    }
+    if matches!(status.pairing, Some(PairStatus::Waiting { .. } | PairStatus::Code { .. })) {
+        return Err(format!("another pairing is under way. {LATER}"));
+    }
+    step("Pairing it with winfer");
+    // The link goes straight to our own machine and its key proves the other side: no code to compare.
+    let link = connect.pair_create_link_with(true);
+    let mut args = vec!["--json".to_string(), "--pair-only".into(), link];
+    args.extend(machine.place());
+    if let Err(e) = script.run(&args, PAIR_WAIT, &mut |_| {}) {
+        connect.pair_cancel();
+        return Err(format!("{e} {LATER}"));
+    }
+    connect.pair_dismiss();
+    Ok(())
+}
+
+/// The installer, on disk while it's needed.
+struct Script {
+    path: PathBuf,
+    temporary: bool,
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Script {
+    fn get() -> Result<Self, String> {
+        if let Some(path) = std::env::var_os(INSTALLER_ENV).filter(|p| !p.is_empty()) {
+            return Ok(Self { path: path.into(), temporary: false });
+        }
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build().into();
+        let text = agent.get(INSTALLER).call().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| format!("Couldn't download WinferOS's installer: {e}"))?;
+        Self::written(&text)
+    }
+
+    fn written(text: &str) -> Result<Self, String> {
+        // A sign-in or error page instead of the file.
+        if !text.starts_with("#!") {
+            return Err("What came for WinferOS's installer isn't a script.".into());
+        }
+        let path = std::env::temp_dir().join(format!("winfer-os-{:016x}.sh", rand::random::<u64>()));
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        open.open(&path).and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| format!("Couldn't save WinferOS's installer: {e}"))?;
+        Ok(Self { path, temporary: true })
+    }
+
+    /// Runs it; the JSON it ends with, or its error.
+    fn run(&self, args: &[String], timeout: Duration, step: &mut dyn FnMut(&str)) -> Result<Value, String> {
+        enum Line {
+            Out(String),
+            Said(String),
+        }
+        fn read(pipe: impl Read + Send + 'static, send: impl Fn(String) -> bool + Send + 'static) {
+            std::thread::spawn(move || {
+                let mut pipe = BufReader::new(pipe);
+                let mut line = Vec::new();
+                while pipe.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                    if !send(String::from_utf8_lossy(&line).trim_end().to_string()) {
+                        break;
+                    }
+                    line.clear();
+                }
+            });
+        }
+
+        // By its full path: looking a program up can crash a process with threads on macOS.
+        let mut cmd = Command::new("/bin/sh");
+        no_window(&mut cmd);
+        cmd.arg(&self.path).args(args).envs(login_env()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Its own group, so that running out of time ends what it started, too.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd.spawn().map_err(|e| format!("Couldn't start WinferOS's installer: {e}"))?;
+        let (tx, lines) = channel();
+        let said = tx.clone();
+        if let Some(p) = child.stdout.take() {
+            read(p, move |l| tx.send(Line::Out(l)).is_ok());
+        }
+        if let Some(p) = child.stderr.take() {
+            read(p, move |l| said.send(Line::Said(l)).is_ok());
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut result = None;
+        let mut last = Vec::new();
+        let mut over = false;
+        loop {
+            match lines.recv_timeout(Duration::from_millis(300)) {
+                Ok(Line::Out(l)) => result = serde_json::from_str::<Value>(&l).ok().or(result),
+                Ok(Line::Said(l)) => {
+                    if let Some(s) = l.strip_prefix("==> ") {
+                        step(s);
+                    } else if !l.trim().is_empty() {
+                        last.push(l);
+                        if last.len() > 5 {
+                            last.remove(0);
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                // It's over when it's over, even if the VM it started still holds the pipes.
+                Err(RecvTimeoutError::Timeout) if over => break,
+                Err(RecvTimeoutError::Timeout) => over = matches!(child.try_wait(), Ok(Some(_))),
+            }
+            if Instant::now() >= deadline {
+                #[cfg(unix)]
+                // SAFETY: signals the group made above, whose leader hasn't been waited for or just ended.
+                unsafe {
+                    libc::killpg(child.id() as i32, libc::SIGTERM);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("WinferOS's installer wasn't done after {} minutes.", timeout.as_secs() / 60));
+            }
+        }
+        let ended = child.wait().map_err(|e| e.to_string())?;
+        match result {
+            Some(v) if v["ok"] == true && ended.success() => Ok(v),
+            Some(v) if v["error"].is_string() => Err(sentence(v["error"].as_str().unwrap_or_default())),
+            _ if last.is_empty() => Err(format!("WinferOS's installer failed ({ended}).")),
+            _ => Err(sentence(&last.join(" · "))),
+        }
+    }
+}
+
+/// "can't log in" → "Can't log in."
+fn sentence(s: &str) -> String {
+    let s = s.trim().trim_start_matches("error: ");
+    let mut c = s.chars();
+    let start = c.next().map(|f| f.to_uppercase().collect::<String>()).unwrap_or_default();
+    format!("{start}{}{}", c.as_str(), if s.ends_with(['.', '!', '?']) { "" } else { "." })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn run(script: &str, timeout: Duration) -> (Result<Value, String>, Vec<String>) {
+        let script = Script::written(&format!("#!/bin/sh\n{script}")).unwrap();
+        let mut steps = Vec::new();
+        let out = script.run(&["--name".into(), "a b".into()], timeout, &mut |s| steps.push(s.to_string()));
+        (out, steps)
+    }
+
+    #[test]
+    fn names_and_addresses_are_told_apart() {
+        let host = |h: &str| Machine { host: Some(h.into()), ..Machine::default() };
+        assert_eq!(Machine::parse("root@10.0.0.5"), Ok(host("root@10.0.0.5")));
+        assert_eq!(Machine::parse("box.example.com"), Ok(host("box.example.com")));
+        for bad in ["-oProxyCommand=x@y", "a b@c", "box;rm", "--remove", "$(id).com"] {
+            assert!(Machine::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(host("root@box").install_args(), ["--yes", "--json", "--host", "root@box"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_vm_takes_a_name_and_a_size() {
+        assert_eq!(Machine::parse(" ").unwrap().install_args(), ["--yes", "--json", "--vm"]);
+        assert_eq!(Machine::parse("box-2").unwrap().label(), "box-2");
+        let m = Machine::from_args(&json!({"name": "box", "agents": "claude, codex", "cpus": 4, "memory_gb": "8"})).unwrap();
+        assert_eq!(m.install_args(), ["--yes", "--json", "--vm", "--name", "box", "--agents", "claude,codex", "--cpus", "4", "--memory", "8"]);
+        assert!(Machine::from_args(&json!({"cpus": "many"})).is_err() && Machine::from_args(&json!({"agents": "vim"})).is_err());
+    }
+
+    #[test]
+    fn the_installer_reports_steps_and_ends_with_json() {
+        let (out, steps) = run(r#"echo "==> Making the VM" >&2; echo noise >&2; echo "{\"ok\":true,\"arg\":\"$2\"}""#, Duration::from_secs(20));
+        assert_eq!((out, steps), (Ok(json!({"ok": true, "arg": "a b"})), vec!["Making the VM".to_string()]));
+    }
+
+    #[test]
+    fn its_error_is_passed_on() {
+        assert_eq!(run(r#"echo '{"ok":false,"error":"the VM needs macOS 13 or newer"}'; exit 1"#, Duration::from_secs(20)).0, Err("The VM needs macOS 13 or newer.".into()));
+        assert_eq!(run("echo 'error: no curl' >&2; exit 1", Duration::from_secs(20)).0, Err("No curl.".into()));
+        assert!(run("exit 3", Duration::from_secs(20)).0.unwrap_err().contains("failed"));
+    }
+
+    #[test]
+    fn what_it_leaves_running_holds_nothing_up_and_time_runs_out() {
+        let started = Instant::now();
+        assert_eq!(run(r#"sleep 30 & echo '{"ok":true}'"#, Duration::from_secs(20)).0, Ok(json!({"ok": true})));
+        assert!(run("sleep 30", Duration::from_millis(400)).0.unwrap_err().contains("wasn't done"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_page_is_not_a_script() {
+        assert!(Script::written("<!doctype html>").is_err());
+    }
+
+    #[test]
+    fn the_result_says_what_is_left_to_do() {
+        let v = json!({"ok": true, "ssh": "ssh agent@10.0.0.5", "seconds": 21, "status": {"name": "box", "paired": ["Mac"], "agents": {"claude": "signed in", "codex": "not signed in"}}});
+        let (done, peers) = Installed::parse(&v).unwrap();
+        assert_eq!((done.name.as_str(), peers), ("box", vec!["Mac".to_string()]));
+        assert_eq!(done.signed_out, ["codex"]);
+        assert!(done.summary().contains("codex") && done.summary().contains("ssh agent@10.0.0.5"));
+        assert!(Installed::parse(&json!({"ok": true})).is_err());
+    }
+}

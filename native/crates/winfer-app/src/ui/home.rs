@@ -1177,7 +1177,8 @@ impl Root {
         let (changed, turn) = (pane_id.to_string(), pane_id.to_string());
         let subscriptions = vec![
             cx.observe(&model, move |this, _, cx| this.on_orch_changed(&changed, cx)),
-            cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| match event {
+            cx.subscribe(&model, move |this, chat, event: &CodeEvent, cx| match event {
+                CodeEvent::InstallOs(machine) => this.install_os_from_chat(machine.clone(), &chat, cx),
                 CodeEvent::TurnDone => this.on_orch_turn(&turn, cx),
                 CodeEvent::Switched { from, to } => this.on_code_switched(&turn, from, to, cx),
                 CodeEvent::Sent => this.bring_back_on_message(&turn, cx),
