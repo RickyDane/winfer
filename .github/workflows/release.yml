@@ -110,14 +110,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      # The dependencies' build output, one entry per job (not sccache: an entry per crate ran
-      # into the Actions cache's rate limit and 10 GB quota). Before the version stamp, which
-      # would change the key on every build. Saved by Nebula builds only.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native
-          key: ${{ matrix.target }}
-          save-if: ${{ contains(inputs.tag, '-') }}
+      # No cache: the bundles below are what a release waits for, and need the repository's 10 GB.
       - name: Stamp version
         run: |
           VERSION=${TAG#v} perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' native/Cargo.toml
@@ -213,7 +206,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # The dependencies' build output, as for winferd above: before the version stamp.
+      # The dependencies' build output, one entry per job (not sccache: an entry per crate ran
+      # into the Actions cache's rate limit and 10 GB quota). Before the version stamp, which
+      # would change the key on every build. Saved by Nebula builds only.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
