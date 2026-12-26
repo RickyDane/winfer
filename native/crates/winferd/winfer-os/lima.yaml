@@ -1,14 +1,13 @@
-# A stock Debian 13 VM to try winfer OS in (https://lima-vm.io). See README.md next to this file.
-#   limactl start --name winfer-os native/crates/winferd/winfer-os/lima.yaml
+# The Debian 13 VM that install.sh makes for WinferOS (https://lima-vm.io); it sets the size.
 minimumLimaVersion: 2.0.0
 
 base:
 - template:_images/debian-13
 
 vmType: vz
-cpus: 2
-memory: 1GiB
-disk: 8GiB
+cpus: 4
+memory: 4GiB
+disk: 40GiB
 
 # Nothing of the host in the VM, and no container runtime.
 mounts: []

@@ -1,0 +1,75 @@
+#!/bin/sh
+# winfer-os: what this WinferOS machine is and whether it's ready. Also the greeting at login.
+#   winfer-os [status] [--json]
+set -u
+
+json=0
+for arg in "$@"; do
+  case "$arg" in
+    status) ;;
+    --json) json=1 ;;
+    *) echo "usage: winfer-os [status] [--json]" >&2; exit 2 ;;
+  esac
+done
+
+# USER_NAME and VERSION, as setup.sh wrote them.
+# shellcheck disable=SC1091
+. /etc/winfer-os/release
+home="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+as_user() {
+  if [ "$(id -un)" = "$USER_NAME" ]; then env HOME="$home" "$@"
+  elif [ "$(id -u)" = 0 ]; then (cd / && runuser -u "$USER_NAME" -- env HOME="$home" "$@")
+  else return 1; fi
+}
+
+name="$(as_user cat "$home/.config/winferd/name" 2>/dev/null)" && [ -n "$name" ] || name="$(hostname)"
+daemon=unknown
+paired=""
+if out="$(as_user "$home/.local/bin/winferd" status 2>/dev/null)" || [ -n "$out" ]; then
+  case "$out" in *"· not running"*) daemon=stopped ;; *"· running"*) daemon=running ;; esac
+  paired="$(printf '%s\n' "$out" | sed -n 's/^  \(.*\) (.*) · .*/\1/p')"
+fi
+# Whether a sign-in is stored, not whether it still works.
+agents=""
+for agent in claude codex; do
+  as_user test -x "$home/.local/bin/$agent" 2>/dev/null || continue
+  case "$agent" in claude) file=.claude/.credentials.json ;; codex) file=.codex/auth.json ;; esac
+  if as_user test -s "$home/$file"; then state="signed in"; else state="not signed in"; fi
+  agents="$agents$agent:$state
+"
+done
+debian="$(cat /etc/debian_version)"
+cpus="$(nproc)"
+memory="$(awk '/^MemTotal/ { printf "%.0f", $2 / 1048576 }' /proc/meminfo)"
+reboot=false
+[ ! -e /run/winfer-os-reboot ] || reboot=true
+
+if [ "$json" = 1 ]; then
+  jq -cn --arg version "$VERSION" --arg name "$name" --arg debian "$debian" --arg user "$USER_NAME" \
+    --argjson cpus "$cpus" --argjson memoryGB "$memory" --arg winferd "$daemon" --arg paired "$paired" \
+    --arg agents "$agents" --argjson rebootNeeded "$reboot" \
+    '{os: "WinferOS", $version, $name, $debian, $user, $cpus, $memoryGB, $winferd,
+      paired: ($paired | split("\n") | map(select(. != ""))),
+      agents: ($agents | split("\n") | map(select(. != "") | split(":") | {(.[0]): .[1]}) | add // {}),
+      $rebootNeeded}'
+  [ "$daemon" != stopped ]
+  exit
+fi
+
+c="" b="" d="" r=""
+# At login there's no terminal here yet, but the text goes to one.
+if [ -t 1 ] || [ "${WINFER_OS_MOTD:-}" = 1 ]; then e="$(printf '\033')"; c="${e}[38;5;105m" b="${e}[1m" d="${e}[2m" r="${e}[0m"; fi
+paired_line="$(printf '%s' "$paired" | paste -sd, - | sed 's/,/, /g')"
+agent_line="$(printf '%s' "$agents" | sed 's/:/ /' | paste -sd, - | sed 's/,/, /g')"
+cat <<EOF
+
+  ${c}╭────╮╭─────╮$r   ${b}WinferOS $VERSION$r
+  ${c}│    ││▂▅▃▇▄│$r   $name $d· Debian $debian · $cpus CPUs, $memory GB$r
+  ${c}│ ❯_ │╰─────╯$r
+  ${c}│    │╭─────╮$r   winferd  $daemon${paired_line:+ $d· paired with $r$paired_line}
+  ${c}╰────╯╰─ ━━ ╯$r   agents   ${agent_line:-none}
+
+EOF
+[ -n "$paired" ] || [ "$daemon" = unknown ] || echo "  Pair it: winfer → Settings → WinferConnect, then here: winferd pair '<link>'"
+[ "$reboot" = false ] || echo "  Restart to finish the setup: sudo reboot"
+[ "$daemon" != stopped ]

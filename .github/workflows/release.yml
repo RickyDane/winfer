@@ -129,9 +129,15 @@ jobs:
           shasum -a 256 "$name.tar.gz" | cut -d' ' -f1 > "$name.tar.gz.sha256"
           gh release upload "$TAG" "$name.tar.gz" "$name.tar.gz.sha256" --clobber
       # From one job only: two uploading the same name at once fail, --clobber or not.
-      - name: Upload the installer and version
+      - name: Upload the installers and version
         if: matrix.asset == 'linux-x86_64'
         run: |
+          # WinferOS: its installer (winfer.danehub.com/os.sh) and what that downloads.
+          os=native/crates/winferd/winfer-os
+          cp "$os/install.sh" os.sh
+          tar -C "$os" -czf winfer-os.tar.gz setup.sh lima.yaml files
+          shasum -a 256 winfer-os.tar.gz | cut -d' ' -f1 > winfer-os.tar.gz.sha256
+          gh release upload "$TAG" os.sh winfer-os.tar.gz winfer-os.tar.gz.sha256 --clobber
           # winferd update reads the newest stable release's tag from releases/latest/download/.
           echo "$TAG" > winferd-version.txt
           gh release upload "$TAG" native/crates/winferd/install.sh winferd-version.txt --clobber

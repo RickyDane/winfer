@@ -18,7 +18,8 @@ const MAX_PHONES = 8;
 const MAX_PEERS = 2;
 const MAX_FRAME = 1 << 20;
 const IDLE_MS = 30 * 24 * 60 * 60 * 1000;
-// winferd's installer (native/crates/winferd/install.sh) is uploaded with every release.
+// The installers of winferd (native/crates/winferd/install.sh) and WinferOS (its winfer-os folder,
+// install.sh there, os.sh here) are uploaded with every release.
 const RELEASES = "https://api.github.com/repos/RickyDane/winfer/releases?per_page=30";
 const INSTALL_TTL = 300;
 
@@ -32,34 +33,41 @@ export interface Release {
 // A release ships winferd once these are uploaded (the version file goes up last).
 const NEEDED = ["install.sh", "winferd-linux-x86_64.tar.gz", "winferd-linux-aarch64.tar.gz", "winferd-version.txt"];
 
-/** The release to install from: the newest stable one that ships winferd, else the newest
+export const INSTALLERS = {
+  "/install.sh": { asset: "install.sh", needed: NEEDED },
+  "/os.sh": { asset: "os.sh", needed: [...NEEDED, "os.sh", "winfer-os.tar.gz", "winfer-os.tar.gz.sha256"] },
+};
+
+/** The release to install from: the newest stable one that ships what's needed, else the newest
  * pre-release (Nebula) that does. Old stable releases predate winferd; one still uploading
  * doesn't count yet. */
-export function pickRelease(releases: Release[]): string | undefined {
-  const ships = (r: Release) => !r.draft && NEEDED.every((n) => r.assets.some((a) => a.name === n));
+export function pickRelease(releases: Release[], needed = NEEDED): string | undefined {
+  const ships = (r: Release) => !r.draft && needed.every((n) => r.assets.some((a) => a.name === n));
   return (releases.find((r) => ships(r) && !r.prerelease) ?? releases.find(ships))?.tag_name;
 }
 
-/** Pins the script to `tag`, so it downloads winferd from the same release. */
+/** Pins the script to `tag`, so it downloads the rest from the same release. */
 export function pinVersion(script: string, tag: string): string {
-  return script.replace('VERSION="${WINFERD_VERSION:-}"', `VERSION="\${WINFERD_VERSION:-${tag}}"`);
+  return script
+    .replace('VERSION="${WINFERD_VERSION:-}"', `VERSION="\${WINFERD_VERSION:-${tag}}"`)
+    .replace('RELEASE="${WINFER_OS_VERSION:-}"', `RELEASE="\${WINFER_OS_VERSION:-${tag}}"`);
 }
 
-/** The installer, fresh for `INSTALL_TTL`; when GitHub fails (rate limit, outage), the last good
+/** An installer, fresh for `INSTALL_TTL`; when GitHub fails (rate limit, outage), the last good
  * copy, kept for a week. */
-async function installScript(): Promise<Response> {
+async function installScript({ asset, needed }: { asset: string; needed: string[] }): Promise<Response> {
   const cache = caches.default;
-  const fresh = new Request("https://relay.cache/install.sh");
-  const kept = new Request("https://relay.cache/install.sh?last-good");
+  const fresh = new Request(`https://relay.cache/${asset}`);
+  const kept = new Request(`https://relay.cache/${asset}?last-good`);
   const hit = await cache.match(fresh);
   if (hit) return hit;
   const failed = async (body: string, status: number) => (await cache.match(kept)) ?? text(body, status);
   const gh = { headers: { "user-agent": "winfer-relay", accept: "application/vnd.github+json" } };
   const list = await fetch(RELEASES, gh).catch(() => null);
   if (!list?.ok) return failed(`echo "winfer: couldn't list releases (${list?.status ?? "offline"})" >&2; exit 1\n`, 502);
-  const tag = pickRelease(await list.json());
-  if (!tag) return failed('echo "winfer: no release ships winferd yet" >&2; exit 1\n', 404);
-  const sh = await fetch(`https://github.com/RickyDane/winfer/releases/download/${tag}/install.sh`).catch(() => null);
+  const tag = pickRelease(await list.json(), needed);
+  if (!tag) return failed(`echo "winfer: no release ships ${asset} yet" >&2; exit 1\n`, 404);
+  const sh = await fetch(`https://github.com/RickyDane/winfer/releases/download/${tag}/${asset}`).catch(() => null);
   if (!sh?.ok) return failed(`echo "winfer: couldn't fetch the installer (${sh?.status ?? "offline"})" >&2; exit 1\n`, 502);
   const body = pinVersion(await sh.text(), tag);
   const response = (ttl: number) =>
@@ -74,7 +82,7 @@ const text = (body: string, status: number) =>
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/install.sh") return installScript();
+    if (url.pathname === "/install.sh" || url.pathname === "/os.sh") return installScript(INSTALLERS[url.pathname]);
     const decision = url.pathname.match(/^\/teams\/([^/]+)\/decide$/);
     if (decision) return decideRequest(request, env, decision[1]);
     const teams = url.pathname.match(/^\/teams\/([^/]+)\/?$/);
