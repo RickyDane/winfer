@@ -245,13 +245,15 @@ mod tests {
 
     #[test]
     fn only_os_install_installs() {
-        let host = || Machine { host: Some("root@10.0.0.5".into()), ..Machine::default() };
         for text in ["/os", "/os status", "/os installed", "/os install a;b", "/os install --remove"] {
             let mut s = CodeState::default();
             assert_eq!(run_command(text, &mut s), Some(Effect::Done), "{text}");
             assert!(matches!(s.items.last(), Some(Item::Notice { .. })), "{text}");
         }
-        assert_eq!(run_command("/os install  root@10.0.0.5", &mut CodeState::default()), Some(Effect::InstallOs(host())));
+        // The installer doesn't run on Windows, where the command says so.
+        let host = Machine { host: Some("root@10.0.0.5".into()), ..Machine::default() };
+        let want = if cfg!(windows) { Effect::Done } else { Effect::InstallOs(host) };
+        assert_eq!(run_command("/os install  root@10.0.0.5", &mut CodeState::default()), Some(want));
     }
 
     #[test]

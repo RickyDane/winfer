@@ -844,7 +844,8 @@ mod tests {
         assert_eq!(asked.get(), 0);
         model.update(cx, |m, cx| m.run("/os install root@10.0.0.5", cx));
         cx.run_until_parked();
-        assert_eq!(asked.get(), 1);
+        // Windows can't run the installer: the command only says so.
+        assert_eq!(asked.get(), if cfg!(windows) { 0 } else { 1 });
     }
 
     #[gpui_kit::test]
