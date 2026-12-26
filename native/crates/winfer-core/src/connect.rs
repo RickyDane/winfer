@@ -31,7 +31,7 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
         if std::env::var_os("WINFER_CONNECT_TRACE").is_some() && !matches!(event, Event::Changed) {
             // Never a pushed sign-in in a log.
             match &event {
-                Event::Message { peer, msg } if msg.get("parts").is_some() => eprintln!("[connect] Message from {peer}: {} (sign-in not shown)", msg["t"]),
+                Event::Message { peer, msg } if msg.get("parts").is_some() || msg.get("logins").is_some() => eprintln!("[connect] Message from {peer}: {} (sign-in not shown)", msg["t"]),
                 _ => eprintln!("[connect] {event:?}"),
             }
         }
@@ -44,6 +44,7 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
                     let paired: Vec<String> = c.peers().into_iter().map(|p| p.peer_id).collect();
                     if !paired.is_empty() {
                         crate::accounts_sync::retain_peers(&paired);
+                        crate::git_logins::retain_peers(&paired);
                     }
                 }
                 app.emit("connect://changed", ())
@@ -60,6 +61,7 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
                 if let Some(c) = CONNECT.get() {
                     let paired: Vec<String> = c.peers().into_iter().map(|p| p.peer_id).filter(|p| *p != peer).collect();
                     crate::accounts_sync::retain_peers(&paired);
+                    crate::git_logins::retain_peers(&paired);
                 }
                 Ok(())
             }

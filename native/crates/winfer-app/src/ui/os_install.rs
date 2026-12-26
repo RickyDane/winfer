@@ -57,7 +57,7 @@ fn agent_note(done: &Installed) -> String {
         if !done.signed_out.is_empty() {
             out.push_str(" push_sign_in sends sign-ins there (the user approves it).");
         }
-        out.push_str(" new_remote_workspace opens a project there, spawn_remote_agent starts an agent in it.");
+        out.push_str(" push_git_login gives it this machine's git logins (the user approves it), new_remote_workspace opens a project there, spawn_remote_agent starts an agent in it.");
     }
     out
 }

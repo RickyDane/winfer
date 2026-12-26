@@ -231,7 +231,7 @@ impl Root {
             if query.starts_with("git@") || query.starts_with("ssh://") {
                 let name = d.name.clone();
                 list = list.child(div().flex().items_center().gap_2().px_3().py_1p5().text_size(T_SM).text_color(c.subtle)
-                    .child(div().flex_1().child(format!("Private? Add {name}'s deploy key to the repository first.")))
+                    .child(div().flex_1().child(format!("Private? Sync your git logins to {name} (Settings → Accounts), or add its deploy key to the repository first.")))
                     .child(div().id("folder-key").px_2().h(px(22.0)).flex().items_center().gap_1().rounded_md().border_1().border_color(c.border).cursor_pointer().text_color(c.fg).hover(move |s| s.bg(c.hover))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let Some(peer) = this.connect.folder.as_ref().map(|d| d.peer.clone()) else { return };

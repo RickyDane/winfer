@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn nothing_that_changes_anything_passes() {
-        for tool in ["start_task", "task_say", "close_task", "update_task", "send_to_pane", "broadcast", "spawn_agent", "spawn_panes", "spawn_remote_agent", "close_pane", "merge_worktree", "discard_worktree", "approve_agent", "answer_agent", "interrupt_agent", "interrupt_all", "open_url", "open_file", "focus_pane", "switch_workspace", "set_theme", "create_workspace", "remind", "run_with_secrets", "fill_secret_in_browser", "push_sign_in", "pair_machine", "update_server", "remote_pane_action", "review_action", "memory_save", "memory_forget", "browser_click", "browser_type", "browser_navigate", "ask_user", "something_new"] {
+        for tool in ["start_task", "task_say", "close_task", "update_task", "send_to_pane", "broadcast", "spawn_agent", "spawn_panes", "spawn_remote_agent", "close_pane", "merge_worktree", "discard_worktree", "approve_agent", "answer_agent", "interrupt_agent", "interrupt_all", "open_url", "open_file", "focus_pane", "switch_workspace", "set_theme", "create_workspace", "remind", "run_with_secrets", "fill_secret_in_browser", "push_sign_in", "push_git_login", "pair_machine", "update_server", "remote_pane_action", "review_action", "memory_save", "memory_forget", "browser_click", "browser_type", "browser_navigate", "ask_user", "something_new"] {
             assert!(!allows(tool, &json!({ "confirmed": true })), "{tool}");
         }
         assert!(!allows("update_app", &json!({ "action": "install" })));

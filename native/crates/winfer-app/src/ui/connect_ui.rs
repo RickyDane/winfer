@@ -268,6 +268,8 @@ pub(super) struct ConnectClient {
     pushes: HashMap<String, (String, String, String, String)>,
     /// Sign-ins sent to a machine together, until the last one is answered.
     push_batches: HashMap<String, PushBatch>,
+    /// Git logins here and on the paired machines.
+    pub git: super::git_logins::GitLogins,
     /// The "New workspace on ‹machine›" dialog.
     pub folder: Option<super::connect_folder::FolderDialog>,
 }
@@ -342,11 +344,12 @@ pub(super) fn agent_tools() -> Vec<Value> {
             "address": {"type": "string", "description": "For address: host:port"},
             "name": {"type": "string", "description": "For link: the server's name (default: its host name)"}
         }, "required": ["mode"]}}),
-        json!({"name": "list_sign_ins", "description": "List this machine's agent sign-ins (Claude Code, Codex accounts): id, label, signed in or not, and the machines each is pushed to.", "inputSchema": {"type": "object", "properties": {}}}),
+        json!({"name": "list_sign_ins", "description": "List this machine's agent sign-ins (Claude Code, Codex accounts): id, label, signed in or not, and the machines each is pushed to; and the machines that have its git logins.", "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "push_sign_in", "description": "Sign a paired machine in with this machine's agent accounts (from list_sign_ins): one, several, or all signed-in ones (every provider, every account). Each copy stays in step with this one when either refreshes; an account already signed in there as the same person is reused, not duplicated. The user approves each call in a dialog.", "inputSchema": {"type": "object", "properties": {
             "account": {"type": "string", "description": "Account id from list_sign_ins (e.g. claude:default), several comma-separated, or \"all\" (the default) for every signed-in account"},
             "machine": machine
         }, "required": ["machine"]}}),
+        super::git_logins::tool_schema(machine),
     ]);
     tools
 }
@@ -772,6 +775,7 @@ impl Root {
                 }
                 crate::connect::send(&peer, answer);
             }
+            "git.login" => self.on_git_login(&peer, msg, cx),
             "account.sync" => {
                 let peer = peer.clone();
                 let msg = msg.clone();
@@ -938,6 +942,7 @@ impl Root {
                     };
                     self.push_answered(&batch, outcome, cx);
                 }
+                self.on_git_reply(id, msg, cx);
                 if let Some(done) = self.connect.removing.remove(id)
                     && msg["ok"] == true
                 {
@@ -1792,14 +1797,16 @@ impl Root {
                 Some(self.await_reply(call, &peer, &name, json!({"t": "server.update", "channel": self.updates.channel().id()}), "update", cx))
             }
             super::machine_updates::TOOL => Some(ToolOutcome::Done(self.update_machines_tool(a, cx))),
+            super::git_logins::TOOL => Some(self.git_login_tool(call, a, who, window, cx)),
             super::os_install::TOOL => Some(ToolOutcome::Done(self.install_os_tool(a, pane, cx))),
             "pair_machine" => Some(ToolOutcome::Done(self.pair_tool(a))),
             "list_sign_ins" => {
                 let call = call.to_string();
                 let names: HashMap<String, String> = crate::connect::get().map(|c| c.peers().into_iter().map(|p| (p.peer_id, p.name)).collect()).unwrap_or_default();
+                let repos = self.git_repos(cx);
                 crate::backend::background(move || {
                     let links = winfer_core::accounts_sync::links();
-                    let rows: Vec<String> = serde_json::to_value(winfer_backend::accounts::accounts_list()).unwrap_or_default().as_array().cloned().unwrap_or_default().iter().map(|e| {
+                    let mut rows: Vec<String> = serde_json::to_value(winfer_backend::accounts::accounts_list()).unwrap_or_default().as_array().cloned().unwrap_or_default().iter().map(|e| {
                         let field = |k: &str| e[k].as_str().or_else(|| e["account"][k].as_str()).unwrap_or_default().to_string();
                         let id = field("id");
                         let pushed: Vec<String> = links.iter().filter(|l| l.local == id && !l.received).filter_map(|l| names.get(&l.peer).map(|n| if l.out_there { format!("{n} (signed out there)") } else { n.clone() })).collect();
@@ -1807,6 +1814,7 @@ impl Root {
                         let on = if pushed.is_empty() { String::new() } else { format!(" · pushed to {}", pushed.join(", ")) };
                         format!("{id} · “{}” · {state}{on}", field("label"))
                     }).collect();
+                    rows.extend(super::git_logins::tool_rows(&repos, &names));
                     super::agent_api::respond(&call, true, if rows.is_empty() { "No agent accounts.".into() } else { rows.join("\n") });
                 });
                 Some(ToolOutcome::Later)
@@ -2205,6 +2213,7 @@ impl Root {
                 })
             });
         }
+        self.tick_git_logins(self.connect.ticks, cx);
         // Development aid: open "New workspace on ‹server›" (`WINFER_NATIVE_CONNECT_FOLDER=1`, or a
         // git URL to clone it into the home folder).
         #[cfg(debug_assertions)]

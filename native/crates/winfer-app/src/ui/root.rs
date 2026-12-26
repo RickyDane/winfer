@@ -134,6 +134,8 @@ mod teams_facts;
 mod teams_home;
 #[path = "connect_ui.rs"]
 mod connect_ui;
+#[path = "git_logins.rs"]
+mod git_logins;
 #[path = "machines.rs"]
 pub(crate) mod machines;
 #[path = "machine_updates.rs"]

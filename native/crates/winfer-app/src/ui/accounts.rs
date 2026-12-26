@@ -175,6 +175,9 @@ impl Root {
         if open && self.failover.seconds % 5 == 0 {
             self.reload_accounts(cx);
         }
+        if open {
+            self.tick_git_logins_page(self.failover.seconds, cx);
+        }
     }
 
     fn try_move(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -778,6 +781,9 @@ impl Root {
         // Paired machines: what's signed in where.
         if let Some(machines) = self.machines_section(c, cx) {
             page = page.child(machines);
+        }
+        if let Some(git) = self.git_section(c, cx) {
+            page = page.child(git);
         }
         page
     }

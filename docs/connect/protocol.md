@@ -212,8 +212,22 @@ the user confirms), `install_winfer_os` (makes a machine with WinferOS's install
 | `workspace.remove` | client | `workspaceId` → `ack {ok}`: its sessions close, the folder and worktrees stay (servers and desktops) |
 | `git.clone` | client | `url`, `branch?`, `parent` → `ack {ok, workspaceId, path}` once cloned (into `parent/<repo>`) |
 | `account.push` | either | `provider` (`claude`/`codex`), `accountId` (the sender's), `label`, `parts` → `ack {ok, accountId (the receiver's), label}` |
+| `git.login` | desktop | `logins: [{url (`https://host[:port]`), user, secret, gh?}]`, `all?` (others given from here before go), `name?`, `email?` → `ack {ok, urls, error?}`; without an `id` (a renewed token) there's no answer |
 | `account.sync` | either | `accountId` (the receiver's), `parts`: a linked sign-in changed (refresh) |
 | `account.state` | either | `accountId` (the receiver's), `signedOut`: this side's copy of a linked sign-in is signed out (or back); the pusher shows "Signed out on ‹machine›" |
+
+### Git logins
+
+A desktop gives a paired machine the logins it uses for git (`git.login`), on the user's click (Settings → Accounts → Git
+on other machines) or after they approved an agent's `push_git_login`. It takes the active account of each host the GitHub
+CLI is signed in to, else what git's credential helper answers for the hosts of the repositories here. SSH keys never
+leave a machine. Only a paired computer may send them: servers and phones are refused.
+
+The receiver keeps one 0600 file per host in its data folder (`git/`) and a git config that `~/.gitconfig` includes:
+it answers for those hosts, sends `git@host:` addresses over HTTPS (unless the machine has an SSH key of its own) and
+sets the name and e-mail for commits (unless there are some). `gh` is signed in, too, unless it already is. The sender looks
+every ten minutes and sends a changed login again; a login it can't read just then stays. The machine that gave a login
+last owns it. An empty list with `all`, or unpairing, removes everything.
 
 ### Usage on a server
 

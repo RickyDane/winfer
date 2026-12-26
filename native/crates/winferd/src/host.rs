@@ -745,6 +745,13 @@ impl Host {
                 }
                 reply(answer);
             }
+            "git.login" => {
+                let answer = winfer_core::git_logins::on_login(peer, msg);
+                eprintln!("git logins from {}: {}", client_name(peer), answer["error"].as_str().map_or_else(|| answer["urls"].to_string(), str::to_string));
+                if !msg["id"].is_null() {
+                    reply(answer);
+                }
+            }
             "account.sync" => {
                 if let Some(id) = winfer_core::accounts_sync::on_sync(peer, msg) {
                     crate::limits::on_credentials_synced(&id);
