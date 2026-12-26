@@ -35,6 +35,8 @@ struct Sending {
     machine: String,
     /// None: they're being taken back.
     logins: Option<Vec<Login>>,
+    /// Only what changed here since that machine took it; nobody asked for it.
+    renewal: bool,
     /// The agent's MCP call waiting on it.
     call: Option<String>,
 }
@@ -57,7 +59,7 @@ pub(super) fn tool_rows(repos: &[String], machines: &HashMap<String, String>) ->
     git_logins::find(repos)
         .iter()
         .map(|l| {
-            let there: Vec<&str> = given.iter().filter(|g| g.url == l.url).filter_map(|g| machines.get(&g.peer).map(String::as_str)).collect();
+            let there: Vec<String> = given.iter().filter(|g| g.url == l.url).filter_map(|g| Some(format!("{}{}", machines.get(&g.peer)?, if g.confirmed() { "" } else { " (no answer yet)" }))).collect();
             let on = if there.is_empty() { String::new() } else { format!(" · pushed to {}", there.join(", ")) };
             format!("git · {}{on}", l.label())
         })
@@ -72,17 +74,22 @@ fn status(here: Option<&[(String, String)]>, there: &[&Given], up: bool, sending
     if sending {
         return ("Sending…".into(), false);
     }
-    let has = names(there.iter().map(|g| (g.url.as_str(), g.user.as_str())));
-    let missing = |(url, user): &&(String, String)| !there.iter().any(|g| g.url == *url && g.user == *user);
     match here {
-        None if there.is_empty() => ("Looking for git logins here…".into(), false),
-        Some([]) if there.is_empty() => ("No git login found here: sign in with “gh auth login” first".into(), false),
-        Some(here) if here.iter().any(|h| missing(&h)) => {
-            let missing = names(here.iter().filter(missing).map(|(url, user)| (url.as_str(), user.as_str())));
-            (if there.is_empty() { format!("Not there yet: {missing}") } else { format!("{has} · not there yet: {missing}") }, false)
-        }
-        _ => (format!("{has} · kept in step"), true),
+        None if there.is_empty() => return ("Looking for git logins here…".into(), false),
+        Some([]) if there.is_empty() => return ("No git login found here: sign in with “gh auth login” first".into(), false),
+        _ => {}
     }
+    let given = |confirmed: bool| names(there.iter().filter(|g| g.confirmed() == confirmed).map(|g| (g.url.as_str(), g.user.as_str())));
+    let missing = |(url, user): &&(String, String)| !there.iter().any(|g| g.url == *url && g.user == *user);
+    let missing = names(here.unwrap_or_default().iter().filter(missing).map(|(url, user)| (url.as_str(), user.as_str())));
+    let (mut text, waiting) = (given(true), given(false));
+    let done = waiting.is_empty() && missing.is_empty();
+    for (what, logins) in [("no answer yet", waiting), ("not there yet", missing)] {
+        if !logins.is_empty() {
+            text = if text.is_empty() { format!("N{}: {logins}", &what[1..]) } else { format!("{text} · {what}: {logins}") };
+        }
+    }
+    (if done { format!("{text} · kept in step") } else { text }, done)
 }
 
 /// What the user (or the agent that asked) hears once a machine answered.
@@ -142,16 +149,49 @@ impl Root {
         #[cfg(not(debug_assertions))]
         let every = CHECK_EVERY;
         if ticks % every == every / 2 {
-            crate::backend::background(|| {
-                git_logins::tick(|peer, msg| {
-                    let up = crate::connect::get().is_some_and(|c| c.is_up(peer));
-                    if up {
-                        crate::connect::send(peer, msg);
+            cx.spawn(async move |this, cx| {
+                let changed = crate::backend::background(git_logins::renewals).await.unwrap_or_default();
+                let _ = this.update(cx, |this, cx| {
+                    for (peer, logins) in changed {
+                        this.renew_git_logins(&peer, logins, cx);
                     }
-                    up
-                })
-            });
+                });
+            })
+            .detach();
         }
+    }
+
+    /// Sends `peer` logins it has that changed here; when that doesn't work, the next check finds
+    /// them again.
+    fn renew_git_logins(&mut self, peer: &str, mut logins: Vec<Login>, cx: &mut Context<Self>) {
+        if !crate::connect::get().is_some_and(|c| c.is_up(peer)) || self.connect.git.sending.values().any(|s| s.peer == peer) {
+            return;
+        }
+        // Taken back while they were looked up: they stay here.
+        let given = git_logins::given();
+        logins.retain(|l| given.iter().any(|g| g.peer == peer && g.url == l.url));
+        if logins.is_empty() {
+            return;
+        }
+        let machine = crate::connect::peer_name(peer).unwrap_or_default();
+        let msg = json!({"t": "git.login", "logins": logins});
+        self.request_git_logins(msg, Sending { peer: peer.into(), machine, logins: Some(logins), renewal: true, call: None }, cx);
+    }
+
+    /// Sends `msg` and waits for the answer.
+    fn request_git_logins(&mut self, msg: Value, s: Sending, cx: &mut Context<Self>) {
+        let id = self.connect_request(&s.peer, msg, None);
+        self.connect.git.sending.insert(id.clone(), s);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TIMEOUT).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(s) = this.connect.git.sending.remove(&id) {
+                    this.git_done(s, &json!({"error": "it didn't answer in time. It may need a newer winfer"}), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Development aid: gives the first machine that's up the git logins here, or takes them back
@@ -179,53 +219,71 @@ impl Root {
             return;
         }
         let peer = peer.to_string();
-        self.connect.git.sending.insert(peer.clone(), Sending { peer: peer.clone(), machine: machine.clone(), logins: None, call });
+        self.connect.git.sending.insert(peer.clone(), Sending { peer: peer.clone(), machine: machine.clone(), logins: None, renewal: false, call });
         cx.notify();
         let repos = self.git_repos(cx);
         cx.spawn(async move |this, cx| {
+            let to = peer.clone();
             let read = crate::backend::background(move || {
                 let logins = if remove { Vec::new() } else { logins.unwrap_or_else(|| git_logins::find(&repos)) };
                 let msg = git_logins::message(&logins);
-                (logins, msg)
+                git_logins::sending(&to, &logins);
+                (logins, msg, git_logins::given())
             }).await;
-            let id = this.update(cx, |this, cx| {
-                let mut s = this.connect.git.sending.remove(&peer)?;
-                let (logins, msg) = read.ok()?;
-                if logins.is_empty() && !remove {
-                    this.git_answered(s, &json!({"error": "no git login found here. Sign in with “gh auth login”, or push to a repository over HTTPS once; SSH keys aren't sent"}), cx);
-                    return None;
-                }
-                s.logins = (!remove).then_some(logins);
-                let id = this.connect_request(&peer, msg, None);
-                this.connect.git.sending.insert(id.clone(), s);
-                Some(id)
-            });
-            let Ok(Some(id)) = id else { return };
-            cx.background_executor().timer(TIMEOUT).await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(s) = this.connect.git.sending.remove(&id) {
-                    this.git_answered(s, &json!({"error": "it didn't answer in time. It may need a newer winfer"}), cx);
+                let Some(mut s) = this.connect.git.sending.remove(&peer) else { return };
+                let Ok((logins, msg, given)) = read else {
+                    return this.git_done(s, &json!({"error": "the logins here couldn't be read"}), cx);
+                };
+                if logins.is_empty() && !remove {
+                    return this.git_done(s, &json!({"error": "no git login found here. Sign in with “gh auth login”, or push to a repository over HTTPS once; SSH keys aren't sent"}), cx);
+                }
+                this.connect.git.given = given;
+                s.logins = (!remove).then_some(logins);
+                this.request_git_logins(msg, s, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// An `ack` or `error` from `peer`, if it answers logins sent to it.
+    pub(super) fn on_git_reply(&mut self, peer: &str, id: &str, msg: &Value, cx: &mut Context<Self>) {
+        if self.connect.git.sending.get(id).is_none_or(|s| s.peer != peer) {
+            return;
+        }
+        let Some(s) = self.connect.git.sending.remove(id) else { return };
+        let (peer, msg, logins, renewal) = (s.peer.clone(), msg.clone(), s.logins.clone(), s.renewal);
+        // Nothing else goes to that machine until this is written down.
+        self.connect.git.sending.insert(peer.clone(), s);
+        cx.spawn(async move |this, cx| {
+            let (to, ok) = (peer.clone(), msg["ok"] == true);
+            let given = crate::backend::background(move || {
+                let sent = logins.as_deref().unwrap_or_default();
+                match (ok, renewal) {
+                    (true, true) => git_logins::renewed(&to, sent),
+                    (true, false) => git_logins::gave(&to, sent),
+                    (false, _) => git_logins::refused(&to, sent),
+                }
+                git_logins::given()
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(given) = given {
+                    this.connect.git.given = given;
+                }
+                if let Some(s) = this.connect.git.sending.remove(&peer) {
+                    this.git_done(s, &msg, cx);
                 }
             });
         })
         .detach();
     }
 
-    /// An `ack` or `error` from a paired machine, if it answers sent logins.
-    pub(super) fn on_git_reply(&mut self, id: &str, msg: &Value, cx: &mut Context<Self>) {
-        if let Some(s) = self.connect.git.sending.remove(id) {
-            self.git_answered(s, msg, cx);
-        }
-    }
-
-    fn git_answered(&mut self, s: Sending, msg: &Value, cx: &mut Context<Self>) {
+    /// Tells whoever asked for it how it went.
+    fn git_done(&mut self, s: Sending, msg: &Value, cx: &mut Context<Self>) {
         let (ok, text) = outcome(&s, msg);
-        if ok {
-            git_logins::gave(&s.peer, s.logins.as_deref().unwrap_or_default());
-            self.connect.git.given = git_logins::given();
-        }
         match &s.call {
             Some(call) => super::agent_api::respond(call, ok, text),
+            None if s.renewal => {}
             None => self.toast(text, cx),
         }
         cx.notify();
@@ -236,13 +294,14 @@ impl Root {
         let (peer, msg) = (peer.to_string(), msg.clone());
         cx.spawn(async move |this, cx| {
             let from = peer.clone();
-            let id = msg["id"].clone();
+            // Not each time one is renewed.
+            let (id, tell) = (msg["id"].clone(), msg["all"] == true);
             let Ok(mut answer) = crate::backend::background(move || git_logins::on_login(&peer, &msg)).await else { return };
             if id.is_null() {
                 return;
             }
             answer["id"] = id;
-            let shared = answer["urls"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(git_logins::host).collect::<Vec<_>>().join(", ")).filter(|u| !u.is_empty());
+            let shared = answer["urls"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(git_logins::host).collect::<Vec<_>>().join(", ")).filter(|u| tell && !u.is_empty());
             crate::connect::send(&from, answer);
             if let Some(hosts) = shared {
                 let _ = this.update(cx, |this, cx| {
@@ -338,7 +397,7 @@ mod tests {
     use serde_json::json;
 
     fn given(url: &str, user: &str) -> Given {
-        Given { peer: "p".into(), url: url.into(), user: user.into(), fp: String::new() }
+        Given { peer: "p".into(), url: url.into(), user: user.into(), fp: "ab".into() }
     }
 
     #[test]
@@ -358,11 +417,15 @@ mod tests {
         assert!(!status(Some(&here(&[("https://github.com", "cee")])), &[&hub], true, false).1);
         assert!(status(Some(&[]), &[&hub], true, false).1);
         assert!(status(None, &[&hub], true, false).1);
+        // Sent, but that machine never said it has it.
+        let sent = Given { fp: String::new(), ..hub.clone() };
+        assert_eq!(status(Some(&both), &[&sent], true, false), ("No answer yet: github.com as ann · not there yet: git.example.com as bee".into(), false));
+        assert_eq!(status(Some(&both), &[&sent, &lab], true, false), ("git.example.com as bee · no answer yet: github.com as ann".into(), false));
     }
 
     #[test]
     fn answers_name_the_logins_never_their_secrets() {
-        let mut s = Sending { peer: "p".into(), machine: "box".into(), logins: Some(vec![Login { url: "https://github.com".into(), user: "ann".into(), secret: "hunter2".into(), gh: true }]), call: None };
+        let mut s = Sending { peer: "p".into(), machine: "box".into(), logins: Some(vec![Login { url: "https://github.com".into(), user: "ann".into(), secret: "hunter2".into(), gh: true }]), renewal: false, call: None };
         let (ok, text) = outcome(&s, &json!({"t": "ack", "ok": true}));
         assert!(ok && text.contains("box works with github.com as ann") && !text.contains("hunter2"), "{text}");
         assert_eq!(outcome(&s, &json!({"t": "error", "error": "unknown request git.login"})), (false, "Git logins on box: it needs a newer winfer".into()));

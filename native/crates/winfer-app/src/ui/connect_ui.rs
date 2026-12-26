@@ -942,7 +942,7 @@ impl Root {
                     };
                     self.push_answered(&batch, outcome, cx);
                 }
-                self.on_git_reply(id, msg, cx);
+                self.on_git_reply(&peer, id, msg, cx);
                 if let Some(done) = self.connect.removing.remove(id)
                     && msg["ok"] == true
                 {
