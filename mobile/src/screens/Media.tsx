@@ -3,6 +3,7 @@ import type { DesktopClient } from "../client";
 import { fromB64 } from "../download";
 import type { MediaData, MediaMarker, Message } from "../protocol";
 import { I } from "../ui/icons";
+import { ZoomImg } from "../ui/Picture";
 
 // A chat's `show_image` / `show_html` call as the desktop draws it: the picture, or the page in a
 // sandboxed frame. The row only carries a marker; the content is fetched once with `media` and kept.
@@ -49,7 +50,6 @@ export function MediaRow({ client, paneId, msg, media }: { client: DesktopClient
   const [data, setData] = useState<Loaded | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tries, setTries] = useState(0);
-  const [big, setBig] = useState(false);
   useEffect(() => {
     let live = true;
     setError(null);
@@ -74,13 +74,8 @@ export function MediaRow({ client, paneId, msg, media }: { client: DesktopClient
     );
   return (
     <figure className="media-fig">
-      <img className="media-img" src={data.url} alt={media.kind === "image" ? media.alt || media.caption || "" : ""} onClick={() => setBig(true)} />
+      <ZoomImg className="media-img" src={data.url} alt={media.kind === "image" ? media.alt || media.caption || "" : ""} />
       {media.kind === "image" && media.caption && <figcaption className="media-cap">{media.caption}</figcaption>}
-      {big && (
-        <div className="media-big" onClick={() => setBig(false)}>
-          <img src={data.url} alt="" />
-        </div>
-      )}
     </figure>
   );
 }

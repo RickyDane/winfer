@@ -712,6 +712,7 @@ impl Root {
                 }
             }
         }
+        items.extend(pane.and_then(|p| self.convert_step(p, cx)));
         let worktree = pane.and_then(|p| p.worktree.as_ref().map(|w| w.path.clone())).or_else(|| t.worktrees.iter().find(|w| std::path::Path::new(w).exists()).cloned());
         if let Some(p) = pane.filter(|p| self.pane_has_diff(&p.id, cx)) {
             items.push(MenuItem::command("Show changes", Command::ShowChanges(PaneRef::Id(p.id.clone()))));

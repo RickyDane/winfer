@@ -46,6 +46,8 @@ mod dialogs;
 mod settle_ui;
 #[path = "standby_ui.rs"]
 mod standby_ui;
+#[path = "convert_ui.rs"]
+mod convert_ui;
 #[path = "thread_sync.rs"]
 pub(crate) mod thread_sync;
 #[path = "setup_ui.rs"]
@@ -3055,6 +3057,8 @@ impl Render for Root {
         self.sync_plugins(window, cx);
         self.sync_search(window, cx);
         self.sync_branch_dialog(window, cx);
+        #[cfg(debug_assertions)]
+        self.dev_convert(cx);
         #[cfg(debug_assertions)]
         if !self.thread_ui.dev_keys.is_empty() && self.state.read(cx).providers.iter().any(|p| p.installed && p.id != "shell") {
             let mut keys = std::mem::take(&mut self.thread_ui.dev_keys).into_iter();

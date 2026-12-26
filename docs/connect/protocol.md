@@ -134,6 +134,11 @@ Every machine shows the same threads: the machine a thread belongs to says what 
   (ignored with `keepAgents`); the `ack` comes once they're gone, `ok: false` when one couldn't be removed. Only a host
   whose `panes` has `closesWorktrees: true` does this; an older one ignores the field and keeps them, so clients offer it
   for panes with a `worktreePath` on such a host only.
+- `pane.convert {paneId}` turns the Claude Code, Codex or Antigravity session in a pane into a WinferCode chat: same pane,
+  thread, worktree and conversation, another `provider`. The `ack` comes once the chat took its place, `ok: false` with the
+  reason when it couldn't (the CLI then runs on). It stops a turn under way, so clients ask first. Only a host whose `panes`
+  has `convertsPanes: true` does this. Whoever shows the pane gets `term.exit`, then the pane with its new `provider`, and
+  attaches again.
 - Only the owner settles idle threads, after its own hours.
 
 ### Terminals and chats

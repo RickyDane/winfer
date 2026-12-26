@@ -13,6 +13,7 @@ pub mod input_queue;
 pub mod connect_devices;
 pub mod connect_files;
 pub mod connect_term;
+pub mod convert;
 pub mod devices;
 pub mod diff;
 pub mod ios_sim;

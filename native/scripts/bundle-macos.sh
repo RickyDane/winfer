@@ -20,9 +20,12 @@ NAME="winfer-native_${VERSION}_macos-$ARCH"
 . scripts/sherpa-onnx.sh "$TARGET"
 # The browser panel's Chromium, likewise.
 . scripts/cef.sh "$TARGET"
-cargo build --release -p winfer-app --bin winfer-native --features native-browser --target "$TARGET"
-cargo build --release -p winfer-cef --bin winfer-browser-helper --target "$TARGET"
-cargo build --release -p winfer-desktop-helper --bin winfer-desktop-helper --target "$TARGET"
+# One invocation: separate ones resolve features differently, so shared crates were built again
+# for each helper, one after the other.
+cargo build --release --target "$TARGET" \
+  -p winfer-app -p winfer-cef -p winfer-desktop-helper \
+  --bin winfer-native --bin winfer-browser-helper --bin winfer-desktop-helper \
+  --features winfer-app/native-browser
 rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/$TARGET/release/winfer-native" "$APP/Contents/MacOS/winfer"
 bundle_browser "$APP" "target/$TARGET/release"

@@ -1170,6 +1170,7 @@ impl Root {
             items.push(MenuItem::run("Rename…", move |this, window, cx| this.start_rename(&rename, window, cx)));
             items.push(MenuItem::Separator);
             let branch = self.remote_worktree(&r.peer, &r.pane).map(|(_, branch)| branch);
+            items.extend(self.convert_step(pane, cx));
             items.extend(super::connect_ui::remote_pane_menu(&r.peer, &r.pane, pane.status, self.remote_pane_archived(r).unwrap_or(pane.archived), branch.as_deref()));
             return items;
         }
@@ -1215,6 +1216,7 @@ impl Root {
             if provider.is_some_and(|p| p.model_arg.is_some()) {
                 items.push(MenuItem::commands("Change model…", vec![Command::Focus(target.clone()), Command::Overlay { overlay: Overlay::Model, provider: None }]));
             }
+            items.extend(self.convert_step(pane, cx));
         }
         items.push(MenuItem::Separator);
         let editor = MenuItem::command("Open in code editor", Command::EditorOpen { target: Some(target.clone()), editor: None }).hint(keys(Command::EditorOpen { target: Some(PaneRef::Focused), editor: None }));

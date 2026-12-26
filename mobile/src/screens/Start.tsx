@@ -4,6 +4,8 @@ import { ago, firstMessages, go, haptic, useClient } from "../hooks";
 import { forMachine } from "../multi";
 import { activeIsServer } from "../pairing";
 import type { ModelOption, Workspace } from "../protocol";
+import { shownText } from "../upload";
+import { AttachList, AttachSheet, useAttachments } from "../ui/Attach";
 import { Chip, Composer } from "../ui/Composer";
 import { I, PMark } from "../ui/icons";
 import { ConnStrip, Empty, Row, Sec, Sheet } from "../ui/kit";
@@ -12,11 +14,11 @@ import { DESKTOP_MODES, ModeSheet, ModelSheet, modeIcon } from "../ui/ModelSheet
 import { has } from "../features";
 import { useSheets } from "../ui/sheets";
 import { UsageSheet } from "../ui/UsageSheet";
-import { defaultWorkspace, projectGroups, startEffort } from "../ui/start";
+import { defaultWorkspace, projectGroups, startEffort, startProvider } from "../ui/start";
 import { threadItems } from "../ui/threadList";
 import { shortWindow, usageFor, useUsage } from "../ui/usage";
 import { linkState } from "./common";
-import { effortLabel } from "../ui/models";
+import { backendOf, effortLabel, modelBackends, modelsOn } from "../ui/models";
 import { SUGGESTIONS } from "./Thread";
 
 interface Catalog {
@@ -32,12 +34,14 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
   const all = useClient(client);
   const marks = useMarks();
   const usage = useUsage(client).providers;
-  const { sheet, open, close } = useSheets<"project" | "model" | "usage" | "mode">();
+  const { sheet, open, close } = useSheets<"project" | "model" | "usage" | "mode" | "attach">();
   // Feature `start.worktree`: null leaves it to the project's setting.
   const [worktree, setWorktree] = useState<boolean | null>(null);
   const [mode, setMode] = useState<string | null>(null);
   const [ws, setWs] = useState<string | null>(workspaceId);
   const [provider, setProvider] = useState<string | null>(null);
+  // WinferCode's model sheet: the backend whose models show.
+  const [railTab, setRailTab] = useState<string | null>(null);
   const [model, setModel] = useState<string | null>(null);
   const [effort, setEffort] = useState<string | null>(null);
   const [catalogs, setCatalogs] = useState<Record<string, Catalog | "loading">>({});
@@ -46,6 +50,7 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const attach = useAttachments(setErr);
 
   const up = (w: Workspace) => linkState(forMachine(all, w.machine)) === "online";
   const isPrimary = (w: Workspace) => !w.machine || !!all.machines.find((m) => m.id === w.machine)?.primary;
@@ -55,8 +60,9 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
   const online = linkState(state) === "online";
   const server = state.welcome?.server ?? activeIsServer();
   const machineName = chosenWs?.machineName ?? all.machines.find((m) => m.id === machine)?.name ?? state.welcome?.desktop ?? (server ? "Server" : "Desktop");
-  const chosenProvider = state.providers.find((p) => p.id === provider) ?? state.providers.find((p) => p.id === state.defaultProvider) ?? state.providers[0] ?? null;
+  const chosenProvider = startProvider(state.providers, provider, state.defaultProvider);
   const providerId = chosenProvider?.id ?? null;
+  const winferCode = providerId === "winfer";
   const key = providerId ? `${machine ?? ""}/${providerId}` : null;
 
   // The agent's models and effort defaults, once per machine and agent.
@@ -84,9 +90,14 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
   const efforts = modelEntry ? modelEntry.efforts : catalog?.defaultEfforts ?? [];
   const activeEffort = startEffort(effort, efforts, catalog?.defaultEffort ?? null);
   const defaultName = catalog?.defaultModel ? models.find((m) => m.id === catalog.defaultModel)?.name ?? catalog.defaultModel : "The agent's own default";
-  const win = shortWindow(usageFor(usage, providerId));
+  // WinferCode's models by backend, as in an open thread; the thread stays WinferCode on any of them.
+  const backend = winferCode && modelId ? backendOf(modelId)?.id ?? null : null;
+  const backends = winferCode ? modelBackends(models) : [];
+  const backendTab = railTab ?? backend ?? backends[0]?.id ?? null;
+  const win = shortWindow(usageFor(usage, backend ?? providerId));
   const canWorktree = has(all, "start.worktree", null, machine);
-  const canMode = providerId === "winfer" && has(all, "mode", null, machine);
+  const canAttach = has(all, "start.files", null, machine);
+  const canMode = winferCode && has(all, "mode", null, machine);
   const modeEntry = DESKTOP_MODES.find((m) => m.id === mode) ?? null;
 
   // Recent threads to pick up again: working or waiting on you, newest first.
@@ -102,6 +113,9 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
     haptic([8, 30, 8]);
     try {
       const first = text.trim();
+      // Picked for another machine: this one would start the thread without them.
+      if (attach.files.length && !canAttach) throw new Error(`${machineName} needs a newer winfer to start a thread with files. Update it, or remove them.`);
+      const files = attach.files.length ? await attach.upload((m) => client.request(m), { workspaceId: chosenWs.id }, machineName) : [];
       const reply = await client.request({
         t: "pane.new",
         workspaceId: chosenWs.id,
@@ -111,10 +125,12 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
         effort: effort && effort !== "default" && efforts.includes(effort) ? effort : undefined,
         ...(canWorktree && worktree !== null && { worktree }),
         ...(canMode && mode && { mode }),
+        ...(files.length > 0 && { files }),
       });
       const id = reply.t === "ack" ? reply.paneId : undefined;
       // The thread replaces this screen in place, showing the first message right away.
-      if (id && first) firstMessages.set(id, first);
+      const shown = shownText(first, files);
+      if (id && shown) firstMessages.set(id, shown);
       if (id) location.replace(`#/pane/${encodeURIComponent(id)}`);
       else go("/");
     } catch (e) {
@@ -218,15 +234,21 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
                 )}
               </div>
             }
+            att={<AttachList attach={attach} busy={busy} />}
             tools={
               <>
+                {canAttach && (
+                  <Chip ic label="Attach" disabled={busy} onClick={() => open("attach")}>
+                    <I n="plus" s="s" />
+                  </Chip>
+                )}
                 {canMode && (
                   <Chip ic label={`Mode: ${modeEntry?.label ?? "default"}`} onClick={() => open("mode")}>
                     <I n={modeIcon(mode ?? "ask")} s="s" />
                   </Chip>
                 )}
                 <Chip label="Model and effort" disabled={!chosenProvider} onClick={() => open("model")}>
-                  <PMark p={providerId} px={16} />
+                  <PMark p={backend ?? providerId} px={16} />
                   <span className="ell" style={{ maxWidth: 140 }}>
                     {raw === "loading" ? "Models…" : modelEntry?.name ?? modelId ?? chosenProvider?.name ?? "Agent"}
                   </span>
@@ -238,6 +260,8 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
           />
         </>
       )}
+      {attach.inputs}
+      {sheet === "attach" && <AttachSheet attach={attach} onPaste={(t) => setText((d) => (d ? `${d}\n${t}` : t))} onError={setErr} onClose={close} />}
       {sheet === "usage" && <UsageSheet client={client} onClose={close} />}
       {sheet === "mode" && <ModeSheet modes={DESKTOP_MODES} current={mode ?? undefined} onPick={(m) => (setMode(m), close())} onClose={close} />}
       {sheet === "project" && (
@@ -248,6 +272,7 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
           onPick={(w) => {
             if (w.machine !== machine) {
               setProvider(null);
+              setRailTab(null);
               setModel(null);
               setEffort(null);
             }
@@ -259,15 +284,16 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
       )}
       {sheet === "model" && (
         <ModelSheet
-          rail={state.providers.map((p) => ({ id: p.id, provider: p.id, label: p.name }))}
-          tab={providerId}
+          rail={winferCode ? backends : state.providers.map((p) => ({ id: p.id, provider: p.id, label: p.name }))}
+          tab={winferCode ? backendTab : providerId}
           onTab={(id) => {
+            if (winferCode) return setRailTab(id);
             if (id === providerId) return;
             setProvider(id);
             setModel(null);
             setEffort(null);
           }}
-          models={raw === "loading" || (online && !raw) ? null : models}
+          models={raw === "loading" || (online && !raw) ? null : winferCode ? modelsOn(models, backendTab) : models}
           selected={model}
           onSelect={(id) => {
             haptic(5);

@@ -93,6 +93,10 @@ describe("MultiClient", () => {
     await multi.request({ t: "approve", paneId: "B~p1" });
     expect(b.request).toHaveBeenCalledWith({ t: "approve", paneId: "p1" });
     expect(a.request).not.toHaveBeenCalled();
+    // Files for a thread that isn't there yet go to its project's machine.
+    await multi.request({ t: "upload", workspaceId: "B~w", key: "k", name: "a.png", offset: 0, size: 1, data: "QQ==", last: true });
+    expect(b.request).toHaveBeenLastCalledWith(expect.objectContaining({ t: "upload", workspaceId: "w" }));
+    expect(a.request).not.toHaveBeenCalled();
     const ack = await multi.request({ t: "pane.new", workspaceId: "B~w" });
     expect(ack).toMatchObject({ paneId: "B~new" });
     await multi.request({ t: "models.get", provider: "box" }, "B");

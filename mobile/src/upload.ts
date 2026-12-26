@@ -9,6 +9,15 @@ export const MAX_FILE = 100 * 1024 * 1024;
  */
 export const CHUNK = 384 * 1024;
 
+/** "2.4 MB", "830 KB". */
+export function fileSize(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+/** What says which machine an upload goes to: a thread there, or a project a thread is about to start in. */
+export type UploadTarget = { paneId: string } | { workspaceId: string };
+
 const mb = (n: number) => Math.ceil(n / 1024 / 1024);
 
 /** "Spec.zip is too big to send (120 MB; the limit is 100 MB)." — or null when it fits. */
@@ -29,12 +38,12 @@ export function uploadError(error: unknown, machine = "This machine"): Error {
 }
 
 /**
- * Sends `files` to the machine running `paneId`, a chunk at a time; returns what `send` names them
- * by. Every file is checked before any goes, so a message goes with all its files or none.
+ * Sends `files` to the machine `to` is on, a chunk at a time; returns what `send` and `pane.new`
+ * name them by. Every file is checked before any goes, so a message goes with all its files or none.
  */
 export async function uploadFiles(
   request: (msg: PhoneMsg) => Promise<DesktopMsg>,
-  paneId: string,
+  to: UploadTarget,
   files: File[],
   onProgress?: (sent: number, total: number) => void,
   machine?: string,
@@ -55,7 +64,7 @@ export async function uploadFiles(
       const bytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
       const last = end === file.size;
       try {
-        await request({ t: "upload", paneId, key, name: file.name, offset, size: file.size, data: b64Encode(bytes), last });
+        await request({ t: "upload", ...to, key, name: file.name, offset, size: file.size, data: b64Encode(bytes), last });
       } catch (e) {
         throw uploadError(e, machine);
       }

@@ -121,6 +121,13 @@ pub struct PtyManager {
 }
 
 impl PtyManager {
+    /// The process a pane runs, while it does.
+    // Only the native app asks (converting a CLI's session).
+    #[allow(dead_code)]
+    pub fn pid(&self, pane: &str) -> Option<u32> {
+        self.sessions.lock().unwrap().get(pane)?.pid
+    }
+
     /// Live sessions, for the diagnostics memory timeline.
     pub fn session_count(&self) -> usize {
         self.sessions.lock().map_or(0, |s| s.len())
@@ -354,6 +361,18 @@ fn with_system_prompt(mut req: SpawnRequest) -> SpawnRequest {
         _ => {}
     }
     req
+}
+
+/// A session's first message as the user wrote it: without what [`with_system_prompt`] put in
+/// front of it. Empty if there was nothing else.
+// Only the native app converts sessions (harness/convert.rs).
+#[allow(dead_code)]
+pub fn without_system_prompt<'a>(provider_id: &str, message: &'a str) -> &'a str {
+    let after = |text: &'a str, part: &str| text.find(part).map(|at| text[at + part.len()..].trim_start());
+    // The user's own part comes before one of these two.
+    let Some(rest) = after(message, BUILTIN_PROMPT).or_else(|| after(message, OUTSIDE_PROMPT)) else { return message };
+    let asks = ask_user_prompt(provider_id);
+    [asks.as_str(), WINDOWS_SHELL_HINT].iter().fold(rest, |rest, part| rest.strip_prefix(*part).map_or(rest, str::trim_start))
 }
 
 /// The provider's `system_prompt_args` with the text filled in.
@@ -1205,6 +1224,15 @@ mod tests {
         let opencode = with_system_prompt(req("opencode", Some("fix it"), false));
         assert_eq!((opencode.system_prompt, opencode.prompt), (None, Some(format!("{sys}\n\nfix it"))));
         assert_eq!(with_system_prompt(req("opencode", None, false)).prompt, Some(sys));
+        // And comes off again, for a chat that goes on with the session.
+        for id in ["opencode", "agy"] {
+            let sent = |prompt| with_system_prompt(req(id, prompt, false)).prompt.unwrap();
+            assert_eq!(without_system_prompt(id, &sent(Some("fix it\n\nnow"))), "fix it\n\nnow");
+            assert_eq!(without_system_prompt(id, &sent(None)), "");
+        }
+        let asking = format!("{BUILTIN_PROMPT}\n\n{} {WINDOWS_SHELL_HINT}\n\nfix it", ask_user_prompt("agy"));
+        assert_eq!(without_system_prompt("agy", &asking), "fix it");
+        assert_eq!(without_system_prompt("agy", "just this"), "just this");
         // A resumed session already had it; shells and plain runs never get it.
         assert_eq!(with_system_prompt(req("opencode", None, true)).prompt, None);
         assert_eq!(with_system_prompt(req("shell", None, false)).prompt, None);

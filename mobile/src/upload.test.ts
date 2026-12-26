@@ -16,7 +16,7 @@ describe("uploading attached files", () => {
       return { t: "ack", id: "x", ok: true };
     });
     const progress: [number, number][] = [];
-    const uploaded = await uploadFiles(request, "p1", files, (sent, total) => progress.push([sent, total]));
+    const uploaded = await uploadFiles(request, { paneId: "p1" }, files, (sent, total) => progress.push([sent, total]));
 
     expect(got.map((m) => [m.name, m.offset, m.last])).toEqual([
       ["Spec v2 – Ünïcode.zip", 0, false],
@@ -24,7 +24,7 @@ describe("uploading attached files", () => {
       ["Spec v2 – Ünïcode.zip", CHUNK * 2, true],
       ["notes.txt", 0, true],
     ]);
-    expect(got.every((m) => m.t === "upload" && m.paneId === "p1")).toBe(true);
+    expect(got.every((m) => m.t === "upload" && "paneId" in m && m.paneId === "p1")).toBe(true);
     // One key per file, the same for all its chunks.
     expect(new Set(got.slice(0, 3).map((m) => m.key)).size).toBe(1);
     expect(got[3].key).not.toBe(got[0].key);
@@ -40,9 +40,9 @@ describe("uploading attached files", () => {
 
   it("sends an empty file as one last chunk", async () => {
     const request = vi.fn(async (): Promise<DesktopMsg> => ({ t: "ack", id: "x", ok: true }));
-    await uploadFiles(request, "p1", [new File([], "empty.txt")]);
+    await uploadFiles(request, { workspaceId: "w1" }, [new File([], "empty.txt")]);
     expect(request).toHaveBeenCalledTimes(1);
-    expect(request.mock.calls[0]).toMatchObject([{ offset: 0, size: 0, data: "", last: true }]);
+    expect(request.mock.calls[0]).toMatchObject([{ workspaceId: "w1", offset: 0, size: 0, data: "", last: true }]);
   });
 
   it("refuses files over the limit before sending anything", async () => {
@@ -50,13 +50,13 @@ describe("uploading attached files", () => {
     expect(tooBig(big)).toBe("big.iso is too big to send (101 MB; the limit is 100 MB).");
     expect(tooBig(new File(["x"], "ok.txt"))).toBeNull();
     const request = vi.fn();
-    await expect(uploadFiles(request, "p1", [new File(["x"], "ok.txt"), big])).rejects.toThrow("big.iso is too big to send");
+    await expect(uploadFiles(request, { paneId: "p1" }, [new File(["x"], "ok.txt"), big])).rejects.toThrow("big.iso is too big to send");
     expect(request).not.toHaveBeenCalled();
   });
 
   it("tells a machine from before uploads apart from other failures", async () => {
     const old = vi.fn(async () => Promise.reject(new Error("unknown request upload")));
-    await expect(uploadFiles(old, "p1", [new File(["x"], "a.txt")], undefined, "Mac Studio")).rejects.toThrow(
+    await expect(uploadFiles(old, { paneId: "p1" }, [new File(["x"], "a.txt")], undefined, "Mac Studio")).rejects.toThrow(
       "Mac Studio needs a newer winfer to receive files. Update it, then send again.",
     );
     expect(uploadError(new Error("Desktop didn't answer")).message).toBe("Desktop didn't answer");

@@ -688,6 +688,13 @@ impl Session {
         true
     }
 
+    /// Blocks until the process that was told to end has (5 seconds at most).
+    fn wait_ended(&self) {
+        while self.ending.lock().is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Whether the exit of `pid` is one `stand_by` brought about.
     fn claim_ended(&self, pid: Option<u32>) -> bool {
         let mut ended = self.ended.lock();
@@ -933,6 +940,23 @@ pub fn stand_by(pane_id: &str) -> bool {
     true
 }
 
+/// Ends the pane's process, unannounced, and waits until it's gone (5 seconds at most): its
+/// session is about to go on in another program, and two must never write to it. Blocks.
+pub fn vacate(pane_id: &str) {
+    let Some(session) = SESSIONS.get(pane_id) else { return };
+    session.fall_asleep();
+    // Also one still starting, which doesn't fall asleep.
+    pty::pty_kill(backend::app().state(), pane_id.to_string());
+    session.wait_ended();
+}
+
+/// Forgets the session of a pane that was vacated: the next one is another program's. Machines
+/// that show it are told it ended, and attach to the new one once they hear of it.
+pub fn replaced(pane_id: &str) {
+    SESSIONS.remove(pane_id);
+    crate::connect_term::exited(pane_id, 0);
+}
+
 /// Starts the process of a pane that stands by again, resuming its session, with `pane` and
 /// `settings` as they are now. `false` when it doesn't stand by.
 pub fn wake(pane_id: &str, mut pane: Pane, settings: SpawnSettings, events: Events) -> bool {
@@ -943,9 +967,7 @@ pub fn wake(pane_id: &str, mut pane: Pane, settings: SpawnSettings, events: Even
     pane.attachments.clear();
     std::thread::spawn(move || {
         // The kill goes by pane: it must be through before there's a new process to hit.
-        while session.ending.lock().is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        session.wait_ended();
         // Closed or restarted meanwhile.
         if !SESSIONS.get(&session.pane_id).is_some_and(|s| Arc::ptr_eq(&s, &session)) {
             return;

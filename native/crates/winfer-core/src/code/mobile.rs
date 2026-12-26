@@ -6,6 +6,7 @@ use super::names::{effort_levels, match_model, model_name};
 use super::state::{CodeState, Item};
 use crate::request::{AgentRequest, RequestOption};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 /// One of Home's app events as a phone notice: `event` says which kind, `detail` holds a
 /// question, error or report in full.
@@ -28,7 +29,7 @@ pub fn live_thread(state: &CodeState, limit: usize) -> Vec<Value> {
     let mut out = Vec::new();
     for item in &state.items {
         match item {
-            Item::User { key, text, at, .. } => match super::home_event::parse_message(text).filter(|e| !e.is_empty()) {
+            Item::User { key, text, at, images } => match super::home_event::parse_message(text).filter(|e| !e.is_empty()) {
                 // Home's app events: a compact line each. Phones that don't know kind "event" show
                 // it as a plain note, so older apps keep working.
                 Some(events) => out.extend(events.iter().enumerate().map(|(n, e)| event_row(&format!("{key}-{n}"), e, *at))),
@@ -39,6 +40,10 @@ pub fn live_thread(state: &CodeState, limit: usize) -> Vec<Value> {
                         row["ended"] = json!(ms.filter(|_| *at > 0).map(|ms| *at + ms));
                     } else if state.busy && *at > 0 {
                         row["live"] = json!(true);
+                    }
+                    // Its attached pictures, by position; the phone asks for each with `media`.
+                    if !images.is_empty() {
+                        row["images"] = images.iter().map(|i| json!({ "name": picture_name(i) })).collect();
                     }
                     out.push(row);
                 }
@@ -164,6 +169,87 @@ pub fn media(tool: &Item, vars: &[(String, String)], dark: bool) -> Result<Value
     Err("That message has no picture or page.".into())
 }
 
+/// The biggest picture file read for a phone.
+const PICTURE_MAX: u64 = 64 << 20;
+
+/// The file name of a user message's picture; None for a pasted one (a data URL).
+fn picture_name(image: &str) -> Option<&str> {
+    (!image.starts_with("data:")).then(|| image.rsplit(['/', '\\']).next().unwrap_or(image))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i] == b'%').then(|| s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten() {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether a message's `text` names the picture `path` (as written, or percent-encoded by the
+/// phone's markdown). A phone gets only pictures its chat names, not any file here.
+pub fn names_picture(text: &str, path: &str) -> bool {
+    !path.trim().is_empty() && (text.contains(path) || text.contains(&percent_decode(path)))
+}
+
+/// Why a `media {path}` got nothing.
+pub const NOT_NAMED: &str = "This chat doesn't show that picture.";
+
+/// Whether a `media` request asks for a picture of the chat's text (feature `pictures`) rather than
+/// for a tool row's: `{toolId, image: n}`, the user's message `toolId`'s nth, or `{path}`, a file a
+/// message names.
+pub fn asks_picture(req: &Value) -> bool {
+    req["path"].is_string() || req["image"].is_u64()
+}
+
+/// Where the picture such a request asks for is, for [`picture`].
+pub fn asked_picture(state: &CodeState, req: &Value) -> Result<String, String> {
+    if let Some(path) = req["path"].as_str() {
+        let named = state.items.iter().any(|i| matches!(i, Item::User { text, .. } | Item::Text { text, .. } if names_picture(text, path)));
+        return named.then(|| path.to_string()).ok_or_else(|| NOT_NAMED.into());
+    }
+    let (id, n) = (req["toolId"].as_str().unwrap_or_default(), req["image"].as_u64().unwrap_or(0) as usize);
+    let found = state.items.iter().find_map(|i| match i {
+        Item::User { key, images, .. } if key == id => images.get(n).cloned(),
+        _ => None,
+    });
+    found.ok_or_else(|| "That message is gone.".into())
+}
+
+/// The `media` answer for a picture: a data URL, or a file (absolute, `~/`, `file://` or relative
+/// to the chat's folder `cwd`), in a size that fits one frame.
+pub fn picture(source: &str, cwd: &str) -> Result<Value, String> {
+    let bytes = match source.strip_prefix("data:") {
+        Some(url) => crate::connect_term::unb64(url.split_once("base64,").map_or("", |(_, data)| data)),
+        None => {
+            let cwd = crate::folders::expand(cwd);
+            let written = source.strip_prefix("file://").unwrap_or(source);
+            let file = [written.to_string(), percent_decode(written)]
+                .iter()
+                .map(|p| winfer_backend::media::resolve(&crate::folders::strip_drive_slash(p), &cwd))
+                .find(|f| f.is_file())
+                .ok_or("This picture isn't on this machine.")?;
+            let size = std::fs::metadata(&file).map_err(|e| format!("can't read the picture: {e}"))?.len();
+            if size > PICTURE_MAX {
+                return Err(format!("This picture is too big ({} MB).", size >> 20));
+            }
+            std::fs::read(&file).map_err(|e| format!("can't read the picture: {e}"))?
+        }
+    };
+    let (mime, data) = fit_picture(&bytes)?;
+    Ok(json!({ "t": "media", "kind": "image", "mime": mime, "data": crate::connect_term::b64(&data) }))
+}
+
 /// `bytes` as something a phone can take in one frame: a small enough picture goes as it is, a
 /// bigger one is scaled down and sent as a JPEG.
 fn fit_picture(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), String> {
@@ -248,7 +334,28 @@ pub fn pick(state: &CodeState, answered: usize, n: usize, typed: &str) -> Option
 
 /// The protocol extensions this desktop answers (`welcome.features`, docs/mobile/protocol.md
 /// "Features"). A phone hides what a machine doesn't list, so older desktops keep working.
-pub const PHONE_FEATURES: [&str; 11] = ["pr", "mode", "ultracode", "start.worktree", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts"];
+pub const PHONE_FEATURES: [&str; 13] = ["pr", "mode", "ultracode", "start.worktree", "start.files", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts", "pictures"];
+
+/// A phone's `pane.new` with the files it uploaded first (`files: [{key, name}]`, feature
+/// `start.files`) as its first message takes them: a WinferCode chat's `attachments`, for another
+/// agent `@"path"` mentions in the text. An error when one didn't arrive here.
+pub fn with_uploads(req: &Value, chat: bool) -> Result<Cow<'_, Value>, String> {
+    use winfer_backend::uploads;
+    let Some(files) = req["files"].as_array().filter(|f| !f.is_empty()) else { return Ok(Cow::Borrowed(req)) };
+    let mut out = req.clone();
+    if chat {
+        let mut attachments = req["attachments"].as_array().cloned().unwrap_or_default();
+        for f in files {
+            let path = uploads::resolve(f["key"].as_str().unwrap_or_default(), f["name"].as_str().unwrap_or_default())?;
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            attachments.push(json!({ "name": name, "path": path.to_string_lossy() }));
+        }
+        out["attachments"] = json!(attachments);
+    } else {
+        out["text"] = json!(uploads::mention_files(req["text"].as_str().unwrap_or_default(), &req["files"])?);
+    }
+    Ok(Cow::Owned(out))
+}
 
 /// One question of a form as the phone's `request.form` lists it.
 pub fn form_question(header: &str, question: &str, options: &[(&str, &str)], multi: bool) -> Value {
@@ -402,6 +509,71 @@ mod tests {
         assert!(media(&away, &[], true).unwrap_err().contains("another machine"));
         assert!(media_marker("Bash", &json!({})).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn phones_get_the_pictures_their_chat_shows_and_no_others() {
+        let dir = std::env::temp_dir().join(format!("winfer-phone-pictures-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = |name: &str| {
+            let path = dir.join(name);
+            image::RgbImage::new(2, 2).save(&path).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (attached, shown, secret) = (png("attached.png"), png("a chart.png"), png("secret.png"));
+        let cwd = dir.to_string_lossy().into_owned();
+        std::fs::write(dir.join("notes.txt"), "no picture").unwrap();
+
+        let mut s = CodeState::default();
+        let pasted = crate::connect_term::b64(&std::fs::read(&attached).unwrap());
+        s.submit("look", &[
+            crate::code::state::Attachment { data: pasted.clone(), mime: "image/png".into(), name: "p.png".into(), path: None },
+            crate::code::state::Attachment { data: String::new(), mime: String::new(), name: "attached.png".into(), path: Some(attached.clone()) },
+            crate::code::state::Attachment { data: String::new(), mime: String::new(), name: "notes.txt".into(), path: Some(format!("{cwd}/notes.txt")) },
+        ], None);
+        s.apply(ev(json!({ "type": "text", "id": "a", "text": "![chart](<a chart.png>) and notes.txt" })));
+
+        let row = live_thread(&s, 10).into_iter().next().unwrap();
+        assert_eq!(row["images"], json!([{ "name": null }, { "name": "attached.png" }]), "other files aren't pictures");
+        let get = |req: Value| asked_picture(&s, &req).and_then(|p| picture(&p, &cwd));
+        for n in 0..2 {
+            let got = get(json!({ "toolId": row["id"], "image": n })).unwrap();
+            assert_eq!((&got["mime"], &got["data"]), (&json!("image/png"), &json!(pasted)));
+        }
+        assert!(get(json!({ "toolId": row["id"], "image": 2 })).is_err());
+        // Relative to the chat's folder, encoded as the phone's markdown has it.
+        assert_eq!(get(json!({ "path": "a%20chart.png" })).unwrap()["kind"], "image");
+        // Not named by the chat; named but no picture; gone.
+        assert_eq!(get(json!({ "path": secret })).unwrap_err(), NOT_NAMED);
+        assert_eq!(get(json!({ "path": "notes.txt" })).unwrap_err(), "not a picture");
+        std::fs::remove_file(&shown).unwrap();
+        assert!(get(json!({ "path": "a%20chart.png" })).unwrap_err().contains("isn't on this machine"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_new_threads_uploads_go_with_its_first_message() {
+        use winfer_backend::uploads;
+        let key = uploads::new_key();
+        let path = uploads::write_chunk(&key, "a b.png", 0, 2, b"hi", true).unwrap().unwrap();
+        let req = json!({ "text": "look", "files": [{ "key": key, "name": "a b.png" }] });
+
+        let chat = with_uploads(&req, true).unwrap();
+        assert_eq!(chat["text"], "look");
+        let attached = crate::code::state::attachments_from_json(&chat["attachments"]);
+        assert_eq!(attached.iter().map(|a| (a.name.as_str(), a.path.as_deref())).collect::<Vec<_>>(), [("a b.png", path.to_str())]);
+
+        let other = with_uploads(&req, false).unwrap();
+        assert_eq!(other["text"], format!("look\n@\"{}\"", path.display()));
+        assert!(other.get("attachments").is_none());
+
+        // Nothing starts without a file that didn't arrive; no files change nothing.
+        let lost = json!({ "files": [{ "key": uploads::new_key(), "name": "b.png" }] });
+        assert!(with_uploads(&lost, true).unwrap_err().contains("didn't arrive"));
+        assert!(with_uploads(&lost, false).is_err());
+        let plain = json!({ "text": "hi", "files": [] });
+        assert_eq!(*with_uploads(&plain, true).unwrap(), plain);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]

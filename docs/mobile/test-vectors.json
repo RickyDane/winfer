@@ -12,13 +12,15 @@
       "mode",
       "ultracode",
       "start.worktree",
+      "start.files",
       "form",
       "plan",
       "stats",
       "changes",
       "usage.accounts",
       "push.prefs",
-      "transcripts"
+      "transcripts",
+      "pictures"
     ],
     "welcome": {
       "t": "welcome",
@@ -32,13 +34,15 @@
         "mode",
         "ultracode",
         "start.worktree",
+        "start.files",
         "form",
         "plan",
         "stats",
         "changes",
         "usage.accounts",
         "push.prefs",
-        "transcripts"
+        "transcripts",
+        "pictures"
       ],
       "pushCategories": [
         "needs",
