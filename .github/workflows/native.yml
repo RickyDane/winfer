@@ -36,9 +36,12 @@ jobs:
       # The dependencies' build output. Its key includes the rustc version: keyed on Cargo.lock
       # alone, a new stable toolchain made every run restore a cache it couldn't use, rebuild
       # everything and (the key having hit) never save the result.
+      # Saved on main only: pull requests restore main's, and the repository's 10 GB of cache
+      # isn't spent on their copies.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo test
         if: runner.os != 'macOS'
         working-directory: native
@@ -82,10 +85,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native
-          key: ${{ matrix.target }}
+      # No cache: these take about as long uncached as the tests above do cached, and their
+      # four entries would push the others out of the repository's 10 GB.
       - name: Build
         working-directory: native
         run: cargo build --locked -p winferd --target ${{ matrix.target }}
