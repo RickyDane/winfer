@@ -31,7 +31,12 @@ if [ "${sherpa_got%% *}" != "$sherpa_sha" ]; then
 fi
 rm -rf "$PWD/target/sherpa-verified/$sherpa_stem"
 mkdir -p "$PWD/target/sherpa-verified"
-tar -xjf - -C "$PWD/target/sherpa-verified" < "$sherpa_archive"
+# On Windows its own tar: Git Bash's took 3 minutes for these 1.1 GB, this one 20 seconds.
+if command -v cygpath >/dev/null; then
+  "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf - -C "$(cygpath -m "$PWD/target/sherpa-verified")" < "$sherpa_archive"
+else
+  tar -xjf - -C "$PWD/target/sherpa-verified" < "$sherpa_archive"
+fi
 export SHERPA_ONNX_LIB_DIR="$PWD/target/sherpa-verified/$sherpa_stem/lib"
 [ -d "$SHERPA_ONNX_LIB_DIR" ] || { echo "no lib folder in $sherpa_archive" >&2; exit 1; }
 # Git Bash: the build script needs a Windows path.
