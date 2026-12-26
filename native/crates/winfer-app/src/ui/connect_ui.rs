@@ -699,7 +699,7 @@ impl Root {
             self.on_mobile_request(&request, window, cx);
             return;
         }
-        if matches!(kind, "fs" | "ack" | "server.key") && self.on_folder_reply(&peer, msg, cx) {
+        if matches!(kind, "fs" | "ack" | "server.key") && self.on_folder_reply(&peer, msg, window, cx) {
             return;
         }
         // Another machine's "New workspace on ‹this machine›" (as a server answers it).
@@ -1406,7 +1406,7 @@ impl Root {
     /// plain terminals (`shell`) open as workspace tiles.
     pub(super) fn remote_new_pane(&mut self, peer: &str, workspace: Option<String>, provider: Option<String>, cx: &mut Context<Self>) {
         let Some(mirror) = self.connect.mirrors.get(peer).cloned() else { return };
-        let Some((ws_id, ws_name)) = workspace
+        let Some((ws_id, _)) = workspace
             .and_then(|id| mirror.workspaces.iter().find(|(w, _)| *w == id).cloned())
             .or_else(|| mirror.workspaces.first().cloned())
         else {
@@ -1426,7 +1426,7 @@ impl Root {
             .or_else(|| mirror.default_provider.clone())
             .unwrap_or_else(|| "winfer".to_string());
         let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
-        match self.start_direct_remote_task(peer, &machine, &ws_name, &chosen_provider, "", None, None, None, super::home::FirstMessage::default(), cx) {
+        match self.start_direct_remote_task(peer, &machine, &ws_id, &chosen_provider, "", None, None, None, super::home::FirstMessage::default(), cx) {
             Ok(task) => {
                 // Thread-first: the new thread shows on the Overview, focused.
                 self.show_new_remote_thread(&task.id, cx);
@@ -2214,7 +2214,9 @@ impl Root {
             && self.connect.mirrors.get(&server.peer_id).is_some_and(|m| m.loaded)
         {
             self.connect.dev_folder = true;
-            self.open_remote_folder(&server.peer_id, window, cx);
+            // From the New thread dialog when that's open (`WINFER_NATIVE_LAYER=new-thread`).
+            let opened_for = if self.sidebar.new_thread.is_some() { super::connect_folder::FolderFor::NewThread } else { super::connect_folder::FolderFor::Workspace };
+            self.open_remote_folder(&server.peer_id, opened_for, window, cx);
             if what.contains("://") || what.starts_with("git@") {
                 self.folder_clone_dev(&what, cx);
             }
@@ -2470,7 +2472,7 @@ impl Root {
                 let mut items = self.remote_workspace_menu(peer, ws);
                 items.push(MenuItem::Separator);
                 let p = peer.to_string();
-                items.push(MenuItem::run("New workspace (folder or git clone)…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_remote_folder(&p, window, cx)));
+                items.push(MenuItem::run("New workspace (folder or git clone)…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_remote_folder(&p, super::connect_folder::FolderFor::Workspace, window, cx)));
                 items
             }
             None => self.remote_machine_menu(peer),
@@ -2495,7 +2497,7 @@ impl Root {
             items.push(MenuItem::run("Browse files…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.browse_remote_files(&p, None, window, cx)));
         }
         let p = peer.to_string();
-        items.push(MenuItem::run("New workspace (folder or git clone)…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_remote_folder(&p, window, cx)));
+        items.push(MenuItem::run("New workspace (folder or git clone)…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_remote_folder(&p, super::connect_folder::FolderFor::Workspace, window, cx)));
         // Something newer for it: update it from here.
         if let Some(item) = self.update_menu_item(peer) {
             items.push(MenuItem::Separator);

@@ -572,7 +572,7 @@ impl Root {
         welcome_mode_for(&self.welcome_target(cx), self.welcome.mode, self.welcome.default_mode)
     }
 
-    fn set_welcome_target(&mut self, target: TargetChoice, cx: &mut Context<Self>) {
+    pub(super) fn set_welcome_target(&mut self, target: TargetChoice, cx: &mut Context<Self>) {
         let shown = self.state.read(cx).active_workspace_id.clone();
         self.welcome.target = Some((shown, target));
         cx.notify();
@@ -582,13 +582,13 @@ impl Root {
     fn welcome_where_items(&self, cx: &App) -> Vec<super::where_picker::WhereItem> {
         let list = self.welcome.target_list.as_ref();
         let query = list.map(|l| l.query(cx)).unwrap_or_default();
-        super::where_picker::where_items(self.state.read(cx), &self.online_remote_targets(), &query, list.is_some_and(|l| l.show_unavailable))
+        super::where_picker::where_items(self.state.read(cx), &self.online_remote_targets(), &self.online_remote_machines(), &query, list.is_some_and(|l| l.show_unavailable))
     }
 
     pub(super) fn open_welcome_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = WherePick::Target(self.welcome_target(cx));
         let mut list = WhereList::new(window, cx, |this| this.welcome.target_list.as_mut());
-        let items = super::where_picker::where_items(self.state.read(cx), &self.online_remote_targets(), "", false);
+        let items = super::where_picker::where_items(self.state.read(cx), &self.online_remote_targets(), &self.online_remote_machines(), "", false);
         list.set_cursor(items.iter().position(|i| i.pick == current).unwrap_or(0), items.len());
         list.focus(window, cx);
         self.welcome.target_list = Some(list);
@@ -596,7 +596,7 @@ impl Root {
         cx.notify();
     }
 
-    fn close_welcome_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_welcome_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.welcome.open = None;
         self.welcome.target_list = None;
         if let Some(input) = self.welcome.input.clone() {
@@ -625,6 +625,7 @@ impl Root {
                     this.set_welcome_target(TargetChoice::Workspace(id), cx);
                 }
             }),
+            Some(WherePick::OpenRemote(peer)) => self.open_remote_folder(&peer, super::connect_folder::FolderFor::Welcome, window, cx),
             Some(WherePick::Unavailable(id)) => self.execute(Command::WorkspaceRemove(id), window, cx),
             Some(WherePick::ToggleUnavailable) | None => {}
         }
@@ -695,7 +696,7 @@ impl Root {
                 (self.welcome.model.clone().or(saved_model), self.welcome.effort.clone().or(saved_effort).filter(|e| !e.is_empty() && e != "default"))
             };
             let first = FirstMessage { attachments: self.welcome.attachments.iter().map(|(a, _)| a.clone()).collect(), mode: Some(self.welcome_mode(cx).id().to_string()), ..Default::default() };
-            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, &task, Some(true), model, effort, first, cx) {
+            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_id, &provider, &task, Some(true), model, effort, first, cx) {
                 Ok(started) => {
                     self.clear_welcome_draft(window, cx);
                     self.show_new_remote_thread(&started.id, cx);
@@ -983,7 +984,7 @@ impl Root {
         let where_items = self.welcome_where_items(cx);
         let target_menu = (open == Some(WelcomePicker::Target)).then(|| self.welcome.target_list.as_ref().map(|list| {
             let on_pick: super::where_picker::OnPick = std::rc::Rc::new(|this: &mut Self, i, _, window, cx| this.pick_welcome_row(i, window, cx));
-            let rows = super::where_picker::where_rows(c, "wt-where", &where_items, list, Some(&target), on_pick, cx);
+            let rows = super::where_picker::where_rows(c, "wt-where", &where_items, false, list, Some(&target), on_pick, cx);
             let panel = div().w(WHERE_MENU_W).flex().flex_col().gap(crate::theme::SP_3).p(crate::theme::SP_3).rounded(crate::theme::R_LG).border_1().border_color(c.border).bg(c.raised).shadow_lg().occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(super::where_picker::where_search(c, list, window, cx))

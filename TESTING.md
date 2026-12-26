@@ -256,6 +256,11 @@ Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it lin
   with no sessions shows "New session" under the server; `winferd deploy-key` prints a key and the clone dialog's
   "Copy deploy key" copies it (shown for `git@`/`ssh://` URLs). Dev aids: `WINFER_NATIVE_CONNECT_REVIEW=changes`,
   `WINFER_NATIVE_CONNECT_HISTORY=1`, `WINFER_NATIVE_CONNECT_UNPAIR=1`, `WINFER_NATIVE_CONNECT_BROWSER=1`.
+- [ ] New thread dialog: projects on the left under their machine, the picked one's options on the right; the arrows reach
+  the headings too (Enter opens that machine's add dialog); under 900 px wide the columns stack.
+- [ ] The machine headings' "Open or clone" there, and "Open or clone project…" in the welcome screen's project menu: a folder
+  or git URL added there is selected at once (search cleared, keyboard back in the list) and the thread starts in it,
+  also when that machine has another project of the same name. Esc closes only the folder dialog.
 - [ ] Browser on a server: open a tile of a server agent, have it use its browser tools (or open a page through
   `$WINFER_CDP_URL`) → the browser panel shows the server's tab after the workspace's own (its name in the strip);
   click and type in it, go back/forward, open and close a tab; stop the server → its tabs leave the panel. Restart
