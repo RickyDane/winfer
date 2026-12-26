@@ -1,6 +1,9 @@
-import { useState, type ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
+import { useState, type ComponentProps, type ReactNode } from "react";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { haptic } from "../hooks";
+import { Picture } from "../ui/Picture";
+import { isWebPicture } from "../ui/pictures";
 import { Icon } from "./common";
 
 function textOf(node: ReactNode): string {
@@ -42,11 +45,17 @@ function Code({ children }: { children?: ReactNode }) {
   );
 }
 
+// Tables, task lists, strikethrough. A single "~" stays one: agents write "~5 minutes".
+const PLUGINS: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [[remarkGfm, { singleTilde: false }]];
+
 // react-markdown never renders raw HTML (no rehype-raw), so agent output can't inject markup.
 export function Markdown({ text }: { text: string }) {
   return (
     <div className="md">
       <ReactMarkdown
+        remarkPlugins={PLUGINS}
+        // An image's source may be a file on the thread's machine (`Picture` fetches it from there).
+        urlTransform={(url, key) => (key === "src" ? url : defaultUrlTransform(url))}
         components={{
           a: ({ href, children }) => (
             <a href={href} target="_blank" rel="noopener noreferrer">
@@ -54,7 +63,12 @@ export function Markdown({ text }: { text: string }) {
             </a>
           ),
           pre: ({ children }) => <Code>{children}</Code>,
-          img: ({ alt }) => <span className="sub">[image{alt ? `: ${alt}` : ""}]</span>,
+          table: ({ children }) => (
+            <div className="tbl">
+              <table>{children}</table>
+            </div>
+          ),
+          img: ({ src, alt = "" }) => (typeof src === "string" && src ? isWebPicture(src) ? <Picture src={src} alt={alt} /> : <Picture from={{ path: src }} alt={alt} /> : null),
         }}
       >
         {text}

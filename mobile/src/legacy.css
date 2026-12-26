@@ -170,8 +170,11 @@ textarea, input, .md, .screen-text { -webkit-user-select: text; user-select: tex
 .md code { font-family: var(--mono); font-size: 0.85em; padding: 1px 5px; border-radius: 5px; background: color-mix(in srgb, var(--fg) 8%, transparent); }
 .md blockquote { margin: 8px 0; padding-left: 12px; border-left: 2px solid var(--border-strong); color: var(--muted); }
 .md hr { border: 0; border-top: 1px solid var(--border); margin: 14px 0; }
-.md table { display: block; overflow-x: auto; border-collapse: separate; border-spacing: 0; margin: 6px 0 12px; border: 1px solid var(--edge); border-radius: var(--r-lg); font-size: 13px; }
-.md th, .md td { padding: 6px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+.md .tbl { overflow-x: auto; margin: 6px 0 12px; border: 1px solid var(--edge); border-radius: var(--r-lg); -webkit-overflow-scrolling: touch; }
+.md table { min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+/* Words stay whole (a wide table scrolls); long cells wrap. */
+.md th, .md td { max-width: 260px; padding: 6px 12px; text-align: left; vertical-align: top; overflow-wrap: break-word; border-bottom: 1px solid var(--border); }
+.md .contains-task-list { padding-left: 4px; list-style: none; }
 .md tr:last-child td { border-bottom: 0; }
 .md th { background: var(--hover); color: var(--muted); font-size: 12px; font-weight: 600; }
 .code { margin: 8px 0 12px; border: 1px solid var(--edge); border-radius: var(--r-lg); background: var(--code-bg); overflow: hidden; }

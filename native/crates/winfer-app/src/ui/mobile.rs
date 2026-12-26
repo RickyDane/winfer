@@ -568,7 +568,7 @@ impl Root {
         let providers: Vec<Value> = s.providers.iter().filter(|p| p.installed && p.id != "shell").map(|p| json!({ "id": p.id, "name": p.name })).collect();
         let compact_tools = s.rest.get("codeWeb").and_then(|v| v["compactTools"].as_bool()).unwrap_or(true);
         let show_bg_notes = s.rest.get("codeWeb").and_then(|v| v["showBgNotes"].as_bool()).unwrap_or(true);
-        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "theme": theme_json(&s.theme), "compactTools": compact_tools, "showBgNotes": show_bg_notes, "closesWorktrees": true, "threads": self.shared_threads_json(cx) })
+        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "theme": theme_json(&s.theme), "compactTools": compact_tools, "showBgNotes": show_bg_notes, "closesWorktrees": true, "convertsPanes": true, "threads": self.shared_threads_json(cx) })
     }
 
     /// Live snapshot of a forked task's orchestrator, embedded on its `HomeTask` entry so phones
@@ -724,7 +724,7 @@ impl Root {
         }
     }
 
-    fn mobile_broadcast(&mut self, id: &str, silent: bool, cx: &App) {
+    pub(super) fn mobile_broadcast(&mut self, id: &str, silent: bool, cx: &App) {
         // Home's orchestrators aren't panes: they share Home's row.
         if is_orchestrator(id) {
             return self.mobile_home_status(cx);
@@ -1112,6 +1112,8 @@ impl Root {
                 reply(json!({ "t": "ack", "ok": false, "error": "That form is no longer open." }))
             }
             "changes.get" | "changes.diff" => self.mobile_changes(&pane, &kind, &req, reply),
+            // A picture in the chat's text: one the user attached, or a file a message names.
+            "media" if crate::code::mobile::asks_picture(&req) => self.mobile_picture(pane, &req, reply, cx),
             // The picture or page of a `show_image` / `show_html` row (`toolId` is the row's id).
             "media" => {
                 let Some(model) = self.chat(&pane.id) else { return reply(json!({ "t": "ack", "ok": false, "error": "That chat isn't open." })) };
@@ -1234,6 +1236,16 @@ impl Root {
                 self.mobile_broadcast(&pane.id, true, cx);
                 reply(ok);
             }
+            "pane.convert" => self.convert_pane(
+                &pane.id,
+                move |done| {
+                    reply(match done {
+                        Ok(()) => ok,
+                        Err(e) => json!({ "t": "ack", "ok": false, "error": e }),
+                    })
+                },
+                cx,
+            ),
             "pane.setup.cancel" => {
                 let Some(setup) = self.state.read(cx).pane_setups.get(&pane.id).cloned() else {
                     return reply(json!({ "t": "ack", "ok": false, "error": "No setup in progress for that agent." }));
@@ -1362,11 +1374,15 @@ impl Root {
         let Some(name) = s.providers.iter().find(|p| p.id == wanted && p.installed).map(|p| p.name.clone()) else {
             return json!({ "t": "ack", "ok": false, "error": "That agent isn't installed on the desktop." });
         };
+        // Only WinferCode chats take a permission mode and files with their first message.
+        let chat = wanted == "winfer";
+        let req = match crate::code::mobile::with_uploads(req, chat) {
+            Ok(req) => req,
+            Err(e) => return json!({ "t": "ack", "ok": false, "error": e }),
+        };
         let prompt = req["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
         let model = req["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
         let effort = req["effort"].as_str().map(str::trim).filter(|e| !e.is_empty() && *e != "default").map(str::to_string);
-        // Only WinferCode chats take a permission mode and files with their first message.
-        let chat = wanted == "winfer";
         let mode = chat.then(|| req["mode"].as_str().map(str::trim).and_then(crate::code::protocol::Mode::parse).map(|m| m.id().to_string())).flatten();
         let attachments = if chat { crate::code::state::attachments_from_json(&req["attachments"]) } else { Vec::new() };
         let what = prompt.as_ref().map_or(String::new(), |p| format!(": {}", p.chars().take(80).collect::<String>()));
@@ -1427,13 +1443,42 @@ impl Root {
         });
     }
 
+    /// The agent's session on disk: its provider and what `mobile::mobile_thread` reads.
+    fn thread_source(&self, pane: &Pane) -> Option<(String, String)> {
+        if pane.provider == "winfer" {
+            return pane.session_id.clone().map(|s| ("winfer".to_string(), s));
+        }
+        self.meters.context.get(&pane.id).and_then(|c| Some((c["provider"].as_str().unwrap_or(&pane.provider).to_string(), c["source"].as_str()?.to_string())))
+    }
+
+    /// `media {path}` / `media {toolId, image}` (feature `pictures`): a picture the thread shows.
+    fn mobile_picture(&self, pane: Pane, req: &Value, reply: impl Fn(Value) + 'static, cx: &mut Context<Self>) {
+        use crate::code::mobile::{NOT_NAMED, asked_picture, names_picture, picture};
+        // The thread as the phone has it: the running chat's, else the session on disk.
+        let live = self.chat(&pane.id).filter(|_| pane.provider == "winfer").map(|m| asked_picture(&m.read(cx).state, req));
+        let (path, session) = (req["path"].as_str().map(str::to_string), self.thread_source(&pane));
+        let cwd = pane.worktree.as_ref().map_or(pane.cwd, |w| w.path.clone());
+        cx.spawn(async move |_, _| {
+            let source = match (live, path, session) {
+                (Some(found), ..) => found,
+                (None, Some(path), Some((provider, from))) => {
+                    let list = tauri::async_runtime::spawn(mobile::mobile_thread(provider, from, Some(500))).await.ok().flatten().unwrap_or_default();
+                    if list.iter().any(|m| names_picture(&m.text, &path)) { Ok(path) } else { Err(NOT_NAMED.to_string()) }
+                }
+                _ => Err("That chat isn't open.".to_string()),
+            };
+            let shown = match source {
+                Ok(source) => tauri::async_runtime::spawn_blocking(move || picture(&source, &cwd)).await.map_err(|e| e.to_string()).and_then(|r| r),
+                Err(e) => Err(e),
+            };
+            reply(shown.unwrap_or_else(|e| json!({ "t": "ack", "ok": false, "error": e })));
+        })
+        .detach();
+    }
+
     /// The phone's thread: the agent's session when winfer can read it, else the screen.
     fn mobile_thread(&mut self, pane: Pane, limit: usize, reply: impl Fn(Value) + 'static, cx: &mut Context<Self>) {
-        let source = if pane.provider == "winfer" {
-            pane.session_id.clone().map(|s| ("winfer".to_string(), s))
-        } else {
-            self.meters.context.get(&pane.id).and_then(|c| Some((c["provider"].as_str().unwrap_or(&pane.provider).to_string(), c["source"].as_str()?.to_string())))
-        };
+        let source = self.thread_source(&pane);
         cx.spawn(async move |_, _| {
             if let Some((provider, from)) = source {
                 let found = tauri::async_runtime::spawn(mobile::mobile_thread(provider.clone(), from, Some(limit))).await.ok().flatten();

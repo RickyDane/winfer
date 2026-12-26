@@ -830,6 +830,14 @@ fn codex_log_for(root: &Path, session: Option<&str>, cwd: &str) -> Option<PathBu
     })
 }
 
+/// The session log of exactly the Codex thread `session`, however old.
+// Only the native app converts sessions (harness/convert.rs).
+#[allow(dead_code)]
+pub fn codex_log_of(session: &str) -> Option<PathBuf> {
+    let log = |p: &PathBuf| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(session));
+    newest_logs(&codex_sessions()?, usize::MAX).into_iter().find(log).filter(|_| !session.is_empty())
+}
+
 /// A Codex thread's session log (for `winfer code`'s Codex backend).
 pub fn codex_log(session: Option<&str>, cwd: &str) -> Option<PathBuf> {
     codex_log_for(&codex_sessions()?, session, cwd)

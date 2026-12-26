@@ -1,7 +1,7 @@
 // The desktop's Files panel on the phone: the files open in its viewer and the workspace's folders;
 // a file shows rendered (markdown), as numbered lines or as an image, and can be edited, commented
 // on (`<!-- @user: … -->`, as on the desktop) and shown on the desktop.
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DesktopClient } from "../client";
 import { DownloadCancelled, fetchFile, progressOf, saveBlob } from "../download";
 import { goBack, haptic, useClient } from "../hooks";
@@ -13,6 +13,8 @@ import { Row, Sec, Sheet } from "../ui/kit";
 import { Composer } from "../ui/Composer";
 import { SORTS, type SortKey, baseName as base, crumbs, entryMeta, fileIcon, formatSize as size, joinPath, parentOf as parent, relativeTo, samePath, visibleEntries } from "./filesKit";
 import { Markdown } from "./Markdown";
+import { Pictures } from "../ui/Picture";
+import { besideFile, type LoadPicture } from "../ui/pictures";
 import { BarButton, Notice, PanelBar, call } from "./panelKit";
 
 type Listing = { root: string; dir: string; entries: FileEntry[]; remote?: boolean };
@@ -321,6 +323,16 @@ function FileView({ client, workspaceId, path, root, dl, onBack }: { client: Des
   const [note, setNote] = useState<string | null>(null);
 
   const op = <T,>(o: FilesOp, extra: Record<string, unknown> = {}) => call<T>(client, { t: "files.call", op: o, workspaceId, path, ...extra });
+  // The document's own pictures, from the files next to it.
+  const picture = useCallback<LoadPicture>(
+    async (ref) => {
+      if (!("path" in ref)) throw new Error("couldn't be shown.");
+      const f = await call<FileData>(client, { t: "files.call", op: "read", workspaceId, path: besideFile(path, ref.path) });
+      if (f.kind !== "image") throw new Error("couldn't be shown.");
+      return `data:${f.mime};base64,${f.data}`;
+    },
+    [client, workspaceId, path],
+  );
   const load = () =>
     op<FileData>("read")
       .then((f) => {
@@ -393,7 +405,9 @@ function FileView({ client, workspaceId, path, root, dl, onBack }: { client: Des
     if (markdown && !source)
       return (
         <div className="file-md">
-          <Markdown text={showComments(file.text)} />
+          <Pictures value={picture}>
+            <Markdown text={showComments(file.text)} />
+          </Pictures>
         </div>
       );
     return (

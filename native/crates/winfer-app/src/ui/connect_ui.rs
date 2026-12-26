@@ -19,7 +19,7 @@ const NOTIFY_THROTTLE: Duration = Duration::from_secs(5);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const TERM_REQUESTS: [&str; 4] = ["term.attach", "term.in", "term.resize", "term.detach"];
 const TOOL_REQUESTS: [&str; 1] = ["tool.call"];
-const REQUESTS: [&str; 20] = ["thread.settle", "thread.archive", "thread.close", "panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry", "bg.stop"];
+const REQUESTS: [&str; 21] = ["pane.convert", "thread.settle", "thread.archive", "thread.close", "panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry", "bg.stop"];
 
 #[derive(Clone, Debug, Default)]
 pub struct RemotePane {
@@ -162,6 +162,8 @@ pub struct Mirror {
     /// It can remove the worktrees of what it closes (`removeWorktree`); an older winfer ignores
     /// that and keeps them.
     pub closes_worktrees: bool,
+    /// It can turn a CLI's session into a WinferCode chat (`pane.convert`).
+    pub converts_panes: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -505,6 +507,19 @@ impl Root {
         if locals.is_empty() {
             return;
         }
+        // Converted there: another program runs in it now, so the tile attaches anew, as its view.
+        for local in &locals {
+            let other = self.state.read(cx).pane(local).is_some_and(|p| p.provider != pane.provider && p.provider != "shell");
+            if other && pane.provider != "shell" {
+                self.update_state(cx, |s| {
+                    if let Some(p) = s.pane_mut(local) {
+                        p.provider = pane.provider.clone();
+                        p.current_model = None;
+                    }
+                });
+                self.restart_pane(local, cx);
+            }
+        }
         let focused = status::window_focused();
         self.state.update(cx, |s, cx| {
             for local in &locals {
@@ -825,6 +840,7 @@ impl Root {
                     threads: winfer_core::thread_share::SharedThread::parse_all(&msg["threads"]),
                     waits_for_threads: msg.get("threads").is_some_and(Value::is_null),
                     closes_worktrees: msg["closesWorktrees"] == true,
+                    converts_panes: msg["convertsPanes"] == true,
                 };
                 super::thread_sync::add_orchestrators(&mut mirror);
                 let panes_snapshot = mirror.panes.clone();

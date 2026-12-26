@@ -88,8 +88,10 @@ pub fn chat_echo(data: &str) -> String {
                 let text = v["text"].as_str().unwrap_or_default().trim();
                 let files = v["files"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str());
                 let shown = crate::code::state::shown_text(text, v["skill"].as_str(), files);
+                let paths = v["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str());
                 let images: Vec<String> = v["images"].as_array().into_iter().flatten()
                     .filter_map(|i| Some(format!("data:{};base64,{}", i["mime"].as_str()?, i["data"].as_str()?)))
+                    .chain(crate::code::state::picture_paths(paths))
                     .collect();
                 if shown.is_empty() && images.is_empty() {
                     continue;
@@ -310,7 +312,7 @@ mod tests {
     #[test]
     fn chat_commands_echo_as_user_and_answered_lines() {
         let data = concat!(
-            r#"{"type":"send","text":"fix it","skill":"review","files":[{"name":"a.txt","data":"eA=="}],"images":[{"mime":"image/png","data":"aQ=="}]}"#, "\n",
+            r#"{"type":"send","text":"fix it","skill":"review","files":[{"name":"a.txt","data":"eA=="},{"name":"b.png","path":"/up/b.png"}],"images":[{"mime":"image/png","data":"aQ=="}]}"#, "\n",
             r#"{"type":"interrupt"}"#, "\n",
             r#"{"type":"steer","text":"also tests"}"#, "\n",
             r#"{"type":"answer","id":"q1","answers":["Classic"]}"#, "\n",
@@ -319,11 +321,11 @@ mod tests {
         let echo = chat_echo(data);
         let lines: Vec<serde_json::Value> = echo.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0], json!({"type": "user", "text": "/review fix it\n[File: a.txt]", "images": ["data:image/png;base64,aQ=="]}));
+        assert_eq!(lines[0], json!({"type": "user", "text": "/review fix it\n[File: a.txt]\n[File: b.png]", "images": ["data:image/png;base64,aQ==", "/up/b.png"]}));
         assert_eq!(lines[1]["text"], "also tests");
         assert_eq!(lines[2], json!({"type": "answered", "id": "q1"}));
         assert_eq!(lines[3], json!({"type": "answered", "id": "a1"}));
-        assert!(matches!(crate::code::protocol::parse_line(echo.lines().next().unwrap()), Some(crate::code::protocol::Ev::User { images, .. }) if images.len() == 1));
+        assert!(matches!(crate::code::protocol::parse_line(echo.lines().next().unwrap()), Some(crate::code::protocol::Ev::User { images, .. }) if images.len() == 2));
         assert!(matches!(crate::code::protocol::parse_line(echo.lines().nth(2).unwrap()), Some(crate::code::protocol::Ev::Answered { id }) if id == "q1"));
         assert!(matches!(crate::code::protocol::parse_line(echo.lines().nth(3).unwrap()), Some(crate::code::protocol::Ev::Answered { id }) if id == "a1"));
         assert_eq!(chat_echo("ls\r"), "");

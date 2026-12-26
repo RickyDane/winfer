@@ -32,7 +32,7 @@ export interface FormQuestion {
 }
 
 /** Protocol extensions a machine answers (`welcome.features`); see "Features" in docs/mobile/protocol.md. */
-export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs" | "transcripts";
+export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "start.files" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs" | "transcripts" | "pictures";
 
 /** Feature `transcripts`: something said, `at` ms after the start. */
 export interface TranscriptSegment {
@@ -298,6 +298,8 @@ export interface Message {
   report?: Report;
   /** Tools: a finished `show_image` / `show_html` call; the phone fetches its picture or page with a `media` request. */
   media?: MediaMarker;
+  /** Your messages (feature `pictures`): the pictures attached to it, by position (no name: pasted). */
+  images?: { name: string | null }[];
   /** "bg": a finished background task: `text` is its one-line summary, `detail` its command and output. */
   detail?: string;
   /** "notice": what the session note is about (context compaction, or a move to another account at a usage limit). */
@@ -387,7 +389,7 @@ export interface Provider {
   name: string;
 }
 
-/** A file the phone uploaded to the pane's machine, as `send` names it. */
+/** A file the phone uploaded to the pane's machine, as `send` and `pane.new` name it. */
 export interface UploadedFile {
   key: string;
   name: string;
@@ -400,19 +402,23 @@ export type PhoneMsg =
   | { t: "panes.get" }
   | { t: "thread.get"; paneId: string; limit?: number }
   | { t: "send"; paneId: string; text: string; files?: UploadedFile[] }
-  // A chunk of a file to attach (upload.ts); `send` then names it in `files`.
-  | { t: "upload"; paneId: string; key: string; name: string; offset: number; size: number; data: string; last: boolean }
+  // A chunk of a file to attach (upload.ts); `send` or `pane.new` then names it in `files`. The
+  // pane or project only says which machine it goes to.
+  | ({ t: "upload"; key: string; name: string; offset: number; size: number; data: string; last: boolean } & ({ paneId: string } | { workspaceId: string }))
   | { t: "approve" | "decline" | "interrupt"; paneId: string }
   | { t: "choose"; paneId: string; option: number; text?: string }
   | { t: "config.get"; paneId: string }
   | { t: "models.get"; provider: string }
   | { t: "usage.get"; range?: UsageRange }
   | { t: "pane.set"; paneId: string; model?: string; effort?: string; mode?: string; ultracode?: boolean }
-  | { t: "pane.new"; workspaceId: string; provider?: string; text?: string; model?: string; effort?: string; mode?: string; worktree?: boolean }
+  | { t: "pane.new"; workspaceId: string; provider?: string; text?: string; model?: string; effort?: string; mode?: string; worktree?: boolean; files?: UploadedFile[] }
   // Features `form`, `changes`, `usage.accounts`, `push.prefs`.
   | { t: "answer"; paneId: string; formId: string; answers: string[] }
   // A `show_image` / `show_html` row's content: `toolId` is the row's id, `vars` the phone's theme as [name, value].
   | { t: "media"; paneId: string; toolId: string; vars: [string, string][]; dark: boolean }
+  // Feature `pictures`: a file one of the thread's messages names, or a message's `images[image]`.
+  | { t: "media"; paneId: string; path: string }
+  | { t: "media"; paneId: string; toolId: string; image: number }
   | { t: "changes.get"; paneId: string }
   | { t: "changes.diff"; paneId: string; path: string }
   | { t: "usage.set"; autoSwitch: boolean }

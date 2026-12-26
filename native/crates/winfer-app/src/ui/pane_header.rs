@@ -637,7 +637,7 @@ impl Root {
     }
 
     /// The "…" menu's actions for a normal pane.
-    fn header_menu(&self, pane: &Pane) -> Vec<MenuItem> {
+    fn header_menu(&self, pane: &Pane, cx: &App) -> Vec<MenuItem> {
         let target = PaneRef::Id(pane.id.clone());
         let rename = pane.id.clone();
         let mut items = vec![MenuItem::run("Rename…", move |this, window, cx| {
@@ -653,6 +653,7 @@ impl Root {
         }
         items.push(MenuItem::command("Open in code editor", Command::EditorOpen { target: Some(target.clone()), editor: None }));
         items.push(MenuItem::commands("Change model…", vec![Command::Focus(target.clone()), Command::Overlay { overlay: Overlay::Model, provider: None }]));
+        items.extend(self.convert_step(pane, cx));
         let archived = pane.remote.as_ref().and_then(|r| self.remote_pane_archived(r)).unwrap_or(pane.archived);
         if archived {
             items.push(MenuItem::command("Restore from archive", Command::Archive { target: target.clone(), restore: true }));
@@ -765,6 +766,8 @@ impl Root {
                 vec![Command::Focus(tile_ref), Command::Overlay { overlay: Overlay::Model, provider: None }],
             ));
         }
+
+        items.extend(active_pane.and_then(|p| self.convert_step(p, cx)));
 
         if caps.can_zoom {
             items.push(MenuItem::command(
@@ -1364,7 +1367,7 @@ impl Root {
                 let menu_pane = (*pane).clone();
                 button(format!("menu-{id}"), IconName::Ellipsis, "More".into()).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    let items = arrange(this.header_menu(&menu_pane));
+                    let items = arrange(this.header_menu(&menu_pane, cx));
                     let at = point(e.position().x - px(MENU_WIDTH), e.position().y + px(10.0));
                     this.open_menu(at, None, items, cx);
                 }))

@@ -3,6 +3,7 @@ import { BaseClient } from "./client";
 import { MockPanel } from "./mockPanel";
 import { MockTranscripts } from "./mockTranscripts";
 import type { DesktopMsg, HomeTask, Message, ModelOption, Pane, PhoneMsg, Provider, Workspace } from "./protocol";
+import { shownText } from "./upload";
 
 const now = Date.now();
 const min = 60_000;
@@ -138,7 +139,7 @@ const MODES_DESKTOP = [
 ];
 
 /** Every protocol extension (`?mock=1&legacy=1`: none, as an older desktop). */
-const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts"];
+const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "start.files", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts", "pictures"];
 const legacy = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("legacy");
 
 /** The demo thread's changed files and a diff per file. */
@@ -435,7 +436,7 @@ const THREADS: Record<string, Message[]> = {
     m("7", "assistant", "Refactor done. I'd like to run the auth tests to confirm nothing regressed.", 1),
   ],
   "p-docs": [
-    m("1", "user", "Add a section on pairing the phone app to the README.", 9),
+    { ...m("1", "user", "Add a section on pairing the phone app to the README, with this screen.\n[File: pairing.png]", 9), images: [{ name: "pairing.png" }] },
     { ...m("2", "tool", "README.md (+22)", 7, "Edit"), state: "done", ended: now - 6.9 * min },
     {
       ...m("2b", "tool", "Build time report", 6.5, "visualize"),
@@ -454,7 +455,12 @@ const THREADS: Record<string, Message[]> = {
         ],
       },
     },
-    m("3", "assistant", "Updated README with the mobile pairing section.", 6),
+    m(
+      "3",
+      "assistant",
+      "Updated README with the mobile pairing section.\n\n![The pairing screen](docs/pairing.png)\n\n| Step | Where | What happens |\n|---|:---:|---:|\n| Scan | Phone | Opens `winfer.dev/#p=…` and stores the key |\n| Confirm | Desktop | Shows the phone's name, ~5 s |\n| Done | Both | **Paired** |",
+      6,
+    ),
   ],
   "p-relay": [
     m("1", "user", "Build the relay worker with Durable Objects.", 4),
@@ -699,7 +705,7 @@ export class MockClient extends BaseClient {
         const provider = PROVIDERS.find((p) => p.id === msg.provider) ?? PROVIDERS[0];
         if (!ws) return { t: "ack", id, ok: false, error: "That workspace is gone." };
         const paneId = `p-new-${++this.n}`;
-        const text = msg.text?.trim();
+        const text = shownText(msg.text?.trim() ?? "", msg.files ?? []);
         const cat = PROVIDER_MODELS[provider.id];
         const chosenModel = cat?.models.find((m) => m.id === (msg.model ?? cat.defaultModel)) ?? cat?.models[0];
         const effort = msg.effort ?? cat?.defaultEffort ?? "default";
@@ -738,6 +744,11 @@ export class MockClient extends BaseClient {
         };
         this.apply(reply);
         return reply;
+      }
+      case "media": {
+        const label = "path" in msg ? msg.path.split("/").pop() : "attached";
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" fill="#3d3566"/><text x="160" y="106" fill="#fff" font-family="sans-serif" font-size="18" text-anchor="middle">${label}</text></svg>`;
+        return { t: "media", id, kind: "image", mime: "image/svg+xml", data: btoa(svg) };
       }
       case "upload":
         return { t: "ack", id, ok: true, received: msg.offset + Math.floor((msg.data.length * 3) / 4) };

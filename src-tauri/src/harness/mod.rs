@@ -11,6 +11,9 @@ pub mod claude_skills;
 pub mod compaction;
 pub mod subagents;
 pub mod config;
+// Only the native app turns a CLI's session into a chat.
+#[allow(dead_code)]
+pub mod convert;
 pub mod diff;
 pub mod edits;
 pub mod event;
