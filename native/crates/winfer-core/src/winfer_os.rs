@@ -3,6 +3,7 @@
 //! winfer. WinferOS's own installer does the work and says what it's doing; `/os install`, the
 //! palette and the `install_winfer_os` tool all come here.
 
+use crate::version::Channel;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -14,7 +15,9 @@ use winfer_backend::env::{login_env, no_window};
 use winfer_connect::manager::PairStatus;
 
 const INSTALLER: &str = "https://github.com/RickyDane/WinferOS/releases/latest/download/install.sh";
-/// A path to use instead of [`INSTALLER`], for working on WinferOS itself.
+/// The Nebula channel's: the newest WinferOS, with the winferd that goes with a Nebula build of winfer.
+const NEBULA_INSTALLER: &str = "https://github.com/RickyDane/WinferOS/releases/download/nebula/install.sh";
+/// A path to use instead of these, for working on WinferOS itself.
 const INSTALLER_ENV: &str = "WINFER_OS_INSTALLER";
 /// Lima, the disk image and two agents over a slow line.
 const INSTALL_WAIT: Duration = Duration::from_secs(45 * 60);
@@ -235,8 +238,13 @@ impl Script {
             return Ok(Self { path: path.into(), temporary: false });
         }
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build().into();
-        let text = agent.get(INSTALLER).call().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| format!("Couldn't download WinferOS's installer: {e}"))?;
-        Self::written(&text)
+        let get = |url: &str| agent.get(url).call().and_then(|mut r| r.body_mut().read_to_string());
+        let text = match Channel::of_version(env!("CARGO_PKG_VERSION")) {
+            // Until the channel has a build, the release will do.
+            Channel::Nebula => get(NEBULA_INSTALLER).or_else(|e| if matches!(e, ureq::Error::StatusCode(404)) { get(INSTALLER) } else { Err(e) }),
+            Channel::Stable => get(INSTALLER),
+        };
+        Self::written(&text.map_err(|e| format!("Couldn't download WinferOS's installer: {e}"))?)
     }
 
     fn written(text: &str) -> Result<Self, String> {
