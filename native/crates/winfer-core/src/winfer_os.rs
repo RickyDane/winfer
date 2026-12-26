@@ -78,6 +78,11 @@ impl Machine {
         Ok(self)
     }
 
+    /// The same machine by the name it got: the installer picks one for a VM that was given none.
+    fn installed_as(&self, name: &str) -> Self {
+        Self { name: Some(name.into()), ..self.clone() }
+    }
+
     /// Which machine the installer is to work on.
     fn place(&self) -> Vec<String> {
         let mut out: Vec<String> = match &self.host {
@@ -174,20 +179,20 @@ pub fn install(machine: &Machine, step: &mut dyn FnMut(&str)) -> Result<Installe
     let script = Script::get()?;
     let out = script.run(&machine.install_args(), INSTALL_WAIT, step)?;
     let (mut done, peers) = Installed::parse(&out)?;
-    done.paired = pair(&script, machine, &done.name, &peers, step);
+    done.paired = pair(&script, &machine.installed_as(&done.name), &peers, step);
     Ok(done)
 }
 
 /// Pairs the machine with this winfer, unless it is already. Comes last: a link is good for 10
 /// minutes, and making one ends a pairing the user has under way.
-fn pair(script: &Script, machine: &Machine, name: &str, peers: &[String], step: &mut dyn FnMut(&str)) -> Result<(), String> {
+fn pair(script: &Script, machine: &Machine, peers: &[String], step: &mut dyn FnMut(&str)) -> Result<(), String> {
     const LATER: &str = "Settings → WinferConnect makes a link for it.";
     let connect = crate::connect::get().ok_or("Winfer Connect isn't running.")?;
     let status = connect.status();
     if !status.enabled {
         return Err("Winfer Connect is off (Settings → WinferConnect).".into());
     }
-    if status.peers.iter().any(|p| p.name == name) && peers.contains(&status.name) {
+    if status.peers.iter().any(|p| Some(&p.name) == machine.name.as_ref()) && peers.contains(&status.name) {
         return Ok(());
     }
     if matches!(status.pairing, Some(PairStatus::Waiting { .. } | PairStatus::Code { .. })) {
@@ -359,6 +364,7 @@ mod tests {
     fn a_vm_takes_a_name_and_a_size() {
         assert_eq!(Machine::parse(" ").unwrap().install_args(), ["--yes", "--json", "--vm"]);
         assert_eq!(Machine::parse("box-2").unwrap().label(), "box-2");
+        assert_eq!(Machine::parse("").unwrap().installed_as("winfer-os-2").place(), ["--vm", "--name", "winfer-os-2"]);
         let m = Machine::from_args(&json!({"name": "box", "agents": "claude, codex", "cpus": 4, "memory_gb": "8"})).unwrap();
         assert_eq!(m.install_args(), ["--yes", "--json", "--vm", "--name", "box", "--agents", "claude,codex", "--cpus", "4", "--memory", "8"]);
         assert!(Machine::from_args(&json!({"cpus": "many"})).is_err() && Machine::from_args(&json!({"agents": "vim"})).is_err());
