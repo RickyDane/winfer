@@ -138,9 +138,18 @@ jobs:
 
   # winferd's Docker image (amd64 + arm64) from the release's binaries: ghcr.io/<owner>/winferd
   # :<version>, and :latest (stable) or :nebula (Nebula builds).
+  # Each architecture on its own runner (emulating arm64 took most of the time), pushed by
+  # digest; winferd-image-tags then joins the two under the tags.
   winferd-image:
     needs: winferd
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -148,7 +157,47 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Image
+        id: image
+        run: echo "name=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')/winferd" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: .
+          file: native/crates/winferd/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            BIN=release
+            VERSION=${{ env.TAG }}
+          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+      - name: Save the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: mkdir digests && touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winferd-digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  winferd-image-tags:
+    needs: winferd-image
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: winferd-digest-*
+          path: digests
+          merge-multiple: true
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -156,25 +205,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Tags
-        id: tags
         run: |
           image=ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')/winferd
           channel=$([[ $TAG == *-* ]] && echo nebula || echo latest)
-          if [ "${{ inputs.winferd_only }}" = "true" ]; then
-            echo "tags=$image:${TAG#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tags=$image:${TAG#v},$image:$channel" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: native/crates/winferd/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          build-args: |
-            BIN=release
-            VERSION=${{ env.TAG }}
-          push: true
-          tags: ${{ steps.tags.outputs.tags }}
+          tags=(-t "$image:${TAG#v}")
+          [ "${{ inputs.winferd_only }}" = "true" ] || tags+=(-t "$image:$channel")
+          refs=()
+          for f in digests/*; do refs+=("$image@sha256:${f##*/}"); done
+          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
 
   # The native GPUI build (native/) of this version, into the release.
   native-bundle:
