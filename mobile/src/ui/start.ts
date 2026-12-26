@@ -1,4 +1,13 @@
-import type { Workspace } from "../protocol";
+import type { Provider, Workspace } from "../protocol";
+
+/**
+ * The agent a new thread starts: always WinferCode where it's installed, whatever the machine's
+ * default agent is (its models run on every backend). Without it, the one picked, else the default.
+ */
+export function startProvider(providers: Provider[], picked: string | null, fallback: string | null | undefined): Provider | null {
+  const find = (id: string | null | undefined) => providers.find((p) => p.id === id);
+  return find("winfer") ?? find(picked) ?? find(fallback) ?? providers[0] ?? null;
+}
 
 /**
  * The project a new thread starts in until one is picked: the one asked for, else one open on an

@@ -1112,6 +1112,8 @@ impl Root {
                 reply(json!({ "t": "ack", "ok": false, "error": "That form is no longer open." }))
             }
             "changes.get" | "changes.diff" => self.mobile_changes(&pane, &kind, &req, reply),
+            // A picture in the chat's text: one the user attached, or a file a message names.
+            "media" if crate::code::mobile::asks_picture(&req) => self.mobile_picture(pane, &req, reply, cx),
             // The picture or page of a `show_image` / `show_html` row (`toolId` is the row's id).
             "media" => {
                 let Some(model) = self.chat(&pane.id) else { return reply(json!({ "t": "ack", "ok": false, "error": "That chat isn't open." })) };
@@ -1365,13 +1367,17 @@ impl Root {
         let prompt = req["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
         let model = req["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
         let effort = req["effort"].as_str().map(str::trim).filter(|e| !e.is_empty() && *e != "default").map(str::to_string);
-        // Only WinferCode chats take a permission mode and files with their first message.
-        let chat = wanted == "winfer";
         let mode = chat.then(|| req["mode"].as_str().map(str::trim).and_then(crate::code::protocol::Mode::parse).map(|m| m.id().to_string())).flatten();
         let attachments = if chat { crate::code::state::attachments_from_json(&req["attachments"]) } else { Vec::new() };
         let what = prompt.as_ref().map_or(String::new(), |p| format!(": {}", p.chars().take(80).collect::<String>()));
         // `worktree` (feature `start.worktree`): a new worktree or the current branch; else the project's setting.
         let worktree = req["worktree"].as_bool().or_else(|| s.workspaces.iter().find(|w| w.id == ws).map(|w| w.use_worktrees));
+        // Only WinferCode chats take a permission mode and files with their first message.
+        let chat = wanted == "winfer";
+        let req = match crate::code::mobile::with_uploads(req, chat) {
+            Ok(req) => req,
+            Err(e) => return json!({ "t": "ack", "ok": false, "error": e }),
+        };
         let worktree_branch = req["worktreeBranch"].as_str().map(str::trim).filter(|b| !b.is_empty()).map(str::to_string);
         let opts = AddPane { workspace_id: Some(ws.clone()), prompt, attachments, model, effort, mode, worktree, worktree_branch, ..Default::default() };
         // An agent starts as a thread of the user's own (a shell as a plain pane).
@@ -1429,14 +1435,43 @@ impl Root {
 
     /// The phone's thread: the agent's session when winfer can read it, else the screen.
     fn mobile_thread(&mut self, pane: Pane, limit: usize, reply: impl Fn(Value) + 'static, cx: &mut Context<Self>) {
-        let source = if pane.provider == "winfer" {
-            pane.session_id.clone().map(|s| ("winfer".to_string(), s))
-        } else {
-            self.meters.context.get(&pane.id).and_then(|c| Some((c["provider"].as_str().unwrap_or(&pane.provider).to_string(), c["source"].as_str()?.to_string())))
-        };
+        let source = self.thread_source(&pane);
         cx.spawn(async move |_, _| {
             if let Some((provider, from)) = source {
                 let found = tauri::async_runtime::spawn(mobile::mobile_thread(provider.clone(), from, Some(limit))).await.ok().flatten();
+    /// The agent's session on disk: its provider and what `mobile::mobile_thread` reads.
+    fn thread_source(&self, pane: &Pane) -> Option<(String, String)> {
+        if pane.provider == "winfer" {
+            return pane.session_id.clone().map(|s| ("winfer".to_string(), s));
+        }
+        self.meters.context.get(&pane.id).and_then(|c| Some((c["provider"].as_str().unwrap_or(&pane.provider).to_string(), c["source"].as_str()?.to_string())))
+    }
+
+    /// `media {path}` / `media {toolId, image}` (feature `pictures`): a picture the thread shows.
+    fn mobile_picture(&self, pane: Pane, req: &Value, reply: impl Fn(Value) + 'static, cx: &mut Context<Self>) {
+        use crate::code::mobile::{NOT_NAMED, asked_picture, names_picture, picture};
+        // The thread as the phone has it: the running chat's, else the session on disk.
+        let live = self.chat(&pane.id).filter(|_| pane.provider == "winfer").map(|m| asked_picture(&m.read(cx).state, req));
+        let (path, session) = (req["path"].as_str().map(str::to_string), self.thread_source(&pane));
+        let cwd = pane.worktree.as_ref().map_or(pane.cwd, |w| w.path.clone());
+        cx.spawn(async move |_, _| {
+            let source = match (live, path, session) {
+                (Some(found), ..) => found,
+                (None, Some(path), Some((provider, from))) => {
+                    let list = tauri::async_runtime::spawn(mobile::mobile_thread(provider, from, Some(500))).await.ok().flatten().unwrap_or_default();
+                    if list.iter().any(|m| names_picture(&m.text, &path)) { Ok(path) } else { Err(NOT_NAMED.to_string()) }
+                }
+                _ => Err("That chat isn't open.".to_string()),
+            };
+            let shown = match source {
+                Ok(source) => tauri::async_runtime::spawn_blocking(move || picture(&source, &cwd)).await.map_err(|e| e.to_string()).and_then(|r| r),
+                Err(e) => Err(e),
+            };
+            reply(shown.unwrap_or_else(|e| json!({ "t": "ack", "ok": false, "error": e })));
+        })
+        .detach();
+    }
+
                 if let Some(list) = found.filter(|l| !l.is_empty()) {
                     return reply(json!({ "t": "thread", "paneId": pane.id, "messages": list, "source": provider }));
                 }

@@ -44,6 +44,12 @@ pub fn pack_attachments(attachments: &[Attachment]) -> (Vec<ImageData>, Vec<File
     (images, files)
 }
 
+/// The picture files among a message's `files` (their paths), for its `Item::User::images`.
+pub fn picture_paths<'a>(paths: impl Iterator<Item = &'a str>) -> impl Iterator<Item = String> {
+    let is_picture = |p: &&str| p.rsplit_once('.').is_some_and(|(_, ext)| ["png", "jpg", "jpeg", "gif", "webp"].iter().any(|e| ext.eq_ignore_ascii_case(e)));
+    paths.filter(is_picture).map(str::to_string)
+}
+
 /// Serializes attachments for Connect requests (`pane.new`, `send`).
 pub fn attachments_to_json(attachments: &[Attachment]) -> Value {
     Value::Array(
@@ -191,6 +197,7 @@ pub struct Btw {
 
 #[derive(Clone, Debug)]
 pub enum Item {
+    /// `images`: pasted pictures as data URLs, then attached picture files by path (phones show those).
     User { key: String, text: String, at: u64, images: Vec<String> },
     Text { key: String, text: String, streaming: bool },
     Reasoning { key: String, text: String, streaming: bool, started: u64, ended: Option<u64> },
@@ -820,7 +827,8 @@ impl CodeState {
         }
         let (images, files) = pack_attachments(attachments);
         let shown = shown_text(t, skill, files.iter().map(|f| f.name.as_str()));
-        let urls: Vec<String> = images.iter().map(|i| format!("data:{};base64,{}", i.mime, i.data)).collect();
+        let paths = picture_paths(files.iter().filter_map(|f| f.path.as_deref()));
+        let urls: Vec<String> = images.iter().map(|i| format!("data:{};base64,{}", i.mime, i.data)).chain(paths).collect();
         self.push_user(shown, urls);
         let steer = self.busy;
         let sent = match note.map(str::trim).filter(|n| !n.is_empty()) {
@@ -1643,7 +1651,7 @@ mod tests {
         assert_eq!(v["type"], "send");
         assert_eq!(v["images"], json!([{ "mime": "image/png", "data": "aW1hZ2U=" }]));
         assert_eq!(v["files"], json!([{ "name": "notes.txt", "data": "aGVsbG8=" }, { "name": "local.png", "path": "C:\\My Files\\local.png" }]));
-        assert!(matches!(&s.items[0], Item::User { text, images, .. } if text == "review\n[File: notes.txt]\n[File: local.png]" && images.len() == 1));
+        assert!(matches!(&s.items[0], Item::User { text, images, .. } if text == "review\n[File: notes.txt]\n[File: local.png]" && images.len() == 2 && images[1] == "C:\\My Files\\local.png"));
         s.busy = true;
         s.submit("also", &[], None);
         assert_eq!(s.outbox.last().unwrap().json()["type"], "steer");

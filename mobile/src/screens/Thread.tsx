@@ -1,10 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DesktopClient } from "../client";
 import { ago, firstMessages, go, goBack, haptic, useClient, useTick } from "../hooks";
 import type { BgItem, Changes, Message, ModelOption, Pane } from "../protocol";
 import { forMachine } from "../multi";
 import { activeIsServer } from "../pairing";
-import { tooBig, uploadFiles } from "../upload";
+import { Picture, Pictures } from "../ui/Picture";
+import { pictureLoader, userPictures } from "../ui/pictures";
+import { AttachList, AttachSheet, useAttachments } from "../ui/Attach";
 import { Chip, Composer } from "../ui/Composer";
 import { ESig, I, PMark, Spin, type IconId } from "../ui/icons";
 import { Hdr, Row, Sec, Sheet } from "../ui/kit";
@@ -20,7 +22,7 @@ import { providerInfo, toolText } from "./common";
 import { buildDisplayRows, collapseTurns, describeStep, turnLabel, useCompactTools } from "./compactTools";
 import { useShowBgNotes } from "./bgNotes";
 import { Markdown } from "./Markdown";
-import { backendOf, effortLabel } from "../ui/models";
+import { backendOf, effortLabel, modelBackends, modelsOn } from "../ui/models";
 import { hasPanel, paneWorkspace } from "./Overview";
 import { findTaskOrchestratorPane } from "./tasks";
 import { VizReport } from "./Viz";
@@ -117,6 +119,24 @@ function ToolGroup({ msgs, live, thinking, sessionActive, legacyLive }: { msgs: 
 const EVENT_ICON: Record<NonNullable<Message["event"]>, IconId> = { finished: "check", "needs-input": "hand", error: "alert", report: "file", bg: "term", prompt: "info", info: "info" };
 const NOTICE_ICON: Record<NonNullable<Message["kind"]>, IconId> = { compact: "layers", microcompact: "minus", account: "refresh", event: "info" };
 
+/** What the user wrote, with the pictures they attached (as text where the machine can't send them). */
+function UserMessage({ msg }: { msg: Message }) {
+  const load = useContext(Pictures);
+  const { text, pictures } = load ? userPictures(msg) : { text: msg.text, pictures: [] };
+  return (
+    <div className="u sel">
+      {pictures.length > 0 && (
+        <div className="pics">
+          {pictures.map((p, i) => (
+            <Picture key={i} from={p.ref} alt={p.name} />
+          ))}
+        </div>
+      )}
+      {text && <span>{text}</span>}
+    </div>
+  );
+}
+
 function EventRow({ msg }: { msg: Message }) {
   const ev = msg.event ?? "info";
   const more = !!msg.detail && msg.detail !== msg.text;
@@ -200,12 +220,6 @@ const QUICK_Q = ["Yes", "No", "You decide", "Explain the options"];
 
 /** `/Users/me/code/app` → `~/code/app`. */
 export const homePath = (p: string) => p.replace(/^\/(Users|home)\/[^/]+/, "~");
-
-/** "2.4 MB", "830 KB". */
-export function fileSize(n: number): string {
-  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(n / 1024))} KB`;
-}
 
 /** A sub-thread row of a task's thread (`.str`). */
 export interface SubThread {
@@ -303,11 +317,9 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
   const [own, setOwn] = useState("");
   const { sheet, open: openSheet, push: pushSheet, close: closeSheet, closeAll } = useSheets<SheetName>();
   const [confirm, setConfirm] = useState(false);
-  const [files, setFiles] = useState<File[]>([]);
-  const [upload, setUpload] = useState<{ sent: number; total: number } | null>(null);
-  const fileInput = useRef<HTMLInputElement>(null);
-  const camInput = useRef<HTMLInputElement>(null);
-  const imgInput = useRef<HTMLInputElement>(null);
+  const attach = useAttachments(setErr);
+  const canPictures = has(state, "pictures", pane);
+  const pictures = useMemo(() => (canPictures ? pictureLoader(client, paneId) : null), [client, paneId, canPictures]);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const stick = useRef(true);
@@ -379,16 +391,9 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
     setOwn("");
   }, [req?.text]);
 
-  function pickFiles(list: FileList | null) {
-    const chosen = Array.from(list ?? []);
-    const big = chosen.map(tooBig).find(Boolean);
-    if (big) setErr(big);
-    setFiles((current) => [...current, ...chosen.filter((f) => !tooBig(f))]);
-  }
-
   async function send(text = draft.trim()) {
     if (busy) return;
-    const attached = files;
+    const attached = attach.files;
     if (!text && !attached.length) return;
     setErr(null);
     stick.current = true;
@@ -404,12 +409,11 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
     try {
       if (attached.length) {
         setBusy("upload");
-        const uploaded = await uploadFiles((m) => client.request(m), paneId, attached, (sent, total) => setUpload({ sent, total }), pane?.machineName ?? state.welcome?.desktop);
-        setUpload(null);
+        const uploaded = await attach.upload((m) => client.request(m), { paneId }, pane?.machineName ?? state.welcome?.desktop);
         setBusy("send");
         if (!req) await client.sendMessage(paneId, text, uploaded);
         else await client.request({ t: "send", paneId, text, files: uploaded });
-        setFiles((current) => current.filter((f) => !attached.includes(f)));
+        attach.remove(attached);
       } else if (!req) await client.sendMessage(paneId, text);
       else await client.request({ t: "send", paneId, text });
     } catch (e) {
@@ -424,7 +428,6 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
         outbox({ t: "failed", id: item.id, error: (e as Error).message });
       }
     } finally {
-      setUpload(null);
       setBusy(null);
     }
   }
@@ -558,8 +561,8 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
       .then((r) => setModels(r.t === "config" ? r.models : []))
       .catch(() => setModels([]));
   }, [sheet, pane, models, client]);
-  const backendIds = [...new Set((models ?? []).map((m) => (m.id.includes("/") ? m.id.split("/")[0] : "")).filter(Boolean))];
-  const tab = railTab ?? backend?.id ?? backendIds[0] ?? null;
+  const backends = modelBackends(models ?? []);
+  const tab = railTab ?? backend?.id ?? backends[0]?.id ?? null;
   const setModel = async (change: { model?: string; effort?: string; mode?: string; ultracode?: boolean }) => {
     if (!pane || busy) return;
     setBusy("set");
@@ -605,29 +608,10 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
     </>
   );
 
-  const att =
-    files.length || upload ? (
-      <div className="att">
-        {files.map((f, i) => (
-          <span key={`${f.name}-${i}`} title={f.name}>
-            {f.type.startsWith("image/") ? <i /> : <I n="file" s="xs" />}
-            <span className="ell" style={{ maxWidth: 140 }}>
-              {f.name}
-            </span>
-            <small style={{ color: "var(--subtle)" }}>{fileSize(f.size)}</small>
-            {!busy && (
-              <button aria-label={`Remove ${f.name}`} onClick={() => setFiles((c) => c.filter((_, j) => j !== i))}>
-                <I n="x" />
-              </button>
-            )}
-          </span>
-        ))}
-        {upload && <span>Sending files… {upload.total ? Math.round((upload.sent / upload.total) * 100) : 0}%</span>}
-      </div>
-    ) : null;
+  const att = <AttachList attach={attach} busy={!!busy} />;
 
   const quick = !draft && !req && pane?.status === "done" ? QUICK_DONE : !draft && qv && !qv.options.length ? QUICK_Q : null;
-  const hasContent = !!draft.trim() || files.length > 0;
+  const hasContent = !!draft.trim() || attach.files.length > 0;
   const sendMode = working && !hasContent ? "stop" : hasContent ? "send" : "off";
   const placeholder = qv ? "Type your answer…" : working ? "Steer the thread…" : "Message the thread…";
 
@@ -721,9 +705,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
       );
     else if (m.role === "user")
       feed.push(
-        <div key={m.id} className="u sel">
-          {m.text}
-        </div>,
+        <UserMessage key={m.id} msg={m} />,
       );
     else
       feed.push(
@@ -740,7 +722,8 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
 
   const errorOut = !!pane && !working && pane.status === "error";
   const body = (
-    <div className="feed">
+    // A picture that comes in below keeps the end in view, as new messages do.
+    <div className="feed" onLoadCapture={() => stick.current && scroller.current?.scrollTo({ top: scroller.current.scrollHeight })}>
       {!thread && ready && !first && (
         <div className="load">
           <span className="spin" /> Loading the thread…
@@ -991,7 +974,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
         onSend={() => void send()}
         onStop={() => void act("interrupt")}
         send={sendMode}
-        disabled={!!busy || (!ready && files.length > 0)}
+        disabled={!!busy || (!ready && attach.files.length > 0)}
         placeholder={placeholder}
         tools={tools}
         att={att}
@@ -1044,7 +1027,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
           if (stick.current) setUnseen(false);
         }}
       >
-        {body}
+        <Pictures value={pictures}>{body}</Pictures>
       </div>
       <div style={{ position: "relative", flex: "none" }}>
         {unseen && (
@@ -1073,31 +1056,10 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
         </div>
       )}
       {dock}
-      <input ref={fileInput} type="file" multiple hidden onChange={(e) => (pickFiles(e.target.files), (e.target.value = ""))} />
-      <input ref={imgInput} type="file" accept="image/*" multiple hidden onChange={(e) => (pickFiles(e.target.files), (e.target.value = ""))} />
-      <input ref={camInput} type="file" accept="image/*" capture="environment" hidden onChange={(e) => (pickFiles(e.target.files), (e.target.value = ""))} />
+      {attach.inputs}
 
       {sheet === "attach" && (
-        <Sheet label="Attach" title="Attach" onClose={closeSheet}>
-          <div className="rows">
-            <Row i="camera" l="Take photo" chev={false} onClick={() => (closeSheet(), camInput.current?.click())} />
-            <Row i="image" l="Photo library" chev={false} onClick={() => (closeSheet(), imgInput.current?.click())} />
-            <Row i="file" l="Files" chev={false} onClick={() => (closeSheet(), fileInput.current?.click())} />
-            <Row
-              i="paste"
-              l="Paste from clipboard"
-              chev={false}
-              onClick={() => {
-                closeSheet();
-                void navigator.clipboard
-                  ?.readText()
-                  .then((t) => t && setDraft((d) => (d ? `${d}\n${t}` : t)))
-                  .catch(() => setErr("The clipboard can't be read here. Long-press the message field and paste."));
-              }}
-            />
-          </div>
-          <div style={{ height: 6 }} />
-        </Sheet>
+        <AttachSheet attach={attach} onPaste={(t) => setDraft((d) => (d ? `${d}\n${t}` : t))} onError={setErr} onClose={closeSheet} />
       )}
       {sheet === "mode" && (
         <ModeSheet
@@ -1113,10 +1075,10 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
       )}
       {sheet === "model" && cfg && (
         <ModelSheet
-          rail={backendIds.map((b) => ({ id: b, provider: b, label: backendOf(`${b}/x`)?.name ?? b }))}
+          rail={backends}
           tab={tab}
           onTab={setRailTab}
-          models={models === null ? null : backendIds.length > 1 && tab ? models.filter((m) => m.id.startsWith(`${tab}/`)) : models}
+          models={models && modelsOn(models, tab)}
           selected={cfg.model}
           onSelect={(id) => {
             if (id && id !== cfg.model) void setModel({ model: id });

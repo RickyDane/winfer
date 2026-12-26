@@ -635,6 +635,16 @@ impl Host {
                     send_to(&peer, answer);
                 });
             }
+            // A picture in the chat's text: one the user attached, or a file a message names.
+            "media" if winfer_core::code::mobile::asks_picture(msg) => {
+                let Some(pane) = msg["paneId"].as_str().and_then(|id| self.state.lock().pane(id).cloned()) else { return reply(no("That agent is gone.")) };
+                let (peer, msg) = (peer.to_string(), msg.clone());
+                std::thread::spawn(move || {
+                    let mut answer = picture_answer(&pane, &msg).unwrap_or_else(|e| json!({"t": "ack", "ok": false, "error": e}));
+                    answer["id"] = msg["id"].clone();
+                    send_to(&peer, answer);
+                });
+            }
             // The picture or page of a `show_image` / `show_html` row (`toolId` is the row's id).
             "media" => {
                 let pane = msg["paneId"].as_str().unwrap_or_default();
@@ -1218,7 +1228,11 @@ impl Host {
             let Some(name) = s.providers.iter().find(|p| p.id == wanted && p.installed).map(|p| p.name.clone()) else {
                 return json!({"t": "ack", "ok": false, "error": format!("{wanted} isn't installed on this server.")});
             };
-            let (add, first) = parse_new_pane_add(req, ws.clone(), &wanted);
+            let req = match winfer_core::code::mobile::with_uploads(req, wanted == "winfer") {
+                Ok(req) => req,
+                Err(e) => return json!({"t": "ack", "ok": false, "error": e}),
+            };
+            let (add, first) = parse_new_pane_add(&req, ws.clone(), &wanted);
             let id = s.add_pane(&wanted, add);
             if let Some(first) = first {
                 self.first_messages.lock().insert(id.clone(), first);
@@ -1871,6 +1885,22 @@ fn spawn_workspace(s: &AppState, name: Option<&str>) -> Result<String, String> {
         Some(n) => user.find(|w| w.name.eq_ignore_ascii_case(n)),
         None => user.next(),
     };
+/// The picture of the pane's thread a phone's `media` asks for (feature `pictures`).
+fn picture_answer(pane: &Pane, msg: &Value) -> Result<Value, String> {
+    use winfer_core::code::mobile::{NOT_NAMED, names_picture, picture};
+    let source = match crate::chats::asked_picture(&pane.id, msg) {
+        Some(found) => found?,
+        // A terminal agent: a file its transcript names.
+        None => {
+            let path = msg["path"].as_str().ok_or("That chat isn't open.")?;
+            let (provider, from) = crate::limits::transcript(pane).ok_or(NOT_NAMED)?;
+            let list = tauri::async_runtime::block_on(winfer_backend::mobile::mobile_thread(provider, from, Some(500))).unwrap_or_default();
+            list.iter().any(|m| names_picture(&m.text, path)).then(|| path.to_string()).ok_or(NOT_NAMED)?
+        }
+    };
+    picture(&source, pane.worktree.as_ref().map_or(&pane.cwd, |w| &w.path))
+}
+
     found.map(|w| w.id.clone()).ok_or_else(|| {
         let names: Vec<&str> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.as_str()).collect();
         match name {

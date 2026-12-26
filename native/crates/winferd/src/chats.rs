@@ -117,6 +117,11 @@ pub fn thread(pane: &str, limit: usize) -> Option<Vec<Value>> {
     Some(list)
 }
 
+/// Where the picture a phone's `media` asks for is; None when `pane` isn't a chat seen here.
+pub fn asked_picture(pane: &str, req: &Value) -> Option<Result<String, String>> {
+    Some(mobile::asked_picture(&CHATS.lock().get(pane)?.state, req))
+}
+
 /// The chat's tool call `id` (a copy), for the picture or page its row shows.
 pub fn tool_item(pane: &str, id: &str) -> Option<winfer_core::code::state::Item> {
     mobile::tool_item(&CHATS.lock().get(pane)?.state, id)
