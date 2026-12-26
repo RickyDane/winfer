@@ -2658,6 +2658,10 @@ impl Root {
             cx.notify();
             return true;
         }
+        // It draws over the New thread dialog it may have been opened from.
+        if self.close_remote_folder(window, cx) {
+            return true;
+        }
         // Closed first even when Settings already is, so it isn't open the next time.
         if self.close_teams_projects(cx) && self.state.read(cx).settings_open {
             return true;
@@ -2665,7 +2669,7 @@ impl Root {
         if self.close_release_notes(cx) || self.close_bg_popover(cx) || self.close_welcome_picker(cx) || self.close_new_thread(cx) || self.close_pane_note(cx) || self.close_menu(cx) || self.cancel_rename(cx) || self.close_search(cx) || self.close_plugin_layer(cx) || self.close_orchestration_layer(cx) || self.clear_sidebar_search(window, cx) {
             return true;
         }
-        if self.usage.popover.take().is_some() || self.connect.folder.take().is_some() {
+        if self.usage.popover.take().is_some() {
             cx.notify();
             return true;
         }
@@ -2869,9 +2873,6 @@ impl Render for Root {
                         && let Some((_, query)) = v.split_once(':')
                     {
                         search.update(cx, |st, cx| st.set_value(query, window, cx));
-                        if let Some(nt) = self.sidebar.new_thread.as_mut() {
-                            nt.where_list.cursor = 0;
-                        }
                     }
                     // `new-thread+others+shared+branch`: the other harnesses open, no worktree, the
                     // keyboard in the Branch field.

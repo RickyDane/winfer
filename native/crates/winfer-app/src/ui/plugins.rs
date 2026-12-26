@@ -504,7 +504,7 @@ impl Root {
             || self.usage.popover.is_some()
             || self.new_menu.open
             || self.sidebar.new_thread.is_some()
-            || self.sidebar.new_thread.is_some()
+            || self.connect.folder.is_some()
             || self.pane_note.is_some()
             || self.menu.is_some()
     }

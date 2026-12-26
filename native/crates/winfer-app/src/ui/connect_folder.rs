@@ -1,12 +1,26 @@
 //! "New workspace on ‹machine›": browse a paired machine's folders (`fs.list`) and open one as a
 //! workspace there (`workspace.new`), or clone a git URL into the folder shown (`git.clone`).
+//! The New thread dialog and the welcome screen open it too, and select what it added.
 
+use super::new_thread::{RemoteTarget, TargetChoice};
 use crate::theme::{T_MD, T_SM};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
 
+/// Where the dialog was opened from: what happens with the workspace it adds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FolderFor {
+    /// A machine's menu: it's only added.
+    Workspace,
+    /// The New thread dialog (still open below): it's selected there.
+    NewThread,
+    /// The welcome screen's project menu: it's selected there.
+    Welcome,
+}
+
 pub(super) struct FolderDialog {
+    opened_for: FolderFor,
     peer: String,
     name: String,
     input: Entity<InputState>,
@@ -32,8 +46,14 @@ fn join(dir: &str, name: &str) -> String {
     if dir.ends_with('/') { format!("{dir}{name}") } else { format!("{dir}/{name}") }
 }
 
+/// The workspace a machine's answer says it added (or already had for that folder).
+fn added_target(peer: &str, machine: &str, ack: &Value) -> Option<RemoteTarget> {
+    let text = |key: &str| ack[key].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+    Some(RemoteTarget { peer: peer.into(), machine: machine.into(), workspace_id: text("workspaceId")?, workspace_name: text("name")? })
+}
+
 impl Root {
-    pub(super) fn open_remote_folder(&mut self, peer: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_remote_folder(&mut self, peer: &str, opened_for: FolderFor, window: &mut Window, cx: &mut Context<Self>) {
         let name = crate::connect::peer_name(peer).unwrap_or_else(|| "that machine".into());
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter, a folder path, or a git URL to clone here"));
         cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
@@ -46,8 +66,24 @@ impl Root {
         })
         .detach();
         input.read(cx).focus_handle(cx).focus(window, cx);
-        self.connect.folder = Some(FolderDialog { peer: peer.into(), name, input, path: "~".into(), parent: None, dirs: None, error: None, listing: None, busy: None, key_request: None });
+        self.connect.folder = Some(FolderDialog { opened_for, peer: peer.into(), name, input, path: "~".into(), parent: None, dirs: None, error: None, listing: None, busy: None, key_request: None });
         self.folder_list("~", cx);
+    }
+
+    /// Closes the dialog; the keyboard goes back to where it was opened from.
+    pub(super) fn close_remote_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(d) = self.connect.folder.take() else { return false };
+        match d.opened_for {
+            FolderFor::Workspace => {}
+            FolderFor::NewThread => {
+                if let Some(nt) = self.sidebar.new_thread.as_ref() {
+                    nt.where_list.focus(window, cx);
+                }
+            }
+            FolderFor::Welcome => self.close_welcome_targets(window, cx),
+        }
+        cx.notify();
+        true
     }
 
     fn folder_list(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -113,7 +149,7 @@ impl Root {
     }
 
     /// An answer for the dialog (`fs`, or the ack of its workspace/clone request); false if it isn't one.
-    pub(super) fn on_folder_reply(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) -> bool {
+    pub(super) fn on_folder_reply(&mut self, peer: &str, msg: &Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(d) = self.connect.folder.as_mut().filter(|d| d.peer == peer) else { return false };
         let id = msg["id"].as_str().unwrap_or_default();
         if msg["t"] == "fs" && d.listing.as_deref() == Some(id) {
@@ -144,10 +180,26 @@ impl Root {
         if msg["t"] == "ack" && d.busy.as_deref() == Some(id) {
             d.busy = None;
             if msg["ok"] == true {
-                let name = d.name.clone();
+                let (name, opened_for) = (d.name.clone(), d.opened_for);
                 let what = msg["path"].as_str().map_or_else(|| "the workspace".to_string(), |p| p.to_string());
-                self.connect.folder = None;
-                self.toast(format!("New workspace on {name}: {what}. Start sessions there with its +."), cx);
+                self.close_remote_folder(window, cx);
+                match added_target(peer, &name, msg).filter(|_| opened_for != FolderFor::Workspace) {
+                    Some(target) => {
+                        // Listed at once, so it can be picked and started in before the mirror below comes.
+                        if let Some(m) = self.connect.mirrors.get_mut(peer)
+                            && !m.workspaces.iter().any(|(id, _)| *id == target.workspace_id)
+                        {
+                            m.workspaces.push((target.workspace_id.clone(), target.workspace_name.clone()));
+                        }
+                        let target = TargetChoice::Remote(target);
+                        if opened_for == FolderFor::NewThread {
+                            self.select_new_thread_target(target, window, cx);
+                        } else {
+                            self.set_welcome_target(target, cx);
+                        }
+                    }
+                    None => self.toast(format!("New workspace on {name}: {what}. Start sessions there with its +."), cx),
+                }
                 // Its mirror comes with the workspace in it.
                 self.connect_request(peer, json!({"t": "panes.get"}), None);
             } else {
@@ -174,7 +226,7 @@ impl Root {
             );
         }
         if url {
-            list = list.child(div().px_3().py_2().text_size(px(12.5)).text_color(c.muted).child(format!("Enter clones it into {} and opens it as a workspace.", d.path)));
+            list = list.child(div().px_3().py_2().text_size(px(12.5)).text_color(c.muted).child(format!("Enter clones it into {} and opens it.", d.path)));
             // A private repo over ssh needs the server's own key.
             if query.starts_with("git@") || query.starts_with("ssh://") {
                 let name = d.name.clone();
@@ -207,6 +259,11 @@ impl Root {
         }
         let (here, typed) = (d.path.clone(), query.clone());
         let busy = d.busy.is_some();
+        // The pickers it's opened from say "project".
+        let (title, open) = match d.opened_for {
+            FolderFor::Workspace => ("New workspace", "Open as workspace"),
+            FolderFor::NewThread | FolderFor::Welcome => ("Add project", "Open as project"),
+        };
         let footer = crate::ui::kit::modal_foot()
             .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(if d.error.is_some() { c.danger } else { c.subtle })
                 .child(d.error.clone().unwrap_or_else(|| if busy { "Working on it…".into() } else { format!("{} on {}", d.path, d.name) })))
@@ -217,12 +274,11 @@ impl Root {
                     }
                     if url { this.folder_clone(&typed, &here, cx) } else { this.folder_open(&here, cx) }
                 }))
-                .child(if url { "Clone here" } else { "Open as workspace" }));
-        let close = cx.listener(|this, _, _, cx| {
-            this.connect.folder = None;
-            cx.notify();
+                .child(if url { "Clone here" } else { open }));
+        let close = cx.listener(|this, _, window, cx| {
+            this.close_remote_folder(window, cx);
         });
-        let head = crate::ui::kit::modal_head(c, Some(IconName::Server), format!("New workspace on {}", d.name))
+        let head = crate::ui::kit::modal_head(c, Some(IconName::Server), format!("{title} on {}", d.name))
             .child(crate::ui::kit::kbd_key(c, "esc"))
             .child(crate::ui::kit::modal_close(c, "folder-x").on_click(close));
         let content = crate::ui::kit::modal_inset(c)
@@ -234,12 +290,25 @@ impl Root {
             .child(list);
         Some(
             crate::ui::kit::modal_backdrop(c, "folder-backdrop").items_start().pt(px(110.0))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.connect.folder = None;
-                    cx.notify();
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    this.close_remote_folder(window, cx);
                 }))
                 .child(crate::ui::kit::modal_frame(c, "folder").w(px(538.0)).child(head).child(content).child(footer))
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::added_target;
+    use serde_json::json;
+
+    #[test]
+    fn an_added_workspace_becomes_the_target() {
+        let t = added_target("p1", "dane-server", &json!({"t": "ack", "ok": true, "workspaceId": "w7", "name": "api"})).unwrap();
+        assert_eq!((t.peer.as_str(), t.machine.as_str(), t.workspace_id.as_str(), t.workspace_name.as_str()), ("p1", "dane-server", "w7", "api"));
+        // An answer that doesn't say which: nothing to select.
+        assert!(added_target("p1", "dane-server", &json!({"t": "ack", "ok": true})).is_none());
     }
 }

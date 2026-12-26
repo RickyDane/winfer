@@ -1,15 +1,17 @@
 //! Direct `+` New Thread modal: pick WHERE to open an empty, ready thread — a known workspace
 //! (local or paired remote), `"No project"` (standalone chore in `~`, Ask mode, no worktree), or
-//! `"Open folder…"` via the native folder picker — plus an optional Worktree toggle and a
-//! collapsed `"Other harnesses ▸"` list (WinferCode is shown by default). Starting opens the
+//! `"Open folder…"` via the native folder picker, or a folder / git clone on a paired machine — plus an optional Worktree toggle and a
+//! collapsed `"Other harnesses ▸"` list (WinferCode is shown by default). Two columns: the projects
+//! by machine, and how the thread runs in the picked one (stacked in a narrow window). Starting opens the
 //! focused thread immediately with its composer (or terminal) focused and sends no initial turn.
 
 use crate::theme::{ICON_SM, ICON_XS, R_MD, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
+use super::connect_folder::FolderFor;
 use super::home::FirstMessage;
 use super::settings_kit::{seg_item, seg_track, switch};
 use super::sidebar::monogram_tile;
 use crate::ui::kit::{Look, Size, chip};
-use super::where_picker::{OnPick, WhereList, WherePick, folder_available, where_items, where_rows, where_search};
+use super::where_picker::{OnPick, WhereList, WherePick, first_row, folder_available, group_by_machine, short_folder, this_machine, where_items, where_rows, where_search};
 use super::*;
 use crate::code::protocol::Mode;
 use crate::model::{AppState, NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID, WorktreeInfo};
@@ -290,6 +292,12 @@ pub fn find_or_create_workspace_for_folder(state: &mut AppState, path: &str) -> 
 }
 
 impl Root {
+    /// The paired machines that are online, as `(peer id, name)`.
+    pub(super) fn online_remote_machines(&self) -> Vec<(String, String)> {
+        let peers = crate::connect::get().map(|c| c.status().peers).unwrap_or_default();
+        peers.into_iter().filter(|p| p.link.via.is_some()).map(|p| (p.peer_id, p.name)).collect()
+    }
+
     pub(super) fn online_remote_targets(&self) -> Vec<RemoteTarget> {
         let Some(connect) = crate::connect::get() else { return Vec::new() };
         let mut out = Vec::new();
@@ -328,8 +336,21 @@ impl Root {
         let show_other_harnesses = provider != "winfer";
         let focus = cx.focus_handle();
         let mut where_list = WhereList::new(window, cx, |this| this.sidebar.new_thread.as_mut().map(|nt| &mut nt.where_list));
-        let items = where_items(self.state.read(cx), &remotes, "", false);
-        where_list.set_cursor(items.iter().position(|i| i.pick == WherePick::Target(target.clone())).unwrap_or(0), items.len());
+        self.sidebar.new_thread = None;
+        let items = self.new_thread_where_items(cx);
+        where_list.set_cursor(items.iter().position(|i| i.pick == WherePick::Target(target.clone())).unwrap_or_else(|| first_row(&items)), items.len());
+        where_list.scroll.scroll_to_item(where_list.cursor);
+        // A search starts on the first project found, not on its machine's heading.
+        cx.subscribe_in(&where_list.search, window, |this, _, event: &InputEvent, _, cx| {
+            if let InputEvent::Change = event {
+                let at = first_row(&this.new_thread_where_items(cx));
+                if let Some(nt) = this.sidebar.new_thread.as_mut() {
+                    nt.where_list.cursor = at;
+                }
+                cx.notify();
+            }
+        })
+        .detach();
         // Typing searches the projects at once; the dialog's keys work from there.
         where_list.focus(window, cx);
         let branch = cx.new(|cx| InputState::new(window, cx).placeholder("Branch name (optional)"));
@@ -372,15 +393,22 @@ impl Root {
         self.fill_branch(branch, window, cx);
     }
 
-    /// The "Where" rows the dialog shows for its current search.
+    /// The "Where" rows the dialog shows for its current search, by machine.
     fn new_thread_where_items(&self, cx: &App) -> Vec<super::where_picker::WhereItem> {
         let nt = self.sidebar.new_thread.as_ref();
         let query = nt.map(|nt| nt.where_list.query(cx)).unwrap_or_default();
-        where_items(self.state.read(cx), &self.online_remote_targets(), &query, nt.is_some_and(|nt| nt.where_list.show_unavailable))
+        let machines = self.online_remote_machines();
+        let items = where_items(self.state.read(cx), &self.online_remote_targets(), &machines, &query, nt.is_some_and(|nt| nt.where_list.show_unavailable));
+        group_by_machine(items, &machines, |r| self.remote_root(r))
+    }
+
+    /// A remote project's folder, as its machine writes it.
+    fn remote_root(&self, r: &RemoteTarget) -> Option<String> {
+        self.connect.mirrors.get(&r.peer)?.workspace_roots.get(&r.workspace_id).cloned()
     }
 
     /// Picks "Where" row `index`: a target is selected (a double click starts it); "Open folder…"
-    /// asks for a folder and selects its project.
+    /// asks for a folder (a machine's row: a folder or git URL there) and selects its project.
     fn pick_new_thread_row(&mut self, index: usize, clicks: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.new_thread_where_items(cx).into_iter().nth(index) else { return };
         let len = self.new_thread_where_items(cx).len();
@@ -399,6 +427,7 @@ impl Root {
                 }
             }
             WherePick::OpenFolder => self.open_folder_for_new_thread(window, cx),
+            WherePick::OpenRemote(peer) => self.open_remote_folder(&peer, FolderFor::NewThread, window, cx),
             WherePick::ToggleUnavailable => {
                 if let Some(nt) = self.sidebar.new_thread.as_mut() {
                     nt.where_list.show_unavailable = !nt.where_list.show_unavailable;
@@ -479,7 +508,7 @@ impl Root {
             self.update_state(cx, |s| s.touch_recent_where(&key));
         }
         if let TargetChoice::Remote(remote) = target_choice {
-            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, "", Some(use_worktree.unwrap_or(true)), None, None, FirstMessage { worktree_branch, ..Default::default() }, cx) {
+            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_id, &provider, "", Some(use_worktree.unwrap_or(true)), None, None, FirstMessage { worktree_branch, ..Default::default() }, cx) {
                 Ok(task) => {
                     self.sidebar.new_thread = None;
                     self.show_new_remote_thread(&task.id, cx);
@@ -720,21 +749,26 @@ impl Root {
             let mut ws_id = None;
             this.update_state(cx, |s| ws_id = Some(super::welcome::add_folder_keeping_view(s, &path)));
             let Some(id) = ws_id else { return };
-            let target = TargetChoice::Workspace(id);
-            if let Some(nt) = this.sidebar.new_thread.as_mut() {
-                nt.target = target.clone();
-                nt.use_worktree = None;
-                nt.error = None;
-                let search = nt.where_list.search.clone();
-                search.update(cx, |st, cx| st.set_value("", window, cx));
-                nt.where_list.focus(window, cx);
-            }
-            let items = this.new_thread_where_items(cx);
-            if let Some(nt) = this.sidebar.new_thread.as_mut() {
-                nt.where_list.set_cursor(items.iter().position(|i| i.pick == WherePick::Target(target.clone())).unwrap_or(0), items.len());
-            }
-            cx.notify();
+            this.select_new_thread_target(TargetChoice::Workspace(id), window, cx);
         });
+    }
+
+    /// Selects a project just added from the dialog, its search cleared and its row in view.
+    pub(super) fn select_new_thread_target(&mut self, target: TargetChoice, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(nt) = self.sidebar.new_thread.as_mut() {
+            nt.target = target.clone();
+            nt.use_worktree = None;
+            nt.error = None;
+            let search = nt.where_list.search.clone();
+            search.update(cx, |st, cx| st.set_value("", window, cx));
+            nt.where_list.focus(window, cx);
+        }
+        let items = self.new_thread_where_items(cx);
+        if let Some(nt) = self.sidebar.new_thread.as_mut() {
+            nt.where_list.set_cursor(items.iter().position(|i| i.pick == WherePick::Target(target.clone())).unwrap_or(0), items.len());
+            nt.where_list.scroll.scroll_to_item(nt.where_list.cursor);
+        }
+        cx.notify();
     }
 
     pub(super) fn render_new_thread(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -794,15 +828,45 @@ impl Root {
         let where_block = {
             let nt = self.sidebar.new_thread.as_ref()?;
             let search = where_search(c, &nt.where_list, window, cx);
-            let rows = where_rows(c, "nt-where", &where_items, &nt.where_list, Some(&target), on_pick, cx);
+            let rows = where_rows(c, "nt-where", &where_items, true, &nt.where_list, Some(&target), on_pick, cx);
             div()
+                .size_full()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .gap(SP_4)
                 .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_new_thread_row(false, cx)))
                 .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.step_new_thread_row(true, cx)))
                 .child(search)
-                .child(rows)
+                .child(rows.flex_1().min_h_0())
+        };
+
+        // ---- The picked project, over its options ----
+        let summary = {
+            let (name, folder) = match &target {
+                TargetChoice::Workspace(id) => {
+                    let root = self.state.read(cx).workspaces.iter().find(|w| w.id == *id).map(|w| w.root_dir.clone()).unwrap_or_default();
+                    (target_label(self.state.read(cx), &target), winfer_core::folders::display(&winfer_core::folders::expand(&root)))
+                }
+                TargetChoice::Remote(r) => (r.workspace_name.clone(), self.remote_root(r).unwrap_or_default()),
+                TargetChoice::NoProject => (NO_PROJECT_LABEL.to_string(), "~".to_string()),
+            };
+            let machine = match &target {
+                TargetChoice::Remote(r) => super::machines::machine_line(c, &r.machine, 12.0),
+                _ => div().child(this_machine()),
+            };
+            let tile = match &target {
+                TargetChoice::NoProject => div().size(px(32.0)).flex().items_center().justify_center().rounded(R_MD).bg(c.hover).child(Icon::new(IconName::House).size(ICON_SM).text_color(c.muted)).into_any_element(),
+                _ => monogram_tile(&name).size(px(32.0)).rounded(R_MD).text_size(T_MD).line_height(px(32.0)).into_any_element(),
+            };
+            let folder = short_folder("", &folder);
+            div().flex().flex_shrink_0().items_center().gap(SP_5).h(px(32.0)).mb(SP_6)
+                .child(div().flex_shrink_0().child(tile))
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().truncate().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(name))
+                    .child(div().flex().items_center().gap(SP_3).min_w_0().text_size(T_SM).text_color(c.muted)
+                        .child(machine.flex_shrink_0())
+                        .when(!folder.is_empty(), |d| d.child(div().min_w_0().truncate().text_color(c.subtle).child(folder)))))
         };
 
         // ---- Options, as settings rows: Harness (local projects), Worktree, Branch (with a worktree) ----
@@ -976,6 +1040,27 @@ impl Root {
             opt_row(IconName::Tag, "Branch", desc, desc_color, control.into_any_element())
         });
 
+        let no_project_row = (!has_git_target).then(|| opt_row(IconName::Info, "Ask mode, no worktree", "Works in your home folder and asks before it acts.".into(), c.muted, div().into_any_element()));
+
+        // Side by side, at one height whatever is picked; stacked when the window is narrow.
+        let view = window.viewport_size();
+        let wide = view.width >= px(900.0);
+        let width = (view.width - px(48.0)).min(px(if wide { 1156.0 } else { 578.0 }));
+        let height = (view.height - px(170.0)).min(px(if wide { 440.0 } else { 600.0 })).max(px(160.0));
+        let options = div().id("nt-options").flex_1().min_w_0().min_h_0().overflow_y_scroll().flex().flex_col().p(px(18.0))
+            .child(summary)
+            .children(harness_row)
+            .children(worktree_row)
+            .children(branch_row)
+            .children(no_project_row)
+            .when_some(error, |d, err| {
+                d.child(div().flex().items_center().gap(SP_3).pt(SP_3).text_size(T_SM).text_color(c.danger).child(Icon::new(IconName::CircleAlert).size(ICON_SM)).child(err))
+            });
+        let body = div().flex().h(height).min_h_0()
+            .when(!wide, |d| d.flex_col())
+            .child(div().flex_1().min_w_0().min_h_0().p(px(18.0)).border_color(c.border).map(|d| if wide { d.border_r_1() } else { d.border_b_1() }).child(where_block))
+            .child(options);
+
         let footer_hint = match (&selected_ws_info, &selected_remote) {
             (Some((_, name, _)), _) if is_winfer => format!("An empty WinferCode thread in {name}"),
             (Some((_, name, _)), _) => format!("An empty {selected_provider_name} session in {name}"),
@@ -1028,27 +1113,17 @@ impl Root {
                 }))
                 .child(
                     crate::ui::kit::modal_frame(c, "new-thread-card")
-                        .w(px(578.0))
+                        .w(width)
                         // Header: what this is, and the way out.
                         .child(
                             crate::ui::kit::modal_head(c, Some(IconName::Plus), "New thread")
-                                .child(div().flex_shrink_0().text_size(T_SM).text_color(c.subtle).child("Pick where it runs and who runs it."))
                                 .child(crate::ui::kit::kbd_key(c, "esc"))
                                 .child(crate::ui::kit::modal_close(c, "nt-close").on_click(cx.listener(|this, _, _, cx| {
                                     this.close_new_thread(cx);
                                 }))),
                         )
                         // Body: where, then the options.
-                        .child(
-                            crate::ui::kit::modal_inset(c).px(px(18.0)).pt(px(16.0)).pb(SP_4)
-                                .child(div().pb(SP_5).child(where_block))
-                                .children(harness_row)
-                                .children(worktree_row)
-                                .children(branch_row)
-                                .when_some(error, |d, err| {
-                                    d.child(div().flex().items_center().gap(SP_3).pt(SP_3).text_size(T_SM).text_color(c.danger).child(Icon::new(IconName::CircleAlert).size(ICON_SM)).child(err))
-                                }),
-                        )
+                        .child(crate::ui::kit::modal_inset(c).child(body))
                         // Footer: what starting does, Cancel and Start.
                         .child(
                             crate::ui::kit::modal_foot()

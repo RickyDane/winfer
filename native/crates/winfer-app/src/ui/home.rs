@@ -3059,16 +3059,14 @@ impl Root {
             return Err(format!("{machine} runs an older winferd that can't name a branch. Update it, or leave the branch empty."));
         }
         let first = if supported { first } else { FirstMessage { mode: None, ..first } };
-        let ws_id = self
+        // By id first: two projects there can have the same name. Never another project than asked for.
+        let (ws_id, workspace) = self
             .connect
             .mirrors
             .get(peer)
             .and_then(|m| {
-                m.workspaces
-                    .iter()
-                    .find(|(id, name)| id == workspace || name == workspace)
-                    .or_else(|| m.workspaces.first())
-                    .map(|(id, _)| id.clone())
+                let all = &m.workspaces;
+                all.iter().find(|(id, _)| id == workspace).or_else(|| all.iter().find(|(_, name)| name == workspace)).cloned()
             })
             .ok_or_else(|| format!("{machine} has no matching workspace “{workspace}”."))?;
         let number = free_number(&self.home.tasks);
