@@ -222,6 +222,9 @@ Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it lin
   re-attach); `winferd update --check` / `winferd update` do the same from the server.
 - [ ] `docker build -f native/crates/winferd/Dockerfile -t winferd .` then `docker run -d -v winferd:/data -e
   WINFERD_PAIR='<link>' -e WINFERD_AGENTS=claude winferd`: pairs (code in `docker logs`), `claude` runs in a tile.
+- [ ] winfer OS (`native/crates/winferd/winfer-os/`, its README has the commands): `setup.sh` on a fresh Debian 13 VM, then
+  again: winferd keeps its pid. After a reboot the desktop shows the machine online before anyone logs in. SSH refuses
+  passwords and takes the key; a listener on port 5173 in the VM can't be reached from the host.
 
 - [ ] Server row "+" → "New workspace (folder or git clone)…": folders list with ".." and git marks; "Open as workspace"
   adds it (in the "+" menu); a git URL + Enter clones it there. The row's tooltip shows winferd's version and health.

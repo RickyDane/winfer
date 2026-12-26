@@ -153,6 +153,9 @@ Settings → WinferConnect, then:
 curl -fsSL https://winfer.danehub.com/install.sh | sh -s -- --pair '<pair link>'
 ```
 
+To give agents a whole machine or VM of their own, [winfer OS](native/crates/winferd/winfer-os/README.md)
+is a script that sets up a plain Debian 13 for it: winferd, the agents, a browser and a firewall.
+
 > [!TIP]
 > **Nebula channel** — every change on `main` ships right away as a pre-release (`vX.Y.Z-N`). Pick your
 > channel under Settings → Updates: **Stable** only offers stable releases, **Nebula** every build.

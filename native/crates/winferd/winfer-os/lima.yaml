@@ -1,0 +1,29 @@
+# A stock Debian 13 VM to try winfer OS in (https://lima-vm.io). See README.md next to this file.
+#   limactl start --name winfer-os native/crates/winferd/winfer-os/lima.yaml
+minimumLimaVersion: 2.0.0
+
+base:
+- template:_images/debian-13
+
+vmType: vz
+cpus: 2
+memory: 1GiB
+disk: 8GiB
+
+# Nothing of the host in the VM, and no container runtime.
+mounts: []
+containerd:
+  system: false
+  user: false
+
+# An address the host can reach, as a machine on the private network has.
+networks:
+- vzNAT: true
+
+# Lima forwards what listens in the VM to the host's localhost; keep the agents' ports in there.
+portForwards:
+- guestIP: 0.0.0.0
+  guestIPMustBeZero: false
+  guestPortRange: [1, 65535]
+  proto: any
+  ignore: true
