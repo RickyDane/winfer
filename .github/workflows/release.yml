@@ -101,21 +101,20 @@ jobs:
             asset: macos-x86_64
     runs-on: ${{ matrix.platform }}
     env:
-      RUSTC_WRAPPER: sccache
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # No cache: the bundles below are what a release waits for, and need the repository's 10 GB.
       - name: Stamp version
         run: |
           VERSION=${TAG#v} perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' native/Cargo.toml
           grep -q "^version = \"${TAG#v}\"" native/Cargo.toml || { echo "::error::Couldn't stamp $TAG into native/Cargo.toml"; exit 1; }
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: ./.github/actions/sccache
       - name: Build
         working-directory: native
         run: |
@@ -194,7 +193,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.platform }}
     env:
-      RUSTC_WRAPPER: sccache
       # Anonymous usage data (native/crates/winfer-app/src/telemetry.rs): compiled in; without
       # the secret the build sends nothing. The host defaults to PostHog US.
       WINFER_POSTHOG_KEY: ${{ secrets.WINFER_POSTHOG_KEY }}
@@ -203,6 +201,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # The dependencies' build output, one entry per job (not sccache: an entry per crate ran
+      # into the Actions cache's rate limit and 10 GB quota). Before the version stamp, which
+      # would change the key on every build. Saved by Nebula builds only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: ${{ matrix.target }}
+          save-if: ${{ contains(inputs.tag, '-') }}
 
       # The workspace version is the app's (CARGO_PKG_VERSION, which updates.rs compares).
       - name: Stamp version
@@ -217,12 +228,6 @@ jobs:
           VERSION=${TAG#v} perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' native/Cargo.toml
           grep -q "^version = \"${TAG#v}\"" native/Cargo.toml || { echo "::error::Couldn't stamp $TAG into native/Cargo.toml"; exit 1; }
           git diff --stat
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: ./.github/actions/sccache
 
       - name: Linux build dependencies
         if: runner.os == 'Linux'
@@ -310,8 +315,7 @@ jobs:
         run: |
           case "$RUNNER_OS" in
             macOS) bash native/scripts/bundle-macos.sh ${{ matrix.target }} ;;
-            # Without sccache: gpui's rustc command line is too long for it to start on Windows (os error 206).
-            Windows) env -u RUSTC_WRAPPER bash native/scripts/bundle-windows.sh ${{ matrix.target }} ;;
+            Windows) bash native/scripts/bundle-windows.sh ${{ matrix.target }} ;;
             Linux) bash native/scripts/bundle-linux.sh ${{ matrix.target }} ;;
           esac
 
@@ -342,11 +346,6 @@ jobs:
           path: native/target/bundle/winfer-native_*
           if-no-files-found: error
           retention-days: 7
-
-      - name: sccache stats
-        if: always()
-        shell: bash
-        run: sccache --show-stats
 
   # Signs the native update bundles with the Tauri app's updater key (the native app checks them
   # against tauri.conf.json's pubkey), uploads everything to the release and writes
