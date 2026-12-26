@@ -776,6 +776,28 @@ fn run_project_script(
     run_script(worktree_dir, created, header, cmd, SETUP_SCRIPT_TIMEOUT, cancel)
 }
 
+/// Ends a script of `run_script`'s and what it started, which would go on writing into a worktree that's
+/// about to be removed.
+fn kill_script(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    let group = child.id() as i32;
+    #[cfg(unix)]
+    // SAFETY: signals the group made for this child, which hasn't been waited for.
+    unsafe {
+        libc::killpg(group, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    #[cfg(unix)]
+    for _ in 0..200 {
+        // SAFETY: signal 0 only asks whether anybody is left in the group.
+        if unsafe { libc::killpg(group, 0) } != 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Runs one script in a new worktree and collects its output, below `header`.
 fn run_script(
     worktree_dir: &Path,
@@ -801,6 +823,10 @@ fn run_script(
             .env("WINFER_BASE_BRANCH", &wt.base);
     }
 
+    // Its own group, so that `kill_script` ends what it started, too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -818,19 +844,15 @@ fn run_script(
 
     let status = loop {
         if cancel.load(Ordering::Acquire) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_script(&mut child);
             return ScriptOutcome::Cancelled;
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return ScriptOutcome::Failed {
-                    error: format!("Setup script timed out after {}s.", timeout.as_secs()),
-                    output: header,
-                };
+                kill_script(&mut child);
+                let error = format!("Setup script timed out after {}s.", timeout.as_secs());
+                return ScriptOutcome::Failed { output: format!("{header}\n{error}"), error };
             }
             Ok(None) => {
                 std::thread::sleep(pause);
@@ -1215,6 +1237,20 @@ mod tests {
         assert!(matches!(run(None), ScriptOutcome::Cancelled));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_script_started_ends_with_it() {
+        let dir = std::env::temp_dir().join(format!("winfer-setup-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "(sleep 1; touch late) & (sleep 1; touch late) & wait"]);
+        let out = run_script(&dir, None, "$ hook".into(), cmd, Duration::from_millis(200), &AtomicBool::new(false));
+        assert!(matches!(&out, ScriptOutcome::Failed { output, .. } if output.contains("timed out")), "{out:?}");
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(!dir.join("late").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

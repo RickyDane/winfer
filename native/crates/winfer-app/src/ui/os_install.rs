@@ -67,6 +67,10 @@ impl Root {
         match a["action"].as_str().unwrap_or_default() {
             "install" => {
                 let machine = Machine::from_args(a)?;
+                // Pairing would turn it on, which is up to the user.
+                if !winfer_core::connect::get().is_some_and(|c| c.status().enabled) {
+                    return Err("Winfer Connect is off, and winfer reaches such machines through it. Ask the user to turn it on (Settings → WinferConnect) or to type /os install themselves.".into());
+                }
                 let label = machine.label().to_string();
                 self.install_os(machine, Asked::Agent(pane.to_string()), cx)?;
                 Ok(format!("Installing WinferOS on {label}. You'll be told here when it's done; until then, go on with other work."))
@@ -82,7 +86,7 @@ impl Root {
             Ok(m) => m,
             Err(e) => return self.toast_err("Can't install WinferOS here", e, cx),
         };
-        let detail = "It makes a VM named winfer-os for your agents and pairs it with winfer. It takes memory and disk space only as it uses them. If there's one already, it gets updated.";
+        let detail = "It makes a VM named winfer-os for your agents and pairs it with winfer, which turns on Winfer Connect if it's off. It takes memory and disk space only as it uses them. If there's one already, it gets updated.";
         self.confirm("Install WinferOS on this Mac?", detail.into(), "Install", window, cx, move |this, cx| {
             if let Err(e) = this.install_os(machine, Asked::User, cx) {
                 this.toast_err("Couldn't install WinferOS", e, cx);

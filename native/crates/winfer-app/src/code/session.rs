@@ -56,6 +56,9 @@ pub struct CodeModel {
     pub uploading: Option<(u64, u64)>,
 }
 
+/// Only what the user types into a chat makes machines; an agent has a tool for it.
+const OS_ONLY_TYPED: &str = "/os install only works typed into the chat itself.";
+
 /// Text typed into a winfer code pane from outside it (the agent bar's broadcast, send_to_pane,
 /// the phone, Approve and Interrupt), read the way its terminal UI reads keys: text goes into the
 /// composer, Enter sends what's there (or accepts a pending approval), Esc interrupts, and "y"
@@ -91,6 +94,7 @@ pub fn type_into(state: &mut CodeState, draft: &mut String, data: &str) {
         }
         let text = std::mem::take(draft);
         match super::commands::run_command(&text, state) {
+            Some(super::commands::Effect::InstallOs(_)) => state.notice(OS_ONLY_TYPED),
             Some(_) => {}
             None => state.submit(&text, &[], None),
         }
@@ -561,9 +565,8 @@ impl CodeModel {
             return true;
         }
         if let Some(effect) = super::commands::run_command(text, &mut self.state) {
-            // Only what the user types here makes machines; an agent has a tool for it.
             if let super::commands::Effect::InstallOs(_) = effect {
-                self.state.notice("/os install only works typed into the chat itself.");
+                self.state.notice(OS_ONLY_TYPED);
             }
             self.flush(cx);
             cx.notify();

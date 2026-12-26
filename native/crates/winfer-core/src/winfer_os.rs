@@ -20,7 +20,7 @@ const INSTALLER_ENV: &str = "WINFER_OS_INSTALLER";
 const INSTALL_WAIT: Duration = Duration::from_secs(45 * 60);
 const PAIR_WAIT: Duration = Duration::from_secs(2 * 60);
 
-pub const USAGE: &str = "`/os install [name]` makes a WinferOS machine for agents in a VM on this Mac and pairs it with winfer; `/os install user@server` turns a Debian 13 server into one over SSH. Running it again updates the machine.";
+pub const USAGE: &str = "`/os install [name]` makes a WinferOS machine for agents in a VM on this Mac and pairs it with winfer; `/os install user@server [name]` turns a Debian 13 server into one over SSH. Running it again updates the machine.";
 
 /// What to install: a VM on this Mac, or on `host`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -34,13 +34,14 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// `/os install`'s argument: a name, or a server's address.
+    /// `/os install`'s argument: a name, or a server's address and maybe a name for it.
     pub fn parse(arg: &str) -> Result<Self, String> {
         let arg = arg.trim();
-        let machine = match arg {
-            "" => Self::default(),
-            a if a.contains(['@', '.', ':']) => Self { host: Some(a.into()), ..Self::default() },
-            a => Self { name: Some(a.into()), ..Self::default() },
+        let (first, name) = arg.split_once(char::is_whitespace).map_or((arg, None), |(a, b)| (a, Some(b.trim().to_string())));
+        let machine = if first.contains(['@', '.', ':']) {
+            Self { host: Some(first.into()), name, ..Self::default() }
+        } else {
+            Self { name: Some(arg.to_string()).filter(|n| !n.is_empty()), ..Self::default() }
         };
         machine.checked()
     }
@@ -71,6 +72,10 @@ impl Machine {
             && !(a == "none" || a.split(',').all(|x| matches!(x.trim(), "claude" | "codex")))
         {
             return Err("agents takes claude, codex, both separated by a comma, or none.".into());
+        }
+        // It's a shell script that needs ssh and tar beside it.
+        if cfg!(windows) {
+            return Err("winfer can't install WinferOS from Windows. On a Debian 13 server, run its installer there: https://github.com/RickyDane/WinferOS".into());
         }
         if self.host.is_none() && !cfg!(target_os = "macos") {
             return Err("The VM is for Macs. Here, name a Debian 13 server winfer reaches over SSH.".into());
@@ -177,21 +182,18 @@ pub fn install(machine: &Machine, step: &mut dyn FnMut(&str)) -> Result<Installe
     let _running = Running::start()?;
     step("Getting the installer");
     let script = Script::get()?;
-    let out = script.run(&machine.install_args(), INSTALL_WAIT, step)?;
+    let out = script.run(&machine.install_args(), None, INSTALL_WAIT, step)?;
     let (mut done, peers) = Installed::parse(&out)?;
     done.paired = pair(&script, &machine.installed_as(&done.name), &peers, step);
     Ok(done)
 }
 
-/// Pairs the machine with this winfer, unless it is already. Comes last: a link is good for 10
-/// minutes, and making one ends a pairing the user has under way.
+/// Pairs the machine with this winfer, unless it is already; that turns on Winfer Connect. Comes last: a
+/// link is good for 10 minutes, and making one ends a pairing the user has under way.
 fn pair(script: &Script, machine: &Machine, peers: &[String], step: &mut dyn FnMut(&str)) -> Result<(), String> {
     const LATER: &str = "Settings → WinferConnect makes a link for it.";
     let connect = crate::connect::get().ok_or("Winfer Connect isn't running.")?;
     let status = connect.status();
-    if !status.enabled {
-        return Err("Winfer Connect is off (Settings → WinferConnect).".into());
-    }
     if status.peers.iter().any(|p| Some(&p.name) == machine.name.as_ref()) && peers.contains(&status.name) {
         return Ok(());
     }
@@ -200,15 +202,17 @@ fn pair(script: &Script, machine: &Machine, peers: &[String], step: &mut dyn FnM
     }
     step("Pairing it with winfer");
     // The link goes straight to our own machine and its key proves the other side: no code to compare.
+    // So it's for nobody else, and goes through stdin: other accounts can read command lines.
     let link = connect.pair_create_link_with(true);
-    let mut args = vec!["--json".to_string(), "--pair-only".into(), link];
+    let mut args = vec!["--json".to_string(), "--pair-only".into(), "-".into()];
     args.extend(machine.place());
-    if let Err(e) = script.run(&args, PAIR_WAIT, &mut |_| {}) {
-        connect.pair_cancel();
-        return Err(format!("{e} {LATER}"));
+    let out = script.run(&args, Some(&link), PAIR_WAIT, &mut |_| {});
+    match connect.status().pairing {
+        // Unused: it failed, or the machine knew this winfer already. Not if the user made another meanwhile.
+        Some(PairStatus::Waiting { link: Some(l), .. }) if l == link => connect.pair_cancel(),
+        _ => connect.pair_dismiss(),
     }
-    connect.pair_dismiss();
-    Ok(())
+    out.map(drop).map_err(|e| format!("{e} {LATER}"))
 }
 
 /// The installer, on disk while it's needed.
@@ -249,8 +253,8 @@ impl Script {
         Ok(Self { path, temporary: true })
     }
 
-    /// Runs it; the JSON it ends with, or its error.
-    fn run(&self, args: &[String], timeout: Duration, step: &mut dyn FnMut(&str)) -> Result<Value, String> {
+    /// Runs it, with `input` as its stdin; the JSON it ends with, or its error.
+    fn run(&self, args: &[String], input: Option<&str>, timeout: Duration, step: &mut dyn FnMut(&str)) -> Result<Value, String> {
         enum Line {
             Out(String),
             Said(String),
@@ -271,11 +275,16 @@ impl Script {
         // By its full path: looking a program up can crash a process with threads on macOS.
         let mut cmd = Command::new("/bin/sh");
         no_window(&mut cmd);
-        cmd.arg(&self.path).args(args).envs(login_env()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.arg(&self.path).args(args).envs(login_env()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
         // Its own group, so that running out of time ends what it started, too.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn().map_err(|e| format!("Couldn't start WinferOS's installer: {e}"))?;
+        if let (Some(mut to), Some(text)) = (child.stdin.take(), input) {
+            // If it ended without reading, what it said counts.
+            let _ = writeln!(to, "{text}");
+        }
         let (tx, lines) = channel();
         let said = tx.clone();
         if let Some(p) = child.stdout.take() {
@@ -344,7 +353,7 @@ mod tests {
     fn run(script: &str, timeout: Duration) -> (Result<Value, String>, Vec<String>) {
         let script = Script::written(&format!("#!/bin/sh\n{script}")).unwrap();
         let mut steps = Vec::new();
-        let out = script.run(&["--name".into(), "a b".into()], timeout, &mut |s| steps.push(s.to_string()));
+        let out = script.run(&["--name".into(), "a b".into()], Some("a link"), timeout, &mut |s| steps.push(s.to_string()));
         (out, steps)
     }
 
@@ -353,10 +362,11 @@ mod tests {
         let host = |h: &str| Machine { host: Some(h.into()), ..Machine::default() };
         assert_eq!(Machine::parse("root@10.0.0.5"), Ok(host("root@10.0.0.5")));
         assert_eq!(Machine::parse("box.example.com"), Ok(host("box.example.com")));
-        for bad in ["-oProxyCommand=x@y", "a b@c", "box;rm", "--remove", "$(id).com"] {
+        for bad in ["-oProxyCommand=x@y", "a b@c", "a b", "root@box a b", "root@box --yes", "box;rm", "--remove", "$(id).com"] {
             assert!(Machine::parse(bad).is_err(), "{bad}");
         }
         assert_eq!(host("root@box").install_args(), ["--yes", "--json", "--host", "root@box"]);
+        assert_eq!(Machine::parse("root@box  build").unwrap().install_args(), ["--yes", "--json", "--host", "root@box", "--name", "build"]);
     }
 
     #[cfg(target_os = "macos")]
@@ -374,6 +384,11 @@ mod tests {
     fn the_installer_reports_steps_and_ends_with_json() {
         let (out, steps) = run(r#"echo "==> Making the VM" >&2; echo noise >&2; echo "{\"ok\":true,\"arg\":\"$2\"}""#, Duration::from_secs(20));
         assert_eq!((out, steps), (Ok(json!({"ok": true, "arg": "a b"})), vec!["Making the VM".to_string()]));
+    }
+
+    #[test]
+    fn a_link_reaches_it_through_stdin() {
+        assert_eq!(run(r#"read -r x; echo "{\"ok\":true,\"in\":\"$x\"}""#, Duration::from_secs(20)).0, Ok(json!({"ok": true, "in": "a link"})));
     }
 
     #[test]
