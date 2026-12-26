@@ -64,6 +64,7 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 | `usage.get` | `range?` (`24h`/`7d`/`30d`/`90d`) | `usage` (`providers`, `tokens?`, `now`; feature `usage.accounts` adds `autoSwitch` and `accounts[].active`; `accounts[].machine` names the paired machines an account is on when the desktop isn't signed in to it) |
 | `pane.archive` | `paneId`, `restore?` (default `false`: archive; `true`: restore from archive) | `ack` |
 | `pane.close` | `paneId`, `removeWorktree?` (`true`: also delete the pane's worktree and branch; only where `panes` has `closesWorktrees`) | `ack` (with `removeWorktree`: once it's gone) |
+| `pane.convert` | `paneId` (a Claude Code, Codex or Antigravity session; only where `panes` has `convertsPanes`): it goes on as a WinferCode chat in the same pane. The phone doesn't offer it yet | `ack` (once the chat took its place) |
 | `push.subscribe` | `subscription` (PushSubscription JSON) | `ack` |
 | `push.unsubscribe` | | `ack` |
 
@@ -108,8 +109,8 @@ interface Message {
   background?: boolean;   // tools: a background shell or subagent, which outlives its call
   kind?: "compact" | "microcompact" | "account"; // notice (winfer code): compaction, micro-compaction, account change at a usage limit
   media?: { kind: "image"; caption?: string; alt?: string } | { kind: "html"; title?: string; height?: number }; // tools: a finished `show_image` / `show_html`; fetch its content with `media`
-  report?: Report;        // tools: a `visualize` call's validated report (see mobile/src/protocol.ts); the phone draws it as charts/tables instead of a tool row
   images?: { name: string | null }[]; // user (feature `pictures`): its attached pictures by position (null: pasted); fetch with `media {toolId: id, image: n}`
+  report?: Report;        // tools: a `visualize` call's validated report (see mobile/src/protocol.ts); the phone draws it as charts/tables instead of a tool row
 }
 ```
 
@@ -127,9 +128,9 @@ behaves as before; an older phone ignores the new fields and never sends the new
 | `mode` | `config.modeId` (`ask`, `auto-edit`, `plan`, `yolo-plan`, `yolo`; the last two are shown as "Autopilot plan" / "Autopilot": the ids and the `config.yolo` flag keep their old names on the wire, `pane.set`/`pane.new` also take `autopilot-plan` / `autopilot`, and a phone maps the "Yolo" labels of older desktops to "Autopilot"), `config.modes: {id, label, hint}[]`; `pane.set {mode}` changes a WinferCode chat's mode |
 | `ultracode` | `config.ultracode` (on), `config.ultracodeOk` (the model supports it); `pane.set {ultracode: bool}` |
 | `start.worktree` | `pane.new {worktree}` (and `mode`, `attachments` as `send`'s) |
-| `form` | `request.form?: {id, offset, questions: {header, question, options: {label, detail?}[], multi}[]}` on a question that is part of a form (WinferCode chats and `ask_user`): the questions from `offset` on. The phone steps through them (Back / Skip / Next, answers kept on the phone) and sends `answer {paneId, formId, answers: string[]}` once, one per question in `questions`; `""` skips one (the agent reads `(skipped)`). `ack ok:false` when the form is gone. `choose` keeps working, one question at a time |
 | `pictures` | `Message.images` and `media {path}` / `media {toolId, image}`: the pictures in a thread's text (see Media). Servers (winferd) list it too |
 | `start.files` | `pane.new {files}`: uploads that go with the first message (a WinferCode chat's attachments; for other agents `@"path"` mentions in the text). Servers (winferd) list it too |
+| `form` | `request.form?: {id, offset, questions: {header, question, options: {label, detail?}[], multi}[]}` on a question that is part of a form (WinferCode chats and `ask_user`): the questions from `offset` on. The phone steps through them (Back / Skip / Next, answers kept on the phone) and sends `answer {paneId, formId, answers: string[]}` once, one per question in `questions`; `""` skips one (the agent reads `(skipped)`). `ack ok:false` when the form is gone. `choose` keeps working, one question at a time |
 | `plan` | `Pane.plan?: {text, status: "pending"\|"in_progress"\|"completed"\|…}[] \| null`: the agent's todo list (WinferCode chats) |
 | `stats` | `Pane.stats?: {in, out, cached (% of input from cache), tps \| null, ms \| null, live} \| null`: the running or last turn's tokens and speed (WinferCode chats), sent at most every 3 s while a turn streams |
 | `changes` | `changes.get {paneId}` → `changes {paneId, branch, base, files: {path, kind: "M"\|"A"\|"D", add, del, binary?}[], add, del}` (merge-base with the base branch to the working tree, untracked files included; read off the UI thread); `changes.diff {paneId, path}` → `diff {paneId, path, diff, cut?}` (that file's unified diff, at most 256 KB) |
@@ -230,10 +231,10 @@ muted, accent, border, panel, card, good, warn, bad, font, mono) → `{t: "media
 picture over ~380 KB is scaled down and sent as a JPEG, so it fits one frame) or `{t: "media", kind: "html", html, title?,
 height?}` (the page with the theme and the sandbox's CSP in it; the phone shows it in `<iframe sandbox="allow-scripts"
 srcdoc>`). `ack ok:false` when the call is gone or its content is kept on another machine (a paired machine's chat).
-
 Pictures in the text (feature `pictures`): `media {paneId, toolId, image: n}` is the nth of a user message's `images`;
 `media {paneId, path}` a picture file one of the thread's messages names (a markdown image's source, an `@"path"`
 mention), absolute or relative to the chat's folder. A path no message names is refused. Same reply as for an image row.
+
 Frames: one watch per phone (watching another replaces it). `panel.frame {feed: browser|android, seq, data (JPEG,
 base64), width, height, workspaceId?, tab?}`: `width`/`height` are the page's viewport in CSS pixels (browser) or the
 screen's pixels (Android), what taps map to. The next frame goes once the phone acks `seq` (or after 4 s); JPEG quality

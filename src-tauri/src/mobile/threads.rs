@@ -1,7 +1,7 @@
 //! A pane's conversation as chat messages for the phone: the user's prompts, the agent's
 //! replies and one-line summaries of its tool calls, read from the agent's own session
-//! (Claude Code's transcript, Codex's session log, OpenCode's database, winfer code's saved
-//! session).
+//! (Claude Code's transcript, Codex's session log, Antigravity's, OpenCode's database, winfer
+//! code's saved session).
 
 use std::collections::HashMap;
 
@@ -94,7 +94,7 @@ fn summary(name: &str, input: &Value) -> String {
 }
 
 fn push(out: &mut Vec<Message>, id: String, role: &'static str, text: &str, tool: Option<String>, ts: Option<i64>) {
-    let text = if role == "tool" { text.to_string() } else { cut(text, MAX_TEXT) };
+    let text = if role == "tool" { text } else { text.trim() };
     if text.is_empty() {
         return;
     }
@@ -102,10 +102,11 @@ fn push(out: &mut Vec<Message>, id: String, role: &'static str, text: &str, tool
     if role == "assistant"
         && let Some(last) = out.last_mut().filter(|m| m.role == "assistant")
     {
-        last.text = cut(&format!("{}\n\n{text}", last.text), MAX_TEXT);
+        last.text.push_str("\n\n");
+        last.text.push_str(text);
         return;
     }
-    out.push(Message { id, role, text, tool, ts, state: None, background: false, report: None });
+    out.push(Message { id, role, text: text.to_string(), tool, ts, state: None, background: false, report: None });
 }
 
 /// Pushes a tool call and returns its index (None when it has nothing to show).
@@ -298,6 +299,41 @@ pub fn codex(log: &str) -> Vec<Message> {
     out
 }
 
+/// From an Antigravity conversation's `transcript.jsonl`.
+pub fn agy(log: &str) -> Vec<Message> {
+    use crate::harness::backend::agy::{decode_transcript_args, display_name, title};
+    let mut out = Vec::new();
+    // Calls without a result yet, oldest first: results name no call, but come in order.
+    let mut open = std::collections::VecDeque::new();
+    for (n, line) in log.lines().enumerate() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let ts = v["created_at"].as_str().and_then(parse_ts);
+        let text = v["content"].as_str().unwrap_or_default();
+        match (v["type"].as_str().unwrap_or_default(), v["source"].as_str().unwrap_or_default()) {
+            // What the user wrote, without the notes Antigravity adds around it.
+            ("USER_INPUT", "USER_EXPLICIT") => push(&mut out, n.to_string(), "user", tag(text, "USER_REQUEST").unwrap_or(text), None, ts),
+            ("PLANNER_RESPONSE", _) => {
+                push(&mut out, n.to_string(), "assistant", text, None, ts);
+                for (i, call) in v["tool_calls"].as_array().into_iter().flatten().enumerate() {
+                    let Some(name) = call["name"].as_str().filter(|n| !n.is_empty()) else { continue };
+                    let args = decode_transcript_args(&call["args"]);
+                    let (label, detail) = (display_name(name, &args), title(name, &args));
+                    let detail = detail.lines().next().unwrap_or_default();
+                    let line = if detail.is_empty() || detail == label { label.clone() } else { cut(&format!("{label}: {detail}"), MAX_SUMMARY) };
+                    open.extend(push_tool(&mut out, format!("{n}:{i}"), &line, Some(label), ts, Some("running")));
+                }
+            }
+            (_, "MODEL") => {
+                if let Some(i) = open.pop_front() {
+                    out[i].state = Some(if v["status"] == "ERROR" { "failed" } else { "done" });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// From an OpenCode session's messages.
 pub fn opencode(conn: &rusqlite::Connection, session: &str) -> Option<Vec<Message>> {
     let mut stmt = conn.prepare("select id, type, data from session_message where session_id = ?1 order by seq").ok()?;
@@ -364,20 +400,24 @@ pub fn winfer(saved: &crate::harness::session::Saved) -> Vec<Message> {
     out
 }
 
-/// The last `limit` messages of a pane's session. `source` is its usage `Context`'s: a
-/// transcript or log path for Claude and Codex, a session id for OpenCode; for winfer code
-/// the pane's session id.
+/// The last `limit` messages of a pane's session, long ones cut. `source` is its usage
+/// `Context`'s: a transcript or log path for Claude, Codex and Antigravity, a session id for
+/// OpenCode; for winfer code the pane's session id.
 pub fn read(provider: &str, source: &str, limit: usize) -> Option<Vec<Message>> {
     let log = || source.ends_with(".jsonl").then(|| std::fs::read_to_string(source).ok()).flatten();
     let mut messages = match provider {
         "claude" => claude(&log()?),
         "codex" => codex(&log()?),
+        "agy" => agy(&log()?),
         "opencode" => opencode(&crate::usage::opencode_db()?, source)?,
         "winfer" => winfer(&crate::harness::session::load(source)?),
         _ => return None,
     };
     if messages.len() > limit {
         messages.drain(..messages.len() - limit);
+    }
+    for m in messages.iter_mut().filter(|m| m.role != "tool") {
+        m.text = cut(&m.text, MAX_TEXT);
     }
     Some(messages)
 }
@@ -394,6 +434,39 @@ mod tests {
         assert!(claude(&format!("{thought}\n{replied}")).iter().all(|m| m.role != "thinking"));
         let reasoning = r#"{"type":"response_item","payload":{"type":"reasoning","summary":[]}}"#;
         assert_eq!(codex(reasoning).last().map(|m| m.role), Some("thinking"));
+    }
+
+    #[test]
+    fn reads_an_antigravity_transcript_as_chat() {
+        let log = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-26T09:30:25Z","content":"<USER_REQUEST>\nList the files\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: now.\n</ADDITIONAL_METADATA>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"hm","content":"Looking.","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls -la\""}},{"name":"view_file","args":{"AbsolutePath":"\"/r/a.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"a.rs"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"no such file"}"#,
+            r#"{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"a reminder"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","content":"One file."}"#,
+        ]
+        .join("\n");
+        let got = agy(&log);
+        let rows: Vec<(&str, &str, Option<&str>)> = got.iter().map(|m| (m.role, m.text.as_str(), m.state)).collect();
+        assert_eq!(rows[0], ("user", "List the files", None));
+        assert_eq!(rows[1], ("assistant", "Looking.", None));
+        assert_eq!(rows[2], ("tool", "Bash: ls -la", Some("done")));
+        assert!(rows[3].1.starts_with("Read") && rows[3].2 == Some("failed"), "{rows:?}");
+        assert_eq!(rows[4], ("assistant", "One file.", None));
+        assert_eq!(rows.len(), 5);
+    }
+
+    #[test]
+    fn only_what_is_sent_is_cut() {
+        let long = "x".repeat(MAX_TEXT + 10);
+        let log = format!(r#"{{"type":"assistant","uuid":"a","message":{{"content":[{{"type":"text","text":"{long}"}}]}}}}"#);
+        assert_eq!(claude(&log)[0].text, long);
+        let path = std::env::temp_dir().join(format!("winfer-thread-cut-{}.jsonl", std::process::id()));
+        std::fs::write(&path, &log).unwrap();
+        let sent = read("claude", &path.to_string_lossy(), 10).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(sent[0].text, cut(&long, MAX_TEXT));
     }
 
     #[test]

@@ -155,5 +155,6 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
   `keys:new-pane-default-agent,enter,new-pane-default-agent,enter,move:2-1-bottom`
 - `WINFER_NATIVE_GROUP=2..4` (with `WINFER_NATIVE_SPAWN`): groups the active workspace's first panes side by side and shows the group; `WINFER_NATIVE_GROUP_DRAG=<n>` also shows pane n (0-based) dragged over the group's sidebar card, with its drop hint
 - `WINFER_NATIVE_LAYER=palette|new-pane|shortcuts|race|abtest|branch|model|usage-info|page:<plugin>/<page>|broadcast|recipes|sessions|side-terminal|settings:<page>|file:<path>`: opens that layer at launch; `new-thread[+others][+shared][+branch][+branch=<name>][:query]` opens the New thread dialog (other harnesses open, no worktree, keyboard in Branch with its suggestions, name typed there, searching for query)
+- `WINFER_NATIVE_CONVERT=<text>` (with `WINFER_NATIVE_SPAWN=claude|codex|agy` and `WINFER_NATIVE_PROMPT`): once that pane is done, opens its menu, converts it to WinferCode 5 seconds later and sends the chat this text
 - `WINFER_NATIVE_HOOK_FILE=<path>`: writes the hook server's address and token there, for test clients
 - `WINFER_CHROME=<path>`: uses this browser (a backend setting)

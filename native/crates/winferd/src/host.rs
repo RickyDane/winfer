@@ -536,7 +536,7 @@ impl Host {
             // What this winferd can do that older ones can't (clients fall back without it).
             "caps": SERVER_CAPS,
         });
-        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "server": server, "closesWorktrees": true, "threads": thread_share::pane_threads(&s) })
+        json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "server": server, "closesWorktrees": true, "convertsPanes": true, "threads": thread_share::pane_threads(&s) })
     }
 
     fn shape_of(s: &AppState) -> String {
@@ -965,6 +965,21 @@ impl Host {
                 Ok(_) => ok(),
                 Err(e) => no(&e),
             }),
+            // A CLI's session becomes a WinferCode chat. Reads its log and waits for it to end: off
+            // the event thread, which has to hear of that end.
+            "pane.convert" => {
+                let Some(host) = HOST.get() else { return };
+                let (peer, id, pane) = (peer.to_string(), msg["id"].clone(), msg["paneId"].as_str().unwrap_or_default().to_string());
+                std::thread::spawn(move || {
+                    let done = host.convert_pane(&pane, &client_name(&peer));
+                    let mut msg = match done {
+                        Ok(()) => json!({"t": "ack", "ok": true}),
+                        Err(e) => json!({"t": "ack", "ok": false, "error": e}),
+                    };
+                    msg["id"] = id;
+                    send_to(&peer, msg);
+                });
+            }
             "send" | "approve" | "decline" | "interrupt" | "pane.close" | "pane.archive" => {
                 let pane = msg["paneId"].as_str().or_else(|| msg["pane"].as_str()).and_then(|id| self.state.lock().pane(id).cloned());
                 let Some(pane) = pane else { return reply(no("That agent is gone.")) };
@@ -1048,6 +1063,23 @@ impl Host {
             other if !msg["id"].is_null() => reply(json!({"t": "error", "error": format!("unknown request {other}")})),
             _ => {}
         }
+    }
+
+    /// Turns the CLI session in a pane into a WinferCode chat in the same pane. Blocks.
+    fn convert_pane(&self, id: &str, via: &str) -> Result<(), String> {
+        let job = self.with_state(|s| winfer_core::convert::Job::of(s, id))?;
+        let ready = job.run()?;
+        self.with_state(|s| ready.apply(s))?;
+        terminal::replaced(id);
+        crate::chats::forget(id);
+        crate::limits::forget(id);
+        if let Some(pane) = self.with_state(|s| s.pane(id).cloned()) {
+            self.log(&pane, format!("Converted to WinferCode from {via}"));
+        }
+        self.save();
+        self.push_changes();
+        self.start_pane(id);
+        Ok(())
     }
 
     fn close_pane(&self, id: &str) {
@@ -1853,6 +1885,22 @@ fn screen_thread(pane_id: &str) -> Value {
     json!({"t": "thread", "paneId": pane_id, "messages": messages, "source": "screen"})
 }
 
+/// The picture of the pane's thread a phone's `media` asks for (feature `pictures`).
+fn picture_answer(pane: &Pane, msg: &Value) -> Result<Value, String> {
+    use winfer_core::code::mobile::{NOT_NAMED, names_picture, picture};
+    let source = match crate::chats::asked_picture(&pane.id, msg) {
+        Some(found) => found?,
+        // A terminal agent: a file its transcript names.
+        None => {
+            let path = msg["path"].as_str().ok_or("That chat isn't open.")?;
+            let (provider, from) = crate::limits::transcript(pane).ok_or(NOT_NAMED)?;
+            let list = tauri::async_runtime::block_on(winfer_backend::mobile::mobile_thread(provider, from, Some(500))).unwrap_or_default();
+            list.iter().any(|m| names_picture(&m.text, path)).then(|| path.to_string()).ok_or(NOT_NAMED)?
+        }
+    };
+    picture(&source, pane.worktree.as_ref().map_or(&pane.cwd, |w| &w.path))
+}
+
 /// The answer to a phone's `upload` chunk.
 fn upload_answer(msg: &Value) -> Value {
     match winfer_backend::uploads::handle(msg) {
@@ -1885,22 +1933,6 @@ fn spawn_workspace(s: &AppState, name: Option<&str>) -> Result<String, String> {
         Some(n) => user.find(|w| w.name.eq_ignore_ascii_case(n)),
         None => user.next(),
     };
-/// The picture of the pane's thread a phone's `media` asks for (feature `pictures`).
-fn picture_answer(pane: &Pane, msg: &Value) -> Result<Value, String> {
-    use winfer_core::code::mobile::{NOT_NAMED, names_picture, picture};
-    let source = match crate::chats::asked_picture(&pane.id, msg) {
-        Some(found) => found?,
-        // A terminal agent: a file its transcript names.
-        None => {
-            let path = msg["path"].as_str().ok_or("That chat isn't open.")?;
-            let (provider, from) = crate::limits::transcript(pane).ok_or(NOT_NAMED)?;
-            let list = tauri::async_runtime::block_on(winfer_backend::mobile::mobile_thread(provider, from, Some(500))).unwrap_or_default();
-            list.iter().any(|m| names_picture(&m.text, path)).then(|| path.to_string()).ok_or(NOT_NAMED)?
-        }
-    };
-    picture(&source, pane.worktree.as_ref().map_or(&pane.cwd, |w| &w.path))
-}
-
     found.map(|w| w.id.clone()).ok_or_else(|| {
         let names: Vec<&str> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.as_str()).collect();
         match name {

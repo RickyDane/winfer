@@ -281,6 +281,7 @@ const STEPS: &[(&str, IconName, Group)] = &[
     ("Interrupt", IconName::CircleStop, Group::Agent),
     ("Restart agent", IconName::RotateCw, Group::Agent),
     ("Change model", IconName::Cpu, Group::Agent),
+    ("Convert", IconName::Bot, Group::Agent),
     ("Rename", IconName::Pencil, Group::Agent),
     ("Reset name", IconName::RotateCcw, Group::Agent),
     ("Pane note", IconName::StickyNote, Group::Agent),
@@ -613,7 +614,7 @@ mod tests {
     fn a_threads_menu_has_one_order_whatever_added_its_steps() {
         let step = |l: &str| MenuItem::run(l, |_, _, _| {});
         let items = super::arrange(vec![
-            step("Open thread"), step("Archive"), step("Rename…"), MenuItem::Separator, step("Something new"), step("Interrupt"), step("Merge into main…"), step("Show changes"),
+            step("Open thread"), step("Archive"), step("Convert to WinferCode"), step("Rename…"), MenuItem::Separator, step("Something new"), step("Interrupt"), step("Merge into main…"), step("Show changes"),
             MenuItem::choice("Copy", Vec::new()), step("Open in code editor"), step("Close").danger(), MenuItem::Separator, step("Settle"), step("Open api's pane"),
         ]);
         let labels: Vec<&str> = items
@@ -624,7 +625,7 @@ mod tests {
             })
             .collect();
         assert_eq!(labels, [
-            "Open api's pane", "Open thread", "-", "Interrupt", "Rename…", "Something new", "-", "Show changes", "Merge into main…", "-", "Open in code editor", "Copy", "-", "Settle", "Archive", "Close",
+            "Open api's pane", "Open thread", "-", "Interrupt", "Convert to WinferCode", "Rename…", "Something new", "-", "Show changes", "Merge into main…", "-", "Open in code editor", "Copy", "-", "Settle", "Archive", "Close",
         ]);
         // Whole words only, and the most specific entry.
         assert!(super::step_of("Openrouter").is_none());

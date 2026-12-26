@@ -29,7 +29,7 @@ use crate::harness::event::{Cmd, Ev, Events, Mode, ModelInfo, TaskEv, Todo, User
 const EFFORT_SUFFIXES: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// Splits an effort-suffixed Antigravity model id (`gemini-4-neon-xhigh` → `("gemini-4-neon", Some("xhigh"))`).
-fn split_effort(id: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_effort(id: &str) -> (&str, Option<&str>) {
     for level in EFFORT_SUFFIXES {
         if let Some(base) = id.strip_suffix(&format!("-{level}")) {
             if !base.is_empty() {
@@ -181,7 +181,7 @@ fn user_settings() -> Option<Value> {
 }
 
 /// Claude Code's names for Antigravity's tools, so their cards look the same.
-fn display_name(name: &str, input: &Value) -> String {
+pub(crate) fn display_name(name: &str, input: &Value) -> String {
     if name == "call_mcp_tool" {
         let server = input["ServerName"].as_str().unwrap_or("");
         let tool = input["ToolName"].as_str().unwrap_or("");
@@ -254,7 +254,7 @@ fn args_summary(args: &Value) -> String {
     if line.chars().count() > 80 { format!("{}…", line.chars().take(79).collect::<String>()) } else { line }
 }
 
-fn title(name: &str, input: &Value) -> String {
+pub(crate) fn title(name: &str, input: &Value) -> String {
     if name == "call_mcp_tool" {
         let args = &input["Arguments"];
         if input["ServerName"].as_str() == Some("winfer") && input["ToolName"].as_str() == Some("bg") {
@@ -630,7 +630,7 @@ fn parse_brief_post(text: &str) -> Option<(String, String)> {
 
 /// Decodes `args` from an Antigravity `transcript.jsonl` tool call, where values are often
 /// JSON-encoded strings (e.g. `"CommandLine": "\"ls -la\""`).
-fn decode_transcript_args(raw: &Value) -> Value {
+pub(crate) fn decode_transcript_args(raw: &Value) -> Value {
     let Some(map) = raw.as_object() else {
         return raw.clone();
     };

@@ -10,7 +10,7 @@ mod crypto;
 mod devices;
 mod push;
 mod relay;
-mod threads;
+pub(crate) mod threads;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
