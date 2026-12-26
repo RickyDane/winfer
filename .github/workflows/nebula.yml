@@ -8,7 +8,8 @@ name: nebula
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md"]
+    # None of these go into the app, winferd or its image. (docs/ and src/ do: don't add them.)
+    paths-ignore: ["**.md", "mobile/**", "relay/**", "design/**", "mockups/**", "spikes/**"]
   workflow_dispatch:
 
 permissions:
