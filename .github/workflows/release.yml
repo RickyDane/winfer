@@ -40,9 +40,12 @@ env:
   TAG: ${{ inputs.tag }}
   # The Nebula channel's update feed: a fixed release whose latest-native.json each build replaces.
   FEED_TAG: nebula-channel
-  # Nebula builds (vX.Y.Z-N) split each crate over 16 codegen units, compiled in parallel; stable
-  # ones keep Cargo.toml's 1 (best runtime speed and size, and far slower for winfer-app).
+  # Nebula builds (vX.Y.Z-N) trade some runtime speed and size for build time: no LTO, 16 codegen
+  # units compiled in parallel, opt-level 2 (winfer-app alone took 18 minutes, now about 5).
+  # Stable ones keep Cargo.toml's [profile.release].
+  CARGO_PROFILE_RELEASE_LTO: ${{ contains(inputs.tag, '-') && 'off' || 'thin' }}
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ contains(inputs.tag, '-') && '16' || '1' }}
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ contains(inputs.tag, '-') && '2' || '3' }}
 
 jobs:
   # One job creates the release; the bundle jobs only upload to it.
