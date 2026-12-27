@@ -2,7 +2,7 @@
 //! it is, and what came of it. The setups themselves are `winfer_core::cloud::setup`; the clicks go to
 //! `settings_cloud.rs`. Mockup: mockups/server-setup.
 
-use super::settings_integrations::{HETZNER, VULTR, WINFEROS, logo};
+use super::settings_integrations::{HETZNER, INSTABOX, VULTR, WINFEROS, logo};
 use super::settings_kit::badge;
 use crate::code::state::Item;
 use crate::theme::{Colors, H_BTN_SM, R_LG, R_MD, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM};
@@ -82,7 +82,26 @@ fn clock(ms: u64) -> String {
 }
 
 pub(super) fn provider_logo(p: Provider, size: f32) -> AnyElement {
-    logo(match p { Provider::Hetzner => &HETZNER, Provider::Vultr => &VULTR }, size)
+    logo(match p { Provider::Hetzner => &HETZNER, Provider::Vultr => &VULTR, Provider::Instabox => &INSTABOX }, size)
+}
+
+/// Whether a monthly price is none.
+pub(super) fn free(price: &str) -> bool {
+    matches!(price, "$0" | "$0.00" | "free")
+}
+
+/// "$40/month", or "Free".
+fn a_month(price: &str) -> String {
+    if free(price) { "Free".into() } else { format!("{price}/month") }
+}
+
+/// When a server at instabox pauses; its `free` plan also ends long runs.
+pub(super) fn pausing(free: bool) -> &'static str {
+    if free {
+        "After 30 idle minutes, and after 2 to 8 hours of running. It's offline then until you wake it."
+    } else {
+        "After 30 idle minutes. It costs next to nothing then, and is offline until you wake it."
+    }
 }
 
 /// Some text of the facts, with a logo before its first line.
@@ -98,7 +117,7 @@ const FACT_MARK: f32 = 14.0;
 /// The WinferOS a server gets, and what it's made from there: "WinferOS 2.1-5 · full custom image".
 pub(super) fn gets(p: Option<Provider>, os: Option<&str>) -> AnyElement {
     let made = match p {
-        Some(Provider::Vultr) => " · full custom image",
+        Some(Provider::Vultr | Provider::Instabox) => " · full custom image",
         Some(Provider::Hetzner) => " · modified Debian 13",
         None => "",
     };
@@ -109,8 +128,13 @@ fn os_name(version: Option<&str>) -> String {
     version.map_or("WinferOS".into(), |v| format!("WinferOS {v}"))
 }
 
-pub(super) fn billing(p: Option<Provider>) -> AnyElement {
-    marked(p.map(|p| provider_logo(p, FACT_MARK)), format!("To your {} account, from the order until you delete it", p.map_or("cloud", |p| p.name())))
+pub(super) fn billing(p: Option<Provider>, free: bool) -> AnyElement {
+    let text = match p {
+        Some(Provider::Instabox) if free => "Free on your instabox plan".to_string(),
+        Some(Provider::Instabox) => "To your instabox account while it runs, out of your plan's credits first".into(),
+        p => format!("To your {} account, from the order until you delete it", p.map_or("cloud", |p| p.name())),
+    };
+    marked(p.map(|p| provider_logo(p, FACT_MARK)), text)
 }
 
 /// The agent or git host of a sign-in ("Codex: Work"), and what it's called there.
@@ -239,10 +263,10 @@ impl Draw<'_> {
 
     fn head(&self) -> Div {
         let (c, s) = (self.c, self.s);
-        let month = format!("{}/month", s.price);
+        let month = a_month(&s.price);
         let (top, color, below) = match &s.state {
             State::Asking if s.again => ("Set up again?".to_string(), c.fg, String::new()),
-            State::Asking | State::Running => (month, c.fg, if s.taxed { "with tax" } else { "plus tax" }.to_string()),
+            State::Asking | State::Running => (month, c.fg, if free(&s.price) { "" } else if s.taxed { "with tax" } else { "plus tax" }.to_string()),
             State::Ready { .. } => ("Ready".to_string(), c.success, String::new()),
             State::Failed { there: false, .. } if !s.again => ("Not ordered".to_string(), c.danger, String::new()),
             State::Failed { .. } => ("Not ready".to_string(), c.danger, String::new()),
@@ -298,18 +322,26 @@ impl Draw<'_> {
         let bold = |text: String| div().text_color(c.fg).font_weight(FontWeight::MEDIUM).child(text);
         let card = frame(c).child(self.head());
         let rail = || div().px(px(16.0)).child(rail(c, s, (self.env.width - 34.0).max(120.0), Some(self.env.now)));
-        let costs = || div().child(format!("{}/month until you delete it", s.price));
+        let costs = || div().child(match s.provider() {
+            _ if free(&s.price) => "Free on your plan. It pauses when idle.".to_string(),
+            Some(Provider::Instabox) if s.pauses => format!("{}/month while it runs. It pauses when idle.", s.price),
+            Some(Provider::Instabox) => format!("{}/month while it runs", s.price),
+            _ => format!("{}/month until you delete it", s.price),
+        });
         match &s.state {
             State::Asking => {
                 let what = if s.again { marked(Some(logo(&WINFEROS, FACT_MARK)), format!("{} · work there stays", os_name(s.os.as_deref()))) } else { gets(s.provider(), s.os.as_deref()) };
                 let mut lines = vec![("Gets", what), ("Sign-ins", sign_ins(c, &s.logins, true))];
                 if !s.again {
-                    lines.push(("Billing", billing(s.provider())));
+                    if s.pauses {
+                        lines.push(("Pauses", pausing(free(&s.price)).into_any_element()));
+                    }
+                    lines.push(("Billing", billing(s.provider(), free(&s.price))));
                 }
                 let yes = if s.again {
                     self.button("yes", "Set up", Look::Primary, Answer(id(), true))
                 } else {
-                    self.sends(order_button(c, SharedString::from(format!("yes-{}", s.id)), format!("Order for {}/month", s.price), true), Answer(id(), true))
+                    self.sends(order_button(c, SharedString::from(format!("yes-{}", s.id)), if free(&s.price) { "Create for free".to_string() } else { format!("Order for {}/month", s.price) }, true), Answer(id(), true))
                 };
                 card.child(self.facts(lines)).child(self.foot(div(), vec![self.button("no", "Cancel", Look::Line, Answer(id(), false)), yes]))
             }
@@ -345,7 +377,7 @@ impl Draw<'_> {
                 card.child(rail().pt(SP_6)).child(self.foot(costs(), buttons)).when(trouble.is_none() && self.steps_open(), |d| d.child(self.steps()))
             }
             State::Failed { why, there } => {
-                let text = div().child(bold(why.clone())).child(if *there { format!("The server is there and costs {}/month.", s.price) } else { "Nothing was ordered.".to_string() });
+                let text = div().child(bold(why.clone())).child(if *there && free(&s.price) { "The server is there.".to_string() } else if *there { format!("The server is there and costs {}/month.", s.price) } else { "Nothing was ordered.".to_string() });
                 let buttons = if *there {
                     vec![self.button("delete", "Delete server", Look::Danger, Delete(id())), self.button("again", "Set up again", Look::Primary, Again(id()))]
                 } else {
@@ -398,7 +430,7 @@ pub(crate) fn row(env: &Env, key: &str, setups: Vec<Setup>) -> AnyElement {
     // One left over needs no list.
     let (alone, shared) = if shared.len() == 1 { (setups.iter().collect(), Vec::new()) } else { (alone, shared) };
     let list = (!shared.is_empty()).then(|| {
-        let sum = total(shared.iter().copied()).map(|t| div().text_color(c.muted).child(format!("{t}/month")));
+        let sum = total(shared.iter().copied()).map(|t| div().text_color(c.muted).child(a_month(&t)));
         frame(c)
             .child(div().flex().justify_between().px(px(16.0)).py(SP_5).border_b_1().border_color(c.border).text_size(T_MD)
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("{} servers", shared.len()))).children(sum))
@@ -421,7 +453,7 @@ pub(crate) fn demo(mode: &str) -> Vec<(String, String)> {
     let steps = ["Starting", "Waiting for the server to start", "Putting WinferOS on it", "Pairing it with winfer", "Sending your sign-ins"];
     change(|all| {
         let mut add = |p: Provider, name: &str, place: &str, price: &str, part: Option<usize>| {
-            let facts = Facts { place: place.into(), size: "4 cores · 8 GB · 160 GB disk".into(), price: price.into(), os: Some("2.1-5".into()), ..Facts::default() };
+            let facts = Facts { place: place.into(), size: "4 cores · 8 GB · 160 GB disk".into(), price: price.into(), os: Some("2.1-5".into()), pauses: p == Provider::Instabox, ..Facts::default() };
             let id = all.add(p, name, facts, logins(), false, None, now);
             if let Some(part) = part {
                 let began = now - 94_000;
@@ -430,13 +462,14 @@ pub(crate) fn demo(mode: &str) -> Vec<(String, String)> {
             }
             id
         };
-        use Provider::{Hetzner, Vultr};
+        use Provider::{Hetzner, Instabox, Vultr};
         let ids = match mode {
+            "servers-instabox" => vec![add(Instabox, "agents", "", "$0.00", None), add(Instabox, "builds", "", "$24.82", None)],
             "servers" => vec![add(Vultr, "vultr-fra", "Frankfurt", "$40.00", None), add(Vultr, "vultr-ams", "Amsterdam", "$40.00", Some(2))],
             "servers-many" => vec![add(Vultr, "vultr-fra", "Frankfurt", "$40.00", Some(4)), add(Hetzner, "hetzner-nbg", "Nuremberg", "$11.50", Some(2)), add(Vultr, "vultr-ams", "Amsterdam", "$20.00", Some(1))],
             _ => vec![add(Vultr, "vultr-fra", "Frankfurt", "$40.00", Some(4)), add(Hetzner, "hetzner-nbg", "Nuremberg", "€7.13", Some(4)), add(Vultr, "vultr-ams", "Amsterdam", "$40.00", Some(1))],
         };
-        if mode != "servers" {
+        if !matches!(mode, "servers" | "servers-instabox") {
             all.ready(&ids[0], "ssh agent@box".into(), None, now);
         }
         if mode == "servers-over" {

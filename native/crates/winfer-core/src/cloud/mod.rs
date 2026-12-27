@@ -1,4 +1,4 @@
-//! Servers for agents at a cloud provider (Settings → Integrations → Hetzner, Vultr, and the
+//! Servers for agents at a cloud provider (Settings → Integrations → Hetzner, Vultr, instabox, and the
 //! `cloud_servers` tool): orders a Debian 13 server, puts WinferOS on it (winfer_os.rs) and pairs it
 //! with this winfer; deletes it again.
 //!
@@ -12,7 +12,7 @@ pub mod setup;
 
 use crate::reminders::write_json;
 use crate::winfer_os::{self, Installed, Machine};
-use api::{Api, Found, Image, NewServer, Offers, Provider};
+use api::{Api, Found, Gate, Image, NewServer, Offers, Pauses, Provider};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -27,6 +27,8 @@ pub const USUAL_LIMIT: u32 = 3;
 pub const MOST: u32 = 20;
 /// Until a new server takes a login. Both take one to two minutes.
 const LOGIN_WAIT: Duration = Duration::from_secs(6 * 60);
+/// Puts WinferOS's image on a machine at instabox, which takes no images itself.
+const INSTABOX: &str = include_str!("instabox.sh");
 
 /// What winfer knows about a server beside what the provider says.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -35,6 +37,8 @@ struct Known {
     provider: String,
     name: String,
     ip: Option<String>,
+    /// The way there, for one without an address.
+    gate: Option<Gate>,
     /// Two while it's getting another one.
     host_keys: Vec<String>,
     /// Its host key no longer is the one that went through the provider.
@@ -81,6 +85,8 @@ pub struct Order {
     pub place: String,
     /// The most it may cost a month: the price they saw.
     pub monthly: f64,
+    /// It pauses when idle.
+    pub pause: bool,
 }
 
 /// An order in the user's words.
@@ -96,6 +102,8 @@ pub struct Facts {
     pub taxed: bool,
     /// The WinferOS it gets, "2.1-5"; None if that couldn't be found out.
     pub os: Option<String>,
+    /// It pauses when idle.
+    pub pauses: bool,
 }
 
 /// What's done while the provider fetches the image: nothing is ordered yet.
@@ -266,11 +274,11 @@ impl Cloud {
     /// The order as it would go out, with its price: for the question to the user, and checked again
     /// before it's placed. Blocks.
     pub fn quote(&self, p: Provider, name: &str, size: Option<&str>, place: Option<&str>) -> Result<(Order, String), String> {
-        self.quote_facts(p, name, size, place).map(|(order, about, _)| (order, about))
+        self.quote_facts(p, name, size, place, false).map(|(order, about, _)| (order, about))
     }
 
-    /// The same, with what a card shows of it.
-    pub fn quote_facts(&self, p: Provider, name: &str, size: Option<&str>, place: Option<&str>) -> Result<(Order, String, Facts), String> {
+    /// The same, with what a card shows of it. `pause`: when it's idle, where that can be chosen.
+    pub fn quote_facts(&self, p: Provider, name: &str, size: Option<&str>, place: Option<&str>, pause: bool) -> Result<(Order, String, Facts), String> {
         let name = name.trim().to_ascii_lowercase();
         if name.is_empty() {
             return Err("Give the server a name.".into());
@@ -305,9 +313,21 @@ impl Cloud {
         let text = offers.price_text(price);
         let first = p == Provider::Vultr && self.api(p)?.images().is_ok_and(|all| !all.iter().any(|i| i.ready));
         let wait = if first { " Before the order, Vultr has to fetch WinferOS's image, once for all servers: that usually takes a minute or two and costs next to nothing." } else { "" };
-        let about = format!("{} at {} in {} ({}): {}. It costs {text}, from the order until it's deleted.{wait}", name, p.name(), l.label, s.id, s.label());
-        let facts = Facts { place: l.label.clone(), size: s.label(), price: offers.money(price.monthly, 2), taxed: offers.taxed, os: os.join().ok().flatten() };
-        Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly }, about, facts))
+        let pause = match offers.pauses {
+            Pauses::Never => false,
+            Pauses::Choice => pause,
+            Pauses::Always => true,
+        };
+        let idle = if pause { " It pauses after 30 idle minutes, and is offline then until somebody wakes it." } else { "" };
+        let about = match p {
+            Provider::Instabox if price.monthly == 0.0 => format!("{name} at instabox ({}): {}. It's free on your plan, which pauses it after 30 idle minutes and after 2 to 8 hours of running; then it's offline until somebody wakes it.", s.id, s.label()),
+            Provider::Instabox => format!("{name} at instabox ({}): {}. It costs {text} while it runs, out of your plan's credits first.{idle}", s.id, s.label()),
+            _ => format!("{} at {} in {} ({}): {}. It costs {text}, from the order until it's deleted.{wait}", name, p.name(), l.label, s.id, s.label()),
+        };
+        // Nobody can choose or tell where instabox puts it.
+        let shown = if p == Provider::Instabox { String::new() } else { l.label.clone() };
+        let facts = Facts { place: shown, size: s.label(), price: offers.money(price.monthly, 2), taxed: offers.taxed, os: os.join().ok().flatten(), pauses: pause };
+        Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly, pause }, about, facts))
     }
 
     /// Orders the server, puts WinferOS on it and pairs it. Blocks for two to four minutes; others
@@ -319,7 +339,7 @@ impl Cloud {
         // For the next server; this one gets the newest WinferOS from the installer.
         let _ = self.fetch_newest(order.provider);
         self.set_up_now(order.provider, &order.name, step).map_err(|e| {
-            format!("{e} The server {} is there and costs money: set it up again or delete it in Settings → Integrations → {}.", order.name, order.provider.name())
+            format!("{e} The server {} is there{}: set it up again or delete it in Settings → Integrations → {}.", order.name, if order.monthly == 0.0 { "" } else { " and costs money" }, order.provider.name())
         })
     }
 
@@ -345,7 +365,7 @@ impl Cloud {
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
         match agent.head(&url).call() {
             Ok(r) => Ok((version, ureq::ResponseExt::get_uri(&r).to_string())),
-            Err(ureq::Error::StatusCode(404)) => Err(format!("WinferOS {version} has no image for Vultr.")),
+            Err(ureq::Error::StatusCode(404)) => Err(format!("WinferOS {version} has no disk image.")),
             Err(e) => Err(format!("Couldn't look for WinferOS's image: {e}")),
         }
     }
@@ -434,7 +454,9 @@ impl Cloud {
     fn place(&self, order: &Order, image: Option<&Image>, step: &mut dyn FnMut(&str)) -> Result<Found, String> {
         step("Checking the price");
         let _ordering = self.ordering.lock();
-        let (now, _) = self.quote(order.provider, &order.name, Some(&order.size), Some(&order.place))?;
+        let (mut now, _) = self.quote(order.provider, &order.name, Some(&order.size), Some(&order.place))?;
+        // A plan may have it so.
+        now.pause |= order.pause;
         if now.monthly > order.monthly + 0.005 {
             return Err("It costs more now than you were shown, so nothing was ordered. Try again.".into());
         }
@@ -444,19 +466,23 @@ impl Cloud {
     /// Up to where the provider has taken the order.
     fn order(&self, o: &Order, image: Option<&Image>, step: &mut dyn FnMut(&str)) -> Result<Found, String> {
         let api = self.api(o.provider)?;
-        step("Preparing its SSH key and firewall");
+        let gated = o.provider == Provider::Instabox;
+        if !gated {
+            step("Preparing its SSH key and firewall");
+        }
         let public = self.key()?;
         let (ssh_key, firewall) = (api.ssh_key(&public)?, api.firewall()?);
         let (host_private, host_public) = self.host_key()?;
         // Written down first: whatever happens from here on, a server that's there can be reached.
-        let (price, place) = api.offers().ok().and_then(|f| f.find(&o.size, &o.place).ok().map(|(_, l, p)| (f.price_text(p), l.label.clone()))).unwrap_or_default();
+        let offers = api.offers();
+        let (price, place) = offers.as_ref().ok().and_then(|f| f.find(&o.size, &o.place).ok().map(|(_, l, p)| (if p.monthly == 0.0 { "free".into() } else { f.price_text(p) }, l.label.clone()))).unwrap_or_default();
         self.save(|c| {
             c.servers.retain(|k| !(k.provider == o.provider.id() && k.name == o.name));
-            c.servers.push(Known { provider: o.provider.id().into(), name: o.name.clone(), host_keys: vec![host_public.clone()], price, place, ..Known::default() });
+            c.servers.push(Known { provider: o.provider.id().into(), name: o.name.clone(), host_keys: if gated { Vec::new() } else { vec![host_public.clone()] }, price, place, ..Known::default() });
         })?;
         step("Ordering the server");
         let data = user_data(&host_private, &host_public);
-        let new = NewServer { name: &o.name, size: &o.size, place: &o.place, user_data: &data, ssh_key: &ssh_key, firewall: &firewall, image: image.map(|i| i.id.as_str()) };
+        let new = NewServer { name: &o.name, size: &o.size, place: &o.place, user_data: &data, ssh_key: &ssh_key, firewall: &firewall, image: image.map(|i| i.id.as_str()), pause: offers.is_ok_and(|f| f.pauses == Pauses::Choice).then_some(o.pause) };
         match api.create(&new) {
             Ok(found) => Ok(found),
             // No answer isn't a no.
@@ -508,9 +534,13 @@ impl Cloud {
             std::thread::sleep(Duration::from_secs(3));
         };
         self.on(p, name, |k| k.ip = Some(ip.clone()))?;
+        let gated = p == Provider::Instabox;
+        if gated {
+            self.through_gate(&api, name, &ip, step)?;
+        }
         self.write_ssh()?;
         let mut last;
-        loop {
+        while !gated {
             // Its own first setup has to be over: it writes SSH's keys and uses apt.
             match self.ssh(&ip, "cloud-init status --wait >/dev/null 2>&1; true") {
                 Ok(_) => break,
@@ -521,10 +551,10 @@ impl Cloud {
             }
             std::thread::sleep(Duration::from_secs(2));
         }
-        if self.on(p, name, |k| !k.own_key)? {
+        if !gated && self.on(p, name, |k| !k.own_key)? {
             self.own_host_key(p, name, &ip)?;
         }
-        let machine = Machine { name: Some(name.into()), host: Some(format!("root@{ip}")), ..Machine::default() }.checked()?;
+        let machine = Machine { name: Some(name.into()), host: Some(if gated { ip.clone() } else { format!("root@{ip}") }), ..Machine::default() }.checked()?;
         let mut tries = 1;
         let mut done = loop {
             match winfer_os::install_with(&machine, Some(&self.dir.join("bin")), step) {
@@ -545,9 +575,58 @@ impl Cloud {
         Ok(done)
     }
 
+    /// At instabox: gets a way in, and puts WinferOS's image on the machine if it isn't there.
+    fn through_gate(&self, api: &Api, name: &str, id: &str, step: &mut dyn FnMut(&str)) -> Result<(), String> {
+        api.wake(id)?;
+        let public = self.key()?;
+        let gate = api.gate(id, &public)?;
+        self.on(api.provider, name, |k| k.gate = Some(gate))?;
+        self.write_ssh()?;
+        const THERE: &str = "grep -qx IMAGE_ID=winfer-os /etc/os-release && echo there || echo not";
+        if self.ssh_sure(id, THERE)?.trim() == "there" {
+            return Ok(());
+        }
+        step("Putting WinferOS on it");
+        let (version, url) = self.release()?;
+        // Comes from outside and goes into a command line there.
+        let fine = |s: &str, more: &[u8]| s.bytes().all(|b| b.is_ascii_alphanumeric() || more.contains(&b));
+        if !fine(&version, b".-") {
+            return Err("WinferOS's version makes no sense.".into());
+        }
+        let args = [version.as_str(), &url, public.trim()].map(|a| quoted(Path::new(a))).join(" ");
+        self.ssh_with(id, &format!("bash -s -- {args}"), Some(INSTABOX))?;
+        // It restarts, which takes up to a minute.
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            match self.ssh(id, THERE) {
+                Ok(s) if s.trim() == "there" => return Ok(()),
+                _ if Instant::now() < deadline => {}
+                Ok(_) => return Err("The server still has the system it came with.".into()),
+                Err(e) => return Err(format!("The server didn't come back with WinferOS: {e}")),
+            }
+        }
+    }
+
+    /// Wakes a server that has paused. Blocks until it's running.
+    pub fn wake(&self, p: Provider, name: &str) -> Result<(), String> {
+        if p != Provider::Instabox {
+            return Err(format!("Servers at {} don't pause.", p.name()));
+        }
+        let api = self.api(p)?;
+        let server = api.servers()?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
+        Ok(api.wake(&server.id)?)
+    }
+
     /// For the user's own terminal.
     pub fn ssh_command(&self, ip: &str) -> String {
-        format!("ssh -F {} agent@{ip}", quoted(&self.dir.join("ssh_config")))
+        // Who logs in at a gate is in SSH's settings.
+        let user = if self.gated(ip) { "" } else { "agent@" };
+        format!("ssh -F {} {user}{ip}", quoted(&self.dir.join("ssh_config")))
+    }
+
+    fn gated(&self, ip: &str) -> bool {
+        self.config.lock().servers.iter().any(|k| k.ip.as_deref() == Some(ip) && k.gate.is_some())
     }
 
     /// Its first host key came through the provider's API, and any program on the server can ask for it
@@ -630,11 +709,19 @@ impl Cloud {
         let _files = self.files.lock();
         let bin = self.dir.join("bin");
         private_dir(&bin).map_err(|e| format!("Couldn't write SSH's settings: {e}"))?;
-        let known: String = self.config.lock().servers.iter().filter_map(|k| Some((k.ip.as_ref()?, &k.host_keys))).flat_map(|(ip, keys)| {
+        let mut known: String = self.config.lock().servers.iter().filter_map(|k| Some((k.ip.as_ref()?, &k.host_keys))).flat_map(|(ip, keys)| {
             keys.iter().map(move |k| format!("{ip} {}\n", k.split_whitespace().take(2).collect::<Vec<_>>().join(" ")))
         }).collect();
+        let mut gates = String::new();
+        for (ip, g) in self.config.lock().servers.iter().filter_map(|k| Some((k.ip.as_ref()?, k.gate.as_ref()?))) {
+            gates.push_str(&format!("Host {ip}\n  HostName {}\n  Port {}\n  User {}\n", g.host, g.port, g.login));
+            let line = format!("@cert-authority [{}]:{} {}\n", g.host, g.port, g.authority);
+            if !known.contains(&line) {
+                known.push_str(&line);
+            }
+        }
         let file = |name: &str| format!("\"{}\"", self.dir.join(name).display());
-        let config = format!(
+        let config = gates + &format!(
             "Host *\n  IdentityFile {}\n  IdentitiesOnly yes\n  IdentityAgent none\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  ConnectionAttempts 3\n  ServerAliveInterval 10\n  ServerAliveCountMax 6\n",
             file("key"), file("known_hosts"),
         );
@@ -667,10 +754,22 @@ impl Cloud {
 
     /// Runs a command as root on a server; what it printed.
     fn ssh(&self, ip: &str, command: &str) -> Result<String, String> {
+        self.ssh_with(ip, command, None)
+    }
+
+    /// The same, with something to read for it.
+    fn ssh_with(&self, ip: &str, command: &str, input: Option<&'static str>) -> Result<String, String> {
+        // A gate lets nobody in as root.
+        let (to, command) = if self.gated(ip) { (ip.to_string(), format!("sudo -n sh -c {}", quoted(Path::new(command)))) } else { (format!("root@{ip}"), command.to_string()) };
         let mut cmd = Command::new("/usr/bin/ssh");
         no_window(&mut cmd);
-        cmd.arg("-F").arg(self.dir.join("ssh_config")).args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", &format!("root@{ip}"), command]).stdin(Stdio::null());
-        let out = cmd.output().map_err(|e| format!("Couldn't start ssh: {e}"))?;
+        cmd.arg("-F").arg(self.dir.join("ssh_config")).args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", &to, &command]).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("Couldn't start ssh: {e}"))?;
+        if let (Some(text), Some(mut pipe)) = (input, child.stdin.take()) {
+            // Beside reading what it says, or both could wait for each other.
+            std::thread::spawn(move || std::io::Write::write_all(&mut pipe, text.as_bytes()));
+        }
+        let out = child.wait_with_output().map_err(|e| format!("Couldn't run ssh: {e}"))?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }
@@ -747,7 +846,7 @@ mod tests {
         json!({"id": 7, "name": name, "labels": {"winfer": "abc"}, "status": "running", "server_type": {"name": "cx"}, "public_net": {"ipv4": {"ip": "1.2.3.4"}}})
     }
 
-    /// Orders a real server, sets it up and deletes it: a few cents. `CLOUD_LIVE=hetzner|vultr`, the
+    /// Orders a real server, sets it up and deletes it: a few cents. `CLOUD_LIVE=hetzner|vultr|instabox`, the
     /// key in `CLOUD_KEY`, optionally `CLOUD_SIZE`.
     #[test]
     #[ignore = "costs money"]
@@ -769,7 +868,17 @@ mod tests {
             say(&own);
             let out = Command::new("/bin/sh").args(["-c", &format!("{} 'id -un; sudo -n id -un; cat ~/.ssh/authorized_keys | wc -l'", c.ssh_command(&ip))]).output().map_err(|e| e.to_string())?;
             say(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
-            c.set_up(p, &order.name, &mut |s| say(s)).map(|_| own)
+            c.set_up(p, &order.name, &mut |s| say(s))?;
+            if p == Provider::Instabox {
+                c.api(p)?.call("POST", &format!("machines/{ip}/suspend"), Some(&json!({})))?;
+                while c.servers(p)?.iter().any(|s| s.running) {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                say("Paused");
+                c.wake(p, &order.name)?;
+                say(&format!("Awake: {}", c.ssh(&ip, "runuser -u agent -- env XDG_RUNTIME_DIR=/run/user/$(id -u agent) systemctl --user is-active winferd; uptime -p")?));
+            }
+            Ok(own)
         });
         say(&format!("deleting: {:?}", c.delete(p, &order.name)));
         let left = c.servers(p).unwrap();
@@ -804,13 +913,31 @@ mod tests {
     fn a_quote_says_what_and_how_much() {
         let (c, dir) = cloud(server(shop(json!([]))).0);
         let (order, about) = c.quote(Provider::Hetzner, " Box ", None, None).unwrap();
-        assert_eq!(order, Order { provider: Provider::Hetzner, name: "box".into(), size: "cx".into(), place: "fsn1".into(), monthly: 6.53 });
+        assert_eq!(order, Order { provider: Provider::Hetzner, name: "box".into(), size: "cx".into(), place: "fsn1".into(), monthly: 6.53, pause: false });
         assert!(about.contains("box at Hetzner in Falkenstein, DE") && about.contains("€6.53 a month"), "{about}");
         for bad in ["", "a b", "-x", "x-", "a;b"] {
             assert!(c.quote(Provider::Hetzner, bad, None, None).is_err(), "{bad}");
         }
         assert!(c.quote(Provider::Vultr, "box", None, None).unwrap_err().contains("isn't connected"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_quote_says_when_a_server_pauses() {
+        let quote = |tier: &'static str, pause: bool| {
+            let (base, _) = server(move |_, path| (200, if path == "orgs" { json!({"orgs": [{"tier": tier, "allowedSpecs": [{"vcpus": 4, "memMiB": 8192, "persistentDiskGiB": 20}]}]}) } else { json!({"machines": []}) }));
+            let (c, dir) = cloud(base);
+            c.connect(Provider::Instabox, "key").unwrap();
+            let got = c.quote_facts(Provider::Instabox, "box", None, None, pause).unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            (got.0.pause, got.2.pauses, got.1)
+        };
+        let (order, shown, about) = quote("free", false);
+        assert!(order && shown && about.contains("free on your plan") && about.contains("2 to 8 hours"), "{about}");
+        let (order, shown, about) = quote("pro", false);
+        assert!(!order && !shown && about.contains("$24.82 a month") && !about.contains("pauses"), "{about}");
+        let (order, shown, about) = quote("pro", true);
+        assert!(order && shown && about.contains("pauses after 30 idle minutes"), "{about}");
     }
 
     #[test]
@@ -927,7 +1054,7 @@ mod tests {
         let mut steps = Vec::new();
         let image = c.image(Provider::Vultr, &mut |s| steps.push(s.to_string())).unwrap().unwrap();
         assert_eq!((image.version.as_str(), steps.last().unwrap().as_str()), ("2.1-5", FETCHING));
-        let order = Order { provider: Provider::Vultr, name: "box".into(), size: "s".into(), place: "fra".into(), monthly: 1.0 };
+        let order = Order { provider: Provider::Vultr, name: "box".into(), size: "s".into(), place: "fra".into(), monthly: 1.0, pause: false };
         c.order(&order, Some(&image), &mut |_| {}).unwrap();
         let sent = |what: &str| asked.lock().unwrap().iter().filter(|(a, _)| a == what).map(|(_, b)| b.clone()).collect::<Vec<_>>();
         let made = &sent("POST instances")[0];
@@ -964,6 +1091,27 @@ mod tests {
             assert_eq!(c.config.lock().servers.len(), arrived as usize);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn ssh_goes_through_a_gate_where_there_is_one() {
+        let (c, dir) = cloud(server(shop(json!([]))).0);
+        let gate = |login: &str| Some(Gate { host: "ssh.x".into(), port: 2222, login: login.into(), authority: "ssh-ed25519 CA".into() });
+        c.save(|s| s.servers.extend([
+            Known { provider: "instabox".into(), name: "a".into(), ip: Some("m_1".into()), gate: gate("ibssh_1"), ..Known::default() },
+            Known { provider: "instabox".into(), name: "b".into(), ip: Some("m_2".into()), gate: gate("ibssh_2"), ..Known::default() },
+            Known { provider: "hetzner".into(), name: "c".into(), ip: Some("1.2.3.4".into()), host_keys: vec!["ssh-ed25519 HK".into()], ..Known::default() },
+        ])).unwrap();
+        c.write_ssh().unwrap();
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        assert_eq!(read("known_hosts"), "1.2.3.4 ssh-ed25519 HK\n@cert-authority [ssh.x]:2222 ssh-ed25519 CA\n");
+        // SSH takes the first value it finds, so what's for one host has to come before what's for all.
+        let config = read("ssh_config");
+        assert!(config.starts_with("Host m_1\n  HostName ssh.x\n  Port 2222\n  User ibssh_1\nHost m_2\n") && config.find("Host m_2") < config.find("Host *"), "{config}");
+        // The login is a secret: it's in no command.
+        assert!(c.ssh_command("m_1").ends_with(" m_1") && c.ssh_command("1.2.3.4").ends_with(" agent@1.2.3.4"));
+        assert!(c.wake(Provider::Hetzner, "c").unwrap_err().contains("don't pause"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

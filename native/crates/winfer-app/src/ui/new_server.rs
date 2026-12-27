@@ -1,4 +1,4 @@
-//! "New server" on Hetzner's and Vultr's pages in Settings: the user picks a name, a location and a
+//! "New server" on the cloud providers' pages in Settings: the user picks a name, a location and a
 //! size, sees what it costs and which sign-ins it gets, and orders it. The order button is the
 //! agreement that agents have to ask for, so nothing else asks again.
 
@@ -6,6 +6,7 @@ use super::*;
 use crate::theme::{SP_5, SP_6, T_MD};
 use crate::ui::kit::{self, Look, Size as BtnSize};
 use super::super::settings_integrations::PAGE;
+use super::super::settings_kit::switch;
 use winfer_core::cloud::api::{Place, Price, Size};
 
 const PLACE_MENU: &str = "new-server-place";
@@ -28,6 +29,8 @@ pub(super) struct NewServer {
     choice: Option<Result<Choice, String>>,
     /// The size and location chosen when it was last asked.
     before: Option<(String, String)>,
+    /// Pause it when it's idle, where that can be chosen.
+    pause: bool,
     logins: Option<Logins>,
     /// Why it can't be ordered (like this).
     problem: Option<String>,
@@ -63,7 +66,7 @@ fn look_up(p: Provider, before: Option<(String, String)>) -> Result<(Choice, Str
     taken.extend(winfer_core::connect::get().into_iter().flat_map(|c| c.peers()).map(|m| m.name));
     let name = free_name(&taken);
     let (size, place) = choice(&offers, before.as_ref().map(|b| b.0.as_str()), before.as_ref().map(|b| b.1.as_str())).ok_or(format!("{} has no servers to offer right now.", p.name()))?;
-    let (os, problem) = match cloud::get().quote_facts(p, &name, Some(&size), Some(&place)) {
+    let (os, problem) = match cloud::get().quote_facts(p, &name, Some(&size), Some(&place), false) {
         Ok((_, _, facts)) => (facts.os, None),
         Err(e) => (cloud::get().newest_os()(), Some(e)),
     };
@@ -97,7 +100,7 @@ impl Root {
         .detach();
         name.read(cx).focus_handle(cx).focus(window, cx);
         self.cloud.opened += 1;
-        self.cloud.new = Some(NewServer { p, serial: self.cloud.opened, name, choice: None, before: None, logins: None, problem: None, ordering: false });
+        self.cloud.new = Some(NewServer { p, serial: self.cloud.opened, name, choice: None, before: None, pause: false, logins: None, problem: None, ordering: false });
         cx.notify();
     }
 
@@ -177,13 +180,13 @@ impl Root {
         let Some(d) = self.cloud.new.as_mut() else { return };
         let Some(Ok(at)) = d.choice.as_ref().filter(|_| d.logins.is_some() && !d.ordering) else { return };
         let Ok((_, _, seen)) = at.offers.find(&at.size, &at.place) else { return };
-        let (p, serial, size, place, seen) = (d.p, d.serial, at.size.clone(), at.place.clone(), seen.monthly);
+        let (p, serial, size, place, seen, pause) = (d.p, d.serial, at.size.clone(), at.place.clone(), seen.monthly, d.pause);
         let name = d.name.read(cx).value().to_string();
         d.ordering = true;
         d.problem = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let quote = crate::backend::background(move || cloud::get().quote_facts(p, &name, Some(&size), Some(&place)))
+            let quote = crate::backend::background(move || cloud::get().quote_facts(p, &name, Some(&size), Some(&place), pause))
                 .await
                 .unwrap_or_else(|_| Err("winfer couldn't look that up.".into()));
             let _ = this.update_in(cx, |this, window, cx| {
@@ -235,7 +238,7 @@ impl Root {
         };
         let body = div().flex().flex_col().gap(SP_5).p(px(16.0));
         let mut order = "Order".to_string();
-        let mut per_hour = String::new();
+        let (mut per_hour, mut free) = (String::new(), false);
         let mut ready = !d.ordering && !d.name.read(cx).value().trim().is_empty();
         let body = match &d.choice {
             None => {
@@ -253,14 +256,22 @@ impl Root {
                 let places: Vec<&Place> = o.places.iter().filter(|l| o.sizes.iter().any(|s| s.price(&l.id).is_some())).collect();
                 let here = places.iter().find(|l| l.id == at.place).map_or(at.place.clone(), |l| l.label.clone());
                 let options = places.iter().map(|l| (l.id.clone(), l.label.clone())).collect();
-                let place = self.select_button_flex(PLACE_MENU, here, options, 300.0, false, c, cx, |this, id, cx| this.pick_server(None, Some(&id), cx));
+                let place = if places.len() == 1 {
+                    div().h(px(28.0)).flex().items_center().text_size(T_SM).text_color(c.fg).child(here).into_any_element()
+                } else {
+                    self.select_button_flex(PLACE_MENU, here, options, 300.0, false, c, cx, |this, id, cx| this.pick_server(None, Some(&id), cx))
+                };
                 // Not a whole number of rows, so that a longer list shows there's more.
                 let mut sizes = div().id("new-server-sizes").max_h(px(190.0)).overflow_y_scroll().rounded(R_MD).border_1().border_color(c.border_strong).p(px(3.0)).flex().flex_col();
                 for (s, price) in o.sizes.iter().filter_map(|s| Some((s, s.price(&at.place)?))) {
                     let (id, on) = (s.id.clone(), s.id == at.size);
-                    if on {
-                        per_hour = format!("{} an hour, {}", o.money(price.hourly, 4), if o.taxed { "with tax" } else { "plus tax" });
-                        order = format!("Order for {}/month", o.money(price.monthly, 2).trim_end_matches(".00"));
+                    let month = o.money(price.monthly, 2);
+                    if on && server_card::free(&month) {
+                        (free, order) = (true, "Create for free".into());
+                    } else if on {
+                        let running = if o.pauses == Pauses::Never { "" } else { " while it runs" };
+                        per_hour = format!("{} an hour{running}, {}", o.money(price.hourly, 4), if o.taxed { "with tax" } else { "plus tax" });
+                        order = format!("Order for {}/month", month.trim_end_matches(".00"));
                     }
                     sizes = sizes.child(
                         div().id(SharedString::from(format!("new-server-size-{id}"))).h(px(28.0)).flex_shrink_0().px(SP_4).flex().items_center().gap(SP_4).rounded(px(5.0)).text_size(T_SM).cursor_pointer()
@@ -271,7 +282,7 @@ impl Root {
                             .child(div().size(px(12.0)).flex_shrink_0().when(on, |d| d.child(Icon::new(IconName::Check).size(px(12.0)).text_color(c.accent))))
                             .child(div().flex_1().min_w_0().truncate().child(s.label()))
                             .child(div().flex_shrink_0().text_color(c.subtle).child(s.id.clone()))
-                            .child(div().w(px(76.0)).flex_shrink_0().flex().justify_end().child(o.money(price.monthly, 2))),
+                            .child(div().w(px(76.0)).flex_shrink_0().flex().justify_end().child(if server_card::free(&month) { "Free".into() } else { month })),
                     );
                 }
                 let connect_on = winfer_core::connect::get().is_some_and(|c| c.status().enabled);
@@ -281,13 +292,29 @@ impl Root {
                     None => "Looking for them…".into_any_element(),
                     Some(l) => server_card::sign_ins(c, &l.names(), true),
                 };
+                let pause = d.pause;
+                let pausing = (o.pauses == Pauses::Choice).then(|| {
+                    div().id("new-server-pause").min_h(px(28.0)).flex().items_center().gap(SP_4).text_size(T_SM).cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(d) = this.cloud.new.as_mut().filter(|d| !d.ordering) {
+                                d.pause = !d.pause;
+                                cx.notify();
+                            }
+                        }))
+                        .child(switch(c, pause))
+                        .child(div().flex_1().min_w_0().text_color(if pause { c.fg } else { c.muted }).child(if pause { server_card::pausing(false) } else { "Off: it's always on" }))
+                        .into_any_element()
+                });
+                let always = (o.pauses == Pauses::Always).then(|| fact("Pauses", server_card::pausing(free).into_any_element()));
                 body.child(line("Name", field(c, 300.0).w_full().child(Input::new(&d.name).appearance(false).text_size(T_SM)).into_any_element()))
                     .child(line("Location", place))
                     .child(line("Size", sizes.into_any_element()))
+                    .children(pausing.map(|p| line("Pause", p)))
                     .child(div().flex().flex_col().gap(px(5.0)).pt(SP_3)
                         .child(fact("Gets", gets.into_any_element()))
                         .child(fact("Sign-ins", sign_ins))
-                        .child(fact("Billing", server_card::billing(Some(d.p)))))
+                        .children(always)
+                        .child(fact("Billing", server_card::billing(Some(d.p), free))))
             }
         };
         let body = body.children(d.problem.clone().map(|e| banner(c.danger, IconName::CircleX, e)));
@@ -316,10 +343,10 @@ impl Root {
         )
     }
 
-    /// Development aid (`WINFER_NATIVE_LAYER=new-server:vultr`): the dialog with made-up offers, or
-    /// `asking` for them (`new-server-asking:vultr`).
+    /// Development aid (`WINFER_NATIVE_LAYER=new-server:vultr`): the dialog with made-up offers, those
+    /// of a `free` plan (`new-server-free:instabox`), or `asking` for them (`new-server-asking:vultr`).
     #[cfg(debug_assertions)]
-    pub(in crate::ui) fn new_server_demo(&mut self, p: Provider, asking: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn new_server_demo(&mut self, p: Provider, asking: bool, free: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.new_server_from_anywhere(p, window, cx);
         self.show_new_server(p, window, cx);
         if asking {
@@ -327,12 +354,20 @@ impl Root {
         }
         let places = [("fsn1", "Falkenstein"), ("nbg1", "Nuremberg"), ("hel1", "Helsinki"), ("ash", "Ashburn, VA"), ("sin", "Singapore")];
         let sizes = [("cx23", 2, 4, 40, 4.15), ("cx33", 4, 8, 80, 6.53), ("cpx22", 2, 4, 80, 9.51), ("cx43", 8, 16, 160, 11.29), ("cpx32", 4, 8, 160, 16.65), ("cx53", 16, 32, 320, 20.81), ("cpx42", 8, 16, 320, 29.74), ("ccx23", 4, 16, 160, 37.0), ("cpx62", 16, 32, 640, 59.49)];
-        let offers = Offers {
+        let mut offers = Offers {
             places: places.map(|(id, label)| Place { id: id.into(), label: label.into() }).into(),
             sizes: sizes.map(|(id, cores, memory_gb, disk_gb, monthly)| Size { id: id.into(), cores, memory_gb, disk_gb, arm: false, prices: places.iter().map(|l| Price { place: l.0.into(), monthly, hourly: monthly / 730.0 }).collect() }).into(),
-            currency: if p == Provider::Vultr { "USD" } else { "EUR" }.into(),
+            currency: if p == Provider::Hetzner { "EUR" } else { "USD" }.into(),
             taxed: p == Provider::Hetzner,
+            pauses: Pauses::Never,
         };
+        if p == Provider::Instabox {
+            offers.places = vec![Place { id: "auto".into(), label: "Chosen by instabox".into() }];
+            offers.pauses = if free { Pauses::Always } else { Pauses::Choice };
+            offers.sizes = [(2, 4, 12.41), (4, 8, 24.82), (8, 16, 49.64)].into_iter().skip(free as usize).take(if free { 1 } else { 3 })
+                .map(|(cores, memory_gb, monthly)| (cores, memory_gb, if free { 0.0 } else { monthly }))
+                .map(|(cores, memory_gb, monthly)| Size { id: format!("{cores}x{memory_gb}"), cores, memory_gb, disk_gb: 20, arm: false, prices: vec![Price { place: "auto".into(), monthly, hourly: monthly / 730.0 }] }).collect();
+        }
         let Some((size, place)) = choice(&offers, None, None) else { return };
         let problem = (p == Provider::Vultr).then(|| "There's a machine named agents already.".to_string());
         let Some(d) = self.cloud.new.as_mut() else { return };

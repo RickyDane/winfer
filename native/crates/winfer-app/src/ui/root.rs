@@ -2950,7 +2950,7 @@ impl Render for Root {
                 #[cfg(debug_assertions)]
                 Ok(v) if v.starts_with("new-server") => {
                     let p = v.split_once(':').and_then(|(_, id)| winfer_core::cloud::api::Provider::from_id(id)).unwrap_or(winfer_core::cloud::api::Provider::Hetzner);
-                    self.new_server_demo(p, v.starts_with("new-server-asking"), window, cx);
+                    self.new_server_demo(p, v.starts_with("new-server-asking"), v.starts_with("new-server-free"), window, cx);
                 }
                 Ok("new-menu") => {
                     self.new_menu.open = true;

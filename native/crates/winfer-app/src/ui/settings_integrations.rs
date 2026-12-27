@@ -44,6 +44,7 @@ pub(super) static TEAMS: Logo = LazyLock::new(|| logo_image(include_bytes!("../.
 
 pub(super) static HETZNER: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/hetzner.svg")));
 pub(super) static VULTR: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/vultr.svg")));
+pub(super) static INSTABOX: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/instabox.svg")));
 pub(super) static WINFEROS: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/winferos.svg")));
 
 fn logo_image(svg: &[u8]) -> Arc<Image> {
@@ -114,6 +115,17 @@ static INTEGRATIONS: &[Integration] = &[Integration {
     ],
     health: || super::settings_cloud::health(Provider::Vultr),
     page: |root, c, cx| root.page_cloud(Provider::Vultr, c, cx).into_any_element(),
+}, Integration {
+    id: "instabox",
+    label: "instabox",
+    logo: &INSTABOX,
+    about: "Servers for agents, ordered by you or by them: with WinferOS, paired and signed in.",
+    settings: &[
+        ("instabox", "cloud server vm sandbox hosting winferos api key token free"),
+        ("instabox servers", "cloud vm sandbox new create order delete pause wake ssh"),
+    ],
+    health: || super::settings_cloud::health(Provider::Instabox),
+    page: |root, c, cx| root.page_cloud(Provider::Instabox, c, cx).into_any_element(),
 }];
 
 /// What the settings search finds here: (label, words).

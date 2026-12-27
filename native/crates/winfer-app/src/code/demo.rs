@@ -213,7 +213,7 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
         }
         // A server's setup as its card, in every state: `servers` (asked, under way), `servers-over`
         // (ready, not everything arrived, failed) and `servers-many`.
-        "servers" | "servers-over" | "servers-many" => {
+        "servers" | "servers-instabox" | "servers-over" | "servers-many" => {
             steps.truncate(2);
             steps.push((100, Type("setup a medium sized, cost-efficient vultr machine\r")));
             steps.push((100, Ev(json!({ "type": "turn_start" }))));

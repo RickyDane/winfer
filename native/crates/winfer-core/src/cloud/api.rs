@@ -1,26 +1,31 @@
-//! What winfer asks of Hetzner Cloud (https://docs.hetzner.cloud) and Vultr (https://www.vultr.com/api):
-//! sizes and prices, and servers with an SSH key and a firewall. Everything winfer makes there
-//! carries its tag, and only what carries it is listed or deleted.
+//! What winfer asks of Hetzner Cloud (https://docs.hetzner.cloud), Vultr (https://www.vultr.com/api) and
+//! instabox (https://instabox.sh/docs/api.md): sizes and prices, and servers with an SSH key and a
+//! firewall. Everything winfer makes there carries its tag, and only what carries it is listed or deleted.
+//!
+//! instabox's machines have no address of their own: SSH goes through its gateway ([`Gate`]). They can
+//! pause ([`Pauses`]), and cost nothing on its free plan.
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Hetzner,
     Vultr,
+    Instabox,
 }
 
 impl Provider {
-    pub const ALL: [Self; 2] = [Self::Hetzner, Self::Vultr];
+    pub const ALL: [Self; 3] = [Self::Hetzner, Self::Vultr, Self::Instabox];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Hetzner => "hetzner",
             Self::Vultr => "vultr",
+            Self::Instabox => "instabox",
         }
     }
 
@@ -28,6 +33,7 @@ impl Provider {
         match self {
             Self::Hetzner => "Hetzner",
             Self::Vultr => "Vultr",
+            Self::Instabox => "instabox",
         }
     }
 
@@ -40,6 +46,7 @@ impl Provider {
         match self {
             Self::Hetzner => "https://console.hetzner.com/projects",
             Self::Vultr => "https://my.vultr.com/settings/#settingsapi",
+            Self::Instabox => "https://dashboard.instabox.sh/api-keys",
         }
     }
 
@@ -47,6 +54,7 @@ impl Provider {
         match self {
             Self::Hetzner => "https://api.hetzner.cloud/v1",
             Self::Vultr => "https://api.vultr.com/v2",
+            Self::Instabox => "https://api.instabox.sh/v1",
         }
     }
 }
@@ -93,6 +101,33 @@ pub struct Offers {
     pub currency: String,
     /// Whether prices have the tax in them already.
     pub taxed: bool,
+    pub pauses: Pauses,
+}
+
+/// Whether servers go to sleep when nobody works there; they cost next to nothing then, and are offline
+/// until somebody wakes them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pauses {
+    #[default]
+    Never,
+    /// Whoever orders one decides.
+    Choice,
+    /// The user's plan has it so.
+    Always,
+}
+
+/// How long a server is idle before it pauses: the longest instabox has.
+pub const PAUSE_AFTER: u32 = 1800;
+
+/// The way to a machine that has no address: a server that passes SSH on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Gate {
+    pub host: String,
+    pub port: u16,
+    /// The user name to log in there with, which is the secret: whoever has it gets in.
+    pub login: String,
+    /// Who vouches for the gate's host key.
+    pub authority: String,
 }
 
 impl Offers {
@@ -106,6 +141,9 @@ impl Offers {
 
     /// "€7.13 a month (€0.0114 an hour)"
     pub fn price_text(&self, p: &Price) -> String {
+        if p.monthly == 0.0 {
+            return "nothing".into();
+        }
         format!("{} a month ({} an hour{})", self.money(p.monthly, 2), self.money(p.hourly, 4), if self.taxed { "" } else { ", plus tax" })
     }
 
@@ -144,6 +182,8 @@ pub struct NewServer<'a> {
     pub firewall: &'a str,
     /// One of [`Api::images`] to start from; None: the provider's Debian 13.
     pub image: Option<&'a str>,
+    /// Whether it pauses when idle; None: there's no choice.
+    pub pause: Option<bool>,
 }
 
 /// WinferOS's disk image in the user's account (at Vultr a snapshot).
@@ -203,13 +243,26 @@ impl Api {
         Self { provider, key: "key".into(), base, tag: tag.into() }
     }
 
-    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Fail> {
+    pub(super) fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Fail> {
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(40))).http_status_as_error(false).build().into();
         let (url, auth) = (format!("{}/{path}", self.base), format!("Bearer {}", self.key));
         let name = self.provider.name();
         let sent = match (method, body) {
-            ("POST", Some(body)) => agent.post(&url).header("authorization", &auth).send_json(body),
-            ("DELETE", _) => agent.delete(&url).header("authorization", &auth).call(),
+            ("POST", Some(body)) => {
+                let mut ask = agent.post(&url).header("authorization", &auth);
+                if self.provider == Provider::Instabox {
+                    ask = ask.header("idempotency-key", format!("{:032x}", rand::random::<u128>()));
+                }
+                ask.send_json(body)
+            }
+            ("DELETE", _) => {
+                let mut ask = agent.delete(&url).header("authorization", &auth);
+                if self.provider == Provider::Instabox {
+                    // It wants to hear once more which one.
+                    ask = ask.header("idempotency-key", format!("{:032x}", rand::random::<u128>())).header("x-confirm-delete", path.rsplit('/').next().unwrap_or_default());
+                }
+                ask.call()
+            }
             _ => agent.get(&url).header("authorization", &auth).call(),
         };
         let mut res = sent.map_err(|e| Fail { status: 0, words: format!("Couldn't reach {name}: {e}") })?;
@@ -223,7 +276,8 @@ impl Api {
         Err(Fail { status, words: match status {
             401 => format!("{name} doesn't take this API key ({said})."),
             403 => format!("This API key isn't allowed to do that at {name} ({said})."),
-            429 => format!("{name} says that was too many requests. Try again in a minute."),
+            // instabox also means its plan's limits by that.
+            429 if json["error"]["code"].as_str().is_none_or(|c| c == "rate_limited") => format!("{name} says that was too many requests. Try again in a minute."),
             _ => format!("{name}: {said}"),
         } })
     }
@@ -237,6 +291,7 @@ impl Api {
         match self.provider {
             Provider::Hetzner => Ok(hetzner_offers(&self.call("GET", "server_types?per_page=50", None)?, &self.call("GET", "locations?per_page=50", None)?, &self.call("GET", "pricing", None)?)),
             Provider::Vultr => Ok(vultr_offers(&self.call("GET", "plans?type=vc2&per_page=500", None)?, &self.call("GET", "regions?per_page=500", None)?)),
+            Provider::Instabox => Ok(instabox_offers(&self.call("GET", "orgs", None)?)),
         }
     }
 
@@ -249,16 +304,18 @@ impl Api {
         let (path, key) = match self.provider {
             Provider::Hetzner => (format!("servers?per_page=50&label_selector=winfer%3D{}", self.tag), "servers"),
             Provider::Vultr => (format!("instances?per_page=100&tag={}", self.mark()), "instances"),
+            Provider::Instabox => (format!("machines?limit=100&metadata=winfer%3A{}", self.tag), "machines"),
         };
         let all = self.call("GET", &path, None)?;
         // Checked here, too: nothing without the mark may ever be taken for ours.
-        Ok(list(&all, key).filter(|s| self.ours(s)).map(|s| self.found(s)).collect())
+        Ok(list(&all, key).filter(|s| self.ours(s) && s["state"] != "deleting").map(|s| self.found(s)).collect())
     }
 
     fn ours(&self, s: &Value) -> bool {
         match self.provider {
             Provider::Hetzner => s["labels"]["winfer"] == self.tag.as_str(),
             Provider::Vultr => list(s, "tags").any(|t| t == self.mark().as_str()),
+            Provider::Instabox => s["metadata"]["winfer"] == self.tag.as_str(),
         }
     }
 
@@ -281,12 +338,23 @@ impl Api {
                 size: text(&s["plan"]),
                 place: text(&s["region"]),
             },
+            // Its id is what SSH's settings know it by.
+            Provider::Instabox => Found {
+                id: text(&s["id"]),
+                name: text(&s["name"]),
+                // (Ends up on SSH's command line.)
+                ip: ip(&s["id"]).filter(|id| id.starts_with("m_") && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')),
+                running: matches!(s["state"].as_str(), Some("running" | "creating" | "starting" | "resuming")),
+                size: instabox_size(&s["spec"]),
+                place: INSTABOX_PLACE.into(),
+            },
         }
     }
 
     /// The id of our SSH key there, made if it's missing.
     pub fn ssh_key(&self, public: &str) -> Result<String, Fail> {
         let (path, field, name) = match self.provider {
+            Provider::Instabox => return Ok(String::new()),
             Provider::Hetzner => (format!("ssh_keys?name={}", self.mark()), "public_key", self.mark()),
             Provider::Vultr => ("ssh-keys?per_page=500".into(), "ssh_key", self.mark()),
         };
@@ -298,7 +366,7 @@ impl Api {
         }
         let made = match self.provider {
             Provider::Hetzner => self.call("POST", "ssh_keys", Some(&json!({"name": name, "public_key": public.trim(), "labels": {"winfer": self.tag}})))?,
-            Provider::Vultr => self.call("POST", "ssh-keys", Some(&json!({"name": name, "ssh_key": public.trim()})))?,
+            _ => self.call("POST", "ssh-keys", Some(&json!({"name": name, "ssh_key": public.trim()})))?,
         };
         Ok(text(&made["ssh_key"]["id"]))
     }
@@ -306,6 +374,10 @@ impl Api {
     /// The id of a firewall that lets SSH in and nothing else, made if it's missing.
     pub fn firewall(&self) -> Result<String, Fail> {
         let name = self.mark();
+        if self.provider == Provider::Instabox {
+            // Nothing gets in there but what its gate passes on.
+            return Ok(String::new());
+        }
         if self.provider == Provider::Hetzner {
             let there = self.call("GET", &format!("firewalls?name={name}"), None)?;
             if let Some(f) = list(&there, "firewalls").find(|f| f["name"] == name.as_str()) {
@@ -378,6 +450,17 @@ impl Api {
                     "firewall_group_id": s.firewall, "user_data": data, "tags": [self.mark()], "backups": "disabled",
                 })))?["instance"].clone()
             }
+            Provider::Instabox => {
+                let (cores, memory) = s.size.split_once('x').and_then(|(c, m)| Some((c.parse::<u64>().ok()?, m.parse::<u64>().ok()?))).ok_or(Fail { status: 404, words: format!("There's no size “{}”.", s.size) })?;
+                // Without room it says no at once, instead of making one that fails. Logins go with winfer's own
+                // way of sending them, not through instabox's vault.
+                let mut ask = json!({"name": s.name, "templateId": "agent-browser", "guestUser": "agent", "vcpus": cores, "memMiB": memory * 1024, "metadata": {"winfer": self.tag}, "vault": false, "secrets": [], "failFast": true});
+                if let Some(pause) = s.pause {
+                    ask["autoSuspendAfterSeconds"] = json!(if pause { PAUSE_AFTER } else { 0 });
+                }
+                let made = self.call("POST", "machines", Some(&ask))?;
+                json!({"id": made["machineId"], "name": s.name, "state": "creating", "spec": {"vcpus": cores, "memMiB": memory * 1024}})
+            }
         };
         Ok(self.found(&made))
     }
@@ -387,12 +470,13 @@ impl Api {
         let (path, key) = match self.provider {
             Provider::Hetzner => (format!("servers/{id}"), "server"),
             Provider::Vultr => (format!("instances/{id}"), "instance"),
+            Provider::Instabox => (format!("machines/{id}"), ""),
         };
         let there = match self.call("GET", &path, None) {
             Err(f) if f.status == 404 => return Ok(()),
             other => other?,
         };
-        if !self.ours(&there[key]) {
+        if !self.ours(if key.is_empty() { &there } else { &there[key] }) {
             return Err(Fail { status: 403, words: format!("That server at {} wasn't made by this winfer, so winfer leaves it alone.", self.provider.name()) });
         }
         match self.call("DELETE", &path, None) {
@@ -401,10 +485,57 @@ impl Api {
         }
     }
 
+    /// Gets a machine of instabox's going, whether it's paused, stopped or still being made, and waits
+    /// until it is.
+    pub fn wake(&self, id: &str) -> Result<(), Fail> {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut asked = false;
+        loop {
+            let there = self.call("GET", &format!("machines/{id}"), None)?;
+            let how = match there["state"].as_str().unwrap_or_default() {
+                "running" if there["runtime"]["ready"] == true => return Ok(()),
+                "suspended" => Some("resume"),
+                "stopped" => Some("start"),
+                "error" | "deleting" => return Err(Fail { status: 409, words: format!("instabox couldn't start it. Look at {}.", self.provider.console().trim_end_matches("/api-keys")) }),
+                _ => None,
+            };
+            if let Some(how) = how.filter(|_| !asked) {
+                match self.call("POST", &format!("machines/{id}/{how}"), Some(&json!({}))) {
+                    Ok(_) => asked = true,
+                    // It's still busy with something.
+                    Err(f) if f.status == 409 && Instant::now() < deadline && !f.words.contains("cool") => {}
+                    Err(f) => return Err(f),
+                }
+            }
+            if Instant::now() > deadline {
+                return Err(Fail { status: 0, words: "It didn't start within 3 minutes.".into() });
+            }
+            std::thread::sleep(Duration::from_millis(if cfg!(test) { 1 } else { 1500 }));
+        }
+    }
+
+    /// A new way in, for as long as the machine is there; earlier ones end. `public`: any SSH key, for
+    /// instabox to say who vouches for its gate.
+    pub fn gate(&self, id: &str, public: &str) -> Result<Gate, Fail> {
+        let way = self.call("POST", &format!("machines/{id}/connections"), Some(&json!({"publicKey": public.trim(), "ttlSeconds": 60})))?;
+        let authority = way["hostTrust"]["publicKey"].as_str().filter(|k| k.starts_with("ssh-") && !k.contains('\n')).ok_or(Fail { status: 500, words: "instabox didn't say how to recognize its gate.".into() })?;
+        self.call("DELETE", &format!("machines/{id}/ssh-tokens"), None)?;
+        let token = self.call("POST", &format!("machines/{id}/ssh-tokens"), Some(&json!({"name": "winfer", "noExpiry": true})))?;
+        // Both end up in SSH's settings, where a space or a line break would mean something.
+        let word = |v: &Value| v.as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))).map(str::to_string);
+        let (host, login, port) = (word(&token["host"]), word(&token["token"]), token["port"].as_u64().and_then(|p| u16::try_from(p).ok()));
+        match (host, login, port) {
+            // The key has to be the one of the host that's logged in to.
+            (Some(host), Some(login), Some(port)) if way["host"] == host.as_str() => Ok(Gate { host, port, login, authority: authority.split_whitespace().take(2).collect::<Vec<_>>().join(" ") }),
+            _ => Err(Fail { status: 500, words: "instabox gave no login that winfer understands.".into() }),
+        }
+    }
+
     /// Takes our key and firewall out again, once no server needs them. False if one is still in use.
     pub fn tidy(&self) -> Result<bool, Fail> {
         let name = self.mark();
         let (keys, field) = match self.provider {
+            Provider::Instabox => return Ok(true),
             Provider::Hetzner => ("ssh_keys", "name"),
             Provider::Vultr => ("ssh-keys", "description"),
         };
@@ -464,7 +595,7 @@ fn hetzner_offers(types: &Value, locations: &Value, pricing: &Value) -> Offers {
         }
     }).collect());
     let places = list(locations, "locations").map(|l| Place { id: text(&l["name"]), label: format!("{}, {}", text(&l["city"]), text(&l["country"])) }).collect();
-    Offers { places: places_with(places, &sizes), sizes, currency: pricing["currency"].as_str().unwrap_or("EUR").into(), taxed: true }
+    Offers { places: places_with(places, &sizes), sizes, currency: pricing["currency"].as_str().unwrap_or("EUR").into(), taxed: true, pauses: Pauses::Never }
 }
 
 fn vultr_offers(plans: &Value, regions: &Value) -> Offers {
@@ -481,7 +612,31 @@ fn vultr_offers(plans: &Value, regions: &Value) -> Offers {
         }).collect(),
     }).collect());
     let places = list(regions, "regions").map(|r| Place { id: text(&r["id"]), label: format!("{}, {}", text(&r["city"]), text(&r["country"])) }).collect();
-    Offers { places: places_with(places, &sizes), sizes, currency: "USD".into(), taxed: false }
+    Offers { places: places_with(places, &sizes), sizes, currency: "USD".into(), taxed: false, pauses: Pauses::Never }
+}
+
+/// instabox decides where a machine is.
+const INSTABOX_PLACE: &str = "auto";
+/// What running costs, in dollars an hour for a core and a GB of memory: https://instabox.sh/docs/pricing.md,
+/// as its API doesn't say. Disks are within what the plans include.
+const INSTABOX_CORE: f64 = 0.004;
+const INSTABOX_GB: f64 = 0.00225;
+
+fn instabox_size(spec: &Value) -> String {
+    format!("{}x{}", number(&spec["vcpus"]), number(&spec["memMiB"]) as u64 / 1024)
+}
+
+/// A key belongs to one workspace, whose plan says which sizes there are.
+fn instabox_offers(orgs: &Value) -> Offers {
+    let org = list(orgs, "orgs").next().unwrap_or(&Value::Null);
+    let free = org["tier"] == "free";
+    let sizes = by_price(list(org, "allowedSpecs").map(|s| {
+        let (cores, memory_gb) = (number(&s["vcpus"]) as u64, number(&s["memMiB"]) as u64 / 1024);
+        let hourly = if free { 0.0 } else { cores as f64 * INSTABOX_CORE + memory_gb as f64 * INSTABOX_GB };
+        Size { id: instabox_size(s), cores, memory_gb, disk_gb: number(&s["persistentDiskGiB"]) as u64, arm: false, prices: vec![Price { place: INSTABOX_PLACE.into(), monthly: hourly * 730.0, hourly }] }
+    }).collect());
+    let places = vec![Place { id: INSTABOX_PLACE.into(), label: "Chosen by instabox".into() }];
+    Offers { places, sizes, currency: "USD".into(), taxed: false, pauses: if free { Pauses::Always } else { Pauses::Choice } }
 }
 
 #[cfg(test)]
@@ -559,7 +714,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_server_without_our_mark_is_neither_listed_nor_deleted() {
-        for provider in Provider::ALL {
+        for provider in [Provider::Hetzner, Provider::Vultr] {
             let (base, asked) = server(move |method, path| match (method, path) {
                 ("DELETE", _) => (204, Value::Null),
                 (_, p) if p.ends_with("/1") => (200, json!({"server": {"id": 1, "labels": {"winfer": "abc"}}, "instance": {"id": "1", "tags": ["winfer-abc"]}})),
@@ -579,6 +734,79 @@ pub(super) mod tests {
             assert_eq!(api.delete("1"), Ok(()));
             assert!(asked.lock().unwrap().last().unwrap().0.starts_with("DELETE"));
         }
+    }
+
+    #[test]
+    fn instaboxs_machines_are_ours_by_their_label_and_say_whether_they_run() {
+        let machine = |id: &str, name: &str, state: &str, tag: &str| json!({"id": id, "name": name, "state": state, "runtime": {"ready": true}, "spec": {"vcpus": 4, "memMiB": 8192}, "metadata": {"winfer": tag}});
+        let all = json!({"machines": [machine("m_1", "a", "running", "abc"), machine("m_2", "b", "suspended", "abc"), machine("m_3", "c", "deleting", "abc"), machine("m_4", "d", "running", "other"), machine("-oProxyCommand=x", "e", "running", "abc")]});
+        let (base, asked) = server(move |method, path| match (method, path) {
+            ("GET", "machines/m_1") => (200, machine("m_1", "a", "running", "abc")),
+            ("GET", "machines/m_4") => (200, machine("m_4", "d", "running", "other")),
+            ("GET", _) => (200, all.clone()),
+            _ => (202, json!({"id": "op_1"})),
+        });
+        let api = Api::at(Provider::Instabox, base, "abc");
+        let found: Vec<_> = api.servers().unwrap().into_iter().map(|f| (f.name, f.ip, f.running, f.size)).collect();
+        let one = |name: &str, ip: Option<&str>, running| (name.to_string(), ip.map(str::to_string), running, "4x8".to_string());
+        assert_eq!(found, [one("a", Some("m_1"), true), one("b", Some("m_2"), false), one("e", None, true)]);
+        assert!(api.delete("m_4").unwrap_err().words.contains("leaves it alone"));
+        assert_eq!((api.delete("m_1"), api.wake("m_1")), (Ok(()), Ok(())));
+        assert_eq!(asked.lock().unwrap().iter().filter(|(a, _)| !a.starts_with("GET")).map(|(a, _)| a.as_str()).collect::<Vec<_>>(), ["DELETE machines/m_1"]);
+    }
+
+    #[test]
+    fn a_paused_machine_is_resumed_and_waited_for() {
+        let looks = Arc::new(Mutex::new(vec!["running", "resuming", "suspended"]));
+        let (base, asked) = server(move |method, _| match method {
+            "GET" => (200, json!({"state": looks.lock().unwrap().pop().unwrap(), "runtime": {"ready": true}})),
+            _ => (202, json!({})),
+        });
+        assert_eq!(Api::at(Provider::Instabox, base, "x").wake("m_1"), Ok(()));
+        assert_eq!(asked.lock().unwrap().iter().filter(|(a, _)| a.starts_with("POST")).map(|(a, _)| a.as_str()).collect::<Vec<_>>(), ["POST machines/m_1/resume"]);
+        let (base, _) = server(|method, _| if method == "GET" { (200, json!({"state": "suspended"})) } else { (409, json!({"error": {"code": "machine_cooldown", "message": "the machine is cooling down for 12 minutes"}})) });
+        assert!(Api::at(Provider::Instabox, base, "x").wake("m_1").unwrap_err().words.contains("12 minutes"));
+    }
+
+    #[test]
+    fn instaboxs_plan_says_what_there_is_and_whether_it_pauses() {
+        let orgs = |tier: &str| json!({"orgs": [{"tier": tier, "allowedSpecs": [{"vcpus": 4, "memMiB": 8192, "persistentDiskGiB": 20}, {"vcpus": 2, "memMiB": 4096, "persistentDiskGiB": 20}]}]});
+        let free = instabox_offers(&orgs("free"));
+        assert_eq!((free.pauses, free.sizes[0].prices[0].monthly, free.price_text(&free.sizes[0].prices[0]).as_str()), (Pauses::Always, 0.0, "nothing"));
+        let pro = instabox_offers(&orgs("pro"));
+        assert_eq!((pro.pauses, pro.sizes[0].id.as_str(), pro.money(pro.sizes[0].prices[0].monthly, 2).as_str(), pro.money(pro.sizes[1].prices[0].monthly, 2).as_str()), (Pauses::Choice, "2x4", "$12.41", "$24.82"));
+    }
+
+    #[test]
+    fn only_a_plan_with_a_choice_is_told_whether_to_pause() {
+        let (base, asked) = server(|_, _| (202, json!({"machineId": "m_9"})));
+        let api = Api::at(Provider::Instabox, base, "abc");
+        for pause in [None, Some(true), Some(false)] {
+            let made = api.create(&NewServer { name: "box", size: "4x8", place: "auto", user_data: "", ssh_key: "", firewall: "", image: None, pause }).unwrap();
+            assert_eq!((made.ip.as_deref(), made.size.as_str()), (Some("m_9"), "4x8"));
+        }
+        let sent: Vec<_> = asked.lock().unwrap().iter().map(|(_, b)| b["autoSuspendAfterSeconds"].clone()).collect();
+        assert_eq!(sent, [Value::Null, json!(1800), json!(0)]);
+        assert_eq!(asked.lock().unwrap()[0].1["metadata"]["winfer"], "abc");
+    }
+
+    #[test]
+    fn a_gate_is_taken_only_with_the_key_of_its_own_host() {
+        let gate = |host: &'static str, token: &'static str| {
+            let (base, _) = server(move |_, path| match path {
+                p if p.ends_with("connections") => (201, json!({"host": "ssh.x", "hostTrust": {"publicKey": "ssh-ed25519 AAAA note"}})),
+                _ => (201, json!({"host": host, "port": 2222, "token": token})),
+            });
+            Api::at(Provider::Instabox, base, "x").gate("m_1", "ssh-ed25519 KEY")
+        };
+        assert_eq!(gate("ssh.x", "ibssh_1"), Ok(Gate { host: "ssh.x".into(), port: 2222, login: "ibssh_1".into(), authority: "ssh-ed25519 AAAA".into() }));
+        assert!(gate("evil.x", "ibssh_1").is_err() && gate("ssh.x", "a\n  ProxyCommand x").is_err());
+    }
+
+    #[test]
+    fn a_plans_limit_is_not_called_too_many_requests() {
+        let (base, _) = server(|_, _| (429, json!({"error": {"code": "quota_exceeded", "message": "your plan has 1 machine"}})));
+        assert!(Api::at(Provider::Instabox, base, "x").check().unwrap_err().words.contains("1 machine"));
     }
 
     #[test]
