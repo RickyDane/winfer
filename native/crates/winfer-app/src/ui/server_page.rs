@@ -15,13 +15,13 @@ const SIDE: f32 = 256.0;
 const WIDE: f32 = 620.0;
 /// Room for how far a setup is, in the list.
 const RAIL: f32 = 210.0;
-/// Each part of a setup: when it's done, and while it's at work.
-const STEPS: [(&str, &str); 5] = [
-    ("Order placed", "Ordering the server"),
-    ("Server started", "Waiting for the server to start"),
-    ("WinferOS put on it", "Putting WinferOS on it"),
-    ("Paired with this winfer", "Pairing it with winfer"),
-    ("Sign-ins sent", "Sending your sign-ins"),
+/// Each part of a setup: when it's done, while it's at work, and its icon before that.
+const STEPS: [(&str, &str, IconName); 5] = [
+    ("Order placed", "Ordering the server", IconName::CreditCard),
+    ("Server started", "Waiting for the server to start", IconName::Power),
+    ("WinferOS put on it", "Putting WinferOS on it", IconName::Download),
+    ("Paired with this winfer", "Pairing it with winfer", IconName::Link),
+    ("Sign-ins sent", "Sending your sign-ins", IconName::KeyRound),
 ];
 
 pub(super) fn channel_name(c: Channel) -> &'static str {
@@ -34,6 +34,32 @@ pub(super) fn channel_name(c: Channel) -> &'static str {
 /// The page's own title.
 pub(super) fn title(c: Colors, text: impl Into<SharedString>) -> Div {
     div().min_w_0().truncate().text_size(px(19.0)).line_height(px(25.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(text.into())
+}
+
+/// A fact after its icon.
+pub(super) fn marked(c: Colors, icon: IconName, text: impl Into<SharedString>) -> Div {
+    div().flex_shrink_0().flex().items_center().gap(px(5.0)).child(Icon::new(icon).size(px(13.0)).text_color(c.subtle)).child(text.into())
+}
+
+/// The name of a field or block, after its icon.
+pub(super) fn label(c: Colors, icon: AnyElement, text: impl Into<SharedString>) -> Div {
+    div().mb(SP_3).flex().items_center().gap(SP_3).text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg)
+        .child(div().size(px(14.0)).flex_shrink_0().flex().items_center().justify_center().child(icon)).child(text.into())
+}
+
+pub(super) fn label_icon(c: Colors, icon: IconName) -> AnyElement {
+    Icon::new(icon).size(px(14.0)).text_color(c.muted).into_any_element()
+}
+
+/// The icon of a part of a server's description ("8 GB").
+fn spec_icon(part: &str) -> IconName {
+    match part {
+        p if p.ends_with("cores") || p == "ARM" => IconName::Cpu,
+        p if p.ends_with("disk") => IconName::HardDrive,
+        p if p.ends_with("GB") => IconName::MemoryStick,
+        // The provider's own name for a size.
+        _ => IconName::Server,
+    }
 }
 
 /// What's to be done, and beside it (or below, when it's narrow) what it costs and brings.
@@ -54,6 +80,12 @@ pub(super) fn large(c: Colors, text: impl Into<SharedString>, after: impl Into<S
 /// "$40" as the large number.
 pub(super) fn price(c: Colors, month: &str) -> Div {
     if server_card::free(month) { large(c, "Free", "") } else { large(c, month.trim_end_matches(".00").to_string(), "a month") }
+}
+
+/// A line below the price, its icon above those of [`gets`].
+pub(super) fn below_price(c: Colors, icon: IconName, text: impl Into<SharedString>) -> Div {
+    div().mt(SP_3).flex().gap(SP_5).text_size(T_SM).text_color(c.muted)
+        .child(div().w(px(16.0)).h(px(19.0)).flex_shrink_0().flex().items_center().justify_center().child(label_icon(c, icon))).child(div().flex_1().min_w_0().child(text.into()))
 }
 
 /// Who bills it, below the price.
@@ -86,14 +118,15 @@ fn steps(c: Colors, s: &Setup, now: u64) -> Div {
     // A server that's there isn't ordered once more.
     let first = s.again as usize;
     let at = s.part().max(first);
+    const BULLET: f32 = 24.0;
     div().flex().flex_col().children((first..STEPS.len()).map(|i| {
         let (done, now_at) = (i < at || over, i == at && !over);
-        let bullet = div().size(px(18.0)).flex_shrink_0().rounded_full().flex().items_center().justify_center();
+        let bullet = div().size(px(BULLET)).flex_shrink_0().rounded_full().flex().items_center().justify_center();
         let bullet = match (done, now_at, &failed) {
-            (true, ..) => bullet.bg(c.accent).child(Icon::new(IconName::Check).size(px(11.0)).text_color(c.on_accent)),
-            (_, true, Some(_)) => bullet.bg(c.danger).child(Icon::new(IconName::X).size(px(11.0)).text_color(gpui_kit::white())),
-            (_, true, None) => bullet.child(spinner(c.accent, 17.0, "server-step")),
-            _ => bullet.border_1().border_color(c.border_strong),
+            (true, ..) => bullet.bg(c.accent).child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.on_accent)),
+            (_, true, Some(_)) => bullet.bg(c.danger).child(Icon::new(IconName::X).size(px(13.0)).text_color(gpui_kit::white())),
+            (_, true, None) => bullet.bg(alpha(c.accent, 0.12)).child(spinner(c.accent, 14.0, "server-step")),
+            _ => bullet.border_1().border_color(c.border_strong).child(Icon::new(STEPS[i].2).size(px(12.0)).text_color(c.subtle)),
         };
         let line = (i + 1 < STEPS.len()).then(|| div().w(px(1.5)).flex_1().my(SP_1).bg(if done { c.accent } else { c.border_strong }));
         let more = match &failed {
@@ -103,11 +136,11 @@ fn steps(c: Colors, s: &Setup, now: u64) -> Div {
             _ => None,
         };
         div().flex().gap(SP_7).text_size(T_MD)
-            .child(div().w(px(18.0)).flex_shrink_0().flex().flex_col().items_center().child(bullet).children(line))
-            .child(div().flex_1().min_w_0().pb(px(18.0))
+            .child(div().w(px(BULLET)).flex_shrink_0().flex().flex_col().items_center().child(bullet).children(line))
+            .child(div().flex_1().min_w_0().pt(px(2.0)).pb(px(16.0))
                 .child(div().font_weight(if now_at { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(if done || now_at { c.fg } else { c.subtle }).child(if done { STEPS[i].0 } else { STEPS[i].1 }))
                 .children(more.map(|t| div().text_size(T_SM).text_color(c.muted).child(t))))
-            .children(s.part_took(i, now).filter(|_| done || now_at).map(|t| div().text_color(c.muted).child(server_card::clock(t))))
+            .children(s.part_took(i, now).filter(|_| done || now_at).map(|t| div().pt(px(2.0)).text_color(c.muted).child(server_card::clock(t))))
     }))
 }
 
@@ -145,15 +178,15 @@ impl How {
         }
     }
 
-    fn dot(&self, c: Colors) -> AnyElement {
-        let dot = div().size(px(8.0)).rounded_full();
-        match self {
-            How::Making | How::Waking => dot.bg(c.accent),
-            How::Failed(..) => dot.bg(c.danger),
-            How::Ready => dot.bg(c.success),
-            How::Paused | How::Off | How::Deleting => dot.border_1().border_color(c.subtle),
-        }
-        .into_any_element()
+    fn icon(&self, c: Colors, size: f32, id: SharedString) -> AnyElement {
+        let icon = match self {
+            How::Making | How::Waking | How::Deleting => return spinner(if *self == How::Deleting { c.muted } else { c.accent }, size, id).into_any_element(),
+            How::Failed(..) => IconName::CircleX,
+            How::Ready => IconName::CircleCheck,
+            How::Paused => IconName::CirclePause,
+            How::Off => IconName::Power,
+        };
+        Icon::new(icon).size(px(size)).text_color(self.color(c)).into_any_element()
     }
 }
 
@@ -167,12 +200,15 @@ struct Shown {
 }
 
 impl Shown {
-    /// "Frankfurt · 4 cores · 8 GB · 160 GB disk"
-    fn spec(&self) -> String {
+    /// Where it is, and its cores, memory and disk, each after its icon.
+    fn spec(&self, c: Colors) -> Div {
         let setup = self.setup.as_ref();
         let size = self.server.as_ref().map(|s| s.size.clone()).filter(|s| s.contains(' ')).or(setup.map(|s| s.size.clone())).or(self.server.as_ref().map(|s| s.size.clone()));
         let place = self.server.as_ref().map(|s| s.place.clone()).or(setup.map(|s| s.place.clone())).filter(|_| self.p != Provider::Instabox);
-        [place, size].into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")
+        let size = size.unwrap_or_default();
+        div().flex().flex_wrap().items_center().gap_x(SP_7)
+            .children(place.filter(|p| !p.is_empty()).map(|p| marked(c, IconName::MapPin, p)))
+            .children(size.split(" · ").filter(|p| !p.is_empty()).map(|p| marked(c, spec_icon(p), p.to_string())))
     }
 
     /// "$40.00", "free" or nothing.
@@ -316,7 +352,8 @@ impl Root {
             _ => server_card::a_month(s.price().trim_end_matches(".00")),
         };
         let (p, name) = (s.p, s.name.clone());
-        let row = orow(c, Some(s.how.dot(c)), s.name.clone(), Some(s.spec().into()))
+        let row = orow(c, Some(s.how.icon(c, 16.0, format!("server-how-{name}").into())), s.name.clone(), None)
+            .sub_el(s.spec(c))
             .right(state.when(wide, |d| d.w(px(RAIL))))
             .right(div().w(px(92.0)).flex().justify_end().text_size(T_SM).text_color(c.fg).child(right))
             .right(row_chevron(c));
@@ -335,28 +372,30 @@ impl Root {
         let idle = !matches!(s.how, How::Making | How::Waking | How::Deleting);
         let again = |id: &'static str, label: &'static str, look: Look, cx: &mut Context<Self>| {
             let name = name.to_string();
-            button(c, id, None, label, look, idle).when(idle, |d| d.on_click(cx.listener(move |this, _, window, cx| this.ask_server(p, Want::Again(name.clone()), By::User, window, cx))))
+            button(c, id, Some(IconName::RotateCw), label, look, idle).when(idle, |d| d.on_click(cx.listener(move |this, _, window, cx| this.ask_server(p, Want::Again(name.clone()), By::User, window, cx))))
         };
         let delete = |cx: &mut Context<Self>| {
             let name = name.to_string();
-            button(c, "server-delete", None, "Delete server", Look::Danger, idle).when(idle, |d| d.on_click(cx.listener(move |this, _, window, cx| this.ask_delete_server(p, name.clone(), By::User, window, cx))))
+            button(c, "server-delete", Some(IconName::Trash), "Delete server", Look::Danger, idle).when(idle, |d| d.on_click(cx.listener(move |this, _, window, cx| this.ask_delete_server(p, name.clone(), By::User, window, cx))))
         };
         let act = match &s.how {
             How::Ready => {
                 let name = name.to_string();
-                Some(button(c, "server-open", None, "Open workspace", Look::Primary, true).on_click(cx.listener(move |this, _, window, cx| this.open_on_server(&name, window, cx))))
+                Some(button(c, "server-open", Some(IconName::FolderOpen), "Open workspace", Look::Primary, true).on_click(cx.listener(move |this, _, window, cx| this.open_on_server(&name, window, cx))))
             }
             How::Paused => {
                 let name = name.to_string();
-                Some(button(c, "server-wake", None, "Wake up", Look::Primary, true).on_click(cx.listener(move |this, _, _, cx| this.wake_server(p, name.clone(), By::User, cx))))
+                Some(button(c, "server-wake", Some(IconName::Sun), "Wake up", Look::Primary, true).on_click(cx.listener(move |this, _, _, cx| this.wake_server(p, name.clone(), By::User, cx))))
             }
             How::Failed(_, true) => Some(again("server-again", "Set up again", Look::Primary, cx)),
-            How::Failed(_, false) => Some(button(c, "server-reorder", None, "Try again", Look::Primary, true).on_click(cx.listener(move |this, _, window, cx| this.open_new_server(p, window, cx)))),
+            How::Failed(_, false) => Some(button(c, "server-reorder", Some(IconName::RotateCw), "Try again", Look::Primary, true).on_click(cx.listener(move |this, _, window, cx| this.open_new_server(p, window, cx)))),
             _ => None,
         };
         let head = div().flex().items_center().gap(px(16.0)).mb(px(24.0))
-            .child(div().flex_1().min_w_0().child(title(c, name.to_string()))
-                .child(div().mt(SP_1).flex().gap(SP_3).text_size(T_MD).text_color(c.muted).child(div().flex_shrink_0().text_color(s.how.color(c)).child(s.how.words())).child("·").child(div().min_w_0().truncate().child(s.spec()))))
+            .child(div().flex_1().min_w_0().child(div().flex().items_center().gap(SP_5).child(server_card::provider_logo(p, 20.0)).child(title(c, name.to_string())))
+                .child(div().mt(SP_3).flex().flex_wrap().items_center().gap_x(SP_7).text_size(T_SM).text_color(c.muted)
+                    .child(div().flex_shrink_0().flex().items_center().gap(px(5.0)).text_color(s.how.color(c)).child(s.how.icon(c, 14.0, "server-how".into())).child(s.how.words()))
+                    .child(s.spec(c))))
             .children(act);
         let main = if s.ready() { self.server_settings(&s, again("server-again", "Set up again", Look::Plain, cx).into_any_element(), delete(cx).into_any_element(), c, cx) } else {
             let there = matches!(s.how, How::Failed(_, true));
@@ -368,14 +407,14 @@ impl Root {
             };
             let note = div().text_size(T_SM).text_color(c.muted).child(note);
             match &s.setup {
-                Some(setup) => div().child(steps(c, setup, now)).child(div().pl(px(32.0)).child(note).when(there, |d| d.child(div().flex().mt(SP_5).ml(px(-10.0)).child(delete(cx))))),
+                Some(setup) => div().child(steps(c, setup, now)).child(div().pl(px(38.0)).child(note).when(there, |d| d.child(div().flex().mt(SP_5).ml(px(-10.0)).child(delete(cx))))),
                 None => div().child(div().text_size(T_MD).text_color(c.fg).child("Its setup didn't finish.")).child(note.mt(SP_1)).when(there, |d| d.child(div().flex().mt(SP_5).ml(px(-10.0)).child(delete(cx)))),
             }
         };
         let (price_text, free) = (s.price(), server_card::free(&s.price()));
-        let small = |text: String| div().mt(SP_1).mb(px(20.0)).text_size(T_SM).text_color(c.muted).child(text);
+        let small = |icon: IconName, text: String| below_price(c, icon, text);
         let cost = match &s.setup {
-            Some(setup) if !s.ready() => div().child(large(c, server_card::clock(setup.took(now)), "")).child(small(match (&s.how, free) {
+            Some(setup) if !s.ready() => div().child(large(c, server_card::clock(setup.took(now)), "")).child(small(IconName::CreditCard, match (&s.how, free) {
                 (How::Failed(_, false), _) => "until it stopped".into(),
                 (_, true) => server_card::bill_text(Some(p), true),
                 _ => server_card::a_month(price_text.trim_end_matches(".00")),
@@ -383,8 +422,8 @@ impl Root {
             // Older ones have no price written down.
             _ if price_text.is_empty() => div(),
             setup => {
-                let took = setup.as_ref().filter(|s| matches!(s.state, Stage::Ready { .. })).map(|s| format!(" Set up in {}.", server_card::clock(s.took(now)))).unwrap_or_default();
-                div().child(price(c, &price_text)).child(small(format!("{}{took}", billed(p, free))))
+                let took = setup.as_ref().filter(|s| matches!(s.state, Stage::Ready { .. })).map(|s| small(IconName::Timer, format!("Set up in {}", server_card::clock(s.took(now)))));
+                div().child(price(c, &price_text)).child(small(IconName::CreditCard, billed(p, free))).children(took)
             }
         };
         let channel = s.server.as_ref().map(|s| s.channel);
@@ -394,7 +433,7 @@ impl Root {
         };
         let from = channel.map(|c| format!("{} channel, ", channel_name(c))).unwrap_or_default();
         let pauses = s.setup.as_ref().is_some_and(|s| s.pauses) || p == Provider::Instabox && free;
-        let side = div().child(cost).child(gets(c, p, os, &from, s.setup.as_ref().map(|s| s.logins.as_slice()), pauses.then(|| server_card::pausing(free))));
+        let side = div().child(cost.mb(px(20.0))).child(gets(c, p, os, &from, s.setup.as_ref().map(|s| s.logins.as_slice()), pauses.then(|| server_card::pausing(free))));
         page.pt(px(34.0)).child(head).child(columns(c, self.settings_width(), main, side))
     }
 
@@ -408,13 +447,13 @@ impl Root {
             _ => None,
         });
         let trouble = trouble.map(|(text, resend)| {
-            let resend = resend.map(|id| button(c, "server-logins", None, "Send again", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.send_logins_again(id.clone(), cx))));
+            let resend = resend.map(|id| button(c, "server-logins", Some(IconName::Send), "Send again", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.send_logins_again(id.clone(), cx))));
             div().mb(px(20.0)).child(banner(c.warning, IconName::TriangleAlert, text).items_center().children(resend))
         });
         let ssh = s.server.as_ref().and_then(|s| s.ip.as_deref()).map(|ip| cloud::get().ssh_command(ip)).or(s.setup.as_ref().and_then(|s| s.ssh.clone()));
         let ssh = ssh.map(|command| {
             let copied = command.clone();
-            div().mb(px(22.0)).child(div().mb(SP_3).text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Connect in a terminal"))
+            div().mb(px(22.0)).child(label(c, label_icon(c, IconName::SquareTerminal), "Connect in a terminal"))
                 .child(div().h(px(36.0)).flex().items_center().gap(SP_4).pl(SP_5).pr(SP_2).rounded(R_SM).border_1().border_color(c.border).bg(alpha(c.fg, 0.02))
                     .child(div().flex_1().min_w_0().truncate().font_family(crate::fonts::mono(cx)).text_size(T_SM).text_color(c.fg).child(command))
                     .child(button(c, "server-ssh", Some(IconName::Copy), "Copy", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
@@ -423,8 +462,8 @@ impl Root {
                     }))))
         });
         div().children(trouble).children(ssh).child(rows(c)
-            .child(srow(c, "Set up again").desc("Brings the newest WinferOS and sends your sign-ins again. Work there stays.").control(again))
-            .child(srow(c, "Delete").desc("With everything on it. Work that wasn't pushed is lost.").control(delete)))
+            .child(srow(c, "Set up again").icon(IconName::RefreshCw).desc("Brings the newest WinferOS and sends your sign-ins again. Work there stays.").control(again))
+            .child(srow(c, "Delete").icon(IconName::Trash).desc("With everything on it. Work that wasn't pushed is lost.").control(delete)))
     }
 
     /// Development aid (`WINFER_NATIVE_LAYER=cloud:instabox:setup`; also `list`, `empty`, `failed`, `ready`,

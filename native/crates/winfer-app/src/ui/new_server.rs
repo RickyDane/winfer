@@ -4,7 +4,7 @@
 //! (`server_page.rs`) follows.
 
 use super::*;
-use super::server_page::{billed, channel_name, columns, gets, price as large_price, title};
+use super::server_page::{below_price, billed, channel_name, columns, gets, label, label_icon, marked, price as large_price, title};
 use crate::theme::{SP_5, T_MD};
 use crate::ui::kit;
 use super::super::settings_integrations::PAGE;
@@ -253,14 +253,12 @@ impl Root {
 
     pub(super) fn new_server_page(&mut self, page: Div, c: Colors, cx: &mut Context<Self>) -> Div {
         let Some(d) = self.cloud.new.as_ref() else { return page };
-        let line = |what: &'static str, el: AnyElement| {
-            div().child(div().mb(SP_3).text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(what)).child(el)
-        };
+        let line = |icon: IconName, what: &'static str, el: AnyElement| div().child(label(c, label_icon(c, icon), what)).child(el);
         let page = page.pt(px(34.0)).child(div().mb(px(24.0)).flex().items_center().gap(SP_5).child(server_card::provider_logo(d.p, 20.0)).child(title(c, format!("New server at {}", d.p.name()))));
         match &d.choice {
             None => page.child(loading(c, format!("Asking {} for sizes and prices…", d.p.name())).py_0()),
             Some(Err(e)) => page.child(banner(c.danger, IconName::CircleX, e.clone())).child(
-                div().mt(SP_5).flex().child(button(c, "new-server-retry", None, "Try again", Look::Plain, true).on_click(cx.listener(|this, _, window, cx| this.load_new_server(window, cx))))),
+                div().mt(SP_5).flex().child(button(c, "new-server-retry", Some(IconName::RotateCw), "Try again", Look::Plain, true).on_click(cx.listener(|this, _, window, cx| this.load_new_server(window, cx))))),
             Some(Ok(at)) => {
                 let o = &at.offers;
                 let places: Vec<&Place> = o.places.iter().filter(|l| o.sizes.iter().any(|s| s.price(&l.id).is_some())).collect();
@@ -274,7 +272,7 @@ impl Root {
                 let there: Vec<(&Size, &Price)> = o.sizes.iter().filter_map(|s| Some((s, s.price(&at.place)?))).collect();
                 let listed = if d.all { there.clone() } else { few(&there, &at.size) };
                 let more = (listed.len() < there.len()).then(|| {
-                    div().flex().mt(SP_2).ml(px(-10.0)).child(button(c, "new-server-all", None, format!("Show all {} sizes", there.len()), Look::Ghost, true).on_click(cx.listener(|this, _, _, cx| {
+                    div().flex().mt(SP_2).ml(px(-10.0)).child(button(c, "new-server-all", Some(IconName::ChevronDown), format!("Show all {} sizes", there.len()), Look::Ghost, true).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(d) = this.cloud.new.as_mut() {
                             d.all = true;
                         }
@@ -283,16 +281,16 @@ impl Root {
                 });
                 let sizes = listed.iter().fold(rows(c).border_t_1().border_b_1().border_color(c.border), |list, (s, price)| {
                     let (id, on) = (s.id.clone(), s.id == at.size);
-                    let cell = |w: f32, text: String| div().w(px(w)).flex_shrink_0().child(text);
+                    let cell = |w: f32, icon: IconName, text: String| marked(c, icon, text).w(px(w));
                     list.child(
                         div().id(SharedString::from(format!("new-server-size-{id}"))).h(px(40.0)).flex().items_center().gap(SP_5).text_size(T_MD).text_color(c.fg).cursor_pointer()
                             .when(on, |d| d.font_weight(FontWeight::MEDIUM))
                             .when(!on, |d| d.hover(move |d| d.bg(c.hover)))
                             .on_click(cx.listener(move |this, _, _, cx| this.pick_server(Some(&id), None, cx)))
                             .child(radio(c, on))
-                            .child(cell(64.0, format!("{} cores", s.cores)))
-                            .child(cell(56.0, format!("{} GB", s.memory_gb)))
-                            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::NORMAL).text_color(c.muted).child(format!("{} GB disk{}", s.disk_gb, if s.arm { " · ARM" } else { "" })))
+                            .child(cell(80.0, IconName::Cpu, format!("{} cores", s.cores)))
+                            .child(cell(72.0, IconName::MemoryStick, format!("{} GB", s.memory_gb)))
+                            .child(marked(c, IconName::HardDrive, format!("{} GB disk{}", s.disk_gb, if s.arm { " · ARM" } else { "" })).flex_1().min_w_0().font_weight(FontWeight::NORMAL).text_color(c.muted))
                             .child(div().flex_shrink_0().child(server_card::a_month(o.money(price.monthly, 2).trim_end_matches(".00")))),
                     )
                 });
@@ -304,6 +302,7 @@ impl Root {
                 let choices = at.systems.iter().fold(seg_track(c).w_full(), |track, s| {
                     let (on, to) = (Some(s.channel) == channel, s.channel);
                     track.child(seg_item(c, SharedString::from(format!("new-server-{}", to.id())), on).flex_1()
+                        .child(Icon::new(if to == Channel::Stable { IconName::ShieldCheck } else { IconName::Orbit }).size(px(13.0)))
                         .child(channel_name(to)).children(s.version.clone().map(|v| div().font_weight(FontWeight::NORMAL).text_color(c.muted).child(v)))
                         .when(s.no_image, |d| d.opacity(0.5).cursor_default())
                         .when(!s.no_image, |d| d.on_click(cx.listener(move |this, _, _, cx| {
@@ -336,11 +335,11 @@ impl Root {
                 // With one size and place there's nothing to choose, only to know.
                 let fixed = (d.p == Provider::Instabox).then(|| div().text_size(T_SM).text_color(c.muted).child(if free { "Your free plan allows one server. instabox picks the location." } else { "instabox picks the location." }));
                 let main = div().flex().flex_col().gap(px(20.0))
-                    .child(line("Name", kit::field_box(c, false).px(SP_1).child(Input::new(&d.name).appearance(false).text_size(T_SM)).into_any_element()))
-                    .when(places.len() > 1, |d| d.child(line("Location", place)))
-                    .child(line("Size", div().child(sizes).children(more).into_any_element()))
-                    .child(line("WinferOS", system.into_any_element()))
-                    .children(pausing.map(|p| line("Pause when idle", p)))
+                    .child(line(IconName::Tag, "Name", kit::field_box(c, false).px(SP_1).child(Input::new(&d.name).appearance(false).text_size(T_SM)).into_any_element()))
+                    .when(places.len() > 1, |d| d.child(line(IconName::MapPin, "Location", place)))
+                    .child(line(IconName::Server, "Size", div().child(sizes).children(more).into_any_element()))
+                    .child(div().child(label(c, server_card::os_logo(14.0), "WinferOS")).child(system))
+                    .children(pausing.map(|p| line(IconName::Moon, "Pause when idle", p)))
                     .children(fixed);
                 let ready = !d.ordering && d.logins.is_some() && !d.name.read(cx).value().trim().is_empty();
                 let label = if d.ordering { "Checking…" } else if free { "Create server" } else { "Order server" };
@@ -348,7 +347,8 @@ impl Root {
                 let names = d.logins.as_ref().map(|l| l.names());
                 let os_name = os.and_then(|s| s.version.as_ref()).map_or("WinferOS".into(), |v| format!("WinferOS {v}"));
                 let side = div().child(large_price(c, &month))
-                    .child(div().mt(SP_1).text_size(T_SM).text_color(c.muted).children(hourly.map(|h| div().child(h))).child(billed(d.p, free)))
+                    .children(hourly.map(|h| below_price(c, IconName::Clock, h)))
+                    .child(below_price(c, IconName::CreditCard, billed(d.p, free)))
                     .child(server_card::order_button(c, "new-server-order", label, ready).mt(px(16.0)).w_full().h(px(34.0)).when(ready, |d| d.on_click(cx.listener(|this, _, window, cx| this.order_new_server(window, cx)))))
                     .children(d.problem.clone().map(|e| div().mt(SP_5).child(banner(c.danger, IconName::CircleX, e))))
                     .child(gets(c, d.p, os_name, "", names.as_deref(), (o.pauses == Pauses::Always).then(|| server_card::pausing(free))).mt(px(24.0)))

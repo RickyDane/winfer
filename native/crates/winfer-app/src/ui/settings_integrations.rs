@@ -63,8 +63,27 @@ pub(super) fn open_in(c: Colors, id: impl Into<ElementId>, of: &Logo, service: &
         .on_click(move |_, _, cx| cx.open_url(&link))
 }
 
+/// The sections of the list, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    CloudAgents,
+    Messaging,
+}
+
+impl Kind {
+    const ALL: [Self; 2] = [Self::CloudAgents, Self::Messaging];
+
+    fn title(self) -> (&'static str, IconName) {
+        match self {
+            Kind::CloudAgents => ("Cloud agents", IconName::Cloud),
+            Kind::Messaging => ("Messaging", IconName::MessagesSquare),
+        }
+    }
+}
+
 pub(super) struct Integration {
     id: &'static str,
+    kind: Kind,
     label: &'static str,
     logo: &'static Logo,
     about: &'static str,
@@ -76,6 +95,7 @@ pub(super) struct Integration {
 
 static INTEGRATIONS: &[Integration] = &[Integration {
     id: "teams",
+    kind: Kind::Messaging,
     label: "Microsoft Teams",
     logo: &TEAMS,
     about: "Hear about messages and mentions in your Teams chats, and have replies drafted.",
@@ -94,6 +114,7 @@ static INTEGRATIONS: &[Integration] = &[Integration {
     page: |root, c, cx| root.page_teams(c, cx).into_any_element(),
 }, Integration {
     id: "hetzner",
+    kind: Kind::CloudAgents,
     label: "Hetzner",
     logo: &HETZNER,
     about: "Servers for agents, ordered by you or by them: with WinferOS, paired and signed in.",
@@ -106,6 +127,7 @@ static INTEGRATIONS: &[Integration] = &[Integration {
     page: |root, c, cx| root.page_cloud(Provider::Hetzner, c, cx).into_any_element(),
 }, Integration {
     id: "vultr",
+    kind: Kind::CloudAgents,
     label: "Vultr",
     logo: &VULTR,
     about: "Servers for agents, ordered by you or by them: with WinferOS, paired and signed in.",
@@ -117,6 +139,7 @@ static INTEGRATIONS: &[Integration] = &[Integration {
     page: |root, c, cx| root.page_cloud(Provider::Vultr, c, cx).into_any_element(),
 }, Integration {
     id: "instabox",
+    kind: Kind::CloudAgents,
     label: "instabox",
     logo: &INSTABOX,
     about: "Servers for agents, ordered by you or by them: with WinferOS, paired and signed in.",
@@ -155,8 +178,15 @@ impl Root {
                 .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(below.unwrap_or_else(|| i.label.into())));
             return div().child(head).child((i.page)(self, c, cx));
         }
+        Kind::ALL.into_iter().fold(page_col(), |page, kind| {
+            let (title, icon) = kind.title();
+            page.child(sect(c, title).lead(Icon::new(icon).size(ICON_SM).text_color(c.muted)).child(self.integration_rows(kind, c, cx)))
+        })
+    }
+
+    fn integration_rows(&self, kind: Kind, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut list = rows(c);
-        for i in INTEGRATIONS {
+        for i in INTEGRATIONS.iter().filter(|i| i.kind == kind) {
             let health = (i.health)();
             let color = match health {
                 Health::Connected => c.success,
@@ -180,13 +210,19 @@ impl Root {
                 .on_click(open)
                 .child(orow(c, Some(logo(i.logo, 20.0)), i.label, Some(i.about.into())).right(right)));
         }
-        page_col().child(sect(c, "Available").child(list))
+        list
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{INTEGRATIONS, LIST, tab_for_label};
+    use super::{INTEGRATIONS, Kind, LIST, tab_for_label};
+
+    #[test]
+    fn every_integration_is_in_a_section_and_none_is_empty() {
+        assert!(INTEGRATIONS.iter().all(|i| Kind::ALL.contains(&i.kind)));
+        assert!(Kind::ALL.iter().all(|k| INTEGRATIONS.iter().any(|i| i.kind == *k)));
+    }
 
     #[test]
     fn a_search_hit_opens_its_integration() {

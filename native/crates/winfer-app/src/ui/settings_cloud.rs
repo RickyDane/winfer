@@ -999,7 +999,7 @@ impl Root {
                 .when(!connecting, |d| d.on_click(cx.listener(move |this, _, window, cx| this.connect_cloud(p, Some(secret.clone()), window, cx))))
         });
         let key = div().max_w(px(480.0)).pt(SP_4)
-            .child(div().mb(SP_3).text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("API key"))
+            .child(server_page::label(c, server_page::label_icon(c, IconName::KeyRound), "API key"))
             .child(div().flex().items_center().gap(SP_4).child(div().flex_1().min_w_0().child(field(c, 200.0).w_full().child(Input::new(&input).appearance(false).text_size(T_SM)))).child(connect))
             .child(div().mt(SP_4).text_size(T_SM).text_color(c.muted).child(how))
             .child(div().mt(SP_6).flex().flex_wrap().gap(SP_3).child(open).children(secrets));
