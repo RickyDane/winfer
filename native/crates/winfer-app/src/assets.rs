@@ -23,6 +23,7 @@ const SOLID: &[(&str, &[u8])] = &[
 ];
 
 const LINE: &[(&str, &[u8])] = &[
+    ("line/cart.svg", include_bytes!("../assets/line/cart.svg")),
     ("line/agent.svg", include_bytes!("../assets/line/agent.svg")),
     ("line/diff.svg", include_bytes!("../assets/line/diff.svg")),
     ("line/gear.svg", include_bytes!("../assets/line/gear.svg")),
@@ -42,6 +43,8 @@ const LINE: &[(&str, &[u8])] = &[
 pub enum AppIcon {
     /// Diamond with a chevron: an agent / agent task.
     Agent,
+    /// Shopping cart: something that's ordered and costs money.
+    Cart,
     /// Two nodes joined by curves: changes / diff.
     Diff,
     /// The classic toothed cog: settings.
@@ -66,6 +69,7 @@ impl gpui_kit::assets::IconNamed for AppIcon {
     fn path(self) -> SharedString {
         match self {
             AppIcon::Agent => "line/agent.svg",
+            AppIcon::Cart => "line/cart.svg",
             AppIcon::Diff => "line/diff.svg",
             AppIcon::Gear => "line/gear.svg",
             AppIcon::ModeAsk => "line/mode-ask.svg",

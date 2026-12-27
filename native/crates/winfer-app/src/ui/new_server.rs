@@ -5,7 +5,7 @@
 use super::*;
 use crate::theme::{SP_5, SP_6, T_MD};
 use crate::ui::kit::{self, Look, Size as BtnSize};
-use super::super::settings_integrations::{HETZNER, PAGE, VULTR, logo};
+use super::super::settings_integrations::PAGE;
 use winfer_core::cloud::api::{Place, Price, Size};
 
 const PLACE_MENU: &str = "new-server-place";
@@ -230,7 +230,7 @@ impl Root {
         let line = |what: &'static str, el: AnyElement| {
             div().flex().items_start().gap(SP_6).child(div().w(px(64.0)).flex_shrink_0().min_h(px(28.0)).flex().items_center().text_size(T_SM).text_color(c.muted).child(what)).child(div().flex_1().min_w_0().child(el))
         };
-        let fact = |what: &'static str, text: String| {
+        let fact = |what: &'static str, text: AnyElement| {
             div().flex().gap(SP_6).text_size(T_SM).child(div().w(px(64.0)).flex_shrink_0().text_color(c.muted).child(what)).child(div().flex_1().min_w_0().text_color(c.fg).child(text))
         };
         let body = div().flex().flex_col().gap(SP_5).p(px(16.0));
@@ -276,18 +276,17 @@ impl Root {
                 let connect_on = winfer_core::connect::get().is_some_and(|c| c.status().enabled);
                 let gets = format!("WinferOS, paired with this winfer{}. Agents there can do anything on it", if connect_on { "" } else { ", which turns on Winfer Connect" });
                 let sign_ins = match &d.logins {
-                    None => "Looking for them…".to_string(),
-                    Some(l) if l.names().is_empty() => "None: there are no Claude, Codex or git logins here".into(),
-                    Some(l) => format!("{}. Kept in step with this machine until it's deleted or unpaired", l.names().join(", ")),
+                    None => "Looking for them…".into_any_element(),
+                    Some(l) => server_card::sign_ins(c, &l.names(), true),
                 };
                 body.child(line("Name", field(c, 300.0).w_full().child(Input::new(&d.name).appearance(false).text_size(T_SM)).into_any_element()))
                     .child(line("Location", place))
                     .child(line("Size", sizes.into_any_element()))
                     .child(div().flex().flex_col().gap(px(5.0)).pt(SP_3)
-                        .child(fact("Gets", gets))
+                        .child(fact("Gets", server_card::gets(gets)))
                         .child(fact("Sign-ins", sign_ins))
-                        .child(fact("Billing", format!("To your {} account, from the order until you delete it", d.p.name())))
-                        .when(at.first, |d| d.child(fact("Before", "Vultr fetches WinferOS's image, once for all servers: usually a minute or two".into()))))
+                        .child(fact("Billing", server_card::billing(Some(d.p))))
+                        .when(at.first, |d| d.child(fact("Before", "Vultr fetches WinferOS's image, once for all servers: usually a minute or two".into_any_element()))))
             }
         };
         let body = body.children(d.problem.clone().map(|e| banner(c.danger, IconName::CircleX, e)));
@@ -300,13 +299,9 @@ impl Root {
         let foot = kit::modal_foot()
             .child(div().flex_1().min_w_0().truncate().pl(px(10.0)).text_size(T_SM).text_color(c.muted).child(per_hour))
             .child(kit::btn(c, "new-server-cancel", Look::Line, BtnSize::Md, true).on_click(cx.listener(close)).child("Cancel"))
-            .child(kit::btn(c, "new-server-order", Look::Primary, BtnSize::Md, ready).when(ready, |d| d.on_click(cx.listener(|this, _, window, cx| this.order_new_server(window, cx)))).child(label));
-        let of = match d.p {
-            Provider::Hetzner => &HETZNER,
-            Provider::Vultr => &VULTR,
-        };
+            .child(server_card::order_button(c, "new-server-order", label, ready).when(ready, |d| d.on_click(cx.listener(|this, _, window, cx| this.order_new_server(window, cx)))));
         let head = div().h(px(34.0)).mb(px(6.0)).flex_shrink_0().flex().items_center().gap(SP_4).pl(px(10.0)).pr(px(2.0))
-            .child(logo(of, 16.0))
+            .child(server_card::provider_logo(d.p, 16.0))
             .child(div().flex_1().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(format!("New server at {}", d.p.name())))
             .child(kit::kbd_key(c, "esc"))
             .child(kit::modal_close(c, "new-server-x").on_click(cx.listener(close)));
