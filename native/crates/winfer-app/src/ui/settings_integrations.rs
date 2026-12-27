@@ -35,6 +35,17 @@ impl Health {
             Health::Problem => "Needs attention",
         }
     }
+
+    /// Its icon in the list; None if there's nothing to tell yet.
+    fn mark(self, c: Colors) -> Option<(IconName, Hsla)> {
+        match self {
+            Health::New => None,
+            Health::Off => Some((IconName::Power, c.subtle)),
+            Health::Connecting => Some((IconName::LoaderCircle, c.muted)),
+            Health::Connected => Some((IconName::CircleCheck, c.success)),
+            Health::Problem => Some((IconName::TriangleAlert, c.warning)),
+        }
+    }
 }
 
 /// A service's own logo in its colours, drawn as an image since `svg()` only tints in one.
@@ -189,22 +200,28 @@ impl Root {
         let mut list = rows(c);
         for i in INTEGRATIONS.iter().filter(|i| i.kind == kind) {
             let health = (i.health)();
-            let color = match health {
-                Health::Connected => c.success,
-                Health::Problem => c.warning,
-                Health::New | Health::Off | Health::Connecting => c.subtle,
-            };
             let id = i.id;
-            let state = div().flex().items_center().gap(SP_3).text_size(T_SM).text_color(c.muted)
-                .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(color))
-                .child(health.words());
             let open = cx.listener(move |this, _: &ClickEvent, _, cx| this.set_page_tab(PAGE, id, cx));
-            let set_up = (health == Health::New).then(|| {
-                button(c, SharedString::from(format!("integration-setup-{id}")), None, "Set up", Look::Primary, true)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_page_tab(PAGE, id, cx)))
-            });
-            let right = div().flex().items_center().gap(SP_4).child(state).children(set_up)
-                .child(Icon::new(IconName::ChevronRight).size(ICON_SM).text_color(c.subtle));
+            // One thing at the end: what's to be done, or how it's doing.
+            let right = match health.mark(c) {
+                None => button(c, SharedString::from(format!("integration-setup-{id}")), Some(IconName::Plug), "Connect", Look::Plain, true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // (The row opens it, too.)
+                        cx.stop_propagation();
+                        this.set_page_tab(PAGE, id, cx);
+                    }))
+                    .into_any_element(),
+                Some((icon, color)) => {
+                    let mark = match health {
+                        Health::Connecting => crate::ui::code_view::spinner(color, 14.0, SharedString::from(format!("integration-connecting-{id}"))).into_any_element(),
+                        _ => Icon::new(icon).size(px(14.0)).text_color(color).into_any_element(),
+                    };
+                    div().flex().items_center().gap(SP_4)
+                        .child(div().flex().items_center().gap(SP_3).text_size(T_SM).text_color(c.muted).child(mark).child(health.words()))
+                        .child(Icon::new(IconName::ChevronRight).size(ICON_SM).text_color(c.subtle))
+                        .into_any_element()
+                }
+            };
             // The whole row opens it; its highlight reaches a little past the text on both sides.
             list = list.child(div().id(SharedString::from(format!("integration-{id}"))).mx(px(-10.0)).px(px(10.0)).rounded(px(9.0)).cursor_pointer()
                 .hover(move |d| d.bg(c.hover))
