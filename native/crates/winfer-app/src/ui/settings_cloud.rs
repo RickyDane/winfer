@@ -157,7 +157,7 @@ pub(super) fn health(p: Provider) -> Health {
 }
 
 pub(super) fn tool() -> Value {
-    json!({"name": TOOL, "description": "Servers for agents at the user's Hetzner, Vultr or instabox account (Settings → Integrations connects it): WinferOS (at Vultr and instabox its own full image, at Hetzner put on Debian 13), paired with this winfer and signed in with the user's Claude, Codex and git logins, so agents can work there at once. They cost money from the order until they're deleted; those at instabox only while they run, or nothing on its free plan. list: the servers winfer made, with prices. options: a provider's sizes, locations and prices. create: orders one, sets it up, pairs it and sends the logins; the user is shown the price and the logins and has to agree, there's a limit to how many there may be, it takes two to four minutes, several can be made at the same time, and you're told here when each is ready. set_up: finishes one whose setup failed, or updates one and sends the logins again (the user has to agree). delete: deletes one with everything on it (the user has to agree). wake: starts one at instabox that has paused, which its agents and spawn_remote_agent need first. status: how far the ones being made are. Only order one when the user wants a server, and offer to delete it when it's no longer needed.", "inputSchema": {"type": "object", "properties": {
+    json!({"name": TOOL, "description": "Servers for agents at the user's Hetzner, Vultr or instabox account (Settings → Integrations connects it): WinferOS (at Vultr and instabox its own full image, at Hetzner put on Debian 13), paired with this winfer and signed in with the user's Claude, Codex and git logins, so agents can work there at once. They cost money from the order until they're deleted; those at instabox only while they run, or nothing on its free plan. list: the servers winfer made, with prices. options: a provider's sizes, locations and prices. create: orders one, sets it up, pairs it and sends the logins; the user is shown the price and the logins and has to agree, there's a limit to how many there may be at each provider, it takes two to four minutes, several can be made at the same time, and you're told here when each is ready. set_up: finishes one whose setup failed, or updates one and sends the logins again (the user has to agree). delete: deletes one with everything on it (the user has to agree). wake: starts one at instabox that has paused, which its agents and spawn_remote_agent need first. status: how far the ones being made are. Only order one when the user wants a server, and offer to delete it when it's no longer needed.", "inputSchema": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["list", "options", "create", "set_up", "delete", "wake", "status"]},
         "provider": {"type": "string", "enum": ["hetzner", "vultr", "instabox"], "description": "Needed for options, create, set_up and delete, unless only one is connected"},
         "name": {"type": "string", "description": "For create, set_up, delete and wake: the server's name (letters, digits, dashes)"},
@@ -173,11 +173,13 @@ fn address(s: &Server) -> Option<&str> {
     if s.provider == Provider::Instabox { Some("reached over SSH") } else { s.ip.as_deref() }
 }
 
-fn list_text(servers: &[Server], limit: u32) -> String {
+/// `limits`: how many each connected provider may have.
+fn list_text(servers: &[Server], limits: &[(Provider, u32)]) -> String {
+    let allowed = limits.iter().map(|(p, n)| format!("{n} at {}", p.name())).collect::<Vec<_>>().join(", ");
     if servers.is_empty() {
-        return format!("No servers. Up to {limit} are allowed.");
+        return format!("No servers. Allowed: {allowed}.");
     }
-    let mut out = format!("{} of {limit} allowed servers:", servers.len());
+    let mut out = format!("{} servers (allowed: {allowed}):", servers.len());
     for s in servers {
         let state = match (s.ready, s.running) {
             (false, _) => "setup not finished",
@@ -337,7 +339,10 @@ impl Root {
         let by = By::Agent { call: call.to_string(), who: who.to_string(), pane: pane.to_string(), chat: self.has_chat(pane) };
         if action == "list" {
             crate::backend::background(move || match cloud::get().all_servers() {
-                Ok(s) => by.answer(true, list_text(&s, cloud::get().limit())),
+                Ok(s) => {
+                    let limits: Vec<_> = Provider::ALL.into_iter().filter(|p| cloud::get().connected(*p)).map(|p| (p, cloud::get().limit(p))).collect();
+                    by.answer(true, list_text(&s, &limits))
+                }
                 Err(e) => by.answer(false, e),
             });
             return ToolOutcome::Later;
@@ -1058,11 +1063,12 @@ pub(super) mod tests {
         let text = options_text(Provider::Hetzner, &offers());
         assert!(text.contains("- m (2 cores · 4 GB · 40 GB disk): €6.00 in a, b") && text.contains("€12.00 in a; €14.00 in b") && text.contains("b = Bonn"), "{text}");
         let server = |ready, running| Server { provider: Provider::Vultr, id: "1".into(), name: "box".into(), ip: Some("1.2.3.4".into()), running, size: "m".into(), place: "a".into(), price: "$6.00 a month".into(), ready, channel: winfer_core::version::Channel::Nebula };
-        assert!(list_text(&[], 3).contains("Up to 3"));
-        assert!(list_text(&[server(false, true)], 3).contains("box at Vultr: setup not finished, 1.2.3.4"));
-        assert!(list_text(&[server(true, false)], 3).contains("still costs money"));
+        let limits = [(Provider::Vultr, 3), (Provider::Instabox, 1)];
+        assert!(list_text(&[], &limits).contains("3 at Vultr, 1 at instabox"));
+        assert!(list_text(&[server(false, true)], &limits).contains("box at Vultr: setup not finished, 1.2.3.4"));
+        assert!(list_text(&[server(true, false)], &limits).contains("still costs money"));
         // Instabox's have no address, only a name of its own, and pause.
-        let paused = list_text(&[Server { provider: Provider::Instabox, ip: Some("m_123".into()), price: "free".into(), ..server(true, false) }], 3);
+        let paused = list_text(&[Server { provider: Provider::Instabox, ip: Some("m_123".into()), price: "free".into(), ..server(true, false) }], &limits);
         assert!(paused.contains("box at instabox: paused (action wake") && paused.ends_with(", free") && !paused.contains("m_123"), "{paused}");
         assert!(!text.contains("pause") && options_text(Provider::Instabox, &Offers { pauses: Pauses::Always, ..offers() }).contains("plan is free"));
     }

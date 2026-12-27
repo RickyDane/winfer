@@ -120,8 +120,7 @@ static INTEGRATIONS: &[Integration] = &[Integration {
     about: "Servers for agents, ordered by you or by them: with WinferOS, paired and signed in.",
     settings: &[
         ("Hetzner", "cloud server vps vm hosting winferos api key token"),
-        ("Hetzner servers", "cloud vps vm new create order delete ssh"),
-        ("Servers allowed", "cloud hetzner vultr limit cost money"),
+        ("Hetzner servers", "cloud vps vm new create order delete ssh allowed limit cost money"),
     ],
     health: || super::settings_cloud::health(Provider::Hetzner),
     page: |root, c, cx| root.page_cloud(Provider::Hetzner, c, cx).into_any_element(),
@@ -133,7 +132,7 @@ static INTEGRATIONS: &[Integration] = &[Integration {
     about: "Servers for agents, ordered by you or by them: with WinferOS, paired and signed in.",
     settings: &[
         ("Vultr", "cloud server vps vm hosting winferos api key token"),
-        ("Vultr servers", "cloud vps vm new create order delete ssh"),
+        ("Vultr servers", "cloud vps vm new create order delete ssh allowed limit cost money"),
     ],
     health: || super::settings_cloud::health(Provider::Vultr),
     page: |root, c, cx| root.page_cloud(Provider::Vultr, c, cx).into_any_element(),
@@ -145,7 +144,7 @@ static INTEGRATIONS: &[Integration] = &[Integration {
     about: "Servers for agents, ordered by you or by them: with WinferOS, paired and signed in.",
     settings: &[
         ("instabox", "cloud server vm sandbox hosting winferos api key token free"),
-        ("instabox servers", "cloud vm sandbox new create order delete pause wake ssh"),
+        ("instabox servers", "cloud vm sandbox new create order delete pause wake ssh allowed limit"),
     ],
     health: || super::settings_cloud::health(Provider::Instabox),
     page: |root, c, cx| root.page_cloud(Provider::Instabox, c, cx).into_any_element(),
@@ -171,11 +170,13 @@ impl Root {
             let back = button(c, "integrations-back", Some(IconName::ArrowLeft), if deeper { i.label } else { "All integrations" }, Look::Ghost, true)
                 .on_click(cx.listener(move |this, _, _, cx| if deeper { this.leave_cloud_page(cx); } else { this.set_page_tab(PAGE, LIST, cx) }));
             // The button's own padding would push its text off the page's left edge.
-            let head = div().mt(SP_3).ml(px(-10.0)).flex().items_center().gap(SP_3).text_size(T_MD)
+            let account = Provider::from_id(i.id).filter(|_| !deeper).and_then(|p| self.cloud_account(p, c, cx));
+            let path = div().ml(px(-10.0)).min_w_0().flex().items_center().gap(SP_3).text_size(T_MD)
                 .child(back)
                 .child(div().text_color(c.subtle).child("/"))
                 .when(!deeper, |d| d.child(logo(i.logo, 18.0)))
                 .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(below.unwrap_or_else(|| i.label.into())));
+            let head = div().mt(SP_3).flex().flex_wrap().items_center().justify_between().gap(SP_4).child(path).children(account);
             return div().child(head).child((i.page)(self, c, cx));
         }
         Kind::ALL.into_iter().fold(page_col(), |page, kind| {

@@ -4,7 +4,7 @@
 //!
 //! They cost money and are on the internet, so: whoever calls [`Cloud::create`] and [`Cloud::delete`]
 //! has asked the user, the price that was shown is the most it may cost, there's a limit to how many
-//! there are, and winfer never touches a server it didn't make. Logging in takes winfer's own SSH key,
+//! there are at each provider, and winfer never touches a server it didn't make. Logging in takes winfer's own SSH key,
 //! and each server's host key is known before the first connection.
 
 pub mod api;
@@ -16,6 +16,7 @@ use crate::winfer_os::{self, Installed, Machine, own_channel};
 use api::{Api, Found, Gate, Image, NewServer, Offers, Pauses, Provider};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 use winfer_backend::env::no_window;
 use winfer_connect::store::SecretStore;
 
-/// How many servers there may be, over all providers, unless the user says otherwise.
+/// How many servers there may be at a provider, unless the user says otherwise.
 pub const USUAL_LIMIT: u32 = 3;
 pub const MOST: u32 = 20;
 /// Until a new server takes a login. Both take one to two minutes.
@@ -69,6 +70,9 @@ struct Config {
     /// Marks what this winfer makes, so that another one with the same account leaves it alone.
     tag: String,
     connected: Vec<Provider>,
+    /// How many there may be, by provider. `limit` was the one for all of them; it goes for those without
+    /// their own.
+    limits: BTreeMap<String, u32>,
     limit: Option<u32>,
     servers: Vec<Known>,
 }
@@ -213,12 +217,15 @@ impl Cloud {
         self.config.lock().connected.contains(&p)
     }
 
-    pub fn limit(&self) -> u32 {
-        self.config.lock().limit.unwrap_or(USUAL_LIMIT)
+    pub fn limit(&self, p: Provider) -> u32 {
+        let c = self.config.lock();
+        c.limits.get(p.id()).copied().or(c.limit).unwrap_or(USUAL_LIMIT)
     }
 
-    pub fn set_limit(&self, n: u32) -> Result<(), String> {
-        self.save(|c| c.limit = Some(n.clamp(1, MOST)))
+    pub fn set_limit(&self, p: Provider, n: u32) -> Result<(), String> {
+        self.save(|c| {
+            c.limits.insert(p.id().into(), n.clamp(1, MOST));
+        })
     }
 
     fn api_with(&self, p: Provider, key: String) -> Api {
@@ -340,9 +347,9 @@ impl Cloud {
         // Meanwhile, as it's asked elsewhere.
         let systems = std::thread::spawn(self.systems(p));
         let servers = self.all_servers()?;
-        let limit = self.limit();
-        if servers.len() >= limit as usize {
-            return Err(format!("There are {} servers already, and {limit} are allowed. Delete one, or allow more in Settings → Integrations → {}.", servers.len(), p.name()));
+        let (limit, there) = (self.limit(p), servers.iter().filter(|s| s.provider == p).count());
+        if there >= limit as usize {
+            return Err(format!("Servers at {0}: {there} already, and {limit} allowed. Delete one, or allow more in Settings → Integrations → {0}.", p.name()));
         }
         if servers.iter().any(|s| s.name == name) || crate::connect::get().is_some_and(|c| c.peers().iter().any(|m| m.name.eq_ignore_ascii_case(&name))) {
             return Err(format!("There's a machine named {name} already."));
@@ -1066,8 +1073,15 @@ mod tests {
         let (c, dir) = cloud(server(shop(json!([made("one"), made("two")]))).0);
         assert!(c.quote(Provider::Hetzner, "one", None, None).unwrap_err().contains("already"));
         assert!(c.quote(Provider::Hetzner, "three", None, None).is_ok());
-        c.set_limit(2).unwrap();
-        assert!(c.quote(Provider::Hetzner, "three", None, None).unwrap_err().contains("2 are allowed"));
+        // Another provider's limit is its own.
+        c.set_limit(Provider::Vultr, 1).unwrap();
+        assert!(c.quote(Provider::Hetzner, "three", None, None).is_ok());
+        c.set_limit(Provider::Hetzner, 2).unwrap();
+        assert!(c.quote(Provider::Hetzner, "three", None, None).unwrap_err().contains("2 allowed"));
+        assert_eq!(Provider::ALL.map(|p| c.limit(p)), [2, 1, USUAL_LIMIT]);
+        // The one from when all shared it goes for those without their own.
+        c.save(|s| s.limit = Some(5)).unwrap();
+        assert_eq!(Provider::ALL.map(|p| c.limit(p)), [2, 1, 5]);
         assert!(c.disconnect(Provider::Hetzner).unwrap_err().contains("costing money"));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1094,7 +1108,7 @@ mod tests {
             shop(if there.load(Ordering::SeqCst) { json!([made("box")]) } else { json!([]) })(method, path)
         });
         let (c, dir) = cloud(base);
-        c.set_limit(1).unwrap();
+        c.set_limit(Provider::Hetzner, 1).unwrap();
         let order = |name: &str| c.quote(Provider::Hetzner, name, None, None).unwrap().0;
         let orders = [order("a"), order("b")];
         let results: Vec<Result<(), String>> = std::thread::scope(|s| {

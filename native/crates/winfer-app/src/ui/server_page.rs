@@ -5,6 +5,8 @@
 use super::*;
 use crate::theme::{R_SM, SP_5, SP_7, T_MD};
 use crate::ui::code_view::spinner;
+use crate::ui::kit;
+use gpui_kit::component::tooltip::Tooltip;
 use super::super::settings_integrations::PAGE;
 use super::super::settings_kit::{alpha, empty_with, link_row, row_chevron};
 use winfer_core::cloud::setup::Setup;
@@ -227,6 +229,11 @@ impl Root {
         self.settings.as_ref().map_or(816.0, |u| u.content_w)
     }
 
+    /// How much of a settings page is on screen.
+    fn settings_height(&self) -> f32 {
+        self.settings.as_ref().map_or(0.0, |u| u.page_scroll.bounds().size.height.as_f32())
+    }
+
     pub(super) fn show_server(&mut self, p: Provider, name: &str, cx: &mut Context<Self>) {
         self.cloud.new = None;
         self.cloud.shown = Some((p, name.to_string()));
@@ -292,11 +299,36 @@ impl Root {
 
     // ---- the list ----
 
-    pub(super) fn cloud_shop(&mut self, page: Div, p: Provider, c: Colors, cx: &mut Context<Self>) -> Div {
-        let busy = !self.cloud.now.is_empty() || self.cloud.asking || !self.cloud.deleting.is_empty();
+    /// The provider's account, at the right of the page's head: how many servers it may have, a look for
+    /// news, and the way out. None until it's connected.
+    pub(in crate::ui) fn cloud_account(&mut self, p: Provider, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
+        if !cloud::get().connected(p) && !self.cloud.is_demo() {
+            return None;
+        }
+        let limit = cloud::get().limit(p);
+        let set = |n: u32| move |this: &mut Self, cx: &mut Context<Self>| {
+            if let Err(e) = cloud::get().set_limit(p, n) {
+                this.toast_err("Couldn't save that", e, cx);
+            }
+        };
+        let stepper = self.stepper("cloud-limit", limit.to_string(), c, cx, (limit > 1).then(|| set(limit - 1)), (limit < MOST).then(|| set(limit + 1)));
+        let allowed = div().id("cloud-allowed").flex().items_center().gap(SP_4).text_size(T_SM).text_color(c.muted)
+            .tooltip(move |window, cx| Tooltip::new(format!("How many servers there may be at {}, for you and your agents", p.name())).build(window, cx))
+            .child(marked(c, IconName::Server, "Servers allowed")).child(stepper);
         let refreshing = self.cloud.shop(p).loading;
-        let refresh = button(c, "cloud-refresh", Some(IconName::RefreshCw), "Refresh", Look::Ghost, !refreshing)
+        let refresh = kit::icon_button(c, "cloud-refresh", false).child(Icon::new(IconName::RefreshCw).size(px(14.0))).when(refreshing, |d| d.opacity(0.4))
+            .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
             .when(!refreshing, |d| d.on_click(cx.listener(move |this, _, _, cx| this.load_cloud(p, cx))));
+        let busy = !self.cloud.now.is_empty() || self.cloud.asking || !self.cloud.deleting.is_empty();
+        // (A key that no longer works can always go.)
+        let free = !busy && !matches!(&self.cloud.shop(p).servers, Some(Ok(all)) if !all.is_empty());
+        let leave = button(c, "cloud-disconnect", Some(IconName::Unplug), "Disconnect", Look::Ghost, free)
+            .tooltip(move |window, cx| Tooltip::new(if free { "Removes the API key from this machine's keychain" } else { "You can disconnect once there are no servers left" }).build(window, cx))
+            .when(free, |d| d.on_click(cx.listener(move |this, _, _, cx| this.disconnect_cloud(p, cx))));
+        Some(div().flex_shrink_0().flex().items_center().gap(SP_3).child(allowed).child(div().ml(SP_3).w(px(1.0)).h(px(16.0)).bg(c.border_strong)).child(refresh).child(leave))
+    }
+
+    pub(super) fn cloud_shop(&mut self, page: Div, p: Provider, c: Colors, cx: &mut Context<Self>) -> Div {
         let new = |id: &'static str, cx: &mut Context<Self>| button(c, id, Some(IconName::Plus), "New server", Look::Primary, true).on_click(cx.listener(move |this, _, window, cx| this.open_new_server(p, window, cx)));
         let got = self.cloud.shop(p).servers.clone();
         let mut names: Vec<String> = got.iter().flatten().flatten().map(|s| s.name.clone()).collect();
@@ -308,7 +340,9 @@ impl Root {
         let servers = match got {
             Some(Err(e)) => banner(c.danger, IconName::CircleX, e).into_any_element(),
             None if names.is_empty() => loading(c, "Asking for your servers…").into_any_element(),
-            _ if names.is_empty() => empty_with(c, server_card::provider_logo(p, 30.0), Some("No servers yet".into()), format!("Order one here, or ask an agent: “Order a server at {}”. You see the price first either way.", p.name()), Some(new("cloud-new-first", cx).into_any_element())).into_any_element(),
+            // In the middle of what the page has left below its heads.
+            _ if names.is_empty() => empty_with(c, server_card::provider_logo(p, 36.0), Some("No servers yet".into()), format!("Order one here, or ask an agent: “Order a server at {}”. You see the price first either way.", p.name()), Some(new("cloud-new-first", cx).into_any_element()))
+                .min_h(px((self.settings_height() - 290.0).max(240.0))).into_any_element(),
             _ => {
                 let wide = self.settings_width() >= WIDE;
                 names.iter().fold(rows(c), |list, name| {
@@ -318,26 +352,16 @@ impl Root {
             }
         };
         // An empty page has the button in its middle.
-        let actions = div().flex().items_center().gap(SP_3).child(refresh).when(!empty, |d| d.child(new("cloud-new", cx)));
+        let actions = div().when(!empty, |d| d.child(new("cloud-new", cx)));
         let hint = match p {
             Provider::Instabox => "The ones winfer made. A paused one costs next to nothing, and is offline until you wake it.",
             _ => "The ones winfer made. They cost money until you delete them, also when they're off.",
         };
-        let page = page.child(sect(c, "Servers").hint(hint).right(actions).child(servers));
-        let limit = cloud::get().limit();
-        let set = |n: u32| move |this: &mut Self, cx: &mut Context<Self>| {
-            if let Err(e) = cloud::get().set_limit(n) {
-                this.toast_err("Couldn't save that", e, cx);
-            }
-        };
-        let limit = self.stepper("cloud-limit", limit.to_string(), c, cx, (limit > 1).then(|| set(limit - 1)), (limit < MOST).then(|| set(limit + 1)));
-        let leave = button(c, "cloud-disconnect", None, "Disconnect", Look::Ghost, !busy)
-            .when(!busy, |d| d.on_click(cx.listener(move |this, _, _, cx| this.disconnect_cloud(p, cx))));
-        let image = self.cloud.shop(p).image.clone().map(|state| srow(c, "WinferOS image").icon(IconName::HardDrive).desc(format!("{state} New servers start from it. Kept in your account as a snapshot, for about a cent a month.")));
-        page.child(sect(c, "Account").child(rows(c)
-            .children(image)
-            .child(srow(c, "Servers allowed").icon(IconName::Server).desc("Over all providers, for you and your agents.").control(limit))
-            .child(srow(c, "API key").icon(IconName::KeyRound).desc("In this machine's keychain. You can disconnect once there are no servers left.").control(leave))))
+        // The image that new servers start from, at Vultr.
+        let image = self.cloud.shop(p).image.clone().map(|state| div().mt(SP_7).flex().gap(SP_4).text_size(T_SM).text_color(c.muted)
+            .child(div().h(px(19.0)).flex().items_center().child(label_icon(c, IconName::HardDrive)))
+            .child(div().flex_1().min_w_0().child(format!("WinferOS image: {state} New servers start from it. It's a snapshot in your account, for about a cent a month."))));
+        page.child(sect(c, &format!("{} servers", p.name())).hint(hint).right(actions).child(servers)).children(image)
     }
 
     fn server_row(&self, s: &Shown, wide: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {

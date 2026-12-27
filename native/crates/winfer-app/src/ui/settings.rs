@@ -358,7 +358,7 @@ impl Render for SettingsGrip {
 
 pub struct SettingsUi {
     /// The page's scroll position, so a link can jump to a section (the agents to install).
-    page_scroll: ScrollHandle,
+    pub(super) page_scroll: ScrollHandle,
     /// Where "Available to install" was last laid out (window coordinates), to scroll to it.
     pub(super) install_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     open_select: Option<String>,
