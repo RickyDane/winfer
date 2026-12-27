@@ -18,54 +18,18 @@ const MAX_PHONES = 8;
 const MAX_PEERS = 2;
 const MAX_FRAME = 1 << 20;
 const IDLE_MS = 30 * 24 * 60 * 60 * 1000;
-// winferd's installer (native/crates/winferd/install.sh) is uploaded with every release.
-const RELEASES = "https://api.github.com/repos/RickyDane/winfer/releases?per_page=30";
-const INSTALL_TTL = 300;
 
-export interface Release {
-  tag_name: string;
-  prerelease: boolean;
-  draft: boolean;
-  assets: { name: string }[];
-}
+const WINFER = "https://github.com/RickyDane/winfer/releases";
+const WINFER_OS = "https://github.com/RickyDane/WinferOS/releases";
 
-// A release ships winferd once these are uploaded (the version file goes up last).
-const NEEDED = ["install.sh", "winferd-linux-x86_64.tar.gz", "winferd-linux-aarch64.tar.gz", "winferd-version.txt"];
-
-/** The release to install from: the newest stable one that ships winferd, else the newest
- * pre-release (Nebula) that does. Old stable releases predate winferd; one still uploading
- * doesn't count yet. */
-export function pickRelease(releases: Release[]): string | undefined {
-  const ships = (r: Release) => !r.draft && NEEDED.every((n) => r.assets.some((a) => a.name === n));
-  return (releases.find((r) => ships(r) && !r.prerelease) ?? releases.find(ships))?.tag_name;
-}
-
-/** Pins the script to `tag`, so it downloads winferd from the same release. */
-export function pinVersion(script: string, tag: string): string {
-  return script.replace('VERSION="${WINFERD_VERSION:-}"', `VERSION="\${WINFERD_VERSION:-${tag}}"`);
-}
-
-/** The installer, fresh for `INSTALL_TTL`; when GitHub fails (rate limit, outage), the last good
- * copy, kept for a week. */
-async function installScript(): Promise<Response> {
-  const cache = caches.default;
-  const fresh = new Request("https://relay.cache/install.sh");
-  const kept = new Request("https://relay.cache/install.sh?last-good");
-  const hit = await cache.match(fresh);
-  if (hit) return hit;
-  const failed = async (body: string, status: number) => (await cache.match(kept)) ?? text(body, status);
-  const gh = { headers: { "user-agent": "winfer-relay", accept: "application/vnd.github+json" } };
-  const list = await fetch(RELEASES, gh).catch(() => null);
-  if (!list?.ok) return failed(`echo "winfer: couldn't list releases (${list?.status ?? "offline"})" >&2; exit 1\n`, 502);
-  const tag = pickRelease(await list.json());
-  if (!tag) return failed('echo "winfer: no release ships winferd yet" >&2; exit 1\n', 404);
-  const sh = await fetch(`https://github.com/RickyDane/winfer/releases/download/${tag}/install.sh`).catch(() => null);
-  if (!sh?.ok) return failed(`echo "winfer: couldn't fetch the installer (${sh?.status ?? "offline"})" >&2; exit 1\n`, 502);
-  const body = pinVersion(await sh.text(), tag);
-  const response = (ttl: number) =>
-    new Response(body, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": `public, max-age=${ttl}` } });
-  await Promise.all([cache.put(fresh, response(INSTALL_TTL)), cache.put(kept, response(7 * 24 * 3600))]);
-  return response(INSTALL_TTL);
+/** Where an installer is, for winferd (`/install.sh`) and WinferOS (`/os/install.sh`). GitHub knows
+ * which release is the latest stable one, and WinferOS's `nebula` release always has the newest
+ * Nebula build's installer: nothing about versions is known, asked or kept here. A version in the
+ * path (`/os/v2.0/install.sh`) gets that WinferOS's; undefined: no installer's path. */
+export function installerUrl(path: string): string | undefined {
+  if (path === "/install.sh") return `${WINFER}/latest/download/install.sh`;
+  const os = path.match(/^\/os(?:\/(nebula|v\d[\d.]*(?:-\d+)?))?\/install\.sh$/);
+  return os ? `${WINFER_OS}/${os[1] ? `download/${os[1]}` : "latest/download"}/install.sh` : undefined;
 }
 
 const text = (body: string, status: number) =>
@@ -74,7 +38,12 @@ const text = (body: string, status: number) =>
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/install.sh") return installScript();
+    if (url.pathname === "/install.sh" || url.pathname.startsWith("/os/")) {
+      const to = installerUrl(url.pathname);
+      // As a script, since that's what a wrong path is about to be run as.
+      if (!to) return text('echo "winfer: there is no installer here" >&2; exit 1\n', 404);
+      return new Response(null, { status: 302, headers: { location: to, "cache-control": "no-store" } });
+    }
     const decision = url.pathname.match(/^\/teams\/([^/]+)\/decide$/);
     if (decision) return decideRequest(request, env, decision[1]);
     const teams = url.pathname.match(/^\/teams\/([^/]+)\/?$/);
