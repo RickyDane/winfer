@@ -70,6 +70,8 @@ pub struct Status {
     pub name: String,
     pub relay_url: String,
     pub peers: Vec<PeerView>,
+    /// Why the stored peers couldn't be read; `peers` lacks them then. See [`Connect::read_again`].
+    pub unread: Option<String>,
     pub pairing: Option<PairStatus>,
     /// Unpaired instances on this network.
     pub nearby: Vec<NearbyView>,
@@ -108,11 +110,14 @@ struct Inner {
     kind: Kind,
     config: Mutex<Config>,
     peers: Mutex<Vec<Peer>>,
+    /// The stored peers aren't in `peers` (yet), and why. Nothing is stored meanwhile: that would
+    /// lose them.
+    unread: Mutex<Option<String>>,
     links: Mutex<HashMap<String, Link>>,
     pairing: Mutex<Option<PairSession>>,
     pair_seq: Mutex<u64>,
     lan: Mutex<Lan>,
-    /// Held while writing the peers, so saves land in order.
+    /// Held while reading or writing the peers, so saves land in order.
     saving: Mutex<()>,
     on: OnEvent,
 }
@@ -129,7 +134,8 @@ impl Connect {
         if kind == Kind::Server {
             config.enabled = true;
         }
-        Connect(Arc::new(Inner { rt, persist, kind, config: Mutex::new(config), peers: Mutex::default(), links: Mutex::default(), pairing: Mutex::default(), pair_seq: Mutex::new(0), lan: Mutex::default(), saving: Mutex::default(), on }))
+        let unread = config.has_peers.then(|| "they weren't read yet".to_string());
+        Connect(Arc::new(Inner { rt, persist, kind, config: Mutex::new(config), peers: Mutex::default(), unread: Mutex::new(unread), links: Mutex::default(), pairing: Mutex::default(), pair_seq: Mutex::new(0), lan: Mutex::default(), saving: Mutex::default(), on }))
     }
 
     pub fn runtime(&self) -> tokio::runtime::Handle {
@@ -150,16 +156,57 @@ impl Connect {
 
     /// Reads the peers (may wait on a keychain prompt) and connects to them when enabled. Call once.
     pub fn start(&self) {
-        let loaded = self.0.persist.peers(&self.0.config.lock().unwrap().clone());
         {
-            let mut peers = self.0.peers.lock().unwrap();
-            if peers.is_empty() {
-                *peers = loaded;
-            }
+            let _saving = self.0.saving.lock().unwrap();
+            let _ = self.load();
         }
         self.changed();
         self.connect_all();
         self.start_lan();
+    }
+
+    /// Takes in the stored peers unless they are already; those that are new here. With `saving` held.
+    fn load(&self) -> Result<Vec<Peer>, String> {
+        if self.0.unread.lock().unwrap().is_none() {
+            return Ok(Vec::new());
+        }
+        let config = self.0.config.lock().unwrap().clone();
+        let stored = self.0.persist.peers(&config).inspect_err(|e| *self.0.unread.lock().unwrap() = Some(e.clone()))?;
+        let mut peers = self.0.peers.lock().unwrap();
+        // One paired meanwhile has the newer key.
+        let new: Vec<Peer> = stored.into_iter().filter(|s| !peers.iter().any(|p| p.peer_id == s.peer_id)).collect();
+        peers.splice(0..0, new.iter().cloned());
+        *self.0.unread.lock().unwrap() = None;
+        Ok(new)
+    }
+
+    /// Why the stored peers couldn't be read, if so: [`Self::peers`] lacks them.
+    pub fn unread(&self) -> Option<String> {
+        self.0.unread.lock().unwrap().clone()
+    }
+
+    /// Reads the stored peers if that failed before, or waits for it (the keychain may prompt), and
+    /// connects to them.
+    pub fn read_again(&self) -> Result<(), String> {
+        if self.unread().is_none() {
+            return Ok(());
+        }
+        let loaded = {
+            let _saving = self.0.saving.lock().unwrap();
+            self.load()
+        };
+        let new = loaded.inspect_err(|_| self.changed())?;
+        self.arrived(&new);
+        // Those paired meanwhile weren't stored.
+        self.save();
+        Ok(())
+    }
+
+    fn arrived(&self, new: &[Peer]) {
+        if self.0.config.lock().unwrap().enabled {
+            new.iter().for_each(|p| self.connect(p));
+        }
+        self.changed();
     }
 
     fn connect_all(&self) {
@@ -222,6 +269,12 @@ impl Connect {
         let this = self.clone();
         std::thread::spawn(move || {
             let _saving = this.0.saving.lock().unwrap();
+            // Never over peers that couldn't be read.
+            match this.load() {
+                Err(_) => return,
+                Ok(new) if !new.is_empty() => this.arrived(&new),
+                Ok(_) => {}
+            }
             let peers = this.peers();
             let mut config = this.0.config.lock().unwrap().clone();
             let _ = this.0.persist.save_peers(&mut config, &peers);
@@ -274,6 +327,7 @@ impl Connect {
             name: Persist::me(&config, self.0.kind).name,
             relay_url: config.relay_url(),
             peers,
+            unread: self.unread(),
             pairing: self.0.pairing.lock().unwrap().as_ref().map(|s| s.status.clone()),
         }
     }
@@ -457,6 +511,8 @@ impl Connect {
 
     /// Joins a pairing from a pasted link. `auto_confirm`: confirm without asking (servers).
     pub fn pair_join_link(&self, text: &str, auto_confirm: bool) -> Result<(), String> {
+        // How an earlier pairing ended must not pass for this one's result.
+        self.pair_dismiss();
         let link = PairLink::parse(text).ok_or("That isn't a winfer pair link.")?;
         if now_ms() > link.x {
             return Err("This pair link has expired. Make a new one.".into());

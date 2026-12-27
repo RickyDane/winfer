@@ -703,6 +703,12 @@ impl Root {
     /// what fails is tried a second time.
     async fn give_logins(this: &WeakEntity<Self>, name: &str, logins: Logins, cx: &mut AsyncApp) -> Result<String, String> {
         let unreachable = || format!("{name} couldn't be reached to send your logins.");
+        let read = crate::backend::background(|| winfer_core::connect::get().map_or(Ok(()), |c| c.read_again())).await.unwrap_or(Ok(()));
+        read.map_err(|e| winfer_core::winfer_os::unread(&e))?;
+        // Waiting only helps if it's paired.
+        if !winfer_core::connect::get().is_some_and(|c| c.peers().iter().any(|p| p.name == name)) {
+            return Err(format!("{name} isn't paired with this winfer. “Update” on its page under Integrations pairs it again."));
+        }
         let mut peer = None;
         for _ in 0..90 {
             peer = winfer_core::connect::get().and_then(|c| c.peers().into_iter().find(|p| p.name == name && c.is_up(&p.peer_id))).map(|p| p.peer_id);

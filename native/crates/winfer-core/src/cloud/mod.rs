@@ -240,7 +240,8 @@ impl Cloud {
         if !self.connected(p) {
             return Err(format!("{0} isn't connected: Settings → Integrations → {0}.", p.name()));
         }
-        let key = self.store.get(p.id()).ok_or(format!("{}'s API key is missing from the keychain. Connect it again.", p.name()))?;
+        let key = self.store.try_get(p.id()).map_err(|e| format!("winfer couldn't read {}'s API key from the keychain ({}). Try again, and allow it when you're asked.", p.name(), e.trim_end_matches('.')))?
+            .ok_or(format!("{}'s API key is missing from the keychain. Connect it again.", p.name()))?;
         Ok(self.api_with(p, key))
     }
 

@@ -234,6 +234,11 @@ impl Root {
             },
         };
         let result = self.connect_page.result.as_ref().map(|r| result_banner(c, r, None));
+        let unread = status.unread.as_ref().map(|why| banner(c.warning, IconName::TriangleAlert, winfer_core::winfer_os::unread(why)).items_center()
+            .child(button(c, "connect-read-again", Some(IconName::RotateCw), "Try again", Look::Plain, true).on_click(|_, _, _| {
+                // Waits for the user's answer; the page hears of the result.
+                std::thread::spawn(|| crate::connect::get().map(|c| c.read_again()));
+            })));
         let conflicts = self.memory_conflicts(c, cx);
         let encrypted = div().flex().items_center().gap(SP_2).child(Icon::new(IconName::Lock).size(ICON_XS)).child("End-to-end encrypted");
         let count = views.len();
@@ -241,6 +246,7 @@ impl Root {
         page_col()
             .child(sect(c, "Machines").hint(if count == 0 { "Pair a machine to open its sessions here, and yours there.".to_string() } else { format!("{online} of {count} online. Open their sessions here, and yours there.") }).right(encrypted)
                 .when(!status.enabled, |d| d.child(banner(c.warning, IconName::TriangleAlert, "Connect is off: paired machines can't reach this one.")))
+                .children(unread)
                 .children(result)
                 .child(div().flex().items_start().gap(px(22.0)).min_w_0()
                     .child(list)
@@ -288,7 +294,7 @@ impl Root {
             col = col.child(item(SharedString::from(m.peer.clone()), sel == m.peer, mx::tile(c, m, 32.0), m.name.clone(), sub.into_any_element(), right, cx));
         }
         if views.is_empty() {
-            col = col.child(div().px(SP_4).py(SP_3).text_size(T_XS).text_color(c.subtle).child("None yet."));
+            col = col.child(div().px(SP_4).py(SP_3).text_size(T_XS).text_color(c.subtle).child(if status.unread.is_some() { "Not read yet." } else { "None yet." }));
         }
         let busy = status.pairing.as_ref().is_some_and(|p| !matches!(p, PairStatus::Done { .. } | PairStatus::Failed { .. }));
         if !status.nearby.is_empty() {

@@ -47,6 +47,7 @@ pub fn tick(connect: &Connect, host: &crate::host::Host) {
     }
     if let Ok(link) = std::fs::read_to_string(dir.join("pair.link")) {
         let _ = std::fs::remove_file(dir.join("pair.link"));
+        *TOLD.lock().unwrap() = None;
         // The link's one-time key authenticates both sides: confirm the code by ourselves.
         if let Err(e) = connect.pair_join_link(&link, true) {
             let _ = std::fs::write(dir.join("pair.json"), json!({"state": "failed", "error": e}).to_string());
@@ -66,13 +67,22 @@ pub fn tick(connect: &Connect, host: &crate::host::Host) {
         let _ = std::fs::write(dir.join("unpair.json"), result.to_string());
     }
     let status = connect.status();
-    if let Some(pairing) = status.pairing.as_ref().and_then(|p| serde_json::to_value(p).ok()) {
-        let text = pairing.to_string();
-        if std::fs::read_to_string(dir.join("pair.json")).ok().as_deref() != Some(&text) {
-            log_pairing(&pairing);
-            let _ = std::fs::write(dir.join("pair.json"), text);
+    // Only news: whoever asks for a pairing removes the file, and what an earlier one came to isn't
+    // the answer.
+    static TOLD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut told = TOLD.lock().unwrap();
+    match status.pairing.as_ref().and_then(|p| serde_json::to_value(p).ok()) {
+        Some(pairing) => {
+            let text = pairing.to_string();
+            if told.as_ref() != Some(&text) {
+                log_pairing(&pairing);
+                let _ = std::fs::write(dir.join("pair.json"), &text);
+                *told = Some(text);
+            }
         }
+        None => *told = None,
     }
+    drop(told);
     let _ = std::fs::write(dir.join("status.json"), json!({"pid": std::process::id(), "at": now_secs(), "connect": status}).to_string());
 }
 

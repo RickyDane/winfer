@@ -131,11 +131,12 @@ impl Persist {
         Me { id: config.instance_id.clone(), name: config.name.clone().unwrap_or_else(computer_name), kind }
     }
 
-    pub fn peers(&self, config: &Config) -> Vec<Peer> {
+    /// An error: there are some, but the store didn't let us read them.
+    pub fn peers(&self, config: &Config) -> Result<Vec<Peer>, String> {
         if !config.has_peers {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        self.store.get(PEERS).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        Ok(self.store.try_get(PEERS)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
     }
 
     pub fn save_peers(&self, config: &mut Config, peers: &[Peer]) -> Result<(), String> {
@@ -216,11 +217,11 @@ mod tests {
         let mut config = persist.config();
         assert_eq!(config.instance_id.len(), 22);
         assert_eq!(persist.config().instance_id, config.instance_id, "stable across loads");
-        assert!(persist.peers(&config).is_empty());
+        assert!(persist.peers(&config).unwrap().is_empty());
         let peer = Peer::from_paired(&Paired { peer_id: "P".repeat(22), name: "box".into(), kind: Kind::Server, pair_key: [4; 32] }, 7);
         persist.save_peers(&mut config, std::slice::from_ref(&peer)).unwrap();
         assert!(persist.config().has_peers);
-        assert_eq!(persist.peers(&config), vec![peer.clone()]);
+        assert_eq!(persist.peers(&config).unwrap(), vec![peer.clone()]);
         assert_eq!(peer.keys().unwrap().pair_key, [4; 32]);
         let _ = std::fs::remove_dir_all(dir);
     }

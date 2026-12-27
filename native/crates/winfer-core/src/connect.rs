@@ -39,8 +39,8 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
             Event::Changed => {
                 // Links to machines no longer paired go (one unpaired while this one was off, say).
                 // Not while the list is empty: it loads after the first events, and a failed read
-                // looks empty too. An unpairing seen here goes through `Unpaired` below.
-                if let Some(c) = CONNECT.get() {
+                // lacks machines, too. An unpairing seen here goes through `Unpaired` below.
+                if let Some(c) = CONNECT.get().filter(|c| c.unread().is_none()) {
                     let paired: Vec<String> = c.peers().into_iter().map(|p| p.peer_id).collect();
                     if !paired.is_empty() {
                         crate::accounts_sync::retain_peers(&paired);
@@ -58,7 +58,7 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
             }
             Event::Unpaired(peer) => {
                 // Its pushed sign-ins leave with it, even when it was the last machine paired.
-                if let Some(c) = CONNECT.get() {
+                if let Some(c) = CONNECT.get().filter(|c| c.unread().is_none()) {
                     let paired: Vec<String> = c.peers().into_iter().map(|p| p.peer_id).filter(|p| *p != peer).collect();
                     crate::accounts_sync::retain_peers(&paired);
                     crate::git_logins::retain_peers(&paired);

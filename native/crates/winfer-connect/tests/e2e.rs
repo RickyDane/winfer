@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-use winfer_connect::pairing::Kind;
-use winfer_connect::peers::Persist;
+use winfer_connect::pairing::{Kind, Paired};
+use winfer_connect::peers::{Peer, Persist};
 use winfer_connect::store::SecretStore;
 use winfer_connect::{Connect, Event, PairStatus};
 
@@ -156,6 +156,11 @@ fn pair_by_link_talk_and_revoke() {
         desk.events.lock().unwrap().iter().any(|e| matches!(e, Event::Message { msg, .. } if msg["s"].as_str().map(str::len) == Some(1_500_000))).then_some(())
     });
 
+    // Once more: it's refused, and the pairing before doesn't look like this one's success.
+    assert!(matches!(server.connect.status().pairing, Some(PairStatus::Done { .. })));
+    assert!(server.connect.pair_join_link(&desk.connect.pair_create_link(), true).unwrap_err().contains("Already paired"));
+    assert_eq!(server.connect.status().pairing, None);
+
     server.connect.revoke(&desk_id);
     assert!(server.connect.peers().is_empty());
     wait("desk drops the pairing after bye", || desk.connect.peers().is_empty().then_some(()));
@@ -236,6 +241,35 @@ fn turning_connect_off_closes_the_lan_port() {
     assert_ne!(first, second);
     wait("old port closed", || std::net::TcpStream::connect(("127.0.0.1", first)).is_err().then_some(()));
     assert!(std::net::TcpStream::connect(("127.0.0.1", second)).is_ok());
+}
+
+#[test]
+fn peers_that_couldnt_be_read_are_kept_and_read_again() {
+    let dir = std::env::temp_dir().join(format!("wc-e2e-unread-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("secrets.json");
+    let persist = || Persist::new(&dir, SecretStore::file(&file, "connect"));
+    let paired = |id: &str| Paired { peer_id: id.repeat(22), name: id.into(), kind: Kind::Server, pair_key: [4; 32] };
+    let names = |peers: Vec<Peer>| peers.into_iter().map(|p| p.name).collect::<Vec<_>>();
+    persist().save_peers(&mut persist().config(), &[Peer::from_paired(&paired("old"), 7)]).unwrap();
+
+    // A folder in its place can't be read, like a keychain the user said no to.
+    let away = dir.join("away.json");
+    std::fs::rename(&file, &away).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let connect = Connect::new(persist(), Kind::Desktop, Arc::new(|_| {}));
+    connect.start();
+    assert!(connect.status().unread.is_some() && connect.peers().is_empty());
+    assert!(connect.read_again().is_err());
+    connect.add_peer(paired("new"), None);
+    assert!(persist().config().has_peers);
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&away, &file).unwrap();
+    connect.read_again().unwrap();
+    assert_eq!((names(connect.peers()), connect.unread()), (vec!["old".to_string(), "new".into()], None));
+    wait("both stored", || (names(persist().peers(&persist().config()).unwrap()) == ["old", "new"]).then_some(()));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

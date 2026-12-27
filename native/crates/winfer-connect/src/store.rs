@@ -69,10 +69,24 @@ impl SecretStore {
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
+        self.try_get(key).ok().flatten()
+    }
+
+    /// None: there's no such value. An error: there may be one, but it couldn't be read, as when the
+    /// user turned the keychain's question down.
+    pub fn try_get(&self, key: &str) -> Result<Option<String>, String> {
         match self {
-            SecretStore::Keychain { service } => keyring::Entry::new(service, key).ok()?.get_password().ok(),
-            SecretStore::File { path, service } => Self::read(path).get(&format!("{service}/{key}")).cloned(),
-            SecretStore::Memory(map) => map.lock().unwrap().get(key).cloned(),
+            SecretStore::Keychain { service } => match keyring::Entry::new(service, key).and_then(|e| e.get_password()) {
+                Ok(value) => Ok(Some(value)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
+            SecretStore::File { path, service } => match std::fs::metadata(path) {
+                Ok(_) => std::fs::read_to_string(path).map(|_| Self::read(path).get(&format!("{service}/{key}")).cloned()).map_err(|e| e.to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
+            SecretStore::Memory(map) => Ok(map.lock().unwrap().get(key).cloned()),
         }
     }
 

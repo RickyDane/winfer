@@ -234,6 +234,8 @@ fn pair(script: &Script, machine: &Machine, peers: &[String], step: &mut dyn FnM
     static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let connect = crate::connect::get().ok_or("Winfer Connect isn't running.")?;
     let _one = ONE.lock();
+    // It may be paired already, in a list the keychain didn't give away.
+    connect.read_again().map_err(|e| unread(&e))?;
     let status = connect.status();
     if status.peers.iter().any(|p| Some(&p.name) == machine.name.as_ref()) && peers.contains(&status.name) {
         return Ok(());
@@ -264,7 +266,17 @@ fn pair(script: &Script, machine: &Machine, peers: &[String], step: &mut dyn FnM
         Some(PairStatus::Waiting { link: Some(l), .. }) if l == link => connect.pair_cancel(),
         _ => connect.pair_dismiss(),
     }
-    out.map(drop).map_err(|e| format!("{e} {LATER}"))
+    match out {
+        Err(e) => Err(format!("{e} {LATER}")),
+        // An older winferd says yes when it has this winfer in its list, though it isn't in ours.
+        Ok(_) if !known() => Err(format!("It still has an old pairing with this winfer. Run `winferd unpair '{}'` there first.", status.name)),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// For the user, when the list of paired machines couldn't be read.
+pub fn unread(why: &str) -> String {
+    format!("winfer couldn't read its paired machines from the keychain ({}). They're still there: allow it when you're asked.", why.trim_end_matches('.'))
 }
 
 /// The installer, on disk while it's needed.
