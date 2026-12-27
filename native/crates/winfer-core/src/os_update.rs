@@ -113,7 +113,7 @@ fn version(release: &str) -> Option<String> {
 }
 
 /// The version of a channel's newest build: its installer carries it.
-fn newest(channel: Channel) -> Result<String, String> {
+pub(crate) fn newest(channel: Channel) -> Result<String, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
     let script = agent.get(winfer_os::installer(channel)).call().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| e.to_string())?;
     installers_version(&script).ok_or("That's not WinferOS's installer.".into())

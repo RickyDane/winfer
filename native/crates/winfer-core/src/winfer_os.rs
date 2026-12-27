@@ -33,6 +33,17 @@ pub(crate) fn installer(channel: Channel) -> &'static str {
     }
 }
 
+/// The channel this winfer's machines get. A development build is ahead of the release, and so must be the
+/// winferd it talks to.
+pub(crate) fn own_channel() -> Channel {
+    if cfg!(debug_assertions) { Channel::Nebula } else { Channel::of_version(env!("CARGO_PKG_VERSION")) }
+}
+
+/// A version's disk image as Vultr takes it.
+pub(crate) fn image(version: &str) -> String {
+    format!("https://github.com/RickyDane/WinferOS/releases/download/v{version}/winfer-os-amd64.raw")
+}
+
 /// What to install: a VM on this Mac, or on `host`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Machine {
@@ -270,9 +281,7 @@ impl Script {
         }
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build().into();
         let get = |url: &str| agent.get(url).call().and_then(|mut r| r.body_mut().read_to_string());
-        // A development build is ahead of the release, and so must be the winferd it talks to.
-        let channel = if cfg!(debug_assertions) { Channel::Nebula } else { Channel::of_version(env!("CARGO_PKG_VERSION")) };
-        let text = match channel {
+        let text = match own_channel() {
             // Until the channel has a build, the release will do.
             Channel::Nebula => get(NEBULA_INSTALLER).or_else(|e| if matches!(e, ureq::Error::StatusCode(404)) { get(INSTALLER) } else { Err(e) }),
             Channel::Stable => get(INSTALLER),

@@ -12,7 +12,7 @@ pub mod setup;
 
 use crate::reminders::write_json;
 use crate::winfer_os::{self, Installed, Machine};
-use api::{Api, Found, NewServer, Offers, Provider};
+use api::{Api, Found, Image, NewServer, Offers, Provider};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -94,7 +94,15 @@ pub struct Facts {
     pub price: String,
     /// Whether the tax is in it.
     pub taxed: bool,
+    /// The provider has to fetch WinferOS's image before it can be ordered.
+    pub first: bool,
 }
+
+/// What's done while the provider fetches the image: nothing is ordered yet.
+pub const FETCHING: &str = "Vultr is fetching WinferOS's image";
+/// Between two looks at how far that is, and how long it may take.
+const IMAGE_LOOK: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
+const IMAGE_WAIT: Duration = Duration::from_secs(45 * 60);
 
 pub struct Cloud {
     dir: PathBuf,
@@ -107,6 +115,8 @@ pub struct Cloud {
     ordering: Mutex<()>,
     /// Held while SSH's settings are written.
     files: Mutex<()>,
+    /// Held while it's decided whether an image has to be fetched, so that nobody has it fetched twice.
+    images: Mutex<()>,
     #[cfg(test)]
     base: Option<String>,
 }
@@ -135,6 +145,7 @@ impl Cloud {
             working: Mutex::default(),
             ordering: Mutex::default(),
             files: Mutex::default(),
+            images: Mutex::default(),
             #[cfg(test)]
             base: None,
         }
@@ -204,6 +215,11 @@ impl Cloud {
             Ok(s) if !s.is_empty() => return Err(format!("Delete your servers at {} first: they'd go on costing money without winfer showing them.", p.name())),
             // The key may be gone or revoked, which is no reason to keep it.
             _ => {}
+        }
+        if let Ok(api) = self.api(p) {
+            for image in api.images().unwrap_or_default() {
+                let _ = api.delete_image(&image);
+            }
         }
         let _ = self.store.delete(p.id());
         self.save(|c| c.connected.retain(|x| *x != p))
@@ -285,8 +301,10 @@ impl Cloud {
         };
         let (s, l, price) = offers.find(&size, &place)?;
         let text = offers.price_text(price);
-        let about = format!("{} at {} in {} ({}): {}. It costs {text}, from the order until it's deleted.", name, p.name(), l.label, s.id, s.label());
-        let facts = Facts { place: l.label.clone(), size: s.label(), price: offers.money(price.monthly, 2), taxed: offers.taxed };
+        let first = p == Provider::Vultr && self.api(p)?.images().is_ok_and(|all| !all.iter().any(|i| i.ready));
+        let wait = if first { " Before the order, Vultr has to fetch WinferOS's image, once for all servers: that takes 10 to 20 minutes and costs next to nothing." } else { "" };
+        let about = format!("{} at {} in {} ({}): {}. It costs {text}, from the order until it's deleted.{wait}", name, p.name(), l.label, s.id, s.label());
+        let facts = Facts { place: l.label.clone(), size: s.label(), price: offers.money(price.monthly, 2), taxed: offers.taxed, first };
         Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly }, about, facts))
     }
 
@@ -294,25 +312,120 @@ impl Cloud {
     /// can be made meanwhile.
     pub fn create(&self, order: &Order, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
         let _working = self.work_on(&order.name)?;
-        self.place(order, step)?;
+        let image = self.image(order.provider, step)?;
+        self.place(order, image.as_ref(), step)?;
+        // For the next server; this one gets the newest WinferOS from the installer.
+        let _ = self.fetch_newest(order.provider);
         self.set_up_now(order.provider, &order.name, step).map_err(|e| {
             format!("{e} The server {} is there and costs money: set it up again or delete it in Settings → Integrations → {}.", order.name, order.provider.name())
         })
     }
 
+    /// The newest WinferOS on this winfer's channel and where its image is: the address GitHub leads to
+    /// (good for less than an hour), as Vultr doesn't follow it there.
+    fn release(&self) -> Result<(String, String), String> {
+        if cfg!(test) {
+            return Ok(("2.1-5".into(), "https://github.com/image.raw".into()));
+        }
+        let version = crate::os_update::newest(crate::winfer_os::own_channel())?;
+        let url = crate::winfer_os::image(&version);
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
+        match agent.head(&url).call() {
+            Ok(r) => Ok((version, ureq::ResponseExt::get_uri(&r).to_string())),
+            Err(ureq::Error::StatusCode(404)) => Err(format!("WinferOS {version} has no image for Vultr.")),
+            Err(e) => Err(format!("Couldn't look for WinferOS's image: {e}")),
+        }
+    }
+
+    /// Has the provider fetch the newest image if it isn't there or on its way, and takes out older ones
+    /// that nobody needs anymore. Doesn't wait for it. What's there then.
+    pub fn fetch_newest(&self, p: Provider) -> Result<Vec<Image>, String> {
+        if p != Provider::Vultr {
+            return Ok(Vec::new());
+        }
+        let _deciding = self.images.lock();
+        let api = self.api(p)?;
+        let mut all = api.images()?;
+        let (version, url) = match self.release() {
+            Ok(r) => r,
+            // The ones there are do, too.
+            Err(_) if !all.is_empty() => return Ok(all),
+            Err(e) => return Err(e),
+        };
+        match all.iter().find(|i| i.version == version) {
+            None => all.push(api.fetch_image(&version, &url)?),
+            // (An order under way may be about to use an older one.)
+            Some(newest) if newest.ready && self.working.lock().len() < 2 => {
+                let (keep, old): (Vec<Image>, Vec<Image>) = all.into_iter().partition(|i| i.version == version);
+                for image in &old {
+                    let _ = api.delete_image(image);
+                }
+                all = keep;
+            }
+            Some(_) => {}
+        }
+        Ok(all)
+    }
+
+    /// The image to start a server from: the newest that's ready, or else the one being fetched, once it
+    /// is. None where the provider's Debian does.
+    fn image(&self, p: Provider, step: &mut dyn FnMut(&str)) -> Result<Option<Image>, String> {
+        if p != Provider::Vultr {
+            return Ok(None);
+        }
+        let newest = |all: &[Image]| all.iter().filter(|i| i.ready).max_by(|a, b| crate::version::compare_versions(&a.version, &b.version)).cloned();
+        step("Looking for WinferOS's image");
+        let api = self.api(p)?;
+        if let Some(image) = newest(&api.images()?) {
+            return Ok(Some(image));
+        }
+        self.fetch_newest(p)?;
+        step(FETCHING);
+        let deadline = Instant::now() + IMAGE_WAIT;
+        while Instant::now() < deadline {
+            std::thread::sleep(IMAGE_LOOK);
+            match api.images() {
+                Ok(all) if all.is_empty() => return Err("Vultr couldn't fetch WinferOS's image, so nothing was ordered. Try again.".into()),
+                Ok(all) => {
+                    if let Some(image) = newest(&all) {
+                        return Ok(Some(image));
+                    }
+                }
+                Err(f) if matches!(f.status, 401 | 403) => return Err(f.words),
+                // One failed question isn't the end of it.
+                Err(_) => {}
+            }
+        }
+        // Stuck: the next try starts over.
+        for image in api.images().unwrap_or_default().iter().filter(|i| !i.ready) {
+            let _ = api.delete_image(image);
+        }
+        Err("Vultr didn't get done fetching WinferOS's image, so nothing was ordered. Try again.".into())
+    }
+
+    /// Which image is there, for the provider's page; None where there's none to have. Blocks.
+    pub fn image_state(&self, p: Provider) -> Option<String> {
+        if p != Provider::Vultr {
+            return None;
+        }
+        let all = self.api(p).ok()?.images().ok()?;
+        let say = |i: &Image| if i.ready { format!("WinferOS {} is there.", i.version) } else { format!("Vultr is fetching WinferOS {}, which takes 10 to 20 minutes.", i.version) };
+        Some(if all.is_empty() { "Fetched with the first order, which takes 10 to 20 minutes.".into() } else { all.iter().map(say).collect::<Vec<_>>().join(" ") })
+    }
+
     /// Orders it if everything still is as the user was told.
-    fn place(&self, order: &Order, step: &mut dyn FnMut(&str)) -> Result<Found, String> {
+    fn place(&self, order: &Order, image: Option<&Image>, step: &mut dyn FnMut(&str)) -> Result<Found, String> {
         step("Checking the price");
         let _ordering = self.ordering.lock();
         let (now, _) = self.quote(order.provider, &order.name, Some(&order.size), Some(&order.place))?;
         if now.monthly > order.monthly + 0.005 {
             return Err("It costs more now than you were shown, so nothing was ordered. Try again.".into());
         }
-        self.order(&now, step)
+        self.order(&now, image, step)
     }
 
     /// Up to where the provider has taken the order.
-    fn order(&self, o: &Order, step: &mut dyn FnMut(&str)) -> Result<Found, String> {
+    fn order(&self, o: &Order, image: Option<&Image>, step: &mut dyn FnMut(&str)) -> Result<Found, String> {
         let api = self.api(o.provider)?;
         step("Preparing its SSH key and firewall");
         let public = self.key()?;
@@ -326,7 +439,7 @@ impl Cloud {
         })?;
         step("Ordering the server");
         let data = user_data(&host_private, &host_public);
-        let new = NewServer { name: &o.name, size: &o.size, place: &o.place, user_data: &data, ssh_key: &ssh_key, firewall: &firewall };
+        let new = NewServer { name: &o.name, size: &o.size, place: &o.place, user_data: &data, ssh_key: &ssh_key, firewall: &firewall, image: image.map(|i| i.id.as_str()) };
         match api.create(&new) {
             Ok(found) => Ok(found),
             // No answer isn't a no.
@@ -574,7 +687,8 @@ fn keygen(path: &Path, comment: &str) -> Result<(), String> {
     if out.status.success() { Ok(()) } else { Err(format!("ssh-keygen: {}", String::from_utf8_lossy(&out.stderr).trim())) }
 }
 
-/// For cloud-init, which both providers' Debian has: the host key we'll meet there.
+/// For cloud-init, which Hetzner's Debian has, and WinferOS's image reads it the same way: the host key
+/// we'll meet there.
 fn user_data(private: &str, public: &str) -> String {
     let private: String = private.lines().map(|l| format!("    {l}\n")).collect();
     format!("#cloud-config\nssh_deletekeys: true\nssh_keys:\n  ed25519_private: |\n{private}  ed25519_public: {public}\n")
@@ -649,6 +763,16 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Vultr takes only an address that has the file itself.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn githubs_redirect_is_followed_to_the_file() {
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
+        let r = agent.head("https://github.com/RickyDane/WinferOS/releases/download/nebula/install.sh").call().unwrap();
+        let url = ureq::ResponseExt::get_uri(&r).to_string();
+        assert!(url.starts_with("https://release-assets.githubusercontent.com/") && url.contains("sig="), "{url}");
+    }
+
     #[test]
     fn only_a_lost_connection_is_tried_again() {
         assert!(dropped("Can't work on root@1.2.3.4: Connection to 1.2.3.4 port 22 timed out") && dropped("client_loop: send disconnect: Broken pipe"));
@@ -705,7 +829,7 @@ mod tests {
         let order = |name: &str| c.quote(Provider::Hetzner, name, None, None).unwrap().0;
         let orders = [order("a"), order("b")];
         let results: Vec<Result<(), String>> = std::thread::scope(|s| {
-            let both: Vec<_> = orders.iter().map(|o| s.spawn(|| c.place(o, &mut |_| {}).map(drop))).collect();
+            let both: Vec<_> = orders.iter().map(|o| s.spawn(|| c.place(o, None, &mut |_| {}).map(drop))).collect();
             both.into_iter().map(|h| h.join().unwrap()).collect()
         });
         assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
@@ -729,7 +853,7 @@ mod tests {
         let (base, asked) = server(shop(json!([])));
         let (c, dir) = cloud(base);
         let (order, _) = c.quote(Provider::Hetzner, "box", None, None).unwrap();
-        c.order(&order, &mut |_| {}).unwrap();
+        c.order(&order, None, &mut |_| {}).unwrap();
         let sent = asked.lock().unwrap().iter().find(|(a, _)| a == "POST servers").unwrap().1.clone();
         assert_eq!((&sent["ssh_keys"], &sent["firewalls"], &sent["labels"]["winfer"]), (&json!([5]), &json!([{"firewall": 6}]), &json!("abc")));
         let data = sent["user_data"].as_str().unwrap();
@@ -742,6 +866,61 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
         assert!(text.contains("stricthostkeychecking true") && text.contains(&format!("identityfile {}", dir.join("key").display()).to_lowercase()), "{text} {}", String::from_utf8_lossy(&out.stderr));
         assert!(std::fs::read_to_string(dir.join("known_hosts")).unwrap().starts_with("1.2.3.4 ssh-ed25519 "));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vultr_starts_from_our_image_which_it_fetches_once() {
+        let images: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let (have, seen) = (images.clone(), looks.clone());
+        let (base, asked) = server(move |method, path| {
+            let path = path.split('?').next().unwrap();
+            match (method, path) {
+                ("GET", "snapshots") => {
+                    // Fetched by the third look.
+                    if seen.fetch_add(1, Ordering::SeqCst) == 4 {
+                        have.lock().iter_mut().for_each(|i| i["status"] = json!("complete"));
+                    }
+                    (200, json!({"snapshots": *have.lock()}))
+                }
+                ("POST", "snapshots/create-from-url") => {
+                    let image = json!({"id": "new", "description": "winfer-abc WinferOS 2.1-5", "status": "pending"});
+                    have.lock().push(image.clone());
+                    (202, json!({"snapshot": image}))
+                }
+                ("DELETE", id) => {
+                    have.lock().retain(|i| format!("snapshots/{}", i["id"].as_str().unwrap()) != id);
+                    (204, Value::Null)
+                }
+                ("POST", "instances") => (202, json!({"instance": {"id": "i", "label": "box", "main_ip": "0.0.0.0"}})),
+                ("POST", "firewalls") => (201, json!({"firewall_group": {"id": "f"}})),
+                ("POST", _) => (201, json!({"ssh_key": {"id": "k"}})),
+                _ => (200, json!({})),
+            }
+        });
+        let (c, dir) = cloud(base);
+        c.connect(Provider::Vultr, "key").unwrap();
+        // Somebody else's isn't ours.
+        images.lock().push(json!({"id": "theirs", "description": "backup", "status": "complete"}));
+        let mut steps = Vec::new();
+        let image = c.image(Provider::Vultr, &mut |s| steps.push(s.to_string())).unwrap().unwrap();
+        assert_eq!((image.version.as_str(), steps.last().unwrap().as_str()), ("2.1-5", FETCHING));
+        let order = Order { provider: Provider::Vultr, name: "box".into(), size: "s".into(), place: "fra".into(), monthly: 1.0 };
+        c.order(&order, Some(&image), &mut |_| {}).unwrap();
+        let sent = |what: &str| asked.lock().unwrap().iter().filter(|(a, _)| a == what).map(|(_, b)| b.clone()).collect::<Vec<_>>();
+        let made = &sent("POST instances")[0];
+        assert_eq!((&made["snapshot_id"], &made["os_id"]), (&json!("new"), &Value::Null));
+        assert_eq!(sent("POST snapshots/create-from-url"), [json!({"url": "https://github.com/image.raw", "description": "winfer-abc WinferOS 2.1-5", "uefi": true})]);
+        // An older one is used at once, and goes when the newest is there.
+        images.lock()[1] = json!({"id": "old", "description": "winfer-abc WinferOS 2.1-4", "status": "complete"});
+        assert_eq!(c.image(Provider::Vultr, &mut |_| {}).unwrap().unwrap().id, "old");
+        assert_eq!(c.fetch_newest(Provider::Vultr).unwrap().len(), 2);
+        images.lock()[2]["status"] = json!("complete");
+        assert_eq!(c.fetch_newest(Provider::Vultr).unwrap().len(), 1);
+        assert_eq!(sent("POST snapshots/create-from-url").len(), 2);
+        c.disconnect(Provider::Vultr).unwrap();
+        assert_eq!(images.lock().iter().map(|i| i["id"].clone()).collect::<Vec<_>>(), [json!("theirs")]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -760,7 +939,7 @@ mod tests {
             });
             let (c, dir) = cloud(base);
             let (order, _) = c.quote(Provider::Hetzner, "box", None, None).unwrap();
-            assert_eq!(c.order(&order, &mut |_| {}).is_ok(), arrived);
+            assert_eq!(c.order(&order, None, &mut |_| {}).is_ok(), arrived);
             assert_eq!(c.config.lock().servers.len(), arrived as usize);
             let _ = std::fs::remove_dir_all(dir);
         }

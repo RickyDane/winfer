@@ -32,6 +32,8 @@ const FRESH: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct Shop {
     servers: Option<Result<Vec<Server>, String>>,
+    /// Which image of WinferOS is there, at Vultr.
+    image: Option<String>,
     /// Secrets of the user's that look like this provider's key.
     secrets: Vec<String>,
     asked: Option<Instant>,
@@ -84,7 +86,7 @@ impl CloudUi {
 }
 
 /// What the agent hears once the user agreed.
-const UNDER_WAY: &str = "It's being set up now, which takes two to four minutes; you'll be told here when it's ready. The logins are sent as part of it. Until then, go on with other work.";
+const UNDER_WAY: &str = "It's being set up now, which usually takes two to four minutes; you'll be told here when it's ready. The logins are sent as part of it. Until then, go on with other work.";
 
 fn show_chat(pane: &str) -> Command {
     match home_pane(pane) {
@@ -97,7 +99,7 @@ fn show_chat(pane: &str) -> Command {
 /// A server that's there already, for its card.
 fn facts_of(s: &Server) -> Facts {
     let price = s.price.split(" a month").next().unwrap_or_default().to_string();
-    Facts { place: s.place.clone(), size: s.size.clone(), price, taxed: !s.price.contains("plus tax") }
+    Facts { place: s.place.clone(), size: s.size.clone(), price, taxed: !s.price.contains("plus tax"), first: false }
 }
 
 /// Each server has its own toast.
@@ -129,7 +131,7 @@ pub(super) fn health(p: Provider) -> Health {
 }
 
 pub(super) fn tool() -> Value {
-    json!({"name": TOOL, "description": "Servers for agents at the user's Hetzner or Vultr account (Settings → Integrations connects it): Debian 13 with WinferOS, paired with this winfer and signed in with the user's Claude, Codex and git logins, so agents can work there at once. They cost money from the order until they're deleted. list: the servers winfer made, with prices. options: a provider's sizes, locations and prices. create: orders one, sets it up, pairs it and sends the logins; the user is shown the price and the logins and has to agree, there's a limit to how many there may be, it takes two to four minutes, several can be made at the same time, and you're told here when each is ready. set_up: finishes one whose setup failed, or updates one and sends the logins again (the user has to agree). delete: deletes one with everything on it (the user has to agree). status: how far the ones being made are. Only order one when the user wants a server, and offer to delete it when it's no longer needed.", "inputSchema": {"type": "object", "properties": {
+    json!({"name": TOOL, "description": "Servers for agents at the user's Hetzner or Vultr account (Settings → Integrations connects it): WinferOS (at Vultr from its own image, at Hetzner put on Debian 13), paired with this winfer and signed in with the user's Claude, Codex and git logins, so agents can work there at once. They cost money from the order until they're deleted. list: the servers winfer made, with prices. options: a provider's sizes, locations and prices. create: orders one, sets it up, pairs it and sends the logins; the user is shown the price and the logins and has to agree, there's a limit to how many there may be, it takes two to four minutes, several can be made at the same time, and you're told here when each is ready. set_up: finishes one whose setup failed, or updates one and sends the logins again (the user has to agree). delete: deletes one with everything on it (the user has to agree). status: how far the ones being made are. Only order one when the user wants a server, and offer to delete it when it's no longer needed.", "inputSchema": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["list", "options", "create", "set_up", "delete", "status"]},
         "provider": {"type": "string", "enum": ["hetzner", "vultr"], "description": "Needed for options, create, set_up and delete, unless only one is connected"},
         "name": {"type": "string", "description": "For create, set_up and delete: the server's name (letters, digits, dashes)"},
@@ -818,18 +820,18 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let got = crate::backend::background(move || {
                 if cloud::get().connected(p) {
-                    (Some(cloud::get().servers(p)), Vec::new())
+                    (Some(cloud::get().servers(p)), Vec::new(), cloud::get().image_state(p))
                 } else {
                     let secrets = winfer_backend::vault::vault_list("secrets".into()).unwrap_or_default();
-                    (None, secrets.into_iter().map(|s| s.key).filter(|k| k.to_lowercase().contains(p.id())).collect())
+                    (None, secrets.into_iter().map(|s| s.key).filter(|k| k.to_lowercase().contains(p.id())).collect(), None)
                 }
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 let shop = this.cloud.shop(p);
                 shop.loading = false;
-                if let Ok((servers, secrets)) = got {
-                    (shop.servers, shop.secrets) = (servers, secrets);
+                if let Ok((servers, secrets, image)) = got {
+                    (shop.servers, shop.secrets, shop.image) = (servers, secrets, image);
                 }
                 cx.notify();
             });
@@ -854,7 +856,10 @@ impl Root {
                     Some(name) => winfer_backend::vault::value("secrets", &name)?,
                     None => typed,
                 };
-                cloud::get().connect(p, &key)
+                cloud::get().connect(p, &key)?;
+                // So that the first order needn't wait for it; if it fails, that one tries again.
+                let _ = cloud::get().fetch_newest(p);
+                Ok(())
             })
             .await
             .unwrap_or_else(|_| Err("winfer couldn't try the key.".into()));
@@ -939,7 +944,9 @@ impl Root {
         let limit = self.stepper("cloud-limit", limit.to_string(), c, cx, (limit > 1).then(|| set(limit - 1)), (limit < MOST).then(|| set(limit + 1)));
         let leave = button(c, "cloud-disconnect", None, "Disconnect", Look::Danger, !busy)
             .when(!busy, |d| d.on_click(cx.listener(move |this, _, _, cx| this.disconnect_cloud(p, cx))));
+        let image = self.cloud.shop(p).image.clone().map(|state| srow(c, "WinferOS image").icon(IconName::Server).desc(format!("{state} New servers start from it. Kept in your account as a snapshot, for about a cent a month.")));
         page.child(sect(c, "Account").child(rows(c)
+                .children(image)
                 .child(srow(c, "Servers allowed").icon(IconName::Server).desc("Over all providers. Nobody can order more, agents included.").control(limit))
                 .child(srow(c, "API key").icon(IconName::KeyRound).desc("In this machine's keychain. Disconnecting removes it, once there are no servers left.").control(leave))))
     }

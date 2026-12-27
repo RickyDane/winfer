@@ -142,6 +142,17 @@ pub struct NewServer<'a> {
     pub user_data: &'a str,
     pub ssh_key: &'a str,
     pub firewall: &'a str,
+    /// One of [`Api::images`] to start from; None: the provider's Debian 13.
+    pub image: Option<&'a str>,
+}
+
+/// WinferOS's disk image in the user's account (at Vultr a snapshot).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    pub id: String,
+    pub version: String,
+    /// Else the provider is still fetching it.
+    pub ready: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -321,7 +332,35 @@ impl Api {
         Ok(id)
     }
 
-    /// Orders a Debian 13 server. From here on it costs money.
+    /// The images of WinferOS this winfer brought there.
+    pub fn images(&self) -> Result<Vec<Image>, Fail> {
+        if self.provider != Provider::Vultr {
+            return Ok(Vec::new());
+        }
+        let all = self.call("GET", "snapshots?per_page=500", None)?;
+        Ok(list(&all, "snapshots").filter_map(|s| self.image(s)).collect())
+    }
+
+    fn image(&self, s: &Value) -> Option<Image> {
+        let version = s["description"].as_str()?.strip_prefix(&self.mark())?.strip_prefix(" WinferOS ")?;
+        Some(Image { id: text(&s["id"]), version: version.into(), ready: s["status"] == "complete" })
+    }
+
+    /// Has the provider fetch an image, which takes it 10 to 20 minutes.
+    pub fn fetch_image(&self, version: &str, url: &str) -> Result<Image, Fail> {
+        let made = self.call("POST", "snapshots/create-from-url", Some(&json!({"url": url, "description": format!("{} WinferOS {version}", self.mark()), "uefi": true})))?;
+        Ok(Image { id: text(&made["snapshot"]["id"]), version: version.into(), ready: false })
+    }
+
+    /// Servers made from it stay as they are.
+    pub fn delete_image(&self, image: &Image) -> Result<(), Fail> {
+        match self.call("DELETE", &format!("snapshots/{}", image.id), None) {
+            Err(f) if f.status == 404 => Ok(()),
+            other => other.map(drop),
+        }
+    }
+
+    /// Orders a server. From here on it costs money.
     pub fn create(&self, s: &NewServer) -> Result<Found, Fail> {
         let made = match self.provider {
             Provider::Hetzner => {
@@ -332,11 +371,10 @@ impl Api {
                 })))?["server"].clone()
             }
             Provider::Vultr => {
-                let systems = self.call("GET", "os?per_page=500", None)?;
-                let debian = list(&systems, "os").find(|o| o["name"].as_str().is_some_and(|n| n.starts_with("Debian 13 x64"))).ok_or(Fail { status: 404, words: "Vultr has no Debian 13 anymore.".into() })?;
+                let image = s.image.ok_or(Fail { status: 404, words: "WinferOS's image isn't at Vultr.".into() })?;
                 let data = base64::engine::general_purpose::STANDARD.encode(s.user_data);
                 self.call("POST", "instances", Some(&json!({
-                    "label": s.name, "hostname": s.name, "plan": s.size, "region": s.place, "os_id": debian["id"], "sshkey_id": [s.ssh_key],
+                    "label": s.name, "hostname": s.name, "plan": s.size, "region": s.place, "snapshot_id": image, "sshkey_id": [s.ssh_key],
                     "firewall_group_id": s.firewall, "user_data": data, "tags": [self.mark()], "backups": "disabled",
                 })))?["instance"].clone()
             }

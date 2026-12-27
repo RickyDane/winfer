@@ -225,11 +225,16 @@ impl Draw<'_> {
                 if !s.again {
                     lines.push(("Billing", format!("To your {} account, from the order until you delete it", s.provider().map_or("cloud", |p| p.name()))));
                 }
+                if s.first {
+                    lines.push(("Before", "Vultr fetches WinferOS's image, once for all servers: 10 to 20 minutes".into()));
+                }
                 let yes = if s.again { "Set up".to_string() } else { format!("Order for {}/month", s.price) };
                 card.child(self.facts(lines)).child(self.foot(div(), vec![self.button("no", "Cancel", Look::Line, Answer(id(), false)), self.button("yes", yes, Look::Primary, Answer(id(), true))]))
             }
             State::Running => {
-                let usual = if s.again { "usually done after a minute" } else { "usually ready after 3 minutes" };
+                let usual = if s.step == winfer_core::cloud::FETCHING {
+                    "only before the first server, 10 to 20 minutes; nothing is ordered yet"
+                } else if s.again { "usually done after a minute" } else { "usually ready after 3 minutes" };
                 let text = div().flex().flex_wrap().child(bold(s.step.clone())).child(format!(" · {usual}"));
                 card.child(rail()).child(self.foot(text, vec![self.steps_button()])).when(self.steps_open(), |d| d.child(self.steps()))
             }
@@ -334,7 +339,7 @@ pub(crate) fn demo(mode: &str) -> Vec<(String, String)> {
     let steps = ["Starting", "Waiting for the server to start", "Putting WinferOS on it", "Pairing it with winfer", "Sending your sign-ins"];
     change(|all| {
         let mut add = |p: Provider, name: &str, place: &str, price: &str, part: Option<usize>| {
-            let facts = Facts { place: place.into(), size: "4 cores · 8 GB · 160 GB disk".into(), price: price.into(), taxed: false };
+            let facts = Facts { place: place.into(), size: "4 cores · 8 GB · 160 GB disk".into(), price: price.into(), ..Facts::default() };
             let id = all.add(p, name, facts, logins(), false, None, now);
             if let Some(part) = part {
                 let began = now - 94_000;

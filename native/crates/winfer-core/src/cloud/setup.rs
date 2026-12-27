@@ -48,6 +48,9 @@ pub struct Setup {
     pub logins: Vec<String>,
     /// The server is there already.
     pub again: bool,
+    /// WinferOS's image has to be fetched before the order.
+    #[serde(default)]
+    pub first: bool,
     /// The pane whose chat shows it.
     pub chat: Option<String>,
     pub state: State,
@@ -64,7 +67,7 @@ pub struct Setup {
 fn part_of(step: &str) -> Option<usize> {
     let starts = |of: &[&str]| of.iter().any(|s| step.starts_with(s));
     match step {
-        _ if starts(&["Starting", "Checking the price", "Preparing its SSH key", "Ordering"]) => Some(0),
+        _ if starts(&["Starting", "Looking for", super::FETCHING, "Checking the price", "Preparing its SSH key", "Ordering"]) => Some(0),
         _ if starts(&["Waiting for the server"]) => Some(1),
         _ if starts(&["Getting the installer", "Downloading WinferOS", "Updating WinferOS", "Putting WinferOS"]) => Some(2),
         _ if starts(&["Pairing"]) => Some(3),
@@ -154,7 +157,7 @@ impl Setups {
         let id = format!("srv-{now:x}-{}", self.made);
         let price = facts.price.strip_suffix(".00").unwrap_or(&facts.price).to_string();
         self.all.push(Setup {
-            id: id.clone(), provider: p.id().into(), name: name.into(), place: facts.place, size: facts.size, price, taxed: facts.taxed, logins, again, chat,
+            id: id.clone(), provider: p.id().into(), name: name.into(), place: facts.place, size: facts.size, price, taxed: facts.taxed, first: facts.first, logins, again, chat,
             state: State::Asking, step: String::new(), began: Vec::new(), asked: now, ended: None, ssh: None,
         });
         let old = self.all.len().saturating_sub(KEPT);
@@ -274,7 +277,7 @@ mod tests {
     use super::*;
 
     fn facts(price: &str) -> Facts {
-        Facts { place: "Frankfurt".into(), size: "4 cores".into(), price: price.into(), taxed: false }
+        Facts { place: "Frankfurt".into(), size: "4 cores".into(), price: price.into(), ..Facts::default() }
     }
 
     fn one(all: &mut Setups, name: &str, price: &str) -> String {
