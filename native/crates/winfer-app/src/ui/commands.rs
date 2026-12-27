@@ -91,6 +91,8 @@ pub enum Command {
     CheckUpdates,
     /// WinferOS in a VM on this Mac, after a question.
     InstallWinferOs,
+    /// Settings → Integrations → the provider, with the "New server" dialog.
+    NewServer(winfer_core::cloud::api::Provider),
     DownloadUpdate,
     ShowUpdates,
     BrowserUndock,
@@ -1205,6 +1207,7 @@ impl Root {
             C::Transcribe => self.toggle_transcribing(window, cx),
             C::CheckUpdates => self.check_updates(false, cx),
             C::InstallWinferOs => self.ask_install_os(window, cx),
+            C::NewServer(p) => self.new_server_from_anywhere(p, window, cx),
             C::DownloadUpdate => self.download_update(cx),
             C::ShowUpdates => self.open_updates(cx),
             C::BrowserUndock => self.toggle_browser_window(window, cx),

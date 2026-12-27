@@ -445,7 +445,7 @@ impl Root {
         }
     }
 
-    fn settings_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn settings_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_some() {
             return;
         }
@@ -611,6 +611,11 @@ impl Root {
 
     pub(super) fn select_button(&self, key: &str, current: String, options: Vec<(String, String)>, c: Colors, cx: &mut Context<Self>, on_pick: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static) -> AnyElement {
         self.select_button_inner(key, current, options, Some(200.0), 200.0, false, None, c, cx, on_pick)
+    }
+
+    /// Closes the menu of that select; false if it isn't open.
+    pub(super) fn close_select(&mut self, key: &str) -> bool {
+        self.settings.as_mut().is_some_and(|s| s.open_select.take_if(|open| open == key).is_some())
     }
 
     pub(super) fn select_button_flex(&self, key: &str, current: String, options: Vec<(String, String)>, menu_w: f32, changed: bool, c: Colors, cx: &mut Context<Self>, on_pick: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static) -> AnyElement {

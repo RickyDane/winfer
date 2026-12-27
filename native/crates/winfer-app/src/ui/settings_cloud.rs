@@ -1,7 +1,8 @@
 //! Settings → Integrations → Hetzner and Vultr, and the `cloud_servers` tool: servers for agents,
-//! which `winfer_core::cloud` orders, sets up and deletes. Agents order them; the page connects the
-//! account and shows what there is. They cost money and get the user's sign-ins and git logins, so
-//! an order asks the user first, naming both, and so does a deletion. An agent with a chat gets a card
+//! which `winfer_core::cloud` orders, sets up and deletes. The page connects the account, shows what
+//! there is and orders servers (`new_server.rs`); agents order them too. They cost money and get the
+//! user's sign-ins and git logins, so an agent's order asks the user first, naming both, and every
+//! deletion does. An agent with a chat gets a card
 //! there (`server_card.rs`) for the question, the progress and the result.
 
 use super::commands::{Command, PaneRef, Toast, ToastKind};
@@ -10,10 +11,10 @@ use super::connect_ui::ToolOutcome;
 use super::machines::now_ms;
 use super::server_card::{self, ServerCardEvent};
 use super::settings_integrations::Health;
-use super::settings_kit::{badge, banner, empty_state, field, loading, note, orow, page_col, rows, sect, srow};
+use super::settings_kit::{badge, banner, empty_full, field, loading, note, orow, page_col, rows, sect, srow};
 use super::settings_system::{Look, button};
 use super::*;
-use crate::theme::{SP_3, SP_4, T_SM};
+use crate::theme::{R_MD, SP_3, SP_4, T_SM};
 use crate::voice::{HomePane, home_pane};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
@@ -23,6 +24,9 @@ use winfer_core::cloud::setup::{State as Stage, Trouble, mark};
 use winfer_core::cloud::{self, Facts, MOST, Order, Server};
 use winfer_core::git_logins::{self, Login};
 use winfer_core::winfer_os::Installed;
+
+#[path = "new_server.rs"]
+mod new_server;
 
 pub(super) const TOOL: &str = "cloud_servers";
 /// Older than this, a page that's opened asks the provider again.
@@ -58,6 +62,9 @@ pub(super) struct CloudUi {
     asking: bool,
     /// The cards that ask the user, by setup: any number at once.
     asks: HashMap<String, async_channel::Sender<bool>>,
+    /// The "New server" dialog, and how many were opened.
+    new: Option<new_server::NewServer>,
+    opened: u64,
 }
 
 impl CloudUi {
@@ -919,8 +926,8 @@ impl Root {
                 .when(!connecting, |d| d.on_click(cx.listener(move |this, _, window, cx| this.connect_cloud(p, Some(secret.clone()), window, cx))));
             list = list.child(srow(c, label).icon(IconName::KeyRound).desc("From your secrets in winfer").control(using));
         }
-        page.child(sect(c, &format!("Connect {}", p.name())).hint("Lets agents order servers through winfer, which sets them up with WinferOS, pairs them and signs them in.").right(open).child(list))
-            .child(div().mt(SP_4).child(note(c, IconName::Info, "The key stays in this machine's keychain; agents never see it. Every order and every deletion asks you first, with the price, whoever wants it. winfer only touches servers it made.")))
+        page.child(sect(c, &format!("Connect {}", p.name())).hint("Then you can order servers here, or have agents do it. winfer sets them up with WinferOS, pairs them and signs them in.").right(open).child(list))
+            .child(div().mt(SP_4).child(note(c, IconName::Info, "The key stays in this machine's keychain; agents never see it. Nothing is ordered before you've seen the price and agreed, and nothing is deleted without asking you. winfer only touches servers it made.")))
     }
 
     fn cloud_shop(&mut self, page: Div, p: Provider, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -928,13 +935,30 @@ impl Root {
         let refreshing = self.cloud.shop(p).loading;
         let refresh = button(c, "cloud-refresh", Some(IconName::RefreshCw), "Refresh", Look::Ghost, !refreshing)
             .when(!refreshing, |d| d.on_click(cx.listener(move |this, _, _, cx| this.load_cloud(p, cx))));
+        let new = |id: &'static str, look: Look, cx: &mut Context<Self>| button(c, id, Some(IconName::Plus), "New server", look, true).on_click(cx.listener(move |this, _, window, cx| this.open_new_server(p, window, cx)));
+        let listed: Vec<String> = self.cloud.shop(p).servers.iter().flatten().flatten().map(|s| s.name.clone()).collect();
+        // Ordered just now, or about to be: the provider doesn't list those yet.
+        let coming: Vec<AnyElement> = self.cloud.now.iter().filter(|n| !listed.contains(&n.0))
+            .filter_map(|(name, step, _)| Some((server_card::read(|all| all.of_server(name).cloned()).filter(|s| s.provider() == Some(p))?, step.clone())))
+            .map(|(s, step)| {
+                let facts = [s.size.clone(), s.place.clone(), format!("{} a month{}", s.price, if s.taxed { "" } else { ", plus tax" })].join(" · ");
+                orow(c, Some(Icon::new(IconName::Server).into_any_element()), s.name.clone(), Some(facts.into())).badge(badge(c.accent, step)).extra(server_card::progress(c, &s, now_ms())).into_any_element()
+            })
+            .collect();
         let servers = match self.cloud.shop(p).servers.clone() {
+            None | Some(Ok(_)) if !coming.is_empty() => {
+                let all = self.cloud.shop(p).servers.clone().and_then(Result::ok).unwrap_or_default();
+                all.into_iter().fold(rows(c), |list, s| list.child(self.cloud_row(s, c, cx))).children(coming).into_any_element()
+            }
             None => loading(c, "Asking for your servers…").into_any_element(),
             Some(Err(e)) => banner(c.danger, IconName::CircleX, e).into_any_element(),
-            Some(Ok(s)) if s.is_empty() => empty_state(c, IconName::Server, format!("No servers yet. Ask an agent for one: “Order a server at {}”. You see the price and agree first.", p.name())).into_any_element(),
+            Some(Ok(s)) if s.is_empty() => empty_full(c, IconName::Server, Some("No servers yet".into()), format!("Order one here, or ask an agent: “Order a server at {}”. You see the price first either way.", p.name()), Some(new("cloud-new-first", Look::Primary, cx).into_any_element())).into_any_element(),
             Some(Ok(all)) => all.into_iter().fold(rows(c), |list, s| list.child(self.cloud_row(s, c, cx))).into_any_element(),
         };
-        let page = page.child(sect(c, &format!("{} servers", p.name())).hint("Only the ones winfer made. They cost money until they're deleted, also when they're off.").right(refresh).child(servers));
+        let empty = listed.is_empty() && matches!(self.cloud.shop(p).servers, Some(Ok(_))) && self.cloud.now.is_empty();
+        // An empty page has the button in its middle.
+        let actions = div().flex().items_center().gap(SP_3).child(refresh).when(!empty, |d| d.child(new("cloud-new", Look::Primary, cx)));
+        let page = page.child(sect(c, &format!("{} servers", p.name())).hint("Only the ones winfer made. They cost money until they're deleted, also when they're off.").right(actions).child(servers));
         let limit = cloud::get().limit();
         let set = |n: u32| move |this: &mut Self, cx: &mut Context<Self>| {
             if let Err(e) = cloud::get().set_limit(n) {
@@ -991,12 +1015,12 @@ impl Root {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{Installed, Login, Logins, Offers, Provider, Server, list_text, made_text, options_text, provider};
     use serde_json::json;
     use winfer_core::cloud::api::{Place, Price, Size};
 
-    fn offers() -> Offers {
+    pub(in crate::ui) fn offers() -> Offers {
         let price = |place: &str, monthly: f64| Price { place: place.into(), monthly, hourly: monthly / 730.0 };
         let size = |id: &str, memory_gb: u64, prices: Vec<Price>| Size { id: id.into(), cores: 2, memory_gb, disk_gb: 40, arm: false, prices };
         Offers {

@@ -2669,7 +2669,7 @@ impl Root {
             return true;
         }
         // It draws over the New thread dialog it may have been opened from.
-        if self.close_remote_folder(window, cx) {
+        if self.close_remote_folder(window, cx) || self.close_new_server(cx) {
             return true;
         }
         // Closed first even when Settings already is, so it isn't open the next time.
@@ -2946,6 +2946,12 @@ impl Render for Root {
                         .detach();
                     }
                 }
+                // Development aid: the "New server" dialog with made-up offers (`new-server:vultr`).
+                #[cfg(debug_assertions)]
+                Ok(v) if v.starts_with("new-server") => {
+                    let p = v.split_once(':').and_then(|(_, id)| winfer_core::cloud::api::Provider::from_id(id)).unwrap_or(winfer_core::cloud::api::Provider::Hetzner);
+                    self.new_server_demo(p, window, cx);
+                }
                 Ok("new-menu") => {
                     self.new_menu.open = true;
                     cx.notify();
@@ -3209,6 +3215,7 @@ impl Render for Root {
         let folder = self.render_remote_folder(&c, cx);
         let diff = self.render_diff(&c, cx);
         let settings = self.render_settings(&c, window, cx);
+        let new_server = self.render_new_server(&c, cx);
         let review = self.render_review(&c, window, cx);
         let history = self.render_history(&c, window, cx);
         let race = self.render_race(&c, cx);
@@ -3389,6 +3396,7 @@ impl Render for Root {
             .children(new_pane)
             .children(model)
             .children(folder)
+            .children(new_server)
             .children(diff)
             .children(palette)
             .children(sheet)

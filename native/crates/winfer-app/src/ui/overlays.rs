@@ -170,6 +170,9 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     if cfg!(target_os = "macos") {
         add("Install WinferOS: a VM for agents on this Mac", C::InstallWinferOs);
     }
+    for p in winfer_core::cloud::api::Provider::ALL.into_iter().filter(|p| winfer_core::cloud::get().connected(*p)) {
+        add(&format!("New server at {}…", p.name()), C::NewServer(p));
+    }
     add("Live voice conversation", C::LiveVoice);
     add("Transcribe in the background: start or stop", C::Transcribe);
     add("Transcripts", C::View(ViewTarget::Set(View::Transcripts)));
