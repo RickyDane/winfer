@@ -335,6 +335,7 @@ pub(super) fn agent_tools() -> Vec<Value> {
         }, "required": ["review", "action"]}}),
         json!({"name": "machine_usage", "description": "A paired machine's agent usage limits: per agent and account, how much is left of each window and when it resets.", "inputSchema": {"type": "object", "properties": {"machine": machine}, "required": ["machine"]}}),
         super::os_install::tool(),
+        super::settings_cloud::tool(),
         super::machine_updates::tool(),
         json!({"name": "update_server", "description": "Update a paired winfer server (winferd) to the newest release; it restarts. list_machines shows which have an update; update_machines updates several, desktops and agent CLIs too.", "inputSchema": {"type": "object", "properties": {"machine": machine}, "required": ["machine"]}}),
         json!({"name": "pair_machine", "description": "Pair another machine with this one. mode \"link\": make a one-time pair link (10 minutes) and the commands that install and pair a server with it (run one on the server; the pairing then completes by itself). \"join\": join a pair link another winfer made. \"nearby\": ask a machine on this network (list_machines shows them) to pair; \"address\": the same by host:port. Nearby and address pairings show a code on both screens that the user confirms.", "inputSchema": {"type": "object", "properties": {
@@ -1799,6 +1800,7 @@ impl Root {
             super::machine_updates::TOOL => Some(ToolOutcome::Done(self.update_machines_tool(a, cx))),
             super::git_logins::TOOL => Some(self.git_login_tool(call, a, who, window, cx)),
             super::os_install::TOOL => Some(ToolOutcome::Done(self.install_os_tool(a, pane, cx))),
+            super::settings_cloud::TOOL => Some(self.cloud_tool(call, a, who, pane, window, cx)),
             "pair_machine" => Some(ToolOutcome::Done(self.pair_tool(a))),
             "list_sign_ins" => {
                 let call = call.to_string();

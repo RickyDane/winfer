@@ -51,7 +51,7 @@ pub(super) fn tool() -> Value {
 }
 
 /// What the agent that asked is told at the end.
-fn agent_note(done: &Installed) -> String {
+pub(super) fn agent_note(done: &Installed) -> String {
     let mut out = format!("[winfer] {}", done.summary());
     if done.paired.is_ok() {
         if !done.signed_out.is_empty() {

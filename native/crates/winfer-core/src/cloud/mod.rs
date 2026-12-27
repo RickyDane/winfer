@@ -1,0 +1,713 @@
+//! Servers for agents at a cloud provider (Settings → Integrations → Hetzner, Vultr, and the
+//! `cloud_servers` tool): orders a Debian 13 server, puts WinferOS on it (winfer_os.rs) and pairs it
+//! with this winfer; deletes it again.
+//!
+//! They cost money and are on the internet, so: whoever calls [`Cloud::create`] and [`Cloud::delete`]
+//! has asked the user, the price that was shown is the most it may cost, there's a limit to how many
+//! there are, and winfer never touches a server it didn't make. Logging in takes winfer's own SSH key,
+//! and each server's host key is known before the first connection.
+
+pub mod api;
+
+use crate::reminders::write_json;
+use crate::winfer_os::{self, Installed, Machine};
+use api::{Api, Found, NewServer, Offers, Provider};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use winfer_backend::env::no_window;
+use winfer_connect::store::SecretStore;
+
+/// How many servers there may be, over all providers, unless the user says otherwise.
+pub const USUAL_LIMIT: u32 = 3;
+pub const MOST: u32 = 20;
+/// Until a new server takes a login. Both take one to two minutes.
+const LOGIN_WAIT: Duration = Duration::from_secs(6 * 60);
+
+/// What winfer knows about a server beside what the provider says.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Known {
+    provider: String,
+    name: String,
+    ip: Option<String>,
+    /// Two while it's getting another one.
+    host_keys: Vec<String>,
+    /// Its host key no longer is the one that went through the provider.
+    own_key: bool,
+    /// What it cost when it was ordered.
+    price: String,
+    /// WinferOS is on it.
+    ready: bool,
+    peer: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Config {
+    /// Marks what this winfer makes, so that another one with the same account leaves it alone.
+    tag: String,
+    connected: Vec<Provider>,
+    limit: Option<u32>,
+    servers: Vec<Known>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Server {
+    pub provider: Provider,
+    pub id: String,
+    pub name: String,
+    pub ip: Option<String>,
+    pub running: bool,
+    pub size: String,
+    pub place: String,
+    pub price: String,
+    /// WinferOS is on it; else its setup didn't finish.
+    pub ready: bool,
+}
+
+/// What the user said yes to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Order {
+    pub provider: Provider,
+    pub name: String,
+    pub size: String,
+    pub place: String,
+    /// The most it may cost a month: the price they saw.
+    pub monthly: f64,
+}
+
+pub struct Cloud {
+    dir: PathBuf,
+    store: SecretStore,
+    config: Mutex<Config>,
+    #[cfg(test)]
+    base: Option<String>,
+}
+
+static CLOUD: OnceLock<Cloud> = OnceLock::new();
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+struct Busy;
+
+impl Busy {
+    fn start() -> Result<Self, String> {
+        if BUSY.swap(true, Ordering::AcqRel) { Err("Another server is being made or deleted right now.".into()) } else { Ok(Self) }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+pub fn get() -> &'static Cloud {
+    CLOUD.get_or_init(|| Cloud::open(crate::backend::data_dir().join("cloud"), SecretStore::keychain(&format!("{}.cloud", crate::backend::identifier()))))
+}
+
+impl Cloud {
+    fn open(dir: PathBuf, store: SecretStore) -> Self {
+        let config = std::fs::read(dir.join("servers.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self {
+            dir,
+            store,
+            config: Mutex::new(config),
+            #[cfg(test)]
+            base: None,
+        }
+    }
+
+    fn save<T>(&self, change: impl FnOnce(&mut Config) -> T) -> Result<T, String> {
+        let mut config = self.config.lock();
+        let out = change(&mut config);
+        if config.tag.is_empty() {
+            config.tag = format!("{:08x}", rand::random::<u32>());
+        }
+        private_dir(&self.dir).and_then(|()| write_json(&self.dir.join("servers.json"), &*config)).map_err(|e| format!("Couldn't save the servers' list: {e}"))?;
+        Ok(out)
+    }
+
+    pub fn connected(&self, p: Provider) -> bool {
+        self.config.lock().connected.contains(&p)
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.config.lock().limit.unwrap_or(USUAL_LIMIT)
+    }
+
+    pub fn set_limit(&self, n: u32) -> Result<(), String> {
+        self.save(|c| c.limit = Some(n.clamp(1, MOST)))
+    }
+
+    fn api_with(&self, p: Provider, key: String) -> Api {
+        #[cfg(test)]
+        if let Some(base) = &self.base {
+            return Api::at(p, base.clone(), &self.config.lock().tag);
+        }
+        Api::new(p, key, self.config.lock().tag.clone())
+    }
+
+    fn api(&self, p: Provider) -> Result<Api, String> {
+        if !self.connected(p) {
+            return Err(format!("{0} isn't connected: Settings → Integrations → {0}.", p.name()));
+        }
+        let key = self.store.get(p.id()).ok_or(format!("{}'s API key is missing from the keychain. Connect it again.", p.name()))?;
+        Ok(self.api_with(p, key))
+    }
+
+    /// Tries the key and keeps it in the keychain. Blocks.
+    pub fn connect(&self, p: Provider, key: &str) -> Result<(), String> {
+        if cfg!(windows) {
+            return Err("winfer can't set servers up from Windows yet.".into());
+        }
+        let key = key.trim();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("That doesn't look like an API key.".into());
+        }
+        // Gives this winfer its mark.
+        self.save(|_| ())?;
+        self.api_with(p, key.to_string()).check()?;
+        self.store.set(p.id(), key)?;
+        self.save(|c| {
+            if !c.connected.contains(&p) {
+                c.connected.push(p);
+            }
+        })
+    }
+
+    /// Forgets the key. Refused while there are servers, which would go on costing money unseen. Blocks.
+    pub fn disconnect(&self, p: Provider) -> Result<(), String> {
+        match self.servers(p) {
+            Ok(s) if !s.is_empty() => return Err(format!("Delete your servers at {} first: they'd go on costing money without winfer showing them.", p.name())),
+            // The key may be gone or revoked, which is no reason to keep it.
+            _ => {}
+        }
+        let _ = self.store.delete(p.id());
+        self.save(|c| c.connected.retain(|x| *x != p))
+    }
+
+    /// Sizes, places and prices. Blocks.
+    pub fn offers(&self, p: Provider) -> Result<Offers, String> {
+        Ok(self.api(p)?.offers()?)
+    }
+
+    /// The servers this winfer made there. Blocks.
+    pub fn servers(&self, p: Provider) -> Result<Vec<Server>, String> {
+        let found = self.api(p)?.servers()?;
+        let config = self.config.lock();
+        Ok(found.into_iter().map(|f| {
+            let known = config.servers.iter().find(|k| k.provider == p.id() && k.name == f.name).cloned().unwrap_or_default();
+            Server { provider: p, id: f.id, name: f.name, ip: f.ip, running: f.running, size: f.size, place: f.place, price: known.price, ready: known.ready }
+        }).collect())
+    }
+
+    /// All of them. Fails if a provider doesn't answer: nobody may take that for “none”.
+    pub fn all_servers(&self) -> Result<Vec<Server>, String> {
+        let mut all = Vec::new();
+        for p in Provider::ALL.into_iter().filter(|p| self.connected(*p)) {
+            all.extend(self.servers(p)?);
+        }
+        Ok(all)
+    }
+
+    /// The order as it would go out, with its price: for the question to the user, and checked again
+    /// before it's placed. Blocks.
+    pub fn quote(&self, p: Provider, name: &str, size: Option<&str>, place: Option<&str>) -> Result<(Order, String), String> {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err("Give the server a name.".into());
+        }
+        Machine { name: Some(name.clone()), host: Some("root@server".into()), ..Machine::default() }.checked()?;
+        if name.ends_with('-') {
+            return Err("A server's name can't end with a dash.".into());
+        }
+        let servers = self.all_servers()?;
+        let limit = self.limit();
+        if servers.len() >= limit as usize {
+            return Err(format!("There are {} servers already, and {limit} are allowed. Delete one, or allow more in Settings → Integrations → {}.", servers.len(), p.name()));
+        }
+        if servers.iter().any(|s| s.name == name) || crate::connect::get().is_some_and(|c| c.peers().iter().any(|m| m.name.eq_ignore_ascii_case(&name))) {
+            return Err(format!("There's a machine named {name} already."));
+        }
+        let offers = self.offers(p)?;
+        let size = match size {
+            Some(s) => s.to_string(),
+            None => offers.usual().ok_or(format!("{} has no server for that right now.", p.name()))?.0.id.clone(),
+        };
+        let place = match place {
+            Some(l) => l.to_string(),
+            None => {
+                let s = offers.sizes.iter().find(|s| s.id == size).ok_or(format!("There's no size “{size}”."))?;
+                s.prices.iter().min_by(|a, b| a.monthly.total_cmp(&b.monthly)).map(|p| p.place.clone()).unwrap_or_default()
+            }
+        };
+        let (s, l, price) = offers.find(&size, &place)?;
+        let text = offers.price_text(price);
+        let about = format!("{} at {} in {} ({}): {}. It costs {text}, from the order until it's deleted.", name, p.name(), l.label, s.id, s.label());
+        Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly }, about))
+    }
+
+    /// Orders the server, puts WinferOS on it and pairs it. Blocks for two to four minutes.
+    pub fn create(&self, order: &Order, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
+        let _busy = Busy::start()?;
+        if winfer_os::running() {
+            return Err("WinferOS is being installed on another machine. Try again when that's done.".into());
+        }
+        step("Checking the price");
+        let (now, _) = self.quote(order.provider, &order.name, Some(&order.size), Some(&order.place))?;
+        if now.monthly > order.monthly + 0.005 {
+            return Err("It costs more now than you were shown, so nothing was ordered. Try again.".into());
+        }
+        self.order(&now, step)?;
+        self.set_up_now(now.provider, &now.name, step).map_err(|e| {
+            format!("{e} The server {} is there and costs money: set it up again or delete it in Settings → Integrations → {}.", now.name, now.provider.name())
+        })
+    }
+
+    /// Up to where the provider has taken the order.
+    fn order(&self, o: &Order, step: &mut dyn FnMut(&str)) -> Result<Found, String> {
+        let api = self.api(o.provider)?;
+        step("Preparing its SSH key and firewall");
+        let public = self.key()?;
+        let (ssh_key, firewall) = (api.ssh_key(&public)?, api.firewall()?);
+        let (host_private, host_public) = self.host_key()?;
+        // Written down first: whatever happens from here on, a server that's there can be reached.
+        let price = api.offers().ok().and_then(|f| f.find(&o.size, &o.place).ok().map(|(_, _, p)| f.price_text(p))).unwrap_or_default();
+        self.save(|c| {
+            c.servers.retain(|k| !(k.provider == o.provider.id() && k.name == o.name));
+            c.servers.push(Known { provider: o.provider.id().into(), name: o.name.clone(), host_keys: vec![host_public.clone()], price, ..Known::default() });
+        })?;
+        step("Ordering the server");
+        let data = user_data(&host_private, &host_public);
+        let new = NewServer { name: &o.name, size: &o.size, place: &o.place, user_data: &data, ssh_key: &ssh_key, firewall: &firewall };
+        match api.create(&new) {
+            Ok(found) => Ok(found),
+            // No answer isn't a no.
+            Err(f) if f.status == 0 || f.status >= 500 => {
+                std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 5 }));
+                match api.servers() {
+                    Ok(all) => match all.into_iter().find(|s| s.name == o.name) {
+                        Some(found) => Ok(found),
+                        None => {
+                            self.forget(o.provider, &o.name)?;
+                            Err(f.words)
+                        }
+                    },
+                    Err(_) => Err(format!("{} It may have been ordered all the same: look at {}'s website.", f.words, o.provider.name())),
+                }
+            }
+            Err(f) => {
+                self.forget(o.provider, &o.name)?;
+                Err(f.words)
+            }
+        }
+    }
+
+    /// Puts WinferOS on a server whose setup didn't finish, or a newer one on any. Blocks.
+    pub fn set_up(&self, p: Provider, name: &str, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
+        let _busy = Busy::start()?;
+        self.set_up_now(p, name, step)
+    }
+
+    fn set_up_now(&self, p: Provider, name: &str, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
+        step("Waiting for the server to start");
+        let api = self.api(p)?;
+        let deadline = Instant::now() + LOGIN_WAIT;
+        let ip = loop {
+            // One failed question isn't the end of it.
+            match api.servers() {
+                Ok(all) => match all.into_iter().find(|s| s.name == name) {
+                    Some(Found { ip: Some(ip), .. }) => break ip,
+                    Some(_) => {}
+                    None if Instant::now() + LOGIN_WAIT > deadline + Duration::from_secs(20) => return Err(format!("{} has no server named {name}.", p.name())),
+                    None => {}
+                },
+                Err(f) if matches!(f.status, 401 | 403) => return Err(f.words),
+                Err(_) => {}
+            }
+            if Instant::now() > deadline {
+                return Err("The server got no address.".into());
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        };
+        self.on(p, name, |k| k.ip = Some(ip.clone()))?;
+        self.write_ssh()?;
+        let mut last;
+        loop {
+            // Its own first setup has to be over: it writes SSH's keys and uses apt.
+            match self.ssh(&ip, "cloud-init status --wait >/dev/null 2>&1; true") {
+                Ok(_) => break,
+                Err(e) => last = e,
+            }
+            if Instant::now() > deadline {
+                return Err(format!("The server doesn't take a login: {last}"));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        if self.on(p, name, |k| !k.own_key)? {
+            self.own_host_key(p, name, &ip)?;
+        }
+        let machine = Machine { name: Some(name.into()), host: Some(format!("root@{ip}")), ..Machine::default() }.checked()?;
+        let mut tries = 1;
+        let mut done = loop {
+            match winfer_os::install_with(&machine, Some(&self.dir.join("bin")), step) {
+                Ok(done) => break done,
+                // New servers drop connections now and then; the installer picks up where it was.
+                Err(e) if tries < 4 && dropped(&e) => step("The connection dropped, trying again"),
+                Err(e) => return Err(e),
+            }
+            tries += 1;
+            std::thread::sleep(Duration::from_secs(5));
+        };
+        done.ssh = self.ssh_command(&ip);
+        let peer = crate::connect::get().and_then(|c| c.peers().into_iter().find(|m| m.name == done.name)).map(|m| m.peer_id);
+        self.on(p, name, |k| {
+            k.ready = true;
+            k.peer = peer.or(k.peer.take());
+        })?;
+        Ok(done)
+    }
+
+    /// For the user's own terminal.
+    pub fn ssh_command(&self, ip: &str) -> String {
+        format!("ssh -F {} agent@{ip}", quoted(&self.dir.join("ssh_config")))
+    }
+
+    /// Its first host key came through the provider's API, and any program on the server can ask for it
+    /// there. So it makes one that nobody else has seen.
+    fn own_host_key(&self, p: Provider, name: &str, ip: &str) -> Result<(), String> {
+        let new = self.ssh_sure(ip, "umask 077; rm -f /root/.winfer-host-key*; ssh-keygen -q -t ed25519 -N '' -C '' -f /root/.winfer-host-key && cat /root/.winfer-host-key.pub")?;
+        let new = new.lines().find(|l| l.starts_with("ssh-ed25519 ")).ok_or("The server made no host key.")?.trim().to_string();
+        // Both count until it's changed over.
+        self.on(p, name, |k| k.host_keys.push(new.clone()))?;
+        self.write_ssh()?;
+        // Right also when it runs twice, or stops halfway and runs again.
+        self.ssh_sure(ip, "set -e; new=/root/.winfer-host-key; key=/etc/ssh/ssh_host_ed25519_key; if [ -f $new ]; then ssh-keygen -y -f $new > $key.pub; mv -f $new $key; fi; rm -f $new.pub /etc/ssh/ssh_host_rsa_key* /etc/ssh/ssh_host_ecdsa_key*; systemctl try-reload-or-restart ssh")?;
+        self.on(p, name, |k| {
+            k.host_keys = vec![new];
+            k.own_key = true;
+        })?;
+        self.write_ssh()?;
+        self.ssh_sure(ip, "true").map(|_| ()).map_err(|e| format!("The server didn't come back with its own host key: {e}"))
+    }
+
+    /// Deletes a server with everything on it, and unpairs it. Blocks.
+    pub fn delete(&self, p: Provider, name: &str) -> Result<(), String> {
+        let _busy = Busy::start()?;
+        let api = self.api(p)?;
+        let server = api.servers()?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
+        api.delete(&server.id)?;
+        let peer = self.config.lock().servers.iter().find(|k| k.provider == p.id() && k.name == name).and_then(|k| k.peer.clone());
+        if let (Some(peer), Some(connect)) = (peer, crate::connect::get()) {
+            connect.revoke(&peer);
+        }
+        self.forget(p, name)?;
+        self.write_ssh()?;
+        // The last one takes key and firewall with it, which providers keep for as long as it's going.
+        let wait = Duration::from_secs(if cfg!(test) { 0 } else { 4 });
+        for _ in 0..8 {
+            if !matches!(api.servers(), Ok(s) if s.iter().all(|s| s.name == name)) || matches!(api.tidy(), Ok(true)) {
+                break;
+            }
+            std::thread::sleep(wait);
+        }
+        Ok(())
+    }
+
+    fn on<T>(&self, p: Provider, name: &str, change: impl FnOnce(&mut Known) -> T) -> Result<T, String> {
+        self.save(|c| c.servers.iter_mut().find(|k| k.provider == p.id() && k.name == name).map(change))?
+            .ok_or(format!("winfer lost its notes about {name}, so it can't log in there. Delete it and make a new one."))
+    }
+
+    fn forget(&self, p: Provider, name: &str) -> Result<(), String> {
+        self.save(|c| c.servers.retain(|k| !(k.provider == p.id() && k.name == name)))
+    }
+
+    /// The public half of the key winfer logs in with, made on first use.
+    fn key(&self) -> Result<String, String> {
+        let path = self.dir.join("key");
+        if !path.exists() {
+            keygen(&path, "winfer")?;
+        }
+        std::fs::read_to_string(path.with_extension("pub")).map_err(|e| format!("Couldn't read winfer's SSH key: {e}"))
+    }
+
+    /// A new server's host key: the private and the public half.
+    fn host_key(&self) -> Result<(String, String), String> {
+        let path = self.dir.join(format!("host-{:016x}", rand::random::<u64>()));
+        let public = path.with_extension("pub");
+        let made = keygen(&path, "").and_then(|()| {
+            let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("Couldn't read the server's host key: {e}"));
+            Ok((read(&path)?, read(&public)?.trim().to_string()))
+        });
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&public);
+        made
+    }
+
+    /// SSH's settings for our servers, and an `ssh` that uses them: the user's own stay untouched.
+    fn write_ssh(&self) -> Result<(), String> {
+        let bin = self.dir.join("bin");
+        private_dir(&bin).map_err(|e| format!("Couldn't write SSH's settings: {e}"))?;
+        let known: String = self.config.lock().servers.iter().filter_map(|k| Some((k.ip.as_ref()?, &k.host_keys))).flat_map(|(ip, keys)| {
+            keys.iter().map(move |k| format!("{ip} {}\n", k.split_whitespace().take(2).collect::<Vec<_>>().join(" ")))
+        }).collect();
+        let file = |name: &str| format!("\"{}\"", self.dir.join(name).display());
+        let config = format!(
+            "Host *\n  IdentityFile {}\n  IdentitiesOnly yes\n  IdentityAgent none\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  ConnectionAttempts 3\n  ServerAliveInterval 10\n  ServerAliveCountMax 6\n",
+            file("key"), file("known_hosts"),
+        );
+        let ssh = format!("#!/bin/sh\nexec /usr/bin/ssh -F {} \"$@\"\n", quoted(&self.dir.join("ssh_config")));
+        let write = || -> std::io::Result<()> {
+            std::fs::write(self.dir.join("known_hosts"), known)?;
+            std::fs::write(self.dir.join("ssh_config"), config)?;
+            std::fs::write(bin.join("ssh"), ssh)?;
+            #[cfg(unix)]
+            std::fs::set_permissions(bin.join("ssh"), std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+            Ok(())
+        };
+        write().map_err(|e| format!("Couldn't write SSH's settings: {e}"))
+    }
+
+    /// [`Self::ssh`], again when it fails: for commands that may run twice.
+    fn ssh_sure(&self, ip: &str, command: &str) -> Result<String, String> {
+        let mut tries = 1;
+        loop {
+            match self.ssh(ip, command) {
+                Err(_) if tries < 8 => tries += 1,
+                result => return result,
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// Runs a command as root on a server; what it printed.
+    fn ssh(&self, ip: &str, command: &str) -> Result<String, String> {
+        let mut cmd = Command::new("/usr/bin/ssh");
+        no_window(&mut cmd);
+        cmd.arg("-F").arg(self.dir.join("ssh_config")).args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", &format!("root@{ip}"), command]).stdin(Stdio::null());
+        let out = cmd.output().map_err(|e| format!("Couldn't start ssh: {e}"))?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        let said = String::from_utf8_lossy(&out.stderr);
+        Err(said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no reason given").trim().to_string())
+    }
+}
+
+/// Whether the installer failed over its SSH connection rather than on the server.
+fn dropped(error: &str) -> bool {
+    ["Can't work on ", "timed out", "Connection reset", "Connection closed", "closed by remote host", "Broken pipe"].iter().any(|w| error.contains(w))
+}
+
+/// For a shell.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+
+fn keygen(path: &Path, comment: &str) -> Result<(), String> {
+    let mut cmd = Command::new("/usr/bin/ssh-keygen");
+    no_window(&mut cmd);
+    let out = cmd.args(["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"]).arg(path).stdin(Stdio::null()).output().map_err(|e| format!("Couldn't start ssh-keygen: {e}"))?;
+    if out.status.success() { Ok(()) } else { Err(format!("ssh-keygen: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+}
+
+/// For cloud-init, which both providers' Debian has: the host key we'll meet there.
+fn user_data(private: &str, public: &str) -> String {
+    let private: String = private.lines().map(|l| format!("    {l}\n")).collect();
+    format!("#cloud-config\nssh_deletekeys: true\nssh_keys:\n  ed25519_private: |\n{private}  ed25519_public: {public}\n")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::api::tests::server;
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    fn cloud(base: String) -> (Cloud, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("winfer cloud {:016x}", rand::random::<u64>()));
+        let mut c = Cloud::open(dir.clone(), SecretStore::memory());
+        c.base = Some(base);
+        c.config.lock().tag = "abc".into();
+        c.connect(Provider::Hetzner, " key\n").unwrap();
+        (c, dir)
+    }
+
+    fn shop(servers: Value) -> impl Fn(&str, &str) -> (u16, Value) {
+        move |method, path| match (method, path.split('?').next().unwrap()) {
+            ("GET", "servers") => (200, json!({"servers": servers})),
+            ("GET", "server_types") => (200, json!({"server_types": [{"name": "cx", "cores": 2, "memory": 4.0, "disk": 40, "deprecation": null, "locations": [{"name": "fsn1", "available": true}],
+                "prices": [{"location": "fsn1", "price_hourly": {"gross": "0.01"}, "price_monthly": {"gross": "6.53"}}]}]})),
+            ("GET", "locations") => (200, json!({"locations": [{"name": "fsn1", "city": "Falkenstein", "country": "DE"}]})),
+            ("GET", "pricing") => (200, json!({"pricing": {"currency": "EUR"}})),
+            ("GET", _) => (200, json!({})),
+            ("POST", "ssh_keys") => (201, json!({"ssh_key": {"id": 5}})),
+            ("POST", "firewalls") => (201, json!({"firewall": {"id": 6}})),
+            ("POST", "servers") => (201, json!({"server": {"id": 7, "name": "box", "public_net": {"ipv4": {"ip": "1.2.3.4"}}}})),
+            _ => (204, Value::Null),
+        }
+    }
+
+    fn made(name: &str) -> Value {
+        json!({"id": 7, "name": name, "labels": {"winfer": "abc"}, "status": "running", "server_type": {"name": "cx"}, "public_net": {"ipv4": {"ip": "1.2.3.4"}}})
+    }
+
+    /// Orders a real server, sets it up and deletes it: a few cents. `CLOUD_LIVE=hetzner|vultr`, the
+    /// key in `CLOUD_KEY`, optionally `CLOUD_SIZE`.
+    #[test]
+    #[ignore = "costs money"]
+    fn live() {
+        let p = Provider::from_id(&std::env::var("CLOUD_LIVE").unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("winfer cloud live {}", p.id()));
+        let c = Cloud::open(dir.clone(), SecretStore::memory());
+        c.connect(p, &std::env::var("CLOUD_KEY").unwrap()).unwrap();
+        let started = Instant::now();
+        let say = move |s: &str| println!("{:>4} s  {s}", started.elapsed().as_secs());
+        let size = std::env::var("CLOUD_SIZE").ok();
+        let (order, about) = c.quote(p, &format!("winfer-live-{}", p.id()), size.as_deref(), None).unwrap();
+        say(&about);
+        let made = c.create(&order, &mut |s| say(s));
+        let looked = made.as_ref().map_err(Clone::clone).and_then(|done| {
+            say(&done.summary());
+            let ip = c.servers(p)?.into_iter().find(|s| s.ready).and_then(|s| s.ip).ok_or("not listed as ready")?;
+            let own = c.ssh(&ip, "cat /etc/ssh/ssh_host_*.pub; uname -m; systemctl is-active winferd ssh; grep PRETTY /etc/os-release")?;
+            say(&own);
+            let out = Command::new("/bin/sh").args(["-c", &format!("{} 'id -un; sudo -n id -un; cat ~/.ssh/authorized_keys | wc -l'", c.ssh_command(&ip))]).output().map_err(|e| e.to_string())?;
+            say(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+            c.set_up(p, &order.name, &mut |s| say(s)).map(|_| own)
+        });
+        say(&format!("deleting: {:?}", c.delete(p, &order.name)));
+        let left = c.servers(p).unwrap();
+        say(&format!("left: {left:?}, key and firewall gone: {:?}", c.api(p).unwrap().tidy()));
+        assert!(left.is_empty(), "DELETE BY HAND: {left:?}");
+        let own = looked.unwrap();
+        assert_eq!(own.matches("ssh-ed25519 ").count(), 1, "{own}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_lost_connection_is_tried_again() {
+        assert!(dropped("Can't work on root@1.2.3.4: Connection to 1.2.3.4 port 22 timed out") && dropped("client_loop: send disconnect: Broken pipe"));
+        assert!(!dropped("This isn't Debian 13.") && !dropped("No space left on device"));
+    }
+
+    #[test]
+    fn a_quote_says_what_and_how_much() {
+        let (c, dir) = cloud(server(shop(json!([]))).0);
+        let (order, about) = c.quote(Provider::Hetzner, " Box ", None, None).unwrap();
+        assert_eq!(order, Order { provider: Provider::Hetzner, name: "box".into(), size: "cx".into(), place: "fsn1".into(), monthly: 6.53 });
+        assert!(about.contains("box at Hetzner in Falkenstein, DE") && about.contains("€6.53 a month"), "{about}");
+        for bad in ["", "a b", "-x", "x-", "a;b"] {
+            assert!(c.quote(Provider::Hetzner, bad, None, None).is_err(), "{bad}");
+        }
+        assert!(c.quote(Provider::Vultr, "box", None, None).unwrap_err().contains("isn't connected"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_limit_and_names_that_are_taken_stop_an_order() {
+        let (c, dir) = cloud(server(shop(json!([made("one"), made("two")]))).0);
+        assert!(c.quote(Provider::Hetzner, "one", None, None).unwrap_err().contains("already"));
+        assert!(c.quote(Provider::Hetzner, "three", None, None).is_ok());
+        c.set_limit(2).unwrap();
+        assert!(c.quote(Provider::Hetzner, "three", None, None).unwrap_err().contains("2 are allowed"));
+        assert!(c.disconnect(Provider::Hetzner).unwrap_err().contains("costing money"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn it_never_costs_more_than_was_shown() {
+        let (base, asked) = server(shop(json!([])));
+        let (c, dir) = cloud(base);
+        let (mut order, _) = c.quote(Provider::Hetzner, "box", None, None).unwrap();
+        order.monthly = 5.0;
+        assert!(c.create(&order, &mut |_| {}).unwrap_err().contains("nothing was ordered"));
+        assert!(!asked.lock().unwrap().iter().any(|(a, _)| a.starts_with("POST")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_order_brings_key_firewall_and_host_key() {
+        let (base, asked) = server(shop(json!([])));
+        let (c, dir) = cloud(base);
+        let (order, _) = c.quote(Provider::Hetzner, "box", None, None).unwrap();
+        c.order(&order, &mut |_| {}).unwrap();
+        let sent = asked.lock().unwrap().iter().find(|(a, _)| a == "POST servers").unwrap().1.clone();
+        assert_eq!((&sent["ssh_keys"], &sent["firewalls"], &sent["labels"]["winfer"]), (&json!([5]), &json!([{"firewall": 6}]), &json!("abc")));
+        let data = sent["user_data"].as_str().unwrap();
+        let known = c.config.lock().servers[0].clone();
+        assert!(data.starts_with("#cloud-config\n") && data.contains("    -----BEGIN OPENSSH PRIVATE KEY-----\n") && data.contains(&known.host_keys[0]), "{data}");
+        // SSH reads our settings, though there's a space in their folder's name.
+        c.on(Provider::Hetzner, "box", |k| k.ip = Some("1.2.3.4".into())).unwrap();
+        c.write_ssh().unwrap();
+        let out = Command::new(dir.join("bin/ssh")).args(["-G", "root@1.2.3.4"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        assert!(text.contains("stricthostkeychecking true") && text.contains(&format!("identityfile {}", dir.join("key").display()).to_lowercase()), "{text} {}", String::from_utf8_lossy(&out.stderr));
+        assert!(std::fs::read_to_string(dir.join("known_hosts")).unwrap().starts_with("1.2.3.4 ssh-ed25519 "));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_lost_answer_to_an_order_is_looked_into() {
+        // The order arrives, the answer doesn't; then once more, and it didn't arrive.
+        for arrived in [true, false] {
+            let posted = Arc::new(AtomicUsize::new(0));
+            let seen = posted.clone();
+            let (base, _) = server(move |method, path| {
+                if (method, path) == ("POST", "servers") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    return (504, Value::Null);
+                }
+                shop(if arrived && seen.load(Ordering::SeqCst) > 0 { json!([made("box")]) } else { json!([]) })(method, path)
+            });
+            let (c, dir) = cloud(base);
+            let (order, _) = c.quote(Provider::Hetzner, "box", None, None).unwrap();
+            assert_eq!(c.order(&order, &mut |_| {}).is_ok(), arrived);
+            assert_eq!(c.config.lock().servers.len(), arrived as usize);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn what_was_learned_survives_a_restart_and_goes_with_the_server() {
+        let gone = Arc::new(AtomicBool::new(false));
+        let seen = gone.clone();
+        let (base, asked) = server(move |method, path| {
+            if (method, path) == ("DELETE", "servers/7") {
+                seen.store(true, Ordering::SeqCst);
+            }
+            if (method, path) == ("GET", "servers/7") {
+                return (200, json!({"server": made("box")}));
+            }
+            shop(if seen.load(Ordering::SeqCst) { json!([]) } else { json!([made("box")]) })(method, path)
+        });
+        let (c, dir) = cloud(base.clone());
+        c.save(|s| s.servers.push(Known { provider: "hetzner".into(), name: "box".into(), price: "€6.53 a month".into(), ready: true, ..Known::default() })).unwrap();
+        let mut again = Cloud::open(dir.clone(), SecretStore::memory());
+        again.base = Some(base);
+        again.store.set("hetzner", "key").unwrap();
+        let all = again.servers(Provider::Hetzner).unwrap();
+        assert_eq!((all.len(), all[0].price.as_str(), all[0].ready), (1, "€6.53 a month", true));
+        assert!(again.delete(Provider::Hetzner, "shop").is_err());
+        again.delete(Provider::Hetzner, "box").unwrap();
+        assert!(again.config.lock().servers.is_empty() && again.servers(Provider::Hetzner).unwrap().is_empty());
+        assert_eq!(asked.lock().unwrap().iter().filter(|(a, _)| a.starts_with("DELETE")).count(), 1);
+        again.disconnect(Provider::Hetzner).unwrap();
+        assert!(!again.connected(Provider::Hetzner));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

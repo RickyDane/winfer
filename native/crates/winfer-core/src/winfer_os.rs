@@ -6,7 +6,7 @@
 use crate::version::Channel;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -59,7 +59,7 @@ impl Machine {
         Self { name: text("name"), host: text("host"), agents: text("agents"), cpus: number("cpus")?, memory_gb: number("memory_gb")? }.checked()
     }
 
-    fn checked(self) -> Result<Self, String> {
+    pub(crate) fn checked(self) -> Result<Self, String> {
         let word = |s: &str, more: &str| s.starts_with(|c: char| c.is_ascii_alphanumeric()) && s.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c));
         if let Some(n) = &self.name
             && (n.len() > 40 || !word(n, "-"))
@@ -182,9 +182,15 @@ pub fn running() -> bool {
 /// Installs WinferOS (or updates it) and pairs the machine. Blocks for as long as that takes: some
 /// 20 seconds, and the download the first time. `step` hears what's being done.
 pub fn install(machine: &Machine, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
+    install_with(machine, None, step)
+}
+
+/// The same for a server that only `ssh`, a program in this folder, knows how to reach (cloud's).
+pub fn install_with(machine: &Machine, ssh: Option<&Path>, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
     let _running = Running::start()?;
     step("Getting the installer");
-    let script = Script::get()?;
+    let mut script = Script::get()?;
+    script.ssh = ssh.map(Path::to_path_buf);
     let out = script.run(&machine.install_args(), None, INSTALL_WAIT, step)?;
     let (mut done, peers) = Installed::parse(&out)?;
     done.paired = pair(&script, &machine.installed_as(&done.name), &peers, step);
@@ -210,6 +216,12 @@ fn pair(script: &Script, machine: &Machine, peers: &[String], step: &mut dyn FnM
     let mut args = vec!["--json".to_string(), "--pair-only".into(), "-".into()];
     args.extend(machine.place());
     let out = script.run(&args, Some(&link), PAIR_WAIT, &mut |_| {});
+    // Its answer can get lost after the pairing itself worked: what counts is whether it's here.
+    let known = || connect.status().peers.iter().any(|p| Some(&p.name) == machine.name.as_ref());
+    if out.is_err() && !status.peers.iter().any(|p| Some(&p.name) == machine.name.as_ref()) && known() {
+        connect.pair_dismiss();
+        return Ok(());
+    }
     match connect.status().pairing {
         // Unused: it failed, or the machine knew this winfer already. Not if the user made another meanwhile.
         Some(PairStatus::Waiting { link: Some(l), .. }) if l == link => connect.pair_cancel(),
@@ -222,6 +234,8 @@ fn pair(script: &Script, machine: &Machine, peers: &[String], step: &mut dyn FnM
 struct Script {
     path: PathBuf,
     temporary: bool,
+    /// A folder whose programs come before all others.
+    ssh: Option<PathBuf>,
 }
 
 impl Drop for Script {
@@ -235,7 +249,7 @@ impl Drop for Script {
 impl Script {
     fn get() -> Result<Self, String> {
         if let Some(path) = std::env::var_os(INSTALLER_ENV).filter(|p| !p.is_empty()) {
-            return Ok(Self { path: path.into(), temporary: false });
+            return Ok(Self { path: path.into(), temporary: false, ssh: None });
         }
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build().into();
         let get = |url: &str| agent.get(url).call().and_then(|mut r| r.body_mut().read_to_string());
@@ -258,7 +272,7 @@ impl Script {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
         open.open(&path).and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| format!("Couldn't save WinferOS's installer: {e}"))?;
-        Ok(Self { path, temporary: true })
+        Ok(Self { path, temporary: true, ssh: None })
     }
 
     /// Runs it, with `input` as its stdin; the JSON it ends with, or its error.
@@ -284,6 +298,10 @@ impl Script {
         let mut cmd = Command::new("/bin/sh");
         no_window(&mut cmd);
         cmd.arg(&self.path).args(args).envs(login_env()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(dir) = &self.ssh {
+            let path = login_env().get("PATH").cloned().or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
+            cmd.env("PATH", format!("{}:{path}", dir.display()));
+        }
         cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
         // Its own group, so that running out of time ends what it started, too.
         #[cfg(unix)]

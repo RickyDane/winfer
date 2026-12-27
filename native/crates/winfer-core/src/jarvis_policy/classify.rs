@@ -175,6 +175,11 @@ fn classify_tool(t: &ToolCall) -> Assessment {
         "update_machines" => Assessment::new(A::Safe, Read),
         "install_winfer_os" if s("action") == "install" => Assessment::new(A::Safe, Change).with(A::Install, "makes a machine for agents and pairs it"),
         "install_winfer_os" => Assessment::new(A::Safe, Read),
+        "cloud_servers" => match s("action") {
+            "list" | "options" | "status" => Assessment::new(A::Safe, Read),
+            "delete" => Assessment::new(A::Safe, Change).with(A::Delete, "deletes a server with everything on it"),
+            _ => Assessment::new(A::Safe, Change).with(A::Install, "orders a server, which costs money, or sets it up"),
+        },
         "update_server" => Assessment::new(A::Safe, Change).with(A::Install, "updates a winfer server"),
         "remove_workspace" | "remove_remote_workspace" => Assessment::new(A::Safe, Change).with(A::Disruptive, "removes a workspace"),
         "review_action" => match s("action") {
@@ -671,6 +676,10 @@ mod tests {
             ("update_machines", json!({ "action": "check" }), A::Safe),
             ("install_winfer_os", json!({ "action": "install" }), A::Install),
             ("install_winfer_os", json!({ "action": "status" }), A::Safe),
+            ("cloud_servers", json!({ "action": "create" }), A::Install),
+            ("cloud_servers", json!({}), A::Install),
+            ("cloud_servers", json!({ "action": "delete" }), A::Delete),
+            ("cloud_servers", json!({ "action": "options" }), A::Safe),
             ("zoom_pane", json!({}), A::Safe),
             ("focus_pane", json!({ "target": "1" }), A::Safe),
         ];
