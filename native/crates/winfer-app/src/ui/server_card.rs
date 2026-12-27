@@ -95,9 +95,18 @@ fn marked(mark: Option<AnyElement>, text: impl IntoElement) -> AnyElement {
 const FACT_LINE: f32 = 19.0;
 const FACT_MARK: f32 = 14.0;
 
-/// What a server gets, after WinferOS's logo.
-pub(super) fn gets(text: impl Into<SharedString>) -> AnyElement {
-    marked(Some(logo(&WINFEROS, FACT_MARK)), text.into())
+/// The WinferOS a server gets, and what it's made from there: "WinferOS 2.1-5 · full custom image".
+pub(super) fn gets(p: Option<Provider>, os: Option<&str>) -> AnyElement {
+    let made = match p {
+        Some(Provider::Vultr) => " · full custom image",
+        Some(Provider::Hetzner) => " · modified Debian 13",
+        None => "",
+    };
+    marked(Some(logo(&WINFEROS, FACT_MARK)), format!("{}{made}", os_name(os)))
+}
+
+fn os_name(version: Option<&str>) -> String {
+    version.map_or("WinferOS".into(), |v| format!("WinferOS {v}"))
 }
 
 pub(super) fn billing(p: Option<Provider>) -> AnyElement {
@@ -115,13 +124,24 @@ fn login_of(name: &str) -> (&str, &str) {
     }
 }
 
-/// The sign-ins a server gets, each with its logo; `kept`: also says for how long.
+/// The sign-ins by service, in the order the services come first.
+fn by_service(names: &[String]) -> Vec<(&str, String)> {
+    let mut all: Vec<(&str, String)> = Vec::new();
+    for (of, label) in names.iter().map(|n| login_of(n)) {
+        match all.iter_mut().find(|a| a.0 == of) {
+            Some((_, labels)) => *labels = format!("{labels}, {label}"),
+            None => all.push((of, label.to_string())),
+        }
+    }
+    all
+}
+
+/// The sign-ins a server gets, after each service's logo; `kept`: also says for how long.
 pub(super) fn sign_ins(c: Colors, names: &[String], kept: bool) -> AnyElement {
     if names.is_empty() {
         return "None: there are no Claude, Codex or git logins here".into_any_element();
     }
-    let list = div().flex().flex_wrap().gap_x(px(14.0)).children(names.iter().map(|name| {
-        let (of, label) = login_of(name);
+    let list = div().flex().flex_wrap().gap_x(px(14.0)).children(by_service(names).into_iter().map(|(of, labels)| {
         let icon = |i: IconName| Icon::new(i).size(px(FACT_MARK)).flex_shrink_0().text_color(c.fg).into_any_element();
         let mark = match of {
             "" => None,
@@ -129,7 +149,8 @@ pub(super) fn sign_ins(c: Colors, names: &[String], kept: bool) -> AnyElement {
             "git" => Some(icon(IconName::GitBranch)),
             agent => Some(code_pickers::mark(c, agent, FACT_MARK, 1.0)),
         };
-        div().min_w_0().max_w_full().h(px(FACT_LINE)).flex().items_center().gap(px(6.0)).children(mark).child(div().min_w_0().truncate().child(label.to_string()))
+        // Many accounts go on in further lines.
+        div().min_w_0().max_w_full().flex().items_start().gap(px(6.0)).children(mark.map(|m| div().h(px(FACT_LINE)).flex_shrink_0().flex().items_center().child(m))).child(div().min_w_0().child(labels))
     }));
     div().child(list).when(kept, |d| d.child(div().text_color(c.muted).child("Kept in step with this machine until it's deleted or unpaired"))).into_any_element()
 }
@@ -280,13 +301,10 @@ impl Draw<'_> {
         let costs = || div().child(format!("{}/month until you delete it", s.price));
         match &s.state {
             State::Asking => {
-                let what = if s.again { "The newest WinferOS; work there stays" } else { "WinferOS, paired with this winfer. Agents there can do anything on it" };
-                let mut lines = vec![("Gets", gets(what)), ("Sign-ins", sign_ins(c, &s.logins, true))];
+                let what = if s.again { marked(Some(logo(&WINFEROS, FACT_MARK)), format!("{} · work there stays", os_name(s.os.as_deref()))) } else { gets(s.provider(), s.os.as_deref()) };
+                let mut lines = vec![("Gets", what), ("Sign-ins", sign_ins(c, &s.logins, true))];
                 if !s.again {
                     lines.push(("Billing", billing(s.provider())));
-                }
-                if s.first {
-                    lines.push(("Before", "Vultr fetches WinferOS's image, once for all servers: usually a minute or two".into_any_element()));
                 }
                 let yes = if s.again {
                     self.button("yes", "Set up", Look::Primary, Answer(id(), true))
@@ -399,11 +417,11 @@ pub(super) fn progress(c: Colors, s: &Setup, now: u64) -> Div {
 pub(crate) fn demo(mode: &str) -> Vec<(String, String)> {
     use winfer_core::cloud::{Facts, setup::mark};
     let now = super::machines::now_ms();
-    let logins = || vec!["Claude: Personal".to_string(), "Codex: Work".into(), "Git: github.com as ann".into()];
+    let logins = || vec!["Codex: Default".to_string(), "Claude: Personal".into(), "Claude: Work".into(), "Git: github.com as ann".into()];
     let steps = ["Starting", "Waiting for the server to start", "Putting WinferOS on it", "Pairing it with winfer", "Sending your sign-ins"];
     change(|all| {
         let mut add = |p: Provider, name: &str, place: &str, price: &str, part: Option<usize>| {
-            let facts = Facts { place: place.into(), size: "4 cores · 8 GB · 160 GB disk".into(), price: price.into(), first: p == Provider::Vultr, ..Facts::default() };
+            let facts = Facts { place: place.into(), size: "4 cores · 8 GB · 160 GB disk".into(), price: price.into(), os: Some("2.1-5".into()), ..Facts::default() };
             let id = all.add(p, name, facts, logins(), false, None, now);
             if let Some(part) = part {
                 let began = now - 94_000;
@@ -431,7 +449,7 @@ pub(crate) fn demo(mode: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clock, is_cloud, login_of, of};
+    use super::{by_service, clock, is_cloud, login_of, of};
     use crate::code::state::Item;
     use serde_json::json;
     use winfer_core::cloud::api::Provider;
@@ -445,6 +463,12 @@ mod tests {
         assert_eq!(login_of("Git: github.com.evil.org as ann").0, "git");
         // What it doesn't know is shown as it is.
         assert_eq!(login_of("Other: x"), ("", "Other: x"));
+    }
+
+    #[test]
+    fn accounts_of_one_service_share_its_logo() {
+        let names = ["Codex: Default", "Claude: Google", "Git: github.com as ann", "Claude: Apple"].map(String::from);
+        assert_eq!(by_service(&names), [("codex", "Default".to_string()), ("claude", "Google, Apple".into()), ("github", "github.com as ann".into())]);
     }
 
     #[test]

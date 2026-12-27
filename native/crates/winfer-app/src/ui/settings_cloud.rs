@@ -103,10 +103,10 @@ fn show_chat(pane: &str) -> Command {
     }
 }
 
-/// A server that's there already, for its card.
+/// A server that's there already, for its card. Blocks.
 fn facts_of(s: &Server) -> Facts {
     let price = s.price.split(" a month").next().unwrap_or_default().to_string();
-    Facts { place: s.place.clone(), size: s.size.clone(), price, taxed: !s.price.contains("plus tax"), first: false }
+    Facts { place: s.place.clone(), size: s.size.clone(), price, taxed: !s.price.contains("plus tax"), os: cloud::get().newest_os()() }
 }
 
 /// Each server has its own toast.

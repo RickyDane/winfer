@@ -94,8 +94,8 @@ pub struct Facts {
     pub price: String,
     /// Whether the tax is in it.
     pub taxed: bool,
-    /// The provider has to fetch WinferOS's image before it can be ordered.
-    pub first: bool,
+    /// The WinferOS it gets, "2.1-5"; None if that couldn't be found out.
+    pub os: Option<String>,
 }
 
 /// What's done while the provider fetches the image: nothing is ordered yet.
@@ -279,6 +279,8 @@ impl Cloud {
         if name.ends_with('-') {
             return Err("A server's name can't end with a dash.".into());
         }
+        // Meanwhile, as it's asked elsewhere.
+        let os = std::thread::spawn(self.newest_os());
         let servers = self.all_servers()?;
         let limit = self.limit();
         if servers.len() >= limit as usize {
@@ -304,7 +306,7 @@ impl Cloud {
         let first = p == Provider::Vultr && self.api(p)?.images().is_ok_and(|all| !all.iter().any(|i| i.ready));
         let wait = if first { " Before the order, Vultr has to fetch WinferOS's image, once for all servers: that usually takes a minute or two and costs next to nothing." } else { "" };
         let about = format!("{} at {} in {} ({}): {}. It costs {text}, from the order until it's deleted.{wait}", name, p.name(), l.label, s.id, s.label());
-        let facts = Facts { place: l.label.clone(), size: s.label(), price: offers.money(price.monthly, 2), taxed: offers.taxed, first };
+        let facts = Facts { place: l.label.clone(), size: s.label(), price: offers.money(price.monthly, 2), taxed: offers.taxed, os: os.join().ok().flatten() };
         Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly }, about, facts))
     }
 
@@ -319,6 +321,16 @@ impl Cloud {
         self.set_up_now(order.provider, &order.name, step).map_err(|e| {
             format!("{e} The server {} is there and costs money: set it up again or delete it in Settings → Integrations → {}.", order.name, order.provider.name())
         })
+    }
+
+    /// Looks up the newest WinferOS on this winfer's channel, which every setup ends with, whichever
+    /// image the server starts from. Blocks when called.
+    pub fn newest_os(&self) -> impl FnOnce() -> Option<String> + Send + 'static {
+        #[cfg(test)]
+        let test = self.base.is_some();
+        #[cfg(not(test))]
+        let test = false;
+        move || if test { Some("2.1-5".into()) } else { crate::os_update::newest(crate::winfer_os::own_channel()).ok() }
     }
 
     /// The newest WinferOS on this winfer's channel and where its image is: the address GitHub leads to

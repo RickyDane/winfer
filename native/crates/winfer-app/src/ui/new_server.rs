@@ -15,8 +15,8 @@ struct Choice {
     offers: Offers,
     size: String,
     place: String,
-    /// WinferOS's image has to be fetched before the order.
-    first: bool,
+    /// The WinferOS it would get.
+    os: Option<String>,
 }
 
 pub(super) struct NewServer {
@@ -63,11 +63,11 @@ fn look_up(p: Provider, before: Option<(String, String)>) -> Result<(Choice, Str
     taken.extend(winfer_core::connect::get().into_iter().flat_map(|c| c.peers()).map(|m| m.name));
     let name = free_name(&taken);
     let (size, place) = choice(&offers, before.as_ref().map(|b| b.0.as_str()), before.as_ref().map(|b| b.1.as_str())).ok_or(format!("{} has no servers to offer right now.", p.name()))?;
-    let (first, problem) = match cloud::get().quote_facts(p, &name, Some(&size), Some(&place)) {
-        Ok((_, _, facts)) => (facts.first, None),
-        Err(e) => (false, Some(e)),
+    let (os, problem) = match cloud::get().quote_facts(p, &name, Some(&size), Some(&place)) {
+        Ok((_, _, facts)) => (facts.os, None),
+        Err(e) => (cloud::get().newest_os()(), Some(e)),
     };
-    Ok((Choice { offers, size, place, first }, name, problem))
+    Ok((Choice { offers, size, place, os }, name, problem))
 }
 
 impl Root {
@@ -274,7 +274,8 @@ impl Root {
                     );
                 }
                 let connect_on = winfer_core::connect::get().is_some_and(|c| c.status().enabled);
-                let gets = format!("WinferOS, paired with this winfer{}. Agents there can do anything on it", if connect_on { "" } else { ", which turns on Winfer Connect" });
+                let gets = div().child(server_card::gets(Some(d.p), at.os.as_deref()))
+                    .when(!connect_on, |d| d.child(div().text_color(c.muted).child("Setting it up turns on Winfer Connect")));
                 let sign_ins = match &d.logins {
                     None => "Looking for them…".into_any_element(),
                     Some(l) => server_card::sign_ins(c, &l.names(), true),
@@ -283,10 +284,9 @@ impl Root {
                     .child(line("Location", place))
                     .child(line("Size", sizes.into_any_element()))
                     .child(div().flex().flex_col().gap(px(5.0)).pt(SP_3)
-                        .child(fact("Gets", server_card::gets(gets)))
+                        .child(fact("Gets", gets.into_any_element()))
                         .child(fact("Sign-ins", sign_ins))
-                        .child(fact("Billing", server_card::billing(Some(d.p))))
-                        .when(at.first, |d| d.child(fact("Before", "Vultr fetches WinferOS's image, once for all servers: usually a minute or two".into_any_element()))))
+                        .child(fact("Billing", server_card::billing(Some(d.p)))))
             }
         };
         let body = body.children(d.problem.clone().map(|e| banner(c.danger, IconName::CircleX, e)));
@@ -331,8 +331,8 @@ impl Root {
         let Some((size, place)) = choice(&offers, None, None) else { return };
         let problem = (p == Provider::Vultr).then(|| "There's a machine named agents already.".to_string());
         let Some(d) = self.cloud.new.as_mut() else { return };
-        d.logins = Some(Logins { accounts: vec![("a".into(), "Personal".into(), "claude".into()), ("b".into(), "Work".into(), "codex".into())], git: vec![Login { url: "https://github.com".into(), user: "ann".into(), secret: String::new(), gh: true }] });
-        d.choice = Some(Ok(Choice { offers, size, place, first: p == Provider::Vultr }));
+        d.logins = Some(Logins { accounts: [("Default", "codex"), ("Personal", "claude"), ("Work", "claude"), ("Side project", "claude")].map(|(label, agent)| (label.into(), label.into(), agent.into())).into(), git: vec![Login { url: "https://github.com".into(), user: "ann".into(), secret: String::new(), gh: true }] });
+        d.choice = Some(Ok(Choice { offers, size, place, os: Some("2.1-5".into()) }));
         d.name.update(cx, |i, cx| i.set_value("agents", window, cx));
         d.problem = problem;
     }

@@ -48,9 +48,9 @@ pub struct Setup {
     pub logins: Vec<String>,
     /// The server is there already.
     pub again: bool,
-    /// WinferOS's image has to be fetched before the order.
+    /// The WinferOS it gets: "2.1-5".
     #[serde(default)]
-    pub first: bool,
+    pub os: Option<String>,
     /// The pane whose chat shows it.
     pub chat: Option<String>,
     pub state: State,
@@ -157,7 +157,7 @@ impl Setups {
         let id = format!("srv-{now:x}-{}", self.made);
         let price = facts.price.strip_suffix(".00").unwrap_or(&facts.price).to_string();
         self.all.push(Setup {
-            id: id.clone(), provider: p.id().into(), name: name.into(), place: facts.place, size: facts.size, price, taxed: facts.taxed, first: facts.first, logins, again, chat,
+            id: id.clone(), provider: p.id().into(), name: name.into(), place: facts.place, size: facts.size, price, taxed: facts.taxed, os: facts.os, logins, again, chat,
             state: State::Asking, step: String::new(), began: Vec::new(), asked: now, ended: None, ssh: None,
         });
         let old = self.all.len().saturating_sub(KEPT);
