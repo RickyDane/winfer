@@ -19,9 +19,54 @@ const CHAT_RING: usize = 8 << 20;
 /// What a phone gets of it (its relay frames are at most 1 MiB, sealed and base64'd twice).
 const PHONE_RING: usize = 256 << 10;
 
+/// The latest lines cut from a chat's ring that still hold: what it runs as (model, mode,
+/// effort) and what it offers. A peer replays them before the ring, or a long chat would show
+/// the defaults there.
+#[derive(Default, Clone)]
+struct Kept {
+    ready: Vec<u8>,
+    models: Vec<u8>,
+    skills: Vec<u8>,
+    /// Switches since `ready`.
+    model: Vec<u8>,
+    mode: Vec<u8>,
+}
+
+impl Kept {
+    /// Takes what still holds from `cut`, whole lines about to be dropped.
+    fn fold(&mut self, cut: &[u8]) {
+        for line in cut.split_inclusive(|b| *b == b'\n') {
+            let Ok(text) = std::str::from_utf8(line) else { continue };
+            // Cheap first: most lines are deltas and tool output, not worth parsing.
+            if !["ready", "models", "skills", "model", "mode"].iter().any(|k| text.contains(&format!("\"type\":\"{k}\""))) {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { continue };
+            let slot = match v["type"].as_str() {
+                Some("ready") => {
+                    self.model.clear();
+                    self.mode.clear();
+                    &mut self.ready
+                }
+                Some("models") => &mut self.models,
+                Some("skills") => &mut self.skills,
+                Some("model") => &mut self.model,
+                Some("mode") => &mut self.mode,
+                _ => continue,
+            };
+            *slot = line.to_vec();
+        }
+    }
+
+    fn lines(&self) -> Vec<u8> {
+        [&self.ready, &self.models, &self.skills, &self.model, &self.mode].into_iter().flatten().copied().collect()
+    }
+}
+
 #[derive(Default)]
 struct Tapped {
     ring: VecDeque<u8>,
+    kept: Kept,
     watchers: BTreeSet<String>,
 }
 
@@ -65,7 +110,10 @@ pub fn tap_except(pane: &str, bytes: &[u8], chat: bool, except: Option<&str>) {
                 cut += 1;
             }
         }
-        t.ring.drain(..cut);
+        let dropped = t.ring.drain(..cut);
+        if chat {
+            t.kept.fold(&dropped.collect::<Vec<u8>>());
+        }
     }
     if t.watchers.is_empty() {
         return;
@@ -118,7 +166,7 @@ pub fn attach(pane: &str, peer: &str, chat: bool, provider: &str) {
     let mut host = HOST.lock().unwrap();
     let t = host.entry(pane.to_string()).or_default();
     t.watchers.insert(peer.to_string());
-    let snapshot = past_for(peer, t.ring.iter().copied().collect());
+    let snapshot = past_for(peer, t.kept.clone(), t.ring.iter().copied().collect(), chat);
     // In parts: the peer shows the first while the rest is on its way, and no part is a frame of
     // megabytes to decode at once. The rest go as `term.out`, which every peer appends.
     let mut parts = snapshot_parts(&snapshot).into_iter();
@@ -149,16 +197,21 @@ fn snapshot_parts(past: &[u8]) -> Vec<&[u8]> {
 }
 
 /// What `peer` gets of a pane's past: a phone's relay carries frames up to 1 MiB (base64'd and
-/// sealed), so it gets less, from the start of a line.
-fn past_for(peer: &str, mut ring: Vec<u8>) -> Vec<u8> {
+/// sealed), so it gets less, from the start of a line. A chat's `kept` lines come first.
+fn past_for(peer: &str, mut kept: Kept, mut ring: Vec<u8>, chat: bool) -> Vec<u8> {
     if crate::connect::is_phone(peer) && ring.len() > PHONE_RING {
         let mut cut = ring.len() - PHONE_RING;
         while cut < ring.len() && ring[cut - 1] != b'\n' {
             cut += 1;
         }
-        ring.drain(..cut);
+        let dropped = ring.drain(..cut);
+        if chat {
+            kept.fold(&dropped.collect::<Vec<u8>>());
+        }
     }
-    ring
+    let mut past = kept.lines();
+    past.append(&mut ring);
+    past
 }
 
 pub fn detach(pane: &str, peer: &str) {
@@ -273,6 +326,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_chat_still_says_what_it_runs_as() {
+        let pane = "test-kept-pane";
+        let ready = "{\"mode\":\"yolo\",\"model\":\"claude/opus\",\"type\":\"ready\"}\n";
+        let mode = "{\"mode\":\"plan\",\"type\":\"mode\"}\n";
+        tap(pane, ready.as_bytes(), true);
+        tap(pane, mode.as_bytes(), true);
+        let delta = format!("{{\"text\":\"{}\",\"type\":\"text_delta\"}}\n", "x".repeat(1 << 16));
+        for _ in 0..=CHAT_RING / delta.len() {
+            tap(pane, delta.as_bytes(), true);
+        }
+        let host = HOST.lock().unwrap();
+        let t = &host[pane];
+        for peer in ["desktop", "phone:one"] {
+            let past = past_for(peer, t.kept.clone(), t.ring.iter().copied().collect(), true);
+            assert!(past.starts_with(format!("{ready}{mode}").as_bytes()), "{peer}");
+        }
+    }
+
+    #[test]
     fn snapshot_parts_end_on_lines_and_add_up() {
         assert_eq!(snapshot_parts(b""), [b"" as &[u8]]);
         assert_eq!(snapshot_parts(b"a\nb\n"), [b"a\nb\n" as &[u8]]);
@@ -334,8 +406,8 @@ mod tests {
     #[test]
     fn phones_get_a_shorter_past_from_a_line() {
         let ring: Vec<u8> = b"0123456789\n".iter().copied().cycle().take(PHONE_RING * 2).collect();
-        assert_eq!(past_for("ABCDEFGHIJKLMNOPQRSTUV", ring.clone()).len(), ring.len());
-        let phone = past_for(&crate::connect::phone_peer("dev"), ring);
+        assert_eq!(past_for("ABCDEFGHIJKLMNOPQRSTUV", Kept::default(), ring.clone(), true).len(), ring.len());
+        let phone = past_for(&crate::connect::phone_peer("dev"), Kept::default(), ring, true);
         assert!(phone.len() <= PHONE_RING && phone.len() > PHONE_RING - 11);
         assert!(phone.starts_with(b"0123"));
     }

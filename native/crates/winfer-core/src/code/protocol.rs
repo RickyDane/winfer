@@ -331,6 +331,9 @@ pub enum Ev {
         compact_at: Option<u64>,
         #[serde(default)]
         mcp: Option<Vec<String>>,
+        /// The same process saying what changed (mode, effort), not a new one.
+        #[serde(default)]
+        again: bool,
     },
     Sessions { sessions: Vec<SessionInfo> },
     ContextBreakdown { tokens: u64, #[serde(default)] parts: Option<Vec<ContextPart>> },
@@ -663,6 +666,8 @@ mod tests {
 
     #[test]
     fn ready_carries_the_session() {
+        let again = parse_line(r#"{"type":"ready","session":"s1","model":"m","mode":"plan","again":true}"#).unwrap();
+        assert!(matches!(again, Ev::Ready { again: true, .. }));
         let ev = parse_line(r#"{"type":"ready","session":"s1","model":"claude/opus","mode":"auto-edit","cwd":"/x","branch":"main"}"#).unwrap();
         let Ev::Ready { mode, branch, .. } = ev else { panic!() };
         assert_eq!(mode, Mode::AutoEdit);

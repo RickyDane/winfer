@@ -1217,6 +1217,10 @@ impl CodeView {
     }
 
     fn cycle_mode(&mut self, cx: &mut Context<Self>) {
+        // Before the chat says what it runs as, the next mode would be a guess.
+        if self.model.read(cx).state.loading() {
+            return;
+        }
         let cur = self.model.read(cx).state.mode;
         let next = Mode::ALL[(Mode::ALL.iter().position(|m| *m == cur).unwrap_or(0) + 1) % Mode::ALL.len()];
         self.send(Cmd::SetMode(next), cx);
@@ -1759,6 +1763,9 @@ impl CodeView {
     }
 
     pub(super) fn set_sheet(&mut self, sheet: Option<Sheet>, cx: &mut Context<Self>) {
+        if matches!(sheet, Some(Sheet::Model | Sheet::Effort | Sheet::Mode)) && self.model.read(cx).state.loading() {
+            return;
+        }
         self.model.update(cx, |m, cx| {
             m.state.set_sheet(sheet);
             cx.notify();
@@ -4120,7 +4127,9 @@ impl CodeView {
                 let on = crate::code::names::is_fast(&st.model);
                 (on, listed, if on { crate::code::names::base_spec(&st.model) } else { twin })
             });
-        let model_label = if st.model.is_empty() { "model".to_string() } else { model_name(&st.model, st.actual_model.as_deref()) };
+        // Until the chat says what it runs as, none of the defaults are shown as if they were it.
+        let unknown = st.loading();
+        let model_label = if unknown { "Loading…".to_string() } else if st.model.is_empty() { "model".to_string() } else { model_name(&st.model, st.actual_model.as_deref()) };
         // Right after a compaction the meter runs down with the count in its row.
         let drained = super::compaction::draining(&st.items, now_ms());
         let (mode, branch, cost, pct, window_tokens, context, total_in, total_cached, total_out) = (
@@ -4162,16 +4171,16 @@ impl CodeView {
         // Mockup `.btn.i.sm`: a 24px "+" (attach), muted until hovered.
         let attach_btn = div().id("cw-attach").size(px(attach_sz)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.active).text_color(c.fg)).tooltip(tip("Attach files or images")).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))).child(Icon::new(IconName::Plus).size(px(if lay.ultra_v { 13.0 } else { 14.0 })));
         // Icon only (the decision): the mode's name is in the tooltip.
-        let mode_btn = div().relative().flex_shrink_0().children(mode_pop).child(
+        let mode_btn = div().relative().flex_shrink_0().when(unknown, |d| d.opacity(0.4)).children(mode_pop).child(
             pill(c, "cw-mode", Some(super::code_pickers::mode_glyph(mode_color, mode, 14.0)), None, pill_h)
                 .text_color(mode_color)
-                .tooltip(tip(format!("Mode: {} · Shift+Tab to cycle", mode.label())))
+                .tooltip(tip(if unknown { "Loading the chat…".to_string() } else { format!("Mode: {} · Shift+Tab to cycle", mode.label()) }))
                 .when(open_sheet == Some(Sheet::Mode), |d| d.bg(c.active).text_color(c.fg))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Mode, cx))),
         );
         // Mockup: "Sonnet 5.5 · High" in one chip; the effort is picked in the model picker's Effort column.
         let effort_short = super::code_pickers::effort_label(&effort_id);
-        let model_tip = format!("Model: {model_label} · Effort: {effort_short}{}", if ultra_on { " · Ultracode on" } else { "" });
+        let model_tip = if unknown { "Loading the chat…".to_string() } else { format!("Model: {model_label} · Effort: {effort_short}{}", if ultra_on { " · Ultracode on" } else { "" }) };
         let ultra_tint = if c.light { theme::hex(theme::brand::FX_PURPLE) } else { theme::hex(theme::brand::FX_MAUVE) };
         // /effort opens its list from the model chip, which now shows the effort.
         let model_btn = div().relative().min_w_0().children(model_pop).children(effort_pop).child(
@@ -4181,7 +4190,7 @@ impl CodeView {
                 .max_w(px(if lay.show_labels { 240.0 } else { 150.0 }))
                 .when(lay.show_model_label, |d| d.child(div().min_w_0().truncate().line_height(px(14.0)).pt(px(1.0)).child(model_label.clone())))
                 .when(ultra_on, |d| d.child(Icon::new(IconName::Sparkles).size(px(12.0)).flex_shrink_0().text_color(ultra_tint)))
-                .when(lay.show_labels && effort_id != "default", |d| d.child(div().flex_shrink_0().line_height(px(14.0)).pt(px(1.0)).text_color(c.subtle).child(format!("· {effort_short}"))))
+                .when(lay.show_labels && !unknown && effort_id != "default", |d| d.child(div().flex_shrink_0().line_height(px(14.0)).pt(px(1.0)).text_color(c.subtle).child(format!("· {effort_short}"))))
                 .tooltip(tip(model_tip))
                 .when(open_sheet == Some(Sheet::Model), |d| d.bg(c.active).text_color(c.fg))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Model, cx))),
@@ -6490,6 +6499,7 @@ mod tests {
             let app = cx.new(|_| AppState::new());
             let model = cx.new(|_| {
                 let mut m = CodeModel::for_test(app.clone());
+                m.state.session = Some("s".into());
                 m.state.model = "claude/sonnet".into();
                 m.state.ultracode = false;
                 m

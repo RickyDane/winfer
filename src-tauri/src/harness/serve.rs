@@ -222,10 +222,21 @@ impl Serve {
         }
     }
 
+    /// The chat's process (re)started, or another chat took its place.
     fn ready(&self) {
+        self.say_ready(false);
+    }
+
+    /// What it runs as changed: everyone showing the chat hears it, not only who asked.
+    fn announce(&self) {
+        self.say_ready(true);
+    }
+
+    fn say_ready(&self, again: bool) {
         let cfg = Config::load();
         out(&json!({
             "type": "ready",
+            "again": again,
             "session": self.saved.id,
             "backend_session": self.saved.backend_session,
             "title": self.saved.title,
@@ -831,11 +842,13 @@ impl Serve {
                 self.saved.effort = Some(effort.clone().unwrap_or_else(|| "default".into()));
                 self.save();
                 self.send(Cmd::SetEffort(effort));
+                self.announce();
             }
             "set_ultracode" => {
                 let on = v.get("ultracode").and_then(Value::as_bool).unwrap_or(false);
                 self.ultracode = on;
                 self.send(Cmd::SetUltracode(on));
+                self.announce();
             }
             "set_subagent" => {
                 let get = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != "default").map(String::from);
@@ -845,7 +858,7 @@ impl Serve {
                 let (m, e) = (model.clone(), effort.clone());
                 Config::update(|c| c.set_subagent(kind, m, e));
                 self.send(Cmd::SetSubagent { model, effort });
-                self.ready();
+                self.announce();
             }
             "set_mode" => {
                 // They come and go with the mode of one turn; a mode the user picks leaves them.
@@ -856,7 +869,8 @@ impl Serve {
                         self.send(Cmd::SetTurnRules(rules));
                     }
                 }
-                self.set_mode(serde_json::from_value::<Mode>(v["mode"].clone()).ok(), v["persist"] != false)
+                self.set_mode(serde_json::from_value::<Mode>(v["mode"].clone()).ok(), v["persist"] != false);
+                self.announce();
             }
             "compact" => self.compact(),
             "set_compaction" => {
@@ -870,7 +884,7 @@ impl Serve {
                     }
                 });
                 self.send(Cmd::SetCompaction { trim: cfg.trim_at, compact: cfg.compact_at });
-                self.ready();
+                self.announce();
             }
             "diff" => self.diff(),
             // The tail of a background task's output, like the TUI's task view (the web UI asks
