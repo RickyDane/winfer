@@ -182,12 +182,13 @@ pub fn running() -> bool {
 /// Installs WinferOS (or updates it) and pairs the machine. Blocks for as long as that takes: some
 /// 20 seconds, and the download the first time. `step` hears what's being done.
 pub fn install(machine: &Machine, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
+    let _running = Running::start()?;
     install_with(machine, None, step)
 }
 
 /// The same for a server that only `ssh`, a program in this folder, knows how to reach (cloud's).
+/// Any number of them at once.
 pub fn install_with(machine: &Machine, ssh: Option<&Path>, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
-    let _running = Running::start()?;
     step("Getting the installer");
     let mut script = Script::get()?;
     script.ssh = ssh.map(Path::to_path_buf);
@@ -201,7 +202,10 @@ pub fn install_with(machine: &Machine, ssh: Option<&Path>, step: &mut dyn FnMut(
 /// link is good for 10 minutes, and making one ends a pairing the user has under way.
 fn pair(script: &Script, machine: &Machine, peers: &[String], step: &mut dyn FnMut(&str)) -> Result<(), String> {
     const LATER: &str = "Settings → WinferConnect makes a link for it.";
+    // Winfer Connect has one link at a time: machines set up side by side pair one after the other.
+    static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let connect = crate::connect::get().ok_or("Winfer Connect isn't running.")?;
+    let _one = ONE.lock();
     let status = connect.status();
     if status.peers.iter().any(|p| Some(&p.name) == machine.name.as_ref()) && peers.contains(&status.name) {
         return Ok(());
@@ -218,6 +222,11 @@ fn pair(script: &Script, machine: &Machine, peers: &[String], step: &mut dyn FnM
     let out = script.run(&args, Some(&link), PAIR_WAIT, &mut |_| {});
     // Its answer can get lost after the pairing itself worked: what counts is whether it's here.
     let known = || connect.status().peers.iter().any(|p| Some(&p.name) == machine.name.as_ref());
+    // The machine may be done a moment before we are, and the next link would end this pairing.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while out.is_ok() && !known() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     if out.is_err() && !status.peers.iter().any(|p| Some(&p.name) == machine.name.as_ref()) && known() {
         connect.pair_dismiss();
         return Ok(());

@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use winfer_backend::env::no_window;
 use winfer_connect::store::SecretStore;
@@ -87,24 +86,24 @@ pub struct Cloud {
     dir: PathBuf,
     store: SecretStore,
     config: Mutex<Config>,
+    /// Names of the servers being made, set up or deleted: any number at once, each by one only.
+    working: Mutex<Vec<String>>,
+    /// One order at a time, so that two can't both take the last place or the same name, and
+    /// tidying up doesn't take the key and firewall from an order that's about to use them.
+    ordering: Mutex<()>,
+    /// Held while SSH's settings are written.
+    files: Mutex<()>,
     #[cfg(test)]
     base: Option<String>,
 }
 
 static CLOUD: OnceLock<Cloud> = OnceLock::new();
-static BUSY: AtomicBool = AtomicBool::new(false);
 
-struct Busy;
+struct Working<'a>(&'a Cloud, String);
 
-impl Busy {
-    fn start() -> Result<Self, String> {
-        if BUSY.swap(true, Ordering::AcqRel) { Err("Another server is being made or deleted right now.".into()) } else { Ok(Self) }
-    }
-}
-
-impl Drop for Busy {
+impl Drop for Working<'_> {
     fn drop(&mut self) {
-        BUSY.store(false, Ordering::Release);
+        self.0.working.lock().retain(|n| *n != self.1);
     }
 }
 
@@ -119,6 +118,9 @@ impl Cloud {
             dir,
             store,
             config: Mutex::new(config),
+            working: Mutex::default(),
+            ordering: Mutex::default(),
+            files: Mutex::default(),
             #[cfg(test)]
             base: None,
         }
@@ -217,6 +219,15 @@ impl Cloud {
         Ok(all)
     }
 
+    fn work_on(&self, name: &str) -> Result<Working<'_>, String> {
+        let mut working = self.working.lock();
+        if working.iter().any(|n| n == name) {
+            return Err(format!("{name} is being set up or deleted right now."));
+        }
+        working.push(name.to_string());
+        Ok(Working(self, name.to_string()))
+    }
+
     /// The order as it would go out, with its price: for the question to the user, and checked again
     /// before it's placed. Blocks.
     pub fn quote(&self, p: Provider, name: &str, size: Option<&str>, place: Option<&str>) -> Result<(Order, String), String> {
@@ -254,21 +265,25 @@ impl Cloud {
         Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly }, about))
     }
 
-    /// Orders the server, puts WinferOS on it and pairs it. Blocks for two to four minutes.
+    /// Orders the server, puts WinferOS on it and pairs it. Blocks for two to four minutes; others
+    /// can be made meanwhile.
     pub fn create(&self, order: &Order, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
-        let _busy = Busy::start()?;
-        if winfer_os::running() {
-            return Err("WinferOS is being installed on another machine. Try again when that's done.".into());
-        }
+        let _working = self.work_on(&order.name)?;
+        self.place(order, step)?;
+        self.set_up_now(order.provider, &order.name, step).map_err(|e| {
+            format!("{e} The server {} is there and costs money: set it up again or delete it in Settings → Integrations → {}.", order.name, order.provider.name())
+        })
+    }
+
+    /// Orders it if everything still is as the user was told.
+    fn place(&self, order: &Order, step: &mut dyn FnMut(&str)) -> Result<Found, String> {
         step("Checking the price");
+        let _ordering = self.ordering.lock();
         let (now, _) = self.quote(order.provider, &order.name, Some(&order.size), Some(&order.place))?;
         if now.monthly > order.monthly + 0.005 {
             return Err("It costs more now than you were shown, so nothing was ordered. Try again.".into());
         }
-        self.order(&now, step)?;
-        self.set_up_now(now.provider, &now.name, step).map_err(|e| {
-            format!("{e} The server {} is there and costs money: set it up again or delete it in Settings → Integrations → {}.", now.name, now.provider.name())
-        })
+        self.order(&now, step)
     }
 
     /// Up to where the provider has taken the order.
@@ -312,7 +327,7 @@ impl Cloud {
 
     /// Puts WinferOS on a server whose setup didn't finish, or a newer one on any. Blocks.
     pub fn set_up(&self, p: Provider, name: &str, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
-        let _busy = Busy::start()?;
+        let _working = self.work_on(name)?;
         self.set_up_now(p, name, step)
     }
 
@@ -400,7 +415,7 @@ impl Cloud {
 
     /// Deletes a server with everything on it, and unpairs it. Blocks.
     pub fn delete(&self, p: Provider, name: &str) -> Result<(), String> {
-        let _busy = Busy::start()?;
+        let _working = self.work_on(name)?;
         let api = self.api(p)?;
         let server = api.servers()?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
         api.delete(&server.id)?;
@@ -413,8 +428,11 @@ impl Cloud {
         // The last one takes key and firewall with it, which providers keep for as long as it's going.
         let wait = Duration::from_secs(if cfg!(test) { 0 } else { 4 });
         for _ in 0..8 {
-            if !matches!(api.servers(), Ok(s) if s.iter().all(|s| s.name == name)) || matches!(api.tidy(), Ok(true)) {
-                break;
+            {
+                let _ordering = self.ordering.lock();
+                if !matches!(api.servers(), Ok(s) if s.iter().all(|s| s.name == name)) || matches!(api.tidy(), Ok(true)) {
+                    break;
+                }
             }
             std::thread::sleep(wait);
         }
@@ -454,6 +472,7 @@ impl Cloud {
 
     /// SSH's settings for our servers, and an `ssh` that uses them: the user's own stay untouched.
     fn write_ssh(&self) -> Result<(), String> {
+        let _files = self.files.lock();
         let bin = self.dir.join("bin");
         private_dir(&bin).map_err(|e| format!("Couldn't write SSH's settings: {e}"))?;
         let known: String = self.config.lock().servers.iter().filter_map(|k| Some((k.ip.as_ref()?, &k.host_keys))).flat_map(|(ip, keys)| {
@@ -465,15 +484,18 @@ impl Cloud {
             file("key"), file("known_hosts"),
         );
         let ssh = format!("#!/bin/sh\nexec /usr/bin/ssh -F {} \"$@\"\n", quoted(&self.dir.join("ssh_config")));
-        let write = || -> std::io::Result<()> {
-            std::fs::write(self.dir.join("known_hosts"), known)?;
-            std::fs::write(self.dir.join("ssh_config"), config)?;
-            std::fs::write(bin.join("ssh"), ssh)?;
+        // Each at one go: another server's SSH may be reading it.
+        let put = |path: PathBuf, text: String| -> std::io::Result<()> {
+            let new = path.with_extension("new");
+            std::fs::write(&new, text)?;
             #[cfg(unix)]
-            std::fs::set_permissions(bin.join("ssh"), std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-            Ok(())
+            std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+            std::fs::rename(new, path)
         };
-        write().map_err(|e| format!("Couldn't write SSH's settings: {e}"))
+        put(self.dir.join("known_hosts"), known)
+            .and_then(|()| put(self.dir.join("ssh_config"), config))
+            .and_then(|()| put(bin.join("ssh"), ssh))
+            .map_err(|e| format!("Couldn't write SSH's settings: {e}"))
     }
 
     /// [`Self::ssh`], again when it fails: for commands that may run twice.
@@ -539,7 +561,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn cloud(base: String) -> (Cloud, PathBuf) {
         let dir = std::env::temp_dir().join(format!("winfer cloud {:016x}", rand::random::<u64>()));
@@ -629,6 +651,40 @@ mod tests {
         c.set_limit(2).unwrap();
         assert!(c.quote(Provider::Hetzner, "three", None, None).unwrap_err().contains("2 are allowed"));
         assert!(c.disconnect(Provider::Hetzner).unwrap_err().contains("costing money"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn servers_are_worked_on_side_by_side_but_each_only_once() {
+        let (c, dir) = cloud(server(shop(json!([made("box")]))).0);
+        let one = c.work_on("box").unwrap();
+        let _two = c.work_on("other").unwrap();
+        assert!(c.delete(Provider::Hetzner, "box").unwrap_err().contains("right now"));
+        assert!(c.set_up(Provider::Hetzner, "box", &mut |_| {}).unwrap_err().contains("right now"));
+        drop(one);
+        assert!(c.work_on("box").is_ok() && c.work_on("other").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_orders_at_once_dont_share_the_last_place() {
+        let there = AtomicBool::new(false);
+        let (base, asked) = server(move |method, path| {
+            if (method, path) == ("POST", "servers") {
+                there.store(true, Ordering::SeqCst);
+            }
+            shop(if there.load(Ordering::SeqCst) { json!([made("box")]) } else { json!([]) })(method, path)
+        });
+        let (c, dir) = cloud(base);
+        c.set_limit(1).unwrap();
+        let order = |name: &str| c.quote(Provider::Hetzner, name, None, None).unwrap().0;
+        let orders = [order("a"), order("b")];
+        let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let both: Vec<_> = orders.iter().map(|o| s.spawn(|| c.place(o, &mut |_| {}).map(drop))).collect();
+            both.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        assert_eq!(asked.lock().unwrap().iter().filter(|(a, _)| a == "POST servers").count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
