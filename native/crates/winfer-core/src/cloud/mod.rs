@@ -101,7 +101,7 @@ pub struct Facts {
 /// What's done while the provider fetches the image: nothing is ordered yet.
 pub const FETCHING: &str = "Vultr is fetching WinferOS's image";
 /// Between two looks at how far that is, and how long it may take.
-const IMAGE_LOOK: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
+const IMAGE_LOOK: Duration = Duration::from_secs(10);
 const IMAGE_WAIT: Duration = Duration::from_secs(45 * 60);
 
 pub struct Cloud {
@@ -302,7 +302,7 @@ impl Cloud {
         let (s, l, price) = offers.find(&size, &place)?;
         let text = offers.price_text(price);
         let first = p == Provider::Vultr && self.api(p)?.images().is_ok_and(|all| !all.iter().any(|i| i.ready));
-        let wait = if first { " Before the order, Vultr has to fetch WinferOS's image, once for all servers: that takes 10 to 20 minutes and costs next to nothing." } else { "" };
+        let wait = if first { " Before the order, Vultr has to fetch WinferOS's image, once for all servers: that usually takes a minute or two and costs next to nothing." } else { "" };
         let about = format!("{} at {} in {} ({}): {}. It costs {text}, from the order until it's deleted.{wait}", name, p.name(), l.label, s.id, s.label());
         let facts = Facts { place: l.label.clone(), size: s.label(), price: offers.money(price.monthly, 2), taxed: offers.taxed, first };
         Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly }, about, facts))
@@ -324,7 +324,8 @@ impl Cloud {
     /// The newest WinferOS on this winfer's channel and where its image is: the address GitHub leads to
     /// (good for less than an hour), as Vultr doesn't follow it there.
     fn release(&self) -> Result<(String, String), String> {
-        if cfg!(test) {
+        #[cfg(test)]
+        if self.base.is_some() {
             return Ok(("2.1-5".into(), "https://github.com/image.raw".into()));
         }
         let version = crate::os_update::newest(crate::winfer_os::own_channel())?;
@@ -383,7 +384,11 @@ impl Cloud {
         step(FETCHING);
         let deadline = Instant::now() + IMAGE_WAIT;
         while Instant::now() < deadline {
-            std::thread::sleep(IMAGE_LOOK);
+            #[cfg(test)]
+            let pause = if self.base.is_some() { Duration::ZERO } else { IMAGE_LOOK };
+            #[cfg(not(test))]
+            let pause = IMAGE_LOOK;
+            std::thread::sleep(pause);
             match api.images() {
                 Ok(all) if all.is_empty() => return Err("Vultr couldn't fetch WinferOS's image, so nothing was ordered. Try again.".into()),
                 Ok(all) => {
@@ -409,8 +414,8 @@ impl Cloud {
             return None;
         }
         let all = self.api(p).ok()?.images().ok()?;
-        let say = |i: &Image| if i.ready { format!("WinferOS {} is there.", i.version) } else { format!("Vultr is fetching WinferOS {}, which takes 10 to 20 minutes.", i.version) };
-        Some(if all.is_empty() { "Fetched with the first order, which takes 10 to 20 minutes.".into() } else { all.iter().map(say).collect::<Vec<_>>().join(" ") })
+        let say = |i: &Image| if i.ready { format!("WinferOS {} is there.", i.version) } else { format!("Vultr is fetching WinferOS {}, which usually takes a minute or two.", i.version) };
+        Some(if all.is_empty() { "Fetched with the first order, which usually takes a minute or two.".into() } else { all.iter().map(say).collect::<Vec<_>>().join(" ") })
     }
 
     /// Orders it if everything still is as the user was told.
@@ -748,7 +753,7 @@ mod tests {
         let looked = made.as_ref().map_err(Clone::clone).and_then(|done| {
             say(&done.summary());
             let ip = c.servers(p)?.into_iter().find(|s| s.ready).and_then(|s| s.ip).ok_or("not listed as ready")?;
-            let own = c.ssh(&ip, "cat /etc/ssh/ssh_host_*.pub; uname -m; systemctl is-active winferd ssh; grep PRETTY /etc/os-release")?;
+            let own = c.ssh(&ip, "cat /etc/ssh/ssh_host_*.pub; uname -m; systemctl is-active ssh; grep PRETTY /etc/os-release; uname -r; findmnt -no FSTYPE,SIZE /; dpkg-query -W | wc -l; systemctl --failed --no-legend")?;
             say(&own);
             let out = Command::new("/bin/sh").args(["-c", &format!("{} 'id -un; sudo -n id -un; cat ~/.ssh/authorized_keys | wc -l'", c.ssh_command(&ip))]).output().map_err(|e| e.to_string())?;
             say(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
@@ -758,7 +763,11 @@ mod tests {
         let left = c.servers(p).unwrap();
         say(&format!("left: {left:?}, key and firewall gone: {:?}", c.api(p).unwrap().tidy()));
         assert!(left.is_empty(), "DELETE BY HAND: {left:?}");
+        // Its image goes, too.
+        c.disconnect(p).unwrap();
         let own = looked.unwrap();
+        // Ours has XFS; Vultr's Debian doesn't.
+        assert_eq!(own.contains("xfs"), p == Provider::Vultr, "{own}");
         assert_eq!(own.matches("ssh-ed25519 ").count(), 1, "{own}");
         std::fs::remove_dir_all(dir).unwrap();
     }

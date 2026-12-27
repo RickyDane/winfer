@@ -346,7 +346,7 @@ impl Api {
         Some(Image { id: text(&s["id"]), version: version.into(), ready: s["status"] == "complete" })
     }
 
-    /// Has the provider fetch an image, which takes it 10 to 20 minutes.
+    /// Has the provider fetch an image, which takes it about a minute (17 have been seen).
     pub fn fetch_image(&self, version: &str, url: &str) -> Result<Image, Fail> {
         let made = self.call("POST", "snapshots/create-from-url", Some(&json!({"url": url, "description": format!("{} WinferOS {version}", self.mark()), "uefi": true})))?;
         Ok(Image { id: text(&made["snapshot"]["id"]), version: version.into(), ready: false })

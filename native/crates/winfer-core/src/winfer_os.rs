@@ -384,7 +384,14 @@ impl Script {
         let ended = child.wait().map_err(|e| e.to_string())?;
         match result {
             Some(v) if v["ok"] == true && ended.success() => Ok(v),
-            Some(v) if v["error"].is_string() => Err(sentence(v["error"].as_str().unwrap_or_default())),
+            Some(v) if v["error"].is_string() => {
+                let error = v["error"].as_str().unwrap_or_default();
+                // It ends with what failed ("the setup failed"); why, e.g. a lost connection, came before.
+                match last.iter().rev().map(|l| l.trim().trim_start_matches("error: ")).find(|l| !l.contains(error) && !error.contains(l)) {
+                    Some(why) if error.contains("failed") => Err(format!("{} It said: {why}", sentence(error))),
+                    _ => Err(sentence(error)),
+                }
+            }
             _ if last.is_empty() => Err(format!("WinferOS's installer failed ({ended}).")),
             _ => Err(sentence(&last.join(" · "))),
         }
@@ -409,6 +416,13 @@ mod tests {
         let mut steps = Vec::new();
         let out = script.run(&["--name".into(), "a b".into()], Some("a link"), timeout, &mut |s| steps.push(s.to_string()));
         (out, steps)
+    }
+
+    #[test]
+    fn a_failure_keeps_its_cause() {
+        let failed = |said: &str| run(&format!("echo '==> Packages' >&2; echo '{said}' >&2; echo 'error: the setup failed' >&2; echo '{{\"ok\":false,\"error\":\"the setup failed\"}}'; exit 1"), Duration::from_secs(20)).0.unwrap_err();
+        assert_eq!(failed("ssh: connect to host 1.2.3.4 port 22: Operation timed out"), "The setup failed. It said: ssh: connect to host 1.2.3.4 port 22: Operation timed out");
+        assert_eq!(failed(""), "The setup failed.");
     }
 
     #[test]
