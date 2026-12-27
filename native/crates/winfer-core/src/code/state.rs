@@ -875,6 +875,12 @@ impl CodeState {
         }
     }
 
+    /// Nothing from the chat yet, so what it runs as is unknown. A history without a `ready`
+    /// (an older machine cut it off) doesn't count: its pickers stay usable.
+    pub fn loading(&self) -> bool {
+        self.session.is_none() && self.items.is_empty()
+    }
+
     pub fn apply(&mut self, ev: Ev) {
         let has_output = match &ev {
             Ev::TextDelta { text, .. } | Ev::Text { text, .. } | Ev::ReasoningDelta { text, .. } => !text.is_empty(),
@@ -1090,10 +1096,13 @@ impl CodeState {
                 }
                 (self.paused_until, self.queued) = (until, queued);
             }
-            Ev::Ready { session, backend_session, title, model, mode, effort, ultracode, subagent_model, subagent_effort, cwd, branch, trim_at, compact_at, mcp } => {
+            Ev::Ready { session, backend_session, title, model, mode, effort, ultracode, subagent_model, subagent_effort, cwd, branch, trim_at, compact_at, mcp, again } => {
                 self.actual_model = if model == self.model { self.actual_model.take() } else { None };
                 // A new process: whatever the old one held for the usage limit is gone.
-                (self.paused_until, self.queued) = (None, 0);
+                if !again {
+                    (self.paused_until, self.queued) = (None, 0);
+                    self.exited = None;
+                }
                 self.session = Some(session);
                 self.backend_session = backend_session;
                 self.title = title;
@@ -1108,7 +1117,6 @@ impl CodeState {
                 self.trim_at = trim_at.unwrap_or(self.trim_at);
                 self.compact_at = compact_at.unwrap_or(self.compact_at);
                 self.mcp = mcp.unwrap_or_else(|| std::mem::take(&mut self.mcp));
-                self.exited = None;
             }
             Ev::Sessions { sessions } => self.sessions = Some(sessions),
             Ev::ContextBreakdown { tokens, parts } => self.breakdown = Some((tokens, parts)),
@@ -1858,6 +1866,27 @@ mod tests {
         assert_eq!(runs("codex/gpt-6.1-sol"), "codex/gpt-6.1-sol", "a handoff drops the old answer");
         assert_eq!(runs("opencode"), "opencode");
         assert_eq!(runs("anthropic/claude-sonnet"), "opencode/anthropic/claude-sonnet");
+    }
+
+    #[test]
+    fn a_repeated_ready_updates_settings_without_restarting() {
+        let mut s = CodeState::default();
+        assert!(s.loading());
+        let ready = |mode: &str, again: bool| serde_json::from_value::<Ev>(serde_json::json!({ "type": "ready", "session": "s1", "model": "claude/opus", "mode": mode, "again": again })).unwrap();
+        s.apply(ready("ask", false));
+        assert!(!s.loading());
+        (s.paused_until, s.queued) = (Some(1), 2);
+        s.apply(ready("plan", true));
+        assert_eq!((s.mode, s.paused_until, s.queued), (Mode::Plan, Some(1), 2));
+        s.apply(ready("plan", false));
+        assert_eq!((s.paused_until, s.queued), (None, 0));
+    }
+
+    #[test]
+    fn a_history_without_ready_is_not_loading() {
+        let mut s = CodeState::default();
+        s.apply(Ev::User { text: "hi".into(), images: Vec::new() });
+        assert!(!s.loading());
     }
 
     #[test]

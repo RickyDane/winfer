@@ -198,7 +198,8 @@ to 10 min) / `remove_workspace`; the folder stays). Desktops answer `fs.list`, `
 `workspace.remove` and `server.key` like servers, so "New workspace on ‹machine›" works for both. Desktops also
 have `machine_usage` (`usage.get`), `update_server`
 (`server.update`), `update_machines` (see Updates), `pair_machine` (a link the desktop confirms by itself, joining a link, or nearby/address pairing that
-the user confirms), `install_winfer_os` (makes a machine with WinferOS's installer and pairs it by such a link) and
+the user confirms), `install_winfer_os` (makes a machine with WinferOS's installer and pairs it by such a link),
+`cloud_servers` (orders a server at the user's Hetzner or Vultr account and does the same there, then `account.push` and `git.login`; the user confirms) and
 `list_sign_ins`/`push_sign_in` (`account.push`). Not for agents: unpairing machines or phones.
 
 ### Servers and shared sign-ins
@@ -207,7 +208,7 @@ the user confirms), `install_winfer_os` (makes a machine with WinferOS's install
 |---|---|---|
 | `server.update` | client | `channel?` (`stable`/`nebula`) → `ack {ok, version?, error?}`; the machine updates its winferd (or, with the `updates` cap, its desktop winfer) to the newest release on that channel (default: its own; a winferd's is the one its build is from) and restarts right after the ack |
 | `updates.get` | client | `fresh?`, `channel?` (as in `server.update`) → `updates {winfer: {version, channel, latest?, canUpdate, note?}, agents: [{id, name, current?, latest?, outdated, updatable}]}` |
-| `provider.update` | client | `provider` (an agent id) → `ack {ok, agent? (as in `updates`), error?}` once its CLI is updated (up to 10 min) |
+| `provider.update` | client | `provider` (an agent id), `channel?` → `ack {ok, agent? (as in `updates`), error?}` once its CLI is updated (up to 10 min). A machine with WinferOS lists that as one of its agents, `winfer-os`, by `channel` (default: its own); updating it leaves its winferd, and so what runs there, alone |
 | `fs.list` | client | `path` (`~` for home) → `fs {path, parent?, git, dirs: [{name, git}], truncated, error?}` |
 | `file.call` | client | `op` (`list`, `stat`, `read_text`, `write_text`, `read_bytes`, `resolve`, `git_show`, `upload`), op fields → `ack {ok, value?, error?}` (remote file browsing, viewing, editing, diffing and link resolution in the desktop's Files side panel). `upload` (`key`, `name`, `offset`, `size` ≤ 100 MiB, `data` base64 ≤ 4 MiB decoded, `last`) → `{received, path?}`: a file attached to a chat that runs on that machine, sent in 2 MiB chunks; once `last` is in, `path` is where it is there and the chat's `send` names that path. Machines from before this answer `Unknown file op: upload`, shown as "needs a newer winfer" |
 | `file.open` | server | `path`, `line?`, `workspaceId?` — asks connected desktops to open a file from this machine in their Files side panel (sent when a server agent calls `open_file`) |

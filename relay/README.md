@@ -6,6 +6,15 @@ Cloudflare Worker that serves the mobile PWA (`../mobile/dist`) and relays `/r/*
 IDs only, nothing stored. `/teams/<inbox>/decide` asks a decision model on Workers AI (`src/decide.ts`) what to do with a
 message: its text passes through and is never stored or logged. Limits: 60 an hour per inbox, 20,000 a day in all.
 
+Installers, each a redirect to GitHub's newest (nothing here knows a version, so a release needs no deploy):
+
+| | |
+|---|---|
+| `/install.sh` | winferd, the latest stable release |
+| `/os/install.sh` | WinferOS, the latest stable release |
+| `/os/nebula/install.sh` | WinferOS, the newest Nebula build |
+| `/os/<tag>/install.sh` | that WinferOS's |
+
 ```sh
 pnpm install
 pnpm test               # vitest in workerd

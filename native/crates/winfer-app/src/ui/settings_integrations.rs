@@ -7,6 +7,7 @@ use crate::theme::{ICON_SM, SP_3, SP_4, T_MD, T_SM};
 use super::settings_kit::{orow, page_col, rows, sect};
 use super::settings_system::{Look, button};
 use super::*;
+use winfer_core::cloud::api::Provider;
 
 pub(super) const PAGE: &str = "integrations";
 /// The page's "tab" (see `Root::page_tab`) that lists them all; the others are the ids.
@@ -40,6 +41,9 @@ impl Health {
 pub(super) type Logo = LazyLock<Arc<Image>>;
 
 pub(super) static TEAMS: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/teams.svg")));
+
+static HETZNER: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/hetzner.svg")));
+static VULTR: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/vultr.svg")));
 
 fn logo_image(svg: &[u8]) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.to_vec()))
@@ -86,6 +90,29 @@ static INTEGRATIONS: &[Integration] = &[Integration {
     ],
     health: super::settings_teams::health,
     page: |root, c, cx| root.page_teams(c, cx).into_any_element(),
+}, Integration {
+    id: "hetzner",
+    label: "Hetzner",
+    logo: &HETZNER,
+    about: "Agents order servers there when you ask: with WinferOS, paired and signed in.",
+    settings: &[
+        ("Hetzner", "cloud server vps vm hosting winferos api key token"),
+        ("Hetzner servers", "cloud vps vm delete ssh"),
+        ("Servers allowed", "cloud hetzner vultr limit cost money"),
+    ],
+    health: || super::settings_cloud::health(Provider::Hetzner),
+    page: |root, c, cx| root.page_cloud(Provider::Hetzner, c, cx).into_any_element(),
+}, Integration {
+    id: "vultr",
+    label: "Vultr",
+    logo: &VULTR,
+    about: "Agents order servers there when you ask: with WinferOS, paired and signed in.",
+    settings: &[
+        ("Vultr", "cloud server vps vm hosting winferos api key token"),
+        ("Vultr servers", "cloud vps vm delete ssh"),
+    ],
+    health: || super::settings_cloud::health(Provider::Vultr),
+    page: |root, c, cx| root.page_cloud(Provider::Vultr, c, cx).into_any_element(),
 }];
 
 /// What the settings search finds here: (label, words).

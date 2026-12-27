@@ -56,6 +56,7 @@ fn winfer_summary(tool: &str, input: &Value) -> Option<String> {
         "set_task_model" => task(" → ", s("model")),
         "start_task" => s("goal"),
         "update_app" | "update_machines" => s("action"),
+        "cloud_servers" => [s("action").replace('_', " "), s("name")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · "),
         "install_winfer_os" => {
             let on = if s("host").is_empty() { s("name") } else { s("host") };
             if on.is_empty() { s("action") } else { format!("{} on {on}", s("action")) }
@@ -133,6 +134,8 @@ mod tests {
         assert_eq!(winfer("start_task", json!({ "workspace": "api", "goal": "Fix login" })), "Fix login");
         assert_eq!(winfer("install_winfer_os", json!({ "action": "install", "name": "box" })), "install on box");
         assert_eq!(winfer("install_winfer_os", json!({ "action": "status" })), "status");
+        assert_eq!(winfer("cloud_servers", json!({ "action": "set_up", "name": "box" })), "set up · box");
+        assert_eq!(winfer("cloud_servers", json!({ "action": "list" })), "list");
         assert_eq!(winfer("read_pane", json!({ "pane": "winfer/1" })), "pane winfer/1");
         assert_eq!(winfer("send_to_pane", json!({ "pane": 1, "text": "hi" })), "pane 1");
         assert_eq!(winfer("bg", json!({ "action": "start", "cmd": "npm run dev", "name": "dev server" })), "start · dev server");

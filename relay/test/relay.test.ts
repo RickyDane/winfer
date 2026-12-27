@@ -1,6 +1,6 @@
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { pickRelease, pinVersion } from "../src/index";
+import { installerUrl } from "../src/index";
 
 const b64 = (n: number, fill: number) =>
   btoa(String.fromCharCode(...new Uint8Array(n).fill(fill)))
@@ -55,19 +55,21 @@ const isData = (f: string) => !f.startsWith("{");
 const isPresence = (f: string) => f.startsWith("{");
 
 describe("relay", () => {
-  it("installs from the newest stable release with winferd, else the newest Nebula", () => {
-    const all = ["install.sh", "winferd-linux-x86_64.tar.gz", "winferd-linux-aarch64.tar.gz", "winferd-version.txt"];
-    const r = (tag_name: string, prerelease: boolean, sh: boolean) => ({
-      tag_name, prerelease, draft: false, assets: (sh ? all : []).map((name) => ({ name })),
-    });
-    const uploading = { ...r("v2-6", true, true), assets: [{ name: "install.sh" }] };
-    expect(pickRelease([uploading, r("v2-5", true, true), r("v1", false, false)])).toBe("v2-5");
-    expect(pickRelease([r("v3-1", true, true), r("v2", false, true)])).toBe("v2");
-    expect(pickRelease([r("v1", false, false)])).toBeUndefined();
-  });
-
-  it("pins the installer to its release", () => {
-    expect(pinVersion('VERSION="${WINFERD_VERSION:-}"\n', "v0.1.110-182")).toBe('VERSION="${WINFERD_VERSION:-v0.1.110-182}"\n');
+  it("leads to the installers on GitHub, by channel or version", async () => {
+    const winfer = "https://github.com/RickyDane/winfer/releases";
+    const os = "https://github.com/RickyDane/WinferOS/releases";
+    expect(installerUrl("/install.sh")).toBe(`${winfer}/latest/download/install.sh`);
+    expect(installerUrl("/os/install.sh")).toBe(`${os}/latest/download/install.sh`);
+    expect(installerUrl("/os/nebula/install.sh")).toBe(`${os}/download/nebula/install.sh`);
+    expect(installerUrl("/os/v2.0/install.sh")).toBe(`${os}/download/v2.0/install.sh`);
+    for (const not of ["/nebula/install.sh", "/os/../x/install.sh", "/os/beta/install.sh", "/os/v2.0/x/install.sh", "/os/v/install.sh", "/v0.1.113/install.sh"]) {
+      expect(installerUrl(not), not).toBeUndefined();
+    }
+    const res = await exports.default.fetch("http://relay/os/install.sh", { redirect: "manual" });
+    expect([res.status, res.headers.get("location"), res.headers.get("cache-control")]).toEqual([302, `${os}/latest/download/install.sh`, "no-store"]);
+    const wrong = await exports.default.fetch("http://relay/os/beta/install.sh");
+    expect(wrong.status).toBe(404);
+    expect(await wrong.text()).toContain("exit 1");
   });
 
   it("rejects malformed room/auth", async () => {

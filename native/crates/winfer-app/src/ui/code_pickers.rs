@@ -142,7 +142,7 @@ pub(super) fn mark(c: Colors, backend: &str, size: f32, opacity: f32) -> AnyElem
     if backend == "agy" {
         return img(AGY_MARK.clone()).size(px(size)).flex_shrink_0().opacity(opacity).into_any_element();
     }
-    if backend == "winfer" {
+    if backend == "winfer" || backend == winfer_core::os_update::ID {
         return img(WINFER_MARK.clone()).size(px(size * 1.12)).flex_shrink_0().opacity(opacity).into_any_element();
     }
     // No logo file for it: its initial.

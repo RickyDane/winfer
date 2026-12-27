@@ -210,7 +210,7 @@ impl Root {
     }
 
     /// Gives `peer` the git logins here (`logins`: already looked up), or takes them back.
-    fn send_git_logins(&mut self, peer: &str, logins: Option<Vec<Login>>, remove: bool, call: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn send_git_logins(&mut self, peer: &str, logins: Option<Vec<Login>>, remove: bool, call: Option<String>, cx: &mut Context<Self>) {
         let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
         if self.connect.git.sending.values().any(|s| s.peer == peer) {
             if let Some(call) = call {

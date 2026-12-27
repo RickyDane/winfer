@@ -2,6 +2,8 @@
 //! can be updated on it (`updates.get`), updating one of its agent CLIs (`provider.update`), and,
 //! on the asking side, the order things are updated in on one machine.
 
+use crate::os_update;
+use crate::version::Channel;
 use parking_lot::{Mutex, MutexGuard};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -31,7 +33,11 @@ fn agent_json(status: &provider_updates::VersionStatus) -> Value {
 /// CLIs are asked here. Blocking: runs each CLI and asks for its newest version.
 pub fn report(winfer: &Winfer) -> Value {
     // (WinferCode comes with winfer: nothing of its own to update.)
-    let agents: Vec<Value> = tauri::async_runtime::block_on(provider_updates::providers_versions()).iter().filter(|s| s.id != "winfer").map(agent_json).collect();
+    let channel = winfer.channel.as_deref().and_then(Channel::parse);
+    // WinferOS, on a machine that runs it, goes along as one of them.
+    let os = std::thread::spawn(move || os_update::here(channel));
+    let mut agents: Vec<Value> = tauri::async_runtime::block_on(provider_updates::providers_versions()).iter().filter(|s| s.id != "winfer").map(agent_json).collect();
+    agents.extend(os.join().ok().flatten().map(|os| os.json()));
     json!({ "t": "updates", "winfer": winfer.json(), "agents": agents })
 }
 
@@ -39,6 +45,12 @@ pub fn report(winfer: &Winfer) -> Value {
 pub fn update_agent(msg: &Value) -> Value {
     let _one = exclusive();
     let id = msg["provider"].as_str().unwrap_or_default().to_string();
+    if id == os_update::ID {
+        return match os_update::update(msg["channel"].as_str().and_then(Channel::parse)) {
+            Ok(os) => json!({ "t": "ack", "ok": true, "agent": os.json() }),
+            Err(e) => json!({ "t": "ack", "ok": false, "error": e }),
+        };
+    }
     match tauri::async_runtime::block_on(provider_updates::providers_update(id)) {
         Ok(status) => json!({ "t": "ack", "ok": true, "agent": agent_json(&status) }),
         Err(e) => json!({ "t": "ack", "ok": false, "error": if e.trim().is_empty() { "The update command failed.".to_string() } else { e } }),
@@ -77,6 +89,10 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub fn json(&self) -> Value {
+        json!({ "id": self.id, "name": self.name, "current": self.current, "latest": self.latest, "outdated": self.outdated, "updatable": self.updatable })
+    }
+
     pub fn parse(v: &Value) -> Option<Agent> {
         let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
         let id = text("id")?;
