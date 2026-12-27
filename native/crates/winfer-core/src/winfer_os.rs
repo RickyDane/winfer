@@ -25,6 +25,14 @@ const PAIR_WAIT: Duration = Duration::from_secs(2 * 60);
 
 pub const USAGE: &str = "`/os install [name]` makes a WinferOS machine for agents in a VM on this Mac and pairs it with winfer; `/os install user@server [name]` turns a Debian 13 server into one over SSH. Running it again updates the machine.";
 
+/// Where a channel's newest installer is.
+pub(crate) fn installer(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Stable => INSTALLER,
+        Channel::Nebula => NEBULA_INSTALLER,
+    }
+}
+
 /// What to install: a VM on this Mac, or on `host`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Machine {

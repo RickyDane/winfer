@@ -13,6 +13,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use serde_json::{Value, json};
 use std::time::Instant;
 use winfer_core::version::Channel;
+use winfer_core::os_update;
 use winfer_core::remote_updates::{Agent, CAP, Plan, Report, Standing, Step, Winfer};
 
 pub(super) const TOOL: &str = "update_machines";
@@ -79,11 +80,22 @@ fn summary(r: &Report, server: bool) -> Option<String> {
         out.push(format!("{} {latest} is out (it runs {}).", app_name(server), r.winfer.version));
         out.extend(r.winfer.note.clone());
     }
-    let agents: Vec<&str> = r.outdated().map(|a| a.name.as_str()).collect();
+    if let Some(os) = r.outdated().find(|a| a.id == os_update::ID) {
+        out.push(format!("{} {}.", os.name, versions(os)));
+    }
+    let agents: Vec<&str> = r.outdated().filter(|a| a.id != os_update::ID).map(|a| a.name.as_str()).collect();
     if !agents.is_empty() {
         out.push(format!("Newer agent{}: {}.", if agents.len() == 1 { "" } else { "s" }, agents.join(", ")));
     }
     (!out.is_empty()).then(|| out.join(" "))
+}
+
+/// "WinferOS and 2 agents": what of a machine these are.
+fn counted<'a>(of: impl Iterator<Item = &'a Agent>) -> String {
+    let (os, agents): (Vec<&Agent>, Vec<&Agent>) = of.partition(|a| a.id == os_update::ID);
+    let n = agents.len();
+    let agents = (n > 0).then(|| format!("{n} agent{}", if n == 1 { "" } else { "s" }));
+    os.first().map(|a| a.name.clone()).into_iter().chain(agents).collect::<Vec<_>>().join(" and ")
 }
 
 fn versions(a: &Agent) -> String {
@@ -104,10 +116,10 @@ fn wanted(steps: Vec<Step>, what: &str) -> Vec<Step> {
 }
 
 pub(super) fn tool() -> Value {
-    json!({"name": TOOL, "description": "Update the paired machines (desktops and servers) from here: their winfer or winferd, and their agent CLIs (Claude Code, Codex, …). check: what each can update, and how updates under way stand. install: starts them and returns at once (check shows how they went); a machine whose winfer is updated restarts it, which stops the agents there, so ask the user first. Not this machine: that's update_app.", "inputSchema": {"type": "object", "properties": {
+    json!({"name": TOOL, "description": "Update the paired machines (desktops and servers) from here: their winfer or winferd, WinferOS on machines that run it, and their agent CLIs (Claude Code, Codex, …). check: what each can update, and how updates under way stand. install: starts them and returns at once (check shows how they went); a machine whose winfer is updated restarts it, which stops the agents there, so ask the user first. Not this machine: that's update_app.", "inputSchema": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["check", "install"]},
         "machine": {"type": "string", "description": "Machine name from list_machines (default: every one online)"},
-        "what": {"type": "string", "enum": ["all", "winfer", "agents"], "description": "Default all"},
+        "what": {"type": "string", "enum": ["all", "winfer", "agents"], "description": "Default all. agents: WinferOS, too, which leaves running agents alone"},
         "confirmed": {"type": "boolean", "description": "install: true only after the user said yes to stopping the agents that work there"},
     }, "required": ["action"]}})
 }
@@ -336,7 +348,7 @@ impl Root {
         }
         let Some(step) = u.plan.start_next() else { return };
         let (msg, wait) = match &step {
-            Step::Agent(id) => (json!({"t": "provider.update", "provider": id}), AGENT_WAIT),
+            Step::Agent(id) => (json!({"t": "provider.update", "provider": id, "channel": self.updates.channel().id()}), AGENT_WAIT),
             Step::Winfer => (json!({"t": "server.update", "channel": self.updates.channel().id()}), WINFER_WAIT),
         };
         let id = self.connect_request(peer, msg, None);
@@ -507,11 +519,11 @@ impl Root {
             r.winfer.latest.as_ref().filter(|_| m.docker)?;
             return Some(MenuItem::run("Copy docker pull command", move |this: &mut Root, _: &mut Window, cx: &mut Context<Root>| this.copy_docker_pull(&name, cx)));
         }
-        let agents = r.outdated().count();
-        let label = match (steps.contains(&Step::Winfer), agents) {
-            (true, 0) => format!("Update {} {} → {} and restart it", app_name(m.server), r.winfer.version, r.winfer.latest.clone().unwrap_or_default()),
-            (true, n) => format!("Update {} and {n} agent{}", app_name(m.server), if n == 1 { "" } else { "s" }),
-            (false, n) => format!("Update {n} agent{}", if n == 1 { "" } else { "s" }),
+        let agents = counted(r.outdated());
+        let label = match (steps.contains(&Step::Winfer), agents.as_str()) {
+            (true, "") => format!("Update {} {} → {} and restart it", app_name(m.server), r.winfer.version, r.winfer.latest.clone().unwrap_or_default()),
+            (true, more) => format!("Update {}, {}", app_name(m.server), more.replace(" and ", ", ")),
+            (false, all) => format!("Update {all}"),
         };
         Some(MenuItem::run(label, move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.update_machine(&p, window, cx)))
     }
@@ -558,11 +570,14 @@ impl Root {
     fn agent_chip(&self, m: &MachineView, a: &Agent, standing: Standing, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let step = Step::Agent(a.id.clone());
         let clickable = m.up() && a.outdated && a.updatable && matches!(standing, Standing::Idle | Standing::Failed(_));
+        // Its agents can't become root there, so somebody has to do it: a click copies the command.
+        let by_hand = (a.id == os_update::ID && a.outdated && !a.updatable).then(|| self.updates_of(&m.peer).map(|r| os_update::by_hand(self.updates.channel(), &r.winfer.version))).flatten();
         let (color, tip) = match &standing {
             Standing::Failed(e) => (c.danger, format!("Couldn't update {}: {e}", a.name)),
             Standing::Running => (c.accent, format!("Updating {}…", a.name)),
             Standing::Waiting => (c.muted, format!("{} is next", a.name)),
             _ if clickable => (c.accent, format!("Update {} on {}", a.name, m.name)),
+            _ if by_hand.is_some() => (c.accent, format!("Agents can't become root on {}, so this one is yours: click to copy the command to run there", m.name)),
             _ => (c.muted, format!("winfer doesn't know how to update {} there", a.name)),
         };
         let m = m.clone();
@@ -572,7 +587,15 @@ impl Root {
             .child(format!("{} {}", a.name, versions(a)))
             .when(standing == Standing::Running, |d| d.child(spinning_icon(IconName::LoaderCircle, 10.0, None, SharedString::from(format!("mu-spin-{}-{}", m.peer, a.id)))))
             .when(clickable, |d| d.cursor_pointer().hover(move |d| d.text_color(c.fg))
-                .on_click(cx.listener(move |this, _, window, cx| this.update_machines(vec![(m.clone(), vec![step.clone()])], window, cx))))
+                .on_click(cx.listener({
+                    let m = m.clone();
+                    move |this, _, window, cx| this.update_machines(vec![(m.clone(), vec![step.clone()])], window, cx)
+                })))
+            .when_some(by_hand, |d, cmd| d.cursor_pointer().hover(move |d| d.text_color(c.fg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                    this.toast(format!("Copied: run it on {}", m.name), cx);
+                })))
             .into_any_element()
     }
 
@@ -682,7 +705,7 @@ impl Root {
                 .when(!rest.is_empty(), |d| {
                     // (One whose newest version isn't known isn't called up to date.)
                     let tip = rest.iter().map(|a| format!("{} {}{}", a.name, versions(a), if a.latest.is_none() { " (newest version unknown)" } else { "" })).collect::<Vec<_>>().join("\n");
-                    let text = if news.is_empty() { format!("{} agent{}, nothing newer", rest.len(), if rest.len() == 1 { "" } else { "s" }) } else { format!("{} more, nothing newer", rest.len()) };
+                    let text = if news.is_empty() { format!("{}, nothing newer", counted(rest.iter().copied())) } else { format!("{} more, nothing newer", rest.len()) };
                     d.child(div().id(SharedString::from(format!("mu-rest-{}", m.peer))).text_size(T_XS).text_color(c.subtle).tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)).child(text))
                 }));
         } else if m.server && !tells {
@@ -741,7 +764,7 @@ fn done_text(report: &Report, step: &Step) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Agent, Duration, FRESH_IDLE, Instant, PeerUpdates, Report, Step, Winfer, done_text, entry_line, summary, wanted};
+    use super::{Agent, Duration, FRESH_IDLE, Instant, PeerUpdates, Report, Step, Winfer, counted, done_text, entry_line, summary, wanted};
 
     fn report() -> Report {
         let agent = |id: &str, name: &str, outdated: bool| Agent { id: id.into(), name: name.into(), current: Some("1.0".into()), latest: Some("1.1".into()), outdated, updatable: true };
@@ -756,6 +779,16 @@ mod tests {
         assert_eq!(summary(&r, false).as_deref(), Some("Newer agent: Codex."));
         r.agents.clear();
         assert_eq!(summary(&r, false), None);
+    }
+
+    #[test]
+    fn winfer_os_is_named_and_counted_apart_from_the_agents() {
+        let mut r = report();
+        r.agents.push(Agent { id: "winfer-os".into(), name: "WinferOS".into(), current: Some("2.1-3".into()), latest: Some("2.1-4".into()), outdated: true, updatable: true });
+        assert_eq!(summary(&r, true).as_deref(), Some("winferd 0.51.0 is out (it runs 0.50.0). WinferOS 2.1-3 → 2.1-4. Newer agent: Codex."));
+        assert_eq!((counted(r.agents.iter()), counted(r.agents[..1].iter()), counted(r.agents[2..].iter())), ("WinferOS and 2 agents".into(), "1 agent".into(), "WinferOS".into()));
+        // Before winferd, whose restart would cut it off.
+        assert_eq!(r.steps(), [Step::Agent("codex".into()), Step::Agent("winfer-os".into()), Step::Winfer]);
     }
 
     #[test]
