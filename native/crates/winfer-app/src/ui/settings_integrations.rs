@@ -202,8 +202,18 @@ impl Root {
             let health = (i.health)();
             let id = i.id;
             let open = cx.listener(move |this, _: &ClickEvent, _, cx| this.set_page_tab(PAGE, id, cx));
-            // One thing at the end: what's to be done, or how it's doing.
+            let busy = Provider::from_id(id).and_then(|p| super::server_card::read(|all| all.under_way(p, super::machines::now_ms())));
+            let ends = |mark: AnyElement, words: Div| div().flex().items_center().gap(SP_4)
+                .child(div().flex().items_center().gap(SP_3).text_size(T_SM).text_color(c.muted).child(mark).child(words))
+                .child(Icon::new(IconName::ChevronRight).size(ICON_SM).text_color(c.subtle))
+                .into_any_element();
+            // One thing at the end: what's to be done, what's being done, or how it's doing.
             let right = match health.mark(c) {
+                _ if let Some((what, took)) = busy => {
+                    // (As wide with every second, so the rest stays where it is.)
+                    let time = div().min_w(px(28.0)).flex().justify_end().text_color(c.fg).child(super::server_card::clock(took));
+                    ends(crate::ui::code_view::spinner(c.accent, 14.0, SharedString::from(format!("integration-busy-{id}"))).into_any_element(), div().flex().items_center().gap(SP_3).child(what).child(time))
+                }
                 None => button(c, SharedString::from(format!("integration-setup-{id}")), Some(IconName::Plug), "Connect", Look::Plain, true)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // (The row opens it, too.)
@@ -216,10 +226,7 @@ impl Root {
                         Health::Connecting => crate::ui::code_view::spinner(color, 14.0, SharedString::from(format!("integration-connecting-{id}"))).into_any_element(),
                         _ => Icon::new(icon).size(px(14.0)).text_color(color).into_any_element(),
                     };
-                    div().flex().items_center().gap(SP_4)
-                        .child(div().flex().items_center().gap(SP_3).text_size(T_SM).text_color(c.muted).child(mark).child(health.words()))
-                        .child(Icon::new(IconName::ChevronRight).size(ICON_SM).text_color(c.subtle))
-                        .into_any_element()
+                    ends(mark, div().child(health.words()))
                 }
             };
             // The whole row opens it; its highlight reaches a little past the text on both sides.

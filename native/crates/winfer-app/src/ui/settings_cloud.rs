@@ -318,15 +318,20 @@ enum Want {
 
 enum Job {
     Create(Order),
-    SetUp(Provider, String),
+    /// `update`: it worked before, so this only brings it up to date.
+    SetUp { p: Provider, name: String, update: bool },
 }
 
 impl Job {
     fn name(&self) -> &str {
         match self {
             Job::Create(o) => &o.name,
-            Job::SetUp(_, name) => name,
+            Job::SetUp { name, .. } => name,
         }
+    }
+
+    fn updates(&self) -> bool {
+        matches!(self, Job::SetUp { update: true, .. })
     }
 }
 
@@ -407,7 +412,7 @@ impl Root {
                     Want::Again(name) => {
                         let server = cloud::get().servers(p)?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
                         let about = format!("{name} gets the newest WinferOS; work there stays.");
-                        (Job::SetUp(p, name), about, facts_of(&server))
+                        (Job::SetUp { p, name, update: server.ready }, about, facts_of(&server))
                     }
                 };
                 Ok::<_, String>((job, about, facts, Logins::find(&repos)))
@@ -433,7 +438,8 @@ impl Root {
             }
             let (title, ok) = match &job {
                 Job::Create(_) => (by.title("Order this server?", "order a server"), "Order"),
-                Job::SetUp(_, name) => (by.title(&format!("Set {name} up again?"), &format!("set {name} up again")), "Set up"),
+                Job::SetUp { name, update: true, .. } => (by.title(&format!("Update {name}?"), &format!("update {name}")), "Update"),
+                Job::SetUp { name, .. } => (by.title(&format!("Set {name} up again?"), &format!("set {name} up again")), "Set up"),
             };
             let detail = format!("{about} winfer puts WinferOS on it and pairs it with this machine, which turns on Winfer Connect if it's off. Agents there can do anything on it.\n\n{}", logins.text());
             let asked = cx.update(|window, cx| window.prompt(PromptLevel::Warning, &title, Some(&detail), &[PromptButton::Ok(ok.into()), PromptButton::Cancel("Cancel".into())], cx));
@@ -451,8 +457,9 @@ impl Root {
                     By::User | By::Card(_) => None,
                     By::Agent { pane, .. } => Some(pane.clone()),
                 };
-                let again = matches!(job, Job::SetUp(..));
+                let (again, update) = (matches!(job, Job::SetUp { .. }), job.updates());
                 let id = server_card::change(|s| s.add(p, job.name(), facts, logins.names(), again, None, now_ms()));
+                server_card::change(|s| s.change(&id, |s| s.update = update));
                 match this.make_server(job, logins, pane, id.clone(), cx) {
                     Ok(()) => by.answer(true, format!("The user agreed. {about} {UNDER_WAY}")),
                     Err(e) => {
@@ -485,9 +492,10 @@ impl Root {
                     }));
                     (id.clone(), agreed)
                 }
-                By::Agent { pane, .. } => (server_card::change(|s| s.add(p, job.name(), facts, names.clone(), matches!(job, Job::SetUp(..)), Some(pane.clone()), now_ms())), false),
+                By::Agent { pane, .. } => (server_card::change(|s| s.add(p, job.name(), facts, names.clone(), matches!(job, Job::SetUp { .. }), Some(pane.clone()), now_ms())), false),
                 By::User => return None,
             };
+            server_card::change(|s| s.change(&id, |s| s.update = job.updates()));
             let (tx, answer) = async_channel::bounded(1);
             if agreed {
                 let _ = tx.try_send(true);
@@ -496,7 +504,7 @@ impl Root {
                 if let By::Agent { who, pane, .. } = &by
                     && !this.chat_on_screen(pane, cx)
                 {
-                    let what = if matches!(job, Job::Create(_)) { format!("{who} wants to order a server") } else { format!("{who} wants to set {} up again", job.name()) };
+                    let what = if matches!(job, Job::Create(_)) { format!("{who} wants to order a server") } else if job.updates() { format!("{who} wants to update {}", job.name()) } else { format!("{who} wants to set {} up again", job.name()) };
                     this.push_toast(Toast::new(ToastKind::Agent, what).keyed(toast_key(job.name())).action("Show chat", show_chat(pane)), cx);
                 }
             }
@@ -661,7 +669,7 @@ impl Root {
             };
             let result = match &job {
                 Job::Create(order) => cloud::get().create(order, &mut step),
-                Job::SetUp(p, name) => cloud::get().set_up(*p, name, &mut step),
+                Job::SetUp { p, name, .. } => cloud::get().set_up(*p, name, &mut step),
             };
             let _ = tx.try_send(News::Over(result));
         });
@@ -780,7 +788,7 @@ impl Root {
                 let toast = Toast::new(ToastKind::Success, format!("The server {name} is ready")).keyed(toast_key(name));
                 let toast = match (&done.paired, &sent) {
                     (Err(e), _) => toast.detail(format!("Not paired yet: {e}")),
-                    (_, Err(e)) => toast.detail(format!("{e} “Set up again” sends them once more.")),
+                    (_, Err(e)) => toast.detail(format!("{e} “Send again” sends them once more.")),
                     _ => toast,
                 };
                 self.push_toast(match &chat {

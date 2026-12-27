@@ -107,7 +107,12 @@ pub(super) fn gets(c: Colors, p: Provider, os: String, from: &str, logins: Optio
     div().flex().flex_col().gap(SP_6)
         .child(gain(c, server_card::os_logo(16.0), os, format!("{from}{}", server_card::made_from(p))))
         .children(logins.map(|names| gain(c, icon(IconName::KeyRound), "Your sign-ins", server_card::sign_ins(c, names, true))))
-        .children(pauses.map(|text| gain(c, icon(IconName::Moon), "Pauses by itself", text)))
+        // When it does is for those who ask.
+        .children(pauses.map(|text| div().flex().items_center().gap(SP_5).text_size(T_SM)
+            .child(div().w(px(16.0)).flex_shrink_0().flex().justify_center().child(icon(IconName::Moon)))
+            .child(div().flex().items_center().gap(SP_3).text_color(c.fg).child("Pauses by itself")
+                .child(div().id("server-pauses").p(px(2.0)).child(Icon::new(IconName::Info).size(px(14.0)).text_color(c.subtle))
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text).w(px(270.0)).py(px(5.0)).build(window, cx))))))
 }
 
 /// The setup's parts below each other, with what each took.
@@ -202,6 +207,13 @@ struct Shown {
 }
 
 impl Shown {
+    fn words(&self) -> &'static str {
+        match self.how {
+            How::Making if self.setup.as_ref().is_some_and(|s| s.update) => "Being updated",
+            _ => self.how.words(),
+        }
+    }
+
     /// Where it is, and its cores, memory and disk, each after its icon.
     fn spec(&self, c: Colors) -> Div {
         let setup = self.setup.as_ref();
@@ -368,7 +380,7 @@ impl Root {
         let state = match (&s.how, &s.setup) {
             (How::Making, Some(setup)) => div()
                 .when(wide, |d| d.child(server_card::rail(c, setup, RAIL, None)).child(div().mt(SP_3).truncate().text_size(T_SM).text_color(c.muted).child(setup.step.clone())))
-                .when(!wide, |d| d.text_size(T_SM).text_color(c.muted).child(How::Making.words())),
+                .when(!wide, |d| d.text_size(T_SM).text_color(c.muted).child(s.words())),
             (how, _) => div().text_size(T_SM).text_color(if matches!(how, How::Failed(..)) { c.danger } else { c.muted }).child(how.words()),
         };
         let right = match (&s.how, &s.setup) {
@@ -418,10 +430,10 @@ impl Root {
         let head = div().flex().items_center().gap(px(16.0)).mb(px(24.0))
             .child(div().flex_1().min_w_0().child(div().flex().items_center().gap(SP_5).child(server_card::provider_logo(p, 20.0)).child(title(c, name.to_string())))
                 .child(div().mt(SP_3).flex().flex_wrap().items_center().gap_x(SP_7).text_size(T_SM).text_color(c.muted)
-                    .child(div().flex_shrink_0().flex().items_center().gap(px(5.0)).text_color(s.how.color(c)).child(s.how.icon(c, 14.0, "server-how".into())).child(s.how.words()))
+                    .child(div().flex_shrink_0().flex().items_center().gap(px(5.0)).text_color(s.how.color(c)).child(s.how.icon(c, 14.0, "server-how".into())).child(s.words()))
                     .child(s.spec(c))))
             .children(act);
-        let main = if s.ready() { self.server_settings(&s, again("server-again", "Set up again", Look::Plain, cx).into_any_element(), delete(cx).into_any_element(), c, cx) } else {
+        let main = if s.ready() { self.server_settings(&s, again("server-again", "Update", Look::Plain, cx).into_any_element(), delete(cx).into_any_element(), c, cx) } else {
             let there = matches!(s.how, How::Failed(_, true));
             let note = match &s.how {
                 How::Making => format!("Usually ready after {}. You can leave this page, winfer tells you when it's done.", if p == Provider::Instabox { "a minute and a half" } else { "3 minutes" }),
@@ -465,9 +477,9 @@ impl Root {
     fn server_settings(&mut self, s: &Shown, again: AnyElement, delete: AnyElement, c: Colors, cx: &mut Context<Self>) -> Div {
         // Something about its last setup that needs the user.
         let trouble = s.setup.as_ref().and_then(|setup| match &setup.state {
-            Stage::Ready { trouble: Some(Trouble::Unpaired(why)) } => Some((format!("It isn't paired with this winfer. {why}"), None)),
+            Stage::Ready { trouble: Some(Trouble::Unpaired(why)) } => Some((format!("It isn't paired with this winfer. {why} “Update” tries again."), None)),
             Stage::Ready { trouble: Some(Trouble::Logins(why)) } => Some((format!("Not all sign-ins arrived. {why}"), Some(setup.id.clone()))),
-            Stage::Failed { why, .. } => Some((format!("Setting it up again failed. {why}"), None)),
+            Stage::Failed { why, .. } => Some((format!("The update failed. {why}"), None)),
             _ => None,
         });
         let trouble = trouble.map(|(text, resend)| {
@@ -486,7 +498,7 @@ impl Root {
                     }))))
         });
         div().children(trouble).children(ssh).child(rows(c)
-            .child(srow(c, "Set up again").icon(IconName::RefreshCw).desc("Brings the newest WinferOS and sends your sign-ins again. Work there stays.").control(again))
+            .child(srow(c, "Update").icon(IconName::RefreshCw).desc("Brings the newest WinferOS and sends your sign-ins again. Work there stays.").control(again))
             .child(srow(c, "Delete").icon(IconName::Trash).desc("With everything on it. Work that wasn't pushed is lost.").control(delete)))
     }
 
@@ -526,11 +538,14 @@ impl Root {
                     _ => {}
                 }
             });
-            if matches!(how, "setup" | "list") {
+            if matches!(how, "setup" | "list" | "busy") {
                 self.cloud.now.push(("agents".into(), "Downloading WinferOS".into(), Instant::now()));
                 self.keep_time(cx);
             }
-            if how != "list" {
+            if how == "busy" {
+                // All integrations, with this one at work.
+                self.set_page_tab(super::super::settings_integrations::PAGE, "list", cx);
+            } else if how != "list" {
                 self.cloud.shown = Some((p, "agents".into()));
             }
         }

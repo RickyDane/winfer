@@ -275,7 +275,7 @@ impl Draw<'_> {
         let (c, s) = (self.c, self.s);
         let month = a_month(&s.price);
         let (top, color, below) = match &s.state {
-            State::Asking if s.again => ("Set up again?".to_string(), c.fg, String::new()),
+            State::Asking if s.again => (if s.update { "Update?" } else { "Set up again?" }.to_string(), c.fg, String::new()),
             State::Asking | State::Running => (month, c.fg, if free(&s.price) { "" } else if s.taxed { "with tax" } else { "plus tax" }.to_string()),
             State::Ready { .. } => ("Ready".to_string(), c.success, String::new()),
             State::Failed { there: false, .. } if !s.again => ("Not ordered".to_string(), c.danger, String::new()),
@@ -349,7 +349,7 @@ impl Draw<'_> {
                     lines.push(("Billing", billing(s.provider(), free(&s.price))));
                 }
                 let yes = if s.again {
-                    self.button("yes", "Set up", Look::Primary, Answer(id(), true))
+                    self.button("yes", if s.update { "Update" } else { "Set up" }, Look::Primary, Answer(id(), true))
                 } else {
                     self.sends(order_button(c, SharedString::from(format!("yes-{}", s.id)), if free(&s.price) { "Create for free".to_string() } else { format!("Order for {}/month", s.price) }, true), Answer(id(), true))
                 };

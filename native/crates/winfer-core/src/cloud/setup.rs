@@ -48,6 +48,9 @@ pub struct Setup {
     pub logins: Vec<String>,
     /// The server is there already.
     pub again: bool,
+    /// And it worked: this only brings it up to date.
+    #[serde(default)]
+    pub update: bool,
     /// The WinferOS it gets: "2.1-5".
     #[serde(default)]
     pub os: Option<String>,
@@ -160,7 +163,7 @@ impl Setups {
         let id = format!("srv-{now:x}-{}", self.made);
         let price = facts.price.strip_suffix(".00").unwrap_or(&facts.price).to_string();
         self.all.push(Setup {
-            id: id.clone(), provider: p.id().into(), name: name.into(), place: facts.place, size: facts.size, price, taxed: facts.taxed, os: facts.os, pauses: facts.pauses, logins, again, chat,
+            id: id.clone(), provider: p.id().into(), name: name.into(), place: facts.place, size: facts.size, price, taxed: facts.taxed, os: facts.os, pauses: facts.pauses, logins, again, update: false, chat,
             state: State::Asking, step: String::new(), began: Vec::new(), asked: now, ended: None, ssh: None,
         });
         let old = self.all.len().saturating_sub(KEPT);
@@ -185,6 +188,15 @@ impl Setups {
 
     pub fn running(&self) -> bool {
         self.all.iter().any(|s| s.state == State::Running)
+    }
+
+    /// What's being done at a provider ("Setting up 2 servers"), and how long the first of them has
+    /// been at it (ms); None when nothing is.
+    pub fn under_way(&self, p: Provider, now: u64) -> Option<(String, u64)> {
+        let busy: Vec<&Setup> = self.all.iter().filter(|s| s.state == State::Running && s.provider() == Some(p)).collect();
+        let took = busy.iter().map(|s| s.took(now)).max()?;
+        let what = if busy.iter().all(|s| s.update) { "Updating" } else { "Setting up" };
+        Some((if busy.len() == 1 { format!("{what} a server") } else { format!("{what} {} servers", busy.len()) }, took))
     }
 
     pub fn start(&mut self, id: &str, now: u64) {
@@ -281,6 +293,27 @@ mod tests {
 
     fn facts(price: &str) -> Facts {
         Facts { place: "Frankfurt".into(), size: "4 cores".into(), price: price.into(), ..Facts::default() }
+    }
+
+    #[test]
+    fn a_provider_is_busy_with_its_own_setups_until_they_end() {
+        let mut all = Setups::default();
+        let mut add = |p, name| all.add(p, name, facts("$1"), Vec::new(), false, None, 0);
+        let (a, b, c) = (add(Provider::Vultr, "a"), add(Provider::Vultr, "b"), add(Provider::Hetzner, "c"));
+        // Those still asking don't count.
+        assert_eq!(all.under_way(Provider::Vultr, 9000), None);
+        all.start(&a, 1000);
+        all.start(&b, 4000);
+        all.start(&c, 2000);
+        assert_eq!(all.under_way(Provider::Vultr, 9000), Some(("Setting up 2 servers".into(), 8000)));
+        assert_eq!(all.under_way(Provider::Hetzner, 9000), Some(("Setting up a server".into(), 7000)));
+        all.change(&c, |s| s.update = true);
+        assert_eq!(all.under_way(Provider::Hetzner, 9000), Some(("Updating a server".into(), 7000)));
+        assert_eq!(all.under_way(Provider::Instabox, 9000), None);
+        all.ready(&a, String::new(), None, 9000);
+        assert_eq!(all.under_way(Provider::Vultr, 9000), Some(("Setting up a server".into(), 5000)));
+        all.failed(&b, "no", 9000);
+        assert_eq!(all.under_way(Provider::Vultr, 9000), None);
     }
 
     fn one(all: &mut Setups, name: &str, price: &str) -> String {
