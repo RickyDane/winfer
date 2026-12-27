@@ -88,10 +88,13 @@ impl Setup {
         self.began.first().map_or(0, |b| self.ended.unwrap_or(now).saturating_sub(*b))
     }
 
-    /// How long a part took (ms); None while it isn't over.
-    pub fn part_took(&self, part: usize) -> Option<u64> {
-        let over = self.began.get(part + 1).copied().or(self.ended.filter(|_| part == self.part() && matches!(self.state, State::Ready { .. })))?;
-        Some(over.saturating_sub(self.began[part]))
+    /// How long a part took, or has been at work (ms, whole seconds); None when it wasn't reached. Cut
+    /// so that together they are what [`Self::took`] shows.
+    pub fn part_took(&self, part: usize, now: u64) -> Option<u64> {
+        let since = |at: u64| at.saturating_sub(self.began[0]) / 1000;
+        let began = *self.began.get(part)?;
+        let over = self.began.get(part + 1).copied().or(self.ended).unwrap_or(now);
+        Some(since(over).saturating_sub(since(began)) * 1000)
     }
 
     pub fn costs(&self) -> bool {
@@ -284,10 +287,11 @@ mod tests {
             all.step(&id, step, at);
             assert_eq!((all.get(&id).unwrap().part(), all.get(&id).unwrap().step.as_str()), (part, step));
         }
-        assert!(all.get(&id).unwrap().costs() && all.get(&id).unwrap().part_took(4).is_none());
+        assert!(all.get(&id).unwrap().costs() && all.get(&id).unwrap().part_took(4, 13999) == Some(1000));
         all.ready(&id, "ssh box".into(), None, 15000);
         let s = all.get(&id).unwrap();
-        assert_eq!((s.took(99999), s.part_took(1), s.part_took(4)), (13000, Some(4000), Some(3000)));
+        assert_eq!((s.took(99999), s.part_took(1, 99999), s.part_took(4, 99999)), (13000, Some(4000), Some(3000)));
+        assert_eq!((0..5).filter_map(|i| s.part_took(i, 99999)).sum::<u64>(), 13000);
         all.resume(&id, 60000);
         assert_eq!(all.get(&id).unwrap().took(62000), 15000);
     }
@@ -301,6 +305,7 @@ mod tests {
         assert_eq!(all.get(&a).unwrap().state, State::Failed { why: "Sold out.".into(), there: false });
         all.start(&b, 1);
         all.step(&b, "Waiting for the server to start", 2);
+        assert_eq!(all.get(&b).unwrap().part_took(2, 9), None);
         all.failed(&b, "No login. The server b is there and costs money: set it up again or delete it in Settings.", 3);
         assert_eq!(all.get(&b).unwrap().state, State::Failed { why: "No login.".into(), there: true });
         all.deleted("a");

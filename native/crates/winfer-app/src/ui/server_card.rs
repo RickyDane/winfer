@@ -86,11 +86,14 @@ fn mark(p: Option<Provider>, c: Colors, size: f32) -> Div {
     div().size(px(size)).flex_shrink_0().flex().items_center().justify_center().rounded(R_MD).bg(Hsla { a: 0.06, ..c.fg }).children(of.map(|of| logo(of, (size * 0.53).round())))
 }
 
-/// How far along it is: a segment for each part, about as wide as it's long.
-pub(super) fn rail(c: Colors, s: &Setup, width: f32, names: bool) -> Div {
+/// How far along it is: a segment for each part, about as wide as it's long. With `now`, also their
+/// names, how long each took so far, and the total.
+pub(super) fn rail(c: Colors, s: &Setup, width: f32, now_ms: Option<u64>) -> Div {
+    const TOTAL: f32 = 44.0;
+    let names = now_ms.is_some();
     const SHARE: [f32; PARTS.len()] = [0.8, 1.0, 1.7, 0.7, 1.0];
     let gap = if names { 6.0 } else { 4.0 };
-    let unit = (width - gap * (PARTS.len() - 1) as f32).max(0.0) / SHARE.iter().sum::<f32>();
+    let unit = (width - gap * (PARTS.len() - 1) as f32 - if names { gap + TOTAL } else { 0.0 }).max(0.0) / SHARE.iter().sum::<f32>();
     let (at, over, failed) = (s.part(), matches!(s.state, State::Ready { .. }), matches!(s.state, State::Failed { .. }));
     div().w(px(width)).flex().gap(px(gap)).children(PARTS.iter().enumerate().map(|(i, name)| {
         let w = unit * SHARE[i];
@@ -111,8 +114,12 @@ pub(super) fn rail(c: Colors, s: &Setup, width: f32, names: bool) -> Div {
         };
         let color = if now && failed { c.danger } else if now { c.fg } else { c.muted };
         div().w(px(w)).flex_shrink_0().flex().flex_col().gap(SP_3).child(bar)
-            .when(names, |d| d.child(div().truncate().text_size(T_SM).text_color(color).when(now, |d| d.font_weight(FontWeight::MEDIUM)).child(*name)))
-    }))
+            .when_some(now_ms, |d, ms| d.child(div().text_size(T_SM).text_color(color).when(now, |d| d.font_weight(FontWeight::MEDIUM))
+                .child(div().truncate().child(*name))
+                // (Its line is there from the start, so the card doesn't grow.)
+                .child(div().truncate().child(s.part_took(i, ms).map_or("\u{2013}".into(), clock)))))
+    })).when_some(now_ms, |d, ms| d.child(div().w(px(TOTAL)).flex_shrink_0().flex().flex_col().items_end().gap(SP_3).child(div().h(px(4.0)))
+        .child(div().flex().flex_col().items_end().text_size(T_SM).text_color(c.fg).font_weight(FontWeight::MEDIUM).child("Total").child(clock(s.took(ms))))))
 }
 
 struct Draw<'a> {
@@ -151,14 +158,12 @@ impl Draw<'_> {
     fn head(&self) -> Div {
         let (c, s) = (self.c, self.s);
         let month = format!("{}/month", s.price);
-        let now = self.env.now;
         let (top, color, below) = match &s.state {
             State::Asking if s.again => ("Set up again?".to_string(), c.fg, String::new()),
-            State::Asking => (month, c.fg, if s.taxed { "with tax" } else { "plus tax" }.to_string()),
-            State::Running => (clock(s.took(now)), c.fg, month),
-            State::Ready { .. } => ("Ready".to_string(), c.success, format!("in {}", clock(s.took(now)))),
+            State::Asking | State::Running => (month, c.fg, if s.taxed { "with tax" } else { "plus tax" }.to_string()),
+            State::Ready { .. } => ("Ready".to_string(), c.success, String::new()),
             State::Failed { there: false, .. } if !s.again => ("Not ordered".to_string(), c.danger, String::new()),
-            State::Failed { .. } => ("Not ready".to_string(), c.danger, format!("stopped at {}", clock(s.took(now)))),
+            State::Failed { .. } => ("Not ready".to_string(), c.danger, String::new()),
             State::Declined => (if s.again { "Not changed" } else { "Not ordered" }.to_string(), c.muted, String::new()),
             State::Deleted => ("Deleted".to_string(), c.muted, String::new()),
         };
@@ -195,12 +200,13 @@ impl Draw<'_> {
         div().border_t_1().border_color(c.border).px(px(16.0)).py(SP_5).flex().flex_col().gap(SP_3).text_size(T_SM).children(SAID.iter().enumerate().map(|(i, said)| {
             let (done, now) = (i < s.part() || over, i == s.part() && !over);
             let (sign, color) = if done { ("✓", c.success) } else if now { ("›", c.fg) } else { ("·", c.subtle) };
-            let took = s.part_took(i).filter(|_| done).map(|ms| if ms < 60_000 { format!("{} s", ms.div_ceil(1000)) } else { clock(ms) });
+            let took = s.part_took(i, self.env.now).map(clock);
             div().flex().gap(SP_5).text_color(if now { c.fg } else { c.muted })
                 .child(div().w(px(14.0)).flex_shrink_0().text_center().text_color(color).child(sign))
                 .child(div().flex_1().min_w_0().child(*said))
                 .children(took)
-        }))
+        })).child(div().flex().gap(SP_5).pt(SP_3).border_t_1().border_color(c.border).text_color(c.fg).font_weight(FontWeight::MEDIUM)
+            .child(div().w(px(14.0)).flex_shrink_0()).child(div().flex_1().child("Total")).child(clock(s.took(self.env.now))))
     }
 
     fn card(&self) -> Div {
@@ -209,7 +215,7 @@ impl Draw<'_> {
         let id = || s.id.clone();
         let bold = |text: String| div().text_color(c.fg).font_weight(FontWeight::MEDIUM).child(text);
         let card = frame(c).child(self.head());
-        let rail = || div().px(px(16.0)).child(rail(c, s, (self.env.width - 34.0).max(120.0), true));
+        let rail = || div().px(px(16.0)).child(rail(c, s, (self.env.width - 34.0).max(120.0), Some(self.env.now)));
         let logins = if s.logins.is_empty() { "None: there are no Claude, Codex or git logins here".to_string() } else { s.logins.join(", ") };
         let costs = || div().child(format!("{}/month until you delete it", s.price));
         match &s.state {
@@ -249,7 +255,7 @@ impl Draw<'_> {
                 if !matches!(trouble, Some(Trouble::Unpaired(_))) {
                     buttons.push(self.button("open", "Open workspace", Look::Primary, Open(id())));
                 }
-                card.child(self.foot(costs(), buttons)).when(trouble.is_none() && self.steps_open(), |d| d.child(self.steps()))
+                card.child(rail().pt(SP_6)).child(self.foot(costs(), buttons)).when(trouble.is_none() && self.steps_open(), |d| d.child(self.steps()))
             }
             State::Failed { why, there } => {
                 let text = div().child(bold(why.clone())).child(if *there { format!("The server is there and costs {}/month.", s.price) } else { "Nothing was ordered.".to_string() });
@@ -281,7 +287,7 @@ impl Draw<'_> {
                 .child(div().truncate().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(s.name.clone()))
                 .child(div().truncate().text_size(T_SM).text_color(c.muted).child(s.place.clone())))
             .child(div().flex_1().min_w_0().flex().flex_col().gap(SP_3)
-                .when(s.costs() || s.state == State::Running, |d| d.child(rail(c, s, wide, false)))
+                .when(s.costs() || s.state == State::Running, |d| d.child(rail(c, s, wide, None)))
                 .child(div().truncate().text_size(T_SM).text_color(c.muted).child(text)))
             .child(div().w(px(84.0)).flex_shrink_0().flex().justify_end().child(if s.state == (State::Ready { trouble: None }) {
                 self.button("open", "Open", Look::Line, ServerCardEvent::Open(s.id.clone()))
@@ -316,7 +322,7 @@ pub(crate) fn row(env: &Env, key: &str, setups: Vec<Setup>) -> AnyElement {
 
 /// On the provider's page in Settings: how far the server is.
 pub(super) fn progress(c: Colors, s: &Setup, now: u64) -> Div {
-    div().h(H_BTN_SM).flex().items_center().gap(SP_6).child(rail(c, s, 300.0, false)).child(badge(c.muted, clock(s.took(now))))
+    div().h(H_BTN_SM).flex().items_center().gap(SP_6).child(rail(c, s, 300.0, None)).child(badge(c.muted, clock(s.took(now))))
 }
 
 /// The setups of the `servers` demos (`code/demo.rs`): each server's name and its call's answer.
