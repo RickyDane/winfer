@@ -3,6 +3,7 @@
 //! says what its owner says: ready, working, settled, archived, done. Settling, archiving or
 //! closing a copy asks the owner, whose next list brings the change to everyone.
 
+use super::closing::{hides_pane, hides_thread};
 use super::connect_ui::{Mirror, RemotePane, parse_status};
 use super::home::{HomeTask, Stage, TaskMode};
 use super::threads::{LifecycleBucket, ThreadId, ThreadItem, ThreadList, ThreadStatus};
@@ -20,7 +21,7 @@ const SHARE_EVERY: Duration = Duration::from_millis(250);
 /// Looks for changes to share this often while the window isn't drawn.
 const UNDRAWN_EVERY: Duration = Duration::from_secs(1);
 /// How long a thread closed here stays away while its machine closes it.
-const CLOSING: Duration = Duration::from_secs(15);
+pub(super) const CLOSING: Duration = Duration::from_secs(15);
 /// A thread just started there is kept this long before its machine's list has it.
 const STARTING_SECS: u64 = 30;
 
@@ -297,6 +298,7 @@ impl Root {
         for p in &orchestrators {
             self.sync_remote_tiles(peer, p, cx);
         }
+        self.send_closings(peer, cx);
         self.sync_remote_threads(peer, cx);
         cx.notify();
     }
@@ -319,7 +321,8 @@ impl Root {
 
     fn copy_threads(&mut self, peer: &str, cx: &mut Context<Self>) {
         let Some(mirror) = self.connect.mirrors.get(peer).filter(|m| m.loaded).cloned() else { return };
-        let Some(threads) = mirror.threads.clone() else { return };
+        let Some(mut threads) = mirror.threads.clone() else { return };
+        threads.retain(|t| !hides_thread(&self.home.closing, peer, t));
         let connect = crate::connect::get();
         let up = connect.is_some_and(|c| c.is_up(peer));
         let me = connect.map(|c| c.status().instance_id).unwrap_or_default();
@@ -381,7 +384,7 @@ impl Root {
             let mut tiles: Vec<String> = Vec::new();
             for p in &th.panes {
                 // Closed here by hand: only that thread's row would bring it back.
-                if !self.connect.dismissed.contains_key(&(peer.to_string(), p.clone())) {
+                if !self.connect.dismissed.contains_key(&(peer.to_string(), p.clone())) && !hides_pane(&self.home.closing, peer, p) {
                     tiles.extend(self.copy_tile(peer, p, main_tile.as_deref(), hidden, cx));
                 }
             }
@@ -419,7 +422,7 @@ impl Root {
         }
 
         // Terminals there are panes here; archived ones are in the Archive here too.
-        for p in mirror.panes.iter().filter(|p| p.provider == "shell" && !self.connect.dismissed.contains_key(&(peer.to_string(), p.id.clone()))).map(|p| p.id.clone()).collect::<Vec<_>>() {
+        for p in mirror.panes.iter().filter(|p| p.provider == "shell" && !self.connect.dismissed.contains_key(&(peer.to_string(), p.id.clone())) && !hides_pane(&self.home.closing, peer, &p.id)).map(|p| p.id.clone()).collect::<Vec<_>>() {
             self.copy_tile(peer, &p, None, false, cx);
         }
         if up {
@@ -515,15 +518,17 @@ impl Root {
     }
 
     /// Closes a copied thread where it runs, with its agents' worktrees when `remove_worktrees`;
-    /// false when `id` is no copy.
+    /// false when `id` is no copy. While its machine is offline it goes here, and there later.
     pub(super) fn close_copy(&mut self, id: &str, keep_agents: bool, remove_worktrees: bool, cx: &mut Context<Self>) -> bool {
         if !self.task(id).is_some_and(HomeTask::is_copy) {
             return false;
         }
         let Some((peer, key)) = self.copied_key(id) else { return false };
-        if !self.ask_owner(&peer, json!({"t": "thread.close", "key": key, "keepAgents": keep_agents, "removeWorktree": remove_worktrees}), "close", cx) {
+        if !crate::connect::get().is_some_and(|c| c.is_up(&peer)) {
+            self.close_copy_offline(id, &peer, key, keep_agents, remove_worktrees, cx);
             return true;
         }
+        self.ask_owner(&peer, json!({"t": "thread.close", "key": key, "keepAgents": keep_agents, "removeWorktree": remove_worktrees}), "close", cx);
         if !keep_agents && let Some(main) = self.task(id).and_then(|t| t.remote_pane.clone()) {
             self.connect.dismissed.insert((peer.clone(), main), Instant::now());
         }

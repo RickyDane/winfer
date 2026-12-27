@@ -130,6 +130,9 @@ Every machine shows the same threads: the machine a thread belongs to says what 
   machine they run on).
 - `thread.settle {key, settled}`, `thread.archive {key, restore}`, `thread.close {key, keepAgents, removeWorktree?}` → `ack`, then the
   host pushes its list even if nothing changed. A working thread, or one that asks something, stays live.
+- A thread or pane closed while its host is offline goes from the client at once. The client keeps the close (across restarts)
+  and sends it after the host's next `panes`, if the thread or pane is still there; never with `removeWorktree`, as there may
+  be new work in it by then.
 - `removeWorktree: true` on `thread.close` and `pane.close` also deletes the closed agents' worktrees and branches there
   (ignored with `keepAgents`); the `ack` comes once they're gone, `ok: false` when one couldn't be removed. Only a host
   whose `panes` has `closesWorktrees: true` does this; an older one ignores the field and keeps them, so clients offer it

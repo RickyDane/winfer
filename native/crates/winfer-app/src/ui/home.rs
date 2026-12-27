@@ -506,6 +506,8 @@ pub(super) struct Home {
     /// Forked tasks' orchestrators on this machine, by task id.
     forks: HashMap<String, Orch>,
     pub tasks: Vec<HomeTask>,
+    /// Threads and panes closed here while their machine was offline (kept as `home.closing`).
+    pub(super) closing: Vec<super::closing::Closing>,
     /// The "what changed" cards in the conductor's chat, oldest first (kept as `home.changes`).
     pub(super) changes: Vec<ChangeCard>,
     pub(super) loaded: bool,
@@ -884,6 +886,7 @@ impl Root {
         self.home.models = s.rest.get("home").and_then(|h| serde_json::from_value(h["models"].clone()).ok()).unwrap_or_default();
         self.home.changes = s.rest.get("home").and_then(|h| serde_json::from_value(h["changes"].clone()).ok()).unwrap_or_default();
         self.home.direct = s.rest.get("home").and_then(|h| serde_json::from_value(h["direct"].clone()).ok()).unwrap_or_default();
+        self.home.closing = s.rest.get("home").and_then(|h| serde_json::from_value(h["closing"].clone()).ok()).unwrap_or_default();
         let mut classified = Vec::new();
         for t in self.home.tasks.iter_mut().filter(|t| t.managed_by_home.is_none()) {
             let briefed: Vec<bool> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| p.task_goal.is_some() || p.orchestrator_title.is_some()).collect();
@@ -937,7 +940,9 @@ impl Root {
             }
             let mirror = t.machine.as_ref().filter(|p| crate::connect::get().is_some_and(|c| c.is_up(p))).and_then(|p| self.connect.mirrors.get(p)).filter(|m| m.loaded);
             let starting = self.home.pending_remote.get(&t.id).is_some_and(|at| at.elapsed() <= Duration::from_secs(120));
-            if finished(t, |p| s.pane(p).is_some(), exists, remote_pane_open(t, mirror, starting)) {
+            // Closed while its machine is offline: nothing here waits for it.
+            let closing = t.machine.as_deref().zip(t.remote_pane.as_deref()).is_some_and(|(peer, pane)| super::closing::hides_pane(&self.home.closing, peer, pane));
+            if finished(t, |p| s.pane(p).is_some(), exists, !closing && remote_pane_open(t, mirror, starting)) {
                 gone.push(t.id.clone());
             }
         }
@@ -989,6 +994,7 @@ impl Root {
         }
         let tasks = serde_json::to_value(&self.home.tasks).unwrap_or_default();
         let direct = serde_json::to_value(&self.home.direct).unwrap_or_default();
+        let closing = serde_json::to_value(&self.home.closing).unwrap_or_default();
         self.update_state(cx, |s| {
             let entry = s.rest.entry("home".to_string()).or_insert_with(|| json!({}));
             if !entry.is_object() {
@@ -996,6 +1002,7 @@ impl Root {
             }
             entry["tasks"] = tasks;
             entry["direct"] = direct;
+            entry["closing"] = closing;
         });
         self.mobile_home_status(cx);
     }
@@ -2763,11 +2770,15 @@ impl Root {
                 self.connect.dismissed.insert((peer.clone(), rpane.clone()), Instant::now());
                 if crate::connect::get().is_some_and(|c| c.is_up(&peer)) {
                     self.remote_close(&peer, &rpane, remove, cx);
+                } else {
+                    self.close_pane_later(&peer, &rpane);
                 }
                 if !stub_id.is_empty() {
                     self.close_pane(&stub_id, cx);
                 }
             }
+            self.settle_home_tasks(cx);
+            self.save_home(cx);
         }
         cx.notify();
         self.discard_all(worktrees, cx)

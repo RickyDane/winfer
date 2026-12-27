@@ -48,6 +48,8 @@ mod settle_ui;
 mod standby_ui;
 #[path = "convert_ui.rs"]
 mod convert_ui;
+#[path = "closing.rs"]
+mod closing;
 #[path = "thread_sync.rs"]
 pub(crate) mod thread_sync;
 #[path = "setup_ui.rs"]

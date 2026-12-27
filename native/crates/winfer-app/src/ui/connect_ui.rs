@@ -363,6 +363,7 @@ impl Root {
             self.machine_updates_link(&peer, payload["up"] == true);
         }
         if payload["up"] == true {
+            self.closings_link_up(&peer);
             self.connect_request(&peer, json!({"t": "panes.get"}), None);
             if !crate::connect::is_phone(&peer) {
                 self.connect_request(&peer, json!({"t": "machine.get"}), None);
@@ -859,6 +860,7 @@ impl Root {
                 for rp in &panes_snapshot {
                     self.sync_remote_tiles(&peer, rp, cx);
                 }
+                self.send_closings(&peer, cx);
                 self.sync_remote_threads(&peer, cx);
                 self.open_new_terminals(&peer, window, cx);
                 cx.notify();
@@ -1158,7 +1160,7 @@ impl Root {
         true
     }
 
-    /// approve / decline / interrupt / send / pane.close on a remote pane.
+    /// approve / decline / interrupt / send on a remote pane.
     pub(super) fn remote_action(&mut self, peer: &str, pane: &str, kind: &str, text: Option<String>, cx: &mut Context<Self>) {
         let mut msg = json!({"t": kind, "paneId": pane});
         if let Some(text) = text {
@@ -1170,7 +1172,11 @@ impl Root {
     }
 
     /// Closes a pane on its machine, with its worktree and branch there when `remove_worktree`.
+    /// While that machine is offline it goes here, and there once it's back.
     pub(super) fn remote_close(&mut self, peer: &str, pane: &str, remove_worktree: bool, cx: &mut Context<Self>) {
+        if !crate::connect::get().is_some_and(|c| c.is_up(peer)) {
+            return self.close_pane_offline(peer, pane, cx);
+        }
         let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
         self.connect_request(peer, pane_close_payload(pane, remove_worktree), Some(format!("Couldn't close it on {name}")));
         cx.notify();
@@ -1225,7 +1231,8 @@ impl Root {
             .all_panes()
             .filter_map(|p| p.remote.as_ref().filter(|r| r.peer == peer).map(|r| (p.id.clone(), r.pane.clone(), p.archived)))
             .collect();
-        let dismissed: HashSet<String> = self.connect.dismissed.keys().filter(|(p, _)| p == peer).map(|(_, id)| id.clone()).collect();
+        let closing = self.home.closing.iter().filter(|c| c.peer == peer).filter_map(|c| c.pane.clone());
+        let dismissed: HashSet<String> = self.connect.dismissed.keys().filter(|(p, _)| p == peer).map(|(_, id)| id.clone()).chain(closing).collect();
         let pending: HashSet<String> = self.home.pending_remote.keys().cloned().collect();
         let plan = plan_remote_sessions(peer, &stubs, &self.home.tasks, &mirror.panes, up, &dismissed, &pending);
 
@@ -2830,12 +2837,15 @@ pub(super) fn remote_pane_menu(peer: &str, pane: &str, status: AgentStatus, arch
                 close("Keep worktree", false).tip("Close it; the worktree stays on that machine"),
             ]).danger()
         }
-        None => action("Close on that machine", "pane.close"),
+        None => {
+            let (peer, pane) = (peer.to_string(), pane.to_string());
+            MenuItem::run("Close on that machine", move |this: &mut Root, _: &mut Window, cx: &mut Context<Root>| this.remote_close(&peer, &pane, false, cx))
+        }
     });
     items
 }
 
-fn pane_close_payload(pane: &str, remove_worktree: bool) -> Value {
+pub(super) fn pane_close_payload(pane: &str, remove_worktree: bool) -> Value {
     json!({"t": "pane.close", "paneId": pane, "removeWorktree": remove_worktree})
 }
 
