@@ -240,7 +240,8 @@ impl Root {
         let body = match &d.choice {
             None => {
                 ready = false;
-                body.min_h(px(300.0)).child(loading(c, format!("Asking {} for sizes and prices…", d.p.name())))
+                // Without its own space above, it's as far from the top as from the left.
+                body.min_h(px(300.0)).child(loading(c, format!("Asking {} for sizes and prices…", d.p.name())).py_0())
             }
             Some(Err(e)) => {
                 ready = false;
@@ -315,11 +316,15 @@ impl Root {
         )
     }
 
-    /// Development aid (`WINFER_NATIVE_LAYER=new-server:vultr`): the dialog with made-up offers.
+    /// Development aid (`WINFER_NATIVE_LAYER=new-server:vultr`): the dialog with made-up offers, or
+    /// `asking` for them (`new-server-asking:vultr`).
     #[cfg(debug_assertions)]
-    pub(in crate::ui) fn new_server_demo(&mut self, p: Provider, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn new_server_demo(&mut self, p: Provider, asking: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.new_server_from_anywhere(p, window, cx);
         self.show_new_server(p, window, cx);
+        if asking {
+            return;
+        }
         let places = [("fsn1", "Falkenstein"), ("nbg1", "Nuremberg"), ("hel1", "Helsinki"), ("ash", "Ashburn, VA"), ("sin", "Singapore")];
         let sizes = [("cx23", 2, 4, 40, 4.15), ("cx33", 4, 8, 80, 6.53), ("cpx22", 2, 4, 80, 9.51), ("cx43", 8, 16, 160, 11.29), ("cpx32", 4, 8, 160, 16.65), ("cx53", 16, 32, 320, 20.81), ("cpx42", 8, 16, 320, 29.74), ("ccx23", 4, 16, 160, 37.0), ("cpx62", 16, 32, 640, 59.49)];
         let offers = Offers {
