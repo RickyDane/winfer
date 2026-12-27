@@ -214,6 +214,11 @@ impl Cloud {
         Ok(self.api(p)?.offers()?)
     }
 
+    /// Whether winfer ordered one of that name there and hasn't deleted it, as far as it wrote down.
+    pub fn knows(&self, provider: &str, name: &str) -> bool {
+        self.config.lock().servers.iter().any(|k| k.provider == provider && k.name == name)
+    }
+
     /// The servers this winfer made there. Blocks.
     pub fn servers(&self, p: Provider) -> Result<Vec<Server>, String> {
         let found = self.api(p)?.servers()?;

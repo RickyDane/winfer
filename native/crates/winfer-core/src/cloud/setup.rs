@@ -126,13 +126,17 @@ pub struct Setups {
 }
 
 impl Setups {
-    /// What the file has. Those that were being made when winfer ended didn't finish.
-    pub fn load(file: &Path) -> Self {
+    /// What the file has. Those that were being made when winfer ended didn't finish; `exists` knows
+    /// (by provider and name) whether there's a server all the same.
+    pub fn load(file: &Path, exists: impl Fn(&str, &str) -> bool) -> Self {
         let mut all: Vec<Setup> = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         all.retain(|s| s.state != State::Asking);
         for s in all.iter_mut().filter(|s| s.state == State::Running) {
-            let there = s.costs();
             s.ended = s.began.last().copied();
+            let there = s.costs() || exists(&s.provider, &s.name);
+            if there {
+                s.reach(1, s.ended.unwrap_or(s.asked));
+            }
             s.state = State::Failed { why: "winfer was closed before it was done.".into(), there };
         }
         Self { all, made: 0 }
@@ -338,7 +342,13 @@ mod tests {
         all.start(&done, 5);
         all.ready(&done, String::new(), Some(Trouble::Logins("No answer.".into())), 9);
         all.save(&file).unwrap();
-        let back = Setups::load(&file);
+        // Ended while it was ordered, before that was written down.
+        let early = one(&mut all, "d", "$1");
+        all.start(&early, 5);
+        all.save(&file).unwrap();
+        let there = |known: bool| matches!(Setups::load(&file, |p, n| known && (p, n) == ("vultr", "d")).get(&early).unwrap().state, State::Failed { there: true, .. });
+        assert!(there(true) && !there(false));
+        let back = Setups::load(&file, |_, _| false);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(back.get(&asked).is_none() && !back.running());
         assert!(matches!(&back.get(&ran).unwrap().state, State::Failed { there: true, .. }));

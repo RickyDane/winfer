@@ -38,7 +38,7 @@ fn file() -> PathBuf {
 }
 
 pub(super) fn read<T>(f: impl FnOnce(&Setups) -> T) -> T {
-    SETUPS.with(|s| f(s.borrow_mut().get_or_insert_with(|| if cfg!(test) { Setups::default() } else { Setups::load(&file()) })))
+    SETUPS.with(|s| f(s.borrow_mut().get_or_insert_with(|| if cfg!(test) { Setups::default() } else { Setups::load(&file(), |p, name| winfer_core::cloud::get().knows(p, name)) })))
 }
 
 pub(super) fn change<T>(f: impl FnOnce(&mut Setups) -> T) -> T {

@@ -689,7 +689,13 @@ impl Root {
         if toasts {
             self.toast_progress(toast_key(name), format!("Server {name}: {step}"), cx);
         }
+        let part = || server_card::read(|s| s.get(id).map(|s| s.part()));
+        let before = part();
         server_card::change(|s| s.step(id, &step, now_ms()));
+        // Should winfer end meanwhile, the card still knows how far it was.
+        if part() != before {
+            server_card::save();
+        }
         // It's in the provider's list from here on.
         if step.starts_with("Waiting") {
             self.reload_clouds(cx);
