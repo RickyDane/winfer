@@ -1,10 +1,10 @@
 //! Settings → Integrations → Hetzner and Vultr, and the `cloud_servers` tool: servers for agents,
-//! which `winfer_core::cloud` orders, sets up and deletes. They cost money, so an order and a
-//! deletion always ask the user first, whoever wants them.
+//! which `winfer_core::cloud` orders, sets up and deletes. Agents order them; the page connects the
+//! account and shows what there is. They cost money and get the user's sign-ins and git logins, so
+//! an order asks the user first, naming both, and so does a deletion.
 
 use super::commands::{Toast, ToastKind};
 use super::connect_ui::ToolOutcome;
-use super::os_install::agent_note;
 use super::settings_integrations::Health;
 use super::settings_kit::{badge, banner, empty_state, field, loading, note, orow, page_col, rows, sect, srow};
 use super::settings_system::{Look, button};
@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use winfer_core::cloud::api::{Offers, Provider};
 use winfer_core::cloud::{self, MOST, Order, Server};
+use winfer_core::git_logins::{self, Login};
 use winfer_core::winfer_os::Installed;
 
 pub(super) const TOOL: &str = "cloud_servers";
@@ -25,7 +26,6 @@ const FRESH: Duration = Duration::from_secs(60);
 /// What one provider's page shows.
 #[derive(Default)]
 struct Shop {
-    offers: Option<Result<Offers, String>>,
     servers: Option<Result<Vec<Server>, String>>,
     /// Secrets of the user's that look like this provider's key.
     secrets: Vec<String>,
@@ -34,8 +34,6 @@ struct Shop {
     connecting: bool,
     /// Why connecting or disconnecting failed.
     problem: Option<String>,
-    place: Option<String>,
-    size: Option<String>,
 }
 
 #[derive(Default)]
@@ -68,20 +66,18 @@ impl CloudUi {
     }
 }
 
-/// The page's text fields, by provider.
+/// The pages' key fields, by provider.
 pub(super) struct Inputs {
     keys: [Entity<InputState>; 2],
-    names: [Entity<InputState>; 2],
 }
 
 impl Inputs {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Root>) -> Self {
         let keys = Provider::ALL.map(|_| cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("API key")));
-        let names = Provider::ALL.map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("agents-1")));
-        for input in keys.iter().chain(&names) {
+        for input in &keys {
             cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         }
-        Self { keys, names }
+        Self { keys }
     }
 }
 
@@ -93,22 +89,8 @@ pub(super) fn health(p: Provider) -> Health {
     if cloud::get().connected(p) { Health::Connected } else { Health::New }
 }
 
-/// What's chosen, or the nearest there is: a size that can't be had at the place gives way to the
-/// cheapest one there with room for agents.
-fn choice(o: &Offers, size: Option<&str>, place: Option<&str>) -> Option<(String, String)> {
-    let place = match place.filter(|l| o.places.iter().any(|x| x.id == *l)) {
-        Some(l) => l.to_string(),
-        None => o.usual()?.1.place.clone(),
-    };
-    let there: Vec<_> = o.sizes.iter().filter_map(|s| Some((s, s.price(&place)?))).collect();
-    let picked = size.and_then(|id| there.iter().find(|(s, _)| s.id == id));
-    let cheapest = |least: u64| there.iter().filter(|(s, _)| s.memory_gb >= least).min_by(|a, b| a.1.monthly.total_cmp(&b.1.monthly));
-    let (size, _) = picked.or_else(|| cheapest(4)).or_else(|| cheapest(0))?;
-    Some((size.id.clone(), place))
-}
-
 pub(super) fn tool() -> Value {
-    json!({"name": TOOL, "description": "Servers for agents at the user's Hetzner or Vultr account (Settings → Integrations connects it): Debian 13 with WinferOS, paired with this winfer. They cost money from the order until they're deleted. list: the servers winfer made, with prices. options: a provider's sizes, locations and prices. create: orders one, sets it up and pairs it; the user is shown the price and has to agree, there's a limit to how many there may be, it takes two to four minutes, and you're told here when it's ready. set_up: finishes one whose setup failed. delete: deletes one with everything on it (the user has to agree). status: how far the one being made is. Only order one when the user wants a server, and offer to delete it when it's no longer needed.", "inputSchema": {"type": "object", "properties": {
+    json!({"name": TOOL, "description": "Servers for agents at the user's Hetzner or Vultr account (Settings → Integrations connects it): Debian 13 with WinferOS, paired with this winfer and signed in with the user's Claude, Codex and git logins, so agents can work there at once. They cost money from the order until they're deleted. list: the servers winfer made, with prices. options: a provider's sizes, locations and prices. create: orders one, sets it up, pairs it and sends the logins; the user is shown the price and the logins and has to agree, there's a limit to how many there may be, it takes two to four minutes, and you're told here when it's ready. set_up: finishes one whose setup failed, or updates one and sends the logins again (the user has to agree). delete: deletes one with everything on it (the user has to agree). status: how far the one being made is. Only order one when the user wants a server, and offer to delete it when it's no longer needed.", "inputSchema": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["list", "options", "create", "set_up", "delete", "status"]},
         "provider": {"type": "string", "enum": ["hetzner", "vultr"], "description": "Needed for options, create, set_up and delete, unless only one is connected"},
         "name": {"type": "string", "description": "For create, set_up and delete: the server's name (letters, digits, dashes)"},
@@ -153,6 +135,21 @@ fn options_text(p: Provider, o: &Offers) -> String {
     out
 }
 
+/// What the agent that asked is told at the end.
+fn made_text(done: &Installed, sent: &Result<String, String>) -> String {
+    let mut out = done.summary();
+    if done.paired.is_err() {
+        return out;
+    }
+    match sent {
+        Ok(text) if text.is_empty() => {}
+        Ok(text) => out.push_str(&format!(" {text}")),
+        Err(e) => out.push_str(&format!(" Not everything arrived: {e} Action set_up sends the logins again.")),
+    }
+    out.push_str(" new_remote_workspace opens a project there, spawn_remote_agent starts an agent in it.");
+    out
+}
+
 /// The provider an agent means.
 fn provider(a: &Value, connected: &[Provider]) -> Result<Provider, String> {
     match (a["provider"].as_str().filter(|p| !p.is_empty()), connected) {
@@ -183,6 +180,43 @@ impl By {
             By::Agent { who, .. } => format!("{who} wants to {agent}"),
         }
     }
+}
+
+/// What a server gets so that agents can work there: copies of the sign-ins here, kept in step.
+#[derive(Default)]
+struct Logins {
+    /// Account, its name as the user knows it, and its agent.
+    accounts: Vec<(String, String, String)>,
+    git: Vec<Login>,
+}
+
+impl Logins {
+    /// The agents WinferOS comes with.
+    const AGENTS: [(&str, &str); 2] = [("claude", "Claude"), ("codex", "Codex")];
+
+    /// Slow: asks git and the GitHub CLI.
+    fn find(repos: &[String]) -> Self {
+        let accounts = winfer_backend::accounts::accounts_list().into_iter().filter(|e| e.signed_in)
+            .filter_map(|e| Some((e.account.id, e.account.label, Self::AGENTS.iter().find(|a| a.0 == e.account.provider)?.0.to_string()))).collect();
+        Self { accounts, git: git_logins::find(repos) }
+    }
+
+    /// For the question to the user.
+    fn text(&self) -> String {
+        let agent = |id: &str| Self::AGENTS.iter().find(|a| a.0 == id).map_or("", |a| a.1);
+        let mut lines: Vec<String> = self.accounts.iter().map(|(_, label, provider)| format!("• {}: {label}", agent(provider))).collect();
+        lines.extend(self.git.iter().map(|l| format!("• Git: {}", l.label())));
+        if lines.is_empty() {
+            return "There are no Claude, Codex or git logins here to send along.".into();
+        }
+        format!("It gets these logins, kept in step with this machine until it's deleted or unpaired:\n{}", lines.join("\n"))
+    }
+}
+
+/// What's asked for, before the user agreed.
+enum Want {
+    New { name: String, size: Option<String>, place: Option<String> },
+    Again(String),
 }
 
 enum Job {
@@ -237,19 +271,17 @@ impl Root {
             return ToolOutcome::Later;
         }
         // Pairing would turn it on, which is up to the user.
+        let want = if action == "set_up" { Want::Again(name) } else { Want::New { name, size: text("size"), place: text("place") } };
         if !winfer_core::connect::get().is_some_and(|c| c.status().enabled) {
             return ToolOutcome::Done(Err("Winfer Connect is off, and winfer reaches its servers through it. Ask the user to turn it on (Settings → WinferConnect).".into()));
         }
-        if action == "set_up" {
-            return ToolOutcome::Done(self.make_server(Job::SetUp(p, name.clone()), Some(pane.to_string()), cx).map(|()| format!("Setting {name} up. You'll be told here when it's done.")));
-        }
-        self.ask_new_server(p, name, text("size"), text("place"), by, window, cx);
+        self.ask_server(p, want, by, window, cx);
         ToolOutcome::Later
     }
 
-    /// Shows what the server costs, and orders it once the user has agreed.
-    #[allow(clippy::too_many_arguments)]
-    fn ask_new_server(&mut self, p: Provider, name: String, size: Option<String>, place: Option<String>, by: By, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows what the server costs and which logins it gets, and orders it or sets it up (again)
+    /// once the user has agreed.
+    fn ask_server(&mut self, p: Provider, want: Want, by: By, window: &mut Window, cx: &mut Context<Self>) {
         if self.cloud.asking || self.cloud.now.is_some() {
             let busy = "Another server is being ordered or made right now.";
             by.answer(false, busy.into());
@@ -260,25 +292,44 @@ impl Root {
         }
         self.cloud.asking = true;
         cx.notify();
+        let repos = self.git_repos(cx);
         cx.spawn_in(window, async move |this, cx| {
-            let quote = crate::backend::background(move || cloud::get().quote(p, &name, size.as_deref(), place.as_deref())).await.unwrap_or_else(|_| Err("winfer couldn't ask for the price.".into()));
-            let (order, about) = match quote {
+            let quote = crate::backend::background(move || {
+                let (job, about) = match want {
+                    Want::New { name, size, place } => {
+                        let (order, about) = cloud::get().quote(p, &name, size.as_deref(), place.as_deref())?;
+                        (Job::Create(order), format!("{about}\n\nIt's billed to your {} account.", p.name()))
+                    }
+                    Want::Again(name) if cloud::get().servers(p)?.iter().any(|s| s.name == name) => {
+                        let about = format!("{name} gets the newest WinferOS; work there stays.");
+                        (Job::SetUp(p, name), about)
+                    }
+                    Want::Again(name) => return Err(format!("There's no server named {name} at {} that winfer made.", p.name())),
+                };
+                Ok((job, about, Logins::find(&repos)))
+            })
+            .await
+            .unwrap_or_else(|_| Err("winfer couldn't look that up.".into()));
+            let (job, about, logins) = match quote {
                 Ok(q) => q,
                 Err(e) => {
                     by.answer(false, e.clone());
                     let _ = this.update(cx, |this, cx| {
                         this.cloud.asking = false;
                         if matches!(by, By::User) {
-                            this.toast_err("Can't order that server", e, cx);
+                            this.toast_err("Can't set that server up", e, cx);
                         }
                         cx.notify();
                     });
                     return;
                 }
             };
-            let title = by.title("Order this server?", "order a server");
-            let detail = format!("{about}\n\nIt's billed to your {} account. winfer puts WinferOS on it and pairs it with this machine, which turns on Winfer Connect if it's off; agents there can do anything on it.", p.name());
-            let asked = cx.update(|window, cx| window.prompt(PromptLevel::Warning, &title, Some(&detail), &[PromptButton::Ok("Order".into()), PromptButton::Cancel("Cancel".into())], cx));
+            let (title, ok) = match &job {
+                Job::Create(_) => (by.title("Order this server?", "order a server"), "Order"),
+                Job::SetUp(_, name) => (by.title(&format!("Set {name} up again?"), &format!("set {name} up again")), "Set up"),
+            };
+            let detail = format!("{about} winfer puts WinferOS on it and pairs it with this machine, which turns on Winfer Connect if it's off. Agents there can do anything on it.\n\n{}", logins.text());
+            let asked = cx.update(|window, cx| window.prompt(PromptLevel::Warning, &title, Some(&detail), &[PromptButton::Ok(ok.into()), PromptButton::Cancel("Cancel".into())], cx));
             let yes = match asked {
                 Ok(answer) => answer.await == Ok(0),
                 Err(_) => false,
@@ -287,18 +338,18 @@ impl Root {
                 this.cloud.asking = false;
                 cx.notify();
                 if !yes {
-                    return by.answer(false, "The user didn't agree to the order. Nothing was ordered.".into());
+                    return by.answer(false, "The user didn't agree. Nothing was ordered or changed.".into());
                 }
                 let pane = match &by {
                     By::User => None,
                     By::Agent { pane, .. } => Some(pane.clone()),
                 };
-                match this.make_server(Job::Create(order), pane, cx) {
-                    Ok(()) => by.answer(true, format!("The user agreed. {about} It's being made now, which takes two to four minutes; you'll be told here when it's ready. Until then, go on with other work.")),
+                match this.make_server(job, logins, pane, cx) {
+                    Ok(()) => by.answer(true, format!("The user agreed. {about} It's being set up now, which takes two to four minutes; you'll be told here when it's ready. The logins are sent as part of it. Until then, go on with other work.")),
                     Err(e) => {
                         by.answer(false, e.clone());
                         if matches!(by, By::User) {
-                            this.toast_err("Can't order that server", e, cx);
+                            this.toast_err("Can't set that server up now", e, cx);
                         }
                     }
                 }
@@ -307,8 +358,8 @@ impl Root {
         .detach();
     }
 
-    /// In the background; `pane`'s agent is told how it went.
-    fn make_server(&mut self, job: Job, pane: Option<String>, cx: &mut Context<Self>) -> Result<(), String> {
+    /// In the background, with everything agents need there; `pane`'s agent is told how it went.
+    fn make_server(&mut self, job: Job, logins: Logins, pane: Option<String>, cx: &mut Context<Self>) -> Result<(), String> {
         if self.cloud.now.is_some() || winfer_core::winfer_os::running() {
             return Err("Another machine is being set up right now. Try again when that's done.".into());
         }
@@ -339,10 +390,63 @@ impl Root {
                     News::Over(r) => result = r,
                 }
             }
-            let _ = this.update(cx, |this, cx| this.server_made(&name, result, pane, cx));
+            let mut sent = Ok(String::new());
+            if let Ok(done) = &mut result
+                && done.paired.is_ok()
+            {
+                let _ = this.update(cx, |this, cx| this.server_step(&name, "Sending your logins".into(), cx));
+                let agents: Vec<String> = logins.accounts.iter().map(|a| a.2.clone()).collect();
+                sent = Self::give_logins(&this, &name, logins, cx).await;
+                // What didn't arrive is said once, by `sent`.
+                done.signed_out.retain(|a| !agents.contains(a));
+            }
+            let _ = this.update(cx, |this, cx| this.server_made(&name, result, sent, pane, cx));
         })
         .detach();
         Ok(())
+    }
+
+    /// Sends the logins the user agreed to; what came of it. A new machine may still be busy, so
+    /// what fails is tried a second time.
+    async fn give_logins(this: &WeakEntity<Self>, name: &str, logins: Logins, cx: &mut AsyncApp) -> Result<String, String> {
+        let unreachable = || format!("{name} couldn't be reached to send your logins.");
+        let mut peer = None;
+        for _ in 0..90 {
+            peer = winfer_core::connect::get().and_then(|c| c.peers().into_iter().find(|p| p.name == name && c.is_up(&p.peer_id))).map(|p| p.peer_id);
+            if peer.is_some() {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+        }
+        let peer = peer.ok_or_else(unreachable)?;
+        // One at a time, so each says for itself whether it arrived; None: the git logins.
+        let mut parts: Vec<Option<String>> = logins.accounts.into_iter().map(|a| Some(a.0)).collect();
+        if !logins.git.is_empty() {
+            parts.push(None);
+        }
+        let (mut good, mut bad) = (Vec::new(), Vec::new());
+        for part in parts {
+            let mut last = (false, unreachable());
+            for _ in 0..2 {
+                let (call, answer) = super::agent_api::answer_here();
+                let (to, part, git) = (peer.clone(), part.clone(), logins.git.clone());
+                let asked = this.update(cx, |this, cx| match part {
+                    Some(account) => this.push_accounts(Some(vec![account]), &to, Some(call), cx),
+                    None => this.send_git_logins(&to, Some(git), false, Some(call), cx),
+                });
+                if asked.is_err() {
+                    return Err(unreachable());
+                }
+                last = answer.recv().await.unwrap_or_else(|_| (false, unreachable()));
+                if last.0 {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+            }
+            let text = format!("{}.", last.1.trim_end_matches('.'));
+            if last.0 { good.push(text) } else { bad.push(text) }
+        }
+        if bad.is_empty() { Ok(good.join(" ")) } else { Err(bad.join(" ")) }
     }
 
     fn server_step(&mut self, name: &str, step: String, cx: &mut Context<Self>) {
@@ -355,27 +459,30 @@ impl Root {
         self.cloud.now = Some((name.to_string(), step, since));
     }
 
-    fn server_made(&mut self, name: &str, result: Result<Installed, String>, pane: Option<String>, cx: &mut Context<Self>) {
+    /// `sent`: how it went with the logins.
+    fn server_made(&mut self, name: &str, result: Result<Installed, String>, sent: Result<String, String>, pane: Option<String>, cx: &mut Context<Self>) {
         self.cloud.now = None;
         match &result {
             Ok(done) => {
                 let toast = Toast::new(ToastKind::Success, format!("The server {name} is ready")).keyed(TOAST);
-                let toast = match &done.paired {
-                    Ok(()) => toast,
-                    Err(e) => toast.detail(format!("Not paired yet: {e}")),
+                let toast = match (&done.paired, &sent) {
+                    (Err(e), _) => toast.detail(format!("Not paired yet: {e}")),
+                    (_, Err(e)) => toast.detail(format!("{e} “Set up again” sends them once more.")),
+                    _ => toast,
                 };
                 self.push_toast(toast.action("Show machines", Command::Settings(Some("connect".into()))), cx);
             }
             Err(e) => self.toast_update(TOAST, ToastKind::Error, format!("The server {name} isn't ready"), Some(e.clone()), cx),
         }
+        let result = result.map(|done| made_text(&done, &sent));
         if let Some(pane) = pane {
             let text = match &result {
-                Ok(done) => agent_note(done),
+                Ok(text) => format!("[winfer] {text}"),
                 Err(e) => format!("[winfer] The server {name} isn't ready: {e}"),
             };
             self.agent_told(pane, text, cx);
         }
-        self.cloud.last = Some(result.map(|done| done.summary()));
+        self.cloud.last = Some(result);
         self.reload_clouds(cx);
     }
 
@@ -431,7 +538,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let got = crate::backend::background(move || {
                 if cloud::get().connected(p) {
-                    (Some((cloud::get().offers(p), cloud::get().servers(p))), Vec::new())
+                    (Some(cloud::get().servers(p)), Vec::new())
                 } else {
                     let secrets = winfer_backend::vault::vault_list("secrets".into()).unwrap_or_default();
                     (None, secrets.into_iter().map(|s| s.key).filter(|k| k.to_lowercase().contains(p.id())).collect())
@@ -441,9 +548,8 @@ impl Root {
             let _ = this.update(cx, |this, cx| {
                 let shop = this.cloud.shop(p);
                 shop.loading = false;
-                if let Ok((shown, secrets)) = got {
-                    shop.secrets = secrets;
-                    (shop.offers, shop.servers) = shown.map_or((None, None), |(o, s)| (Some(o), Some(s)));
+                if let Ok((servers, secrets)) = got {
+                    (shop.servers, shop.secrets) = (servers, secrets);
                 }
                 cx.notify();
             });
@@ -528,7 +634,7 @@ impl Root {
                 .when(!connecting, |d| d.on_click(cx.listener(move |this, _, window, cx| this.connect_cloud(p, Some(secret.clone()), window, cx))));
             list = list.child(srow(c, label).icon(IconName::KeyRound).desc("From your secrets in winfer").control(using));
         }
-        page.child(sect(c, &format!("Connect {}", p.name())).hint("Lets winfer order servers for your agents, set them up with WinferOS and pair them.").right(open).child(list))
+        page.child(sect(c, &format!("Connect {}", p.name())).hint("Lets agents order servers through winfer, which sets them up with WinferOS, pairs them and signs them in.").right(open).child(list))
             .child(div().mt(SP_4).child(note(c, IconName::Info, "The key stays in this machine's keychain; agents never see it. Every order and every deletion asks you first, with the price, whoever wants it. winfer only touches servers it made.")))
     }
 
@@ -540,15 +646,10 @@ impl Root {
         let servers = match self.cloud.shop(p).servers.clone() {
             None => loading(c, "Asking for your servers…").into_any_element(),
             Some(Err(e)) => banner(c.danger, IconName::CircleX, e).into_any_element(),
-            Some(Ok(s)) if s.is_empty() => empty_state(c, IconName::Server, "No servers yet. Order one below, or ask an agent for one.").into_any_element(),
+            Some(Ok(s)) if s.is_empty() => empty_state(c, IconName::Server, format!("No servers yet. Ask an agent for one: “Order a server at {}”. You see the price and agree first.", p.name())).into_any_element(),
             Some(Ok(all)) => all.into_iter().fold(rows(c), |list, s| list.child(self.cloud_row(s, busy, c, cx))).into_any_element(),
         };
         let page = page.child(sect(c, &format!("{} servers", p.name())).hint("Only the ones winfer made. They cost money until they're deleted, also when they're off.").right(refresh).child(servers));
-        let new = match self.cloud.shop(p).offers.clone() {
-            None => loading(c, "Asking for sizes and prices…").into_any_element(),
-            Some(Err(e)) => banner(c.danger, IconName::CircleX, e).into_any_element(),
-            Some(Ok(o)) => self.cloud_order(p, &o, busy, c, cx),
-        };
         let limit = cloud::get().limit();
         let set = |n: u32| move |this: &mut Self, cx: &mut Context<Self>| {
             if let Err(e) = cloud::get().set_limit(n) {
@@ -558,8 +659,7 @@ impl Root {
         let limit = self.stepper("cloud-limit", limit.to_string(), c, cx, (limit > 1).then(|| set(limit - 1)), (limit < MOST).then(|| set(limit + 1)));
         let leave = button(c, "cloud-disconnect", None, "Disconnect", Look::Danger, !busy)
             .when(!busy, |d| d.on_click(cx.listener(move |this, _, _, cx| this.disconnect_cloud(p, cx))));
-        page.child(sect(c, &format!("New {} server", p.name())).hint("Debian 13 with WinferOS, paired with this winfer. Takes two to four minutes.").child(new))
-            .child(sect(c, "Account").child(rows(c)
+        page.child(sect(c, "Account").child(rows(c)
                 .child(srow(c, "Servers allowed").icon(IconName::Server).desc("Over all providers. Nobody can order more, agents included.").control(limit))
                 .child(srow(c, "API key").icon(IconName::KeyRound).desc("In this machine's keychain. Disconnecting removes it, once there are no servers left.").control(leave))))
     }
@@ -567,11 +667,7 @@ impl Root {
     fn cloud_row(&mut self, s: Server, busy: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let making = self.cloud.now.as_ref().filter(|n| n.0 == s.name).map(|n| n.1.clone());
         let deleting = self.cloud.deleting.as_ref() == Some(&s.name);
-        let place = match &self.cloud.shop(s.provider).offers {
-            Some(Ok(o)) => o.places.iter().find(|l| l.id == s.place).map(|l| l.label.clone()),
-            _ => None,
-        };
-        let facts: Vec<String> = [s.ip.clone(), Some(s.size.clone()), Some(place.unwrap_or(s.place.clone())), Some(s.price.clone())].into_iter().flatten().filter(|t| !t.is_empty()).collect();
+        let facts: Vec<String> = [s.ip.clone(), Some(s.size.clone()), Some(s.place.clone()), Some(s.price.clone())].into_iter().flatten().filter(|t| !t.is_empty()).collect();
         let state = match (&making, deleting) {
             (_, true) => Some(badge(c.muted, "Deleting…")),
             (Some(step), _) => Some(badge(c.accent, step.clone())),
@@ -590,58 +686,21 @@ impl Root {
                 this.toast("SSH command copied", cx);
             })));
         }
-        if !s.ready && making.is_none() {
-            let name = s.name.clone();
-            row = row.right(button(c, SharedString::from(format!("cloud-again-{}", s.id)), None, "Set up again", Look::Primary, idle).when(idle, |d| d.on_click(cx.listener(move |this, _, _, cx| {
-                if let Err(e) = this.make_server(Job::SetUp(p, name.clone()), None, cx) {
-                    this.toast_err("Can't set it up now", e, cx);
-                }
-            }))));
+        if making.is_none() {
+            let (name, look) = (s.name.clone(), if s.ready { Look::Ghost } else { Look::Primary });
+            row = row.right(button(c, SharedString::from(format!("cloud-again-{}", s.id)), None, "Set up again", look, idle)
+                .when(idle, |d| d.on_click(cx.listener(move |this, _, window, cx| this.ask_server(p, Want::Again(name.clone()), By::User, window, cx)))));
         }
         let name = s.name.clone();
         row.right(button(c, SharedString::from(format!("cloud-delete-{}", s.id)), None, "Delete", Look::Danger, idle)
             .when(idle, |d| d.on_click(cx.listener(move |this, _, window, cx| this.ask_delete_server(p, name.clone(), By::User, window, cx)))))
             .into_any_element()
     }
-
-    fn cloud_order(&mut self, p: Provider, o: &Offers, busy: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let Some(input) = self.settings.as_ref().map(|s| s.cloud.names[index(p)].clone()) else { return div().into_any_element() };
-        let shop = self.cloud.shop(p);
-        let Some((size, place)) = choice(o, shop.size.as_deref(), shop.place.as_deref()) else {
-            return empty_state(c, IconName::Server, format!("{} has no server to offer right now.", p.name())).into_any_element();
-        };
-        let places = o.places.iter().filter(|l| o.sizes.iter().any(|s| s.price(&l.id).is_some())).map(|l| (l.id.clone(), l.label.clone())).collect::<Vec<_>>();
-        let sizes = o.sizes.iter().filter_map(|s| Some((s.id.clone(), format!("{} · {}", s.label(), o.money(s.price(&place)?.monthly, 2))))).collect::<Vec<_>>();
-        let shown = |of: &[(String, String)], id: &str| of.iter().find(|x| x.0 == id).map_or(id.to_string(), |x| x.1.clone());
-        let place_pick = self.select_button_flex(&format!("cloud-place-{}", p.id()), shown(&places, &place), places, 260.0, false, c, cx, move |this, id, cx| {
-            this.cloud.shop(p).place = Some(id);
-            cx.notify();
-        });
-        let size_pick = self.select_button_flex(&format!("cloud-size-{}", p.id()), shown(&sizes, &size), sizes, 340.0, false, c, cx, move |this, id, cx| {
-            this.cloud.shop(p).size = Some(id);
-            cx.notify();
-        });
-        let price = o.find(&size, &place).map(|(_, _, price)| o.price_text(price)).unwrap_or_default();
-        let ready = !busy && !input.read(cx).value().trim().is_empty();
-        let order = button(c, "cloud-order", None, "Order…", Look::Primary, ready).when(ready, |d| {
-            let input = input.clone();
-            d.on_click(cx.listener(move |this, _, window, cx| {
-                let name = input.read(cx).value().trim().to_string();
-                this.ask_new_server(p, name, Some(size.clone()), Some(place.clone()), By::User, window, cx);
-            }))
-        });
-        rows(c)
-            .child(srow(c, "Server name").desc("Letters, digits and dashes").control(field(c, 200.0).child(Input::new(&input).appearance(false).text_size(T_SM))))
-            .child(srow(c, "Location").control(div().w(px(260.0)).child(place_pick)))
-            .child(srow(c, "Size").desc("What's available there right now").control(div().w(px(340.0)).child(size_pick)))
-            .child(srow(c, "Price").desc(price).control(order))
-            .into_any_element()
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Offers, Provider, Server, choice, list_text, options_text, provider};
+    use super::{Installed, Login, Logins, Offers, Provider, Server, list_text, made_text, options_text, provider};
     use serde_json::json;
     use winfer_core::cloud::api::{Place, Price, Size};
 
@@ -657,16 +716,20 @@ mod tests {
     }
 
     #[test]
-    fn the_choice_always_is_something_there_is() {
-        let o = offers();
-        let pick = |size, place| choice(&o, size, place).map(|(s, l)| format!("{s} {l}"));
-        assert_eq!(pick(None, None).as_deref(), Some("m a"));
-        assert_eq!(pick(Some("l"), Some("b")).as_deref(), Some("l b"));
-        // Not there, or not at all: the cheapest one there that has room for agents, else any.
-        assert_eq!(pick(Some("s"), Some("b")).as_deref(), Some("m b"));
-        assert_eq!(pick(Some("gone"), Some("gone")).as_deref(), Some("m a"));
-        assert_eq!(pick(Some("l"), Some("z")).as_deref(), Some("s z"));
-        assert_eq!(choice(&Offers { sizes: vec![], ..o.clone() }, None, None), None);
+    fn the_question_names_the_logins_but_no_secret() {
+        assert!(Logins::default().text().contains("no Claude, Codex or git logins"));
+        let git = Login { url: "https://github.com".into(), user: "ann".into(), secret: "hush".into(), gh: true };
+        let text = Logins { accounts: vec![("codex".into(), "Work".into(), "codex".into())], git: vec![git] }.text();
+        assert!(text.contains("• Codex: Work\n• Git: github.com as ann") && !text.contains("hush"), "{text}");
+    }
+
+    #[test]
+    fn the_agent_hears_whether_the_logins_arrived() {
+        let done = |paired| Installed { name: "box".into(), ssh: String::new(), seconds: 21, paired, signed_out: vec![] };
+        let text = made_text(&done(Ok(())), &Ok("Signed in.".into()));
+        assert!(text.contains("paired with this winfer") && text.contains(" Signed in. new_remote_workspace"), "{text}");
+        assert!(made_text(&done(Ok(())), &Err("No answer.".into())).contains("Not everything arrived: No answer. Action set_up"));
+        assert!(!made_text(&done(Err("Off.".into())), &Ok(String::new())).contains("new_remote_workspace"));
     }
 
     #[test]

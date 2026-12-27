@@ -41,6 +41,8 @@ struct Known {
     own_key: bool,
     /// What it cost when it was ordered.
     price: String,
+    /// Where it is, in words.
+    place: String,
     /// WinferOS is on it.
     ready: bool,
     peer: Option<String>,
@@ -202,7 +204,7 @@ impl Cloud {
         let config = self.config.lock();
         Ok(found.into_iter().map(|f| {
             let known = config.servers.iter().find(|k| k.provider == p.id() && k.name == f.name).cloned().unwrap_or_default();
-            Server { provider: p, id: f.id, name: f.name, ip: f.ip, running: f.running, size: f.size, place: f.place, price: known.price, ready: known.ready }
+            Server { provider: p, id: f.id, name: f.name, ip: f.ip, running: f.running, size: f.size, place: if known.place.is_empty() { f.place } else { known.place }, price: known.price, ready: known.ready }
         }).collect())
     }
 
@@ -277,10 +279,10 @@ impl Cloud {
         let (ssh_key, firewall) = (api.ssh_key(&public)?, api.firewall()?);
         let (host_private, host_public) = self.host_key()?;
         // Written down first: whatever happens from here on, a server that's there can be reached.
-        let price = api.offers().ok().and_then(|f| f.find(&o.size, &o.place).ok().map(|(_, _, p)| f.price_text(p))).unwrap_or_default();
+        let (price, place) = api.offers().ok().and_then(|f| f.find(&o.size, &o.place).ok().map(|(_, l, p)| (f.price_text(p), l.label.clone()))).unwrap_or_default();
         self.save(|c| {
             c.servers.retain(|k| !(k.provider == o.provider.id() && k.name == o.name));
-            c.servers.push(Known { provider: o.provider.id().into(), name: o.name.clone(), host_keys: vec![host_public.clone()], price, ..Known::default() });
+            c.servers.push(Known { provider: o.provider.id().into(), name: o.name.clone(), host_keys: vec![host_public.clone()], price, place, ..Known::default() });
         })?;
         step("Ordering the server");
         let data = user_data(&host_private, &host_public);
@@ -358,7 +360,7 @@ impl Cloud {
             match winfer_os::install_with(&machine, Some(&self.dir.join("bin")), step) {
                 Ok(done) => break done,
                 // New servers drop connections now and then; the installer picks up where it was.
-                Err(e) if tries < 4 && dropped(&e) => step("The connection dropped, trying again"),
+                Err(e) if tries < 4 && dropped(&e) => step("It didn't answer, trying again"),
                 Err(e) => return Err(e),
             }
             tries += 1;
@@ -500,9 +502,10 @@ impl Cloud {
     }
 }
 
-/// Whether the installer failed over its SSH connection rather than on the server.
+/// Whether the installer failed over its SSH connection rather than on the server, or looked for
+/// winferd just as that restarted.
 fn dropped(error: &str) -> bool {
-    ["Can't work on ", "timed out", "Connection reset", "Connection closed", "closed by remote host", "Broken pipe"].iter().any(|w| error.contains(w))
+    ["inferd isn't running", "Can't work on ", "timed out", "Connection reset", "Connection closed", "closed by remote host", "Broken pipe"].iter().any(|w| error.contains(w))
 }
 
 /// For a shell.

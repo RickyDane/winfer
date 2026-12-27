@@ -81,7 +81,26 @@ pub const DISMISSED: &str = "The user dismissed the questions without answering.
 /// Lines to put above a call's reply, by call: how a `read_pane` that waited ended.
 static NOTES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
+/// Calls the app itself made, which wait for what an agent would be answered.
+static OURS: std::sync::Mutex<Vec<(String, async_channel::Sender<(bool, String)>)>> = std::sync::Mutex::new(Vec::new());
+
+/// A call id for something that answers with [`respond`], and that answer.
+pub(super) fn answer_here() -> (String, async_channel::Receiver<(bool, String)>) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = format!("app-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let (tx, rx) = async_channel::bounded(1);
+    OURS.lock().unwrap().push((id.clone(), tx));
+    (id, rx)
+}
+
 pub(super) fn respond(id: &str, ok: bool, text: String) {
+    {
+        let mut ours = OURS.lock().unwrap();
+        if let Some(i) = ours.iter().position(|(call, _)| call == id) {
+            let _ = ours.swap_remove(i).1.try_send((ok, text));
+            return;
+        }
+    }
     let note = {
         let mut notes = NOTES.lock().unwrap();
         notes.iter().position(|(call, _)| call == id).map(|i| notes.swap_remove(i).1)

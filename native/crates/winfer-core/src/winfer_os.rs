@@ -253,7 +253,9 @@ impl Script {
         }
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build().into();
         let get = |url: &str| agent.get(url).call().and_then(|mut r| r.body_mut().read_to_string());
-        let text = match Channel::of_version(env!("CARGO_PKG_VERSION")) {
+        // A development build is ahead of the release, and so must be the winferd it talks to.
+        let channel = if cfg!(debug_assertions) { Channel::Nebula } else { Channel::of_version(env!("CARGO_PKG_VERSION")) };
+        let text = match channel {
             // Until the channel has a build, the release will do.
             Channel::Nebula => get(NEBULA_INSTALLER).or_else(|e| if matches!(e, ureq::Error::StatusCode(404)) { get(INSTALLER) } else { Err(e) }),
             Channel::Stable => get(INSTALLER),

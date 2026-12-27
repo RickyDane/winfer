@@ -196,7 +196,7 @@ to 10 min) / `remove_workspace`; the folder stays). Desktops answer `fs.list`, `
 have `machine_usage` (`usage.get`), `update_server`
 (`server.update`), `update_machines` (see Updates), `pair_machine` (a link the desktop confirms by itself, joining a link, or nearby/address pairing that
 the user confirms), `install_winfer_os` (makes a machine with WinferOS's installer and pairs it by such a link),
-`cloud_servers` (orders a server at the user's Hetzner or Vultr account and does the same there; the user confirms) and
+`cloud_servers` (orders a server at the user's Hetzner or Vultr account and does the same there, then `account.push` and `git.login`; the user confirms) and
 `list_sign_ins`/`push_sign_in` (`account.push`). Not for agents: unpairing machines or phones.
 
 ### Servers and shared sign-ins
