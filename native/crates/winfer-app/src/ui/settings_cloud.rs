@@ -1,20 +1,26 @@
 //! Settings → Integrations → Hetzner and Vultr, and the `cloud_servers` tool: servers for agents,
 //! which `winfer_core::cloud` orders, sets up and deletes. Agents order them; the page connects the
 //! account and shows what there is. They cost money and get the user's sign-ins and git logins, so
-//! an order asks the user first, naming both, and so does a deletion.
+//! an order asks the user first, naming both, and so does a deletion. An agent with a chat gets a card
+//! there (`server_card.rs`) for the question, the progress and the result.
 
-use super::commands::{Toast, ToastKind};
+use super::commands::{Command, PaneRef, Toast, ToastKind};
+use super::connect_folder::FolderFor;
 use super::connect_ui::ToolOutcome;
+use super::machines::now_ms;
+use super::server_card::{self, ServerCardEvent};
 use super::settings_integrations::Health;
 use super::settings_kit::{badge, banner, empty_state, field, loading, note, orow, page_col, rows, sect, srow};
 use super::settings_system::{Look, button};
 use super::*;
 use crate::theme::{SP_3, SP_4, T_SM};
+use crate::voice::{HomePane, home_pane};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use winfer_core::cloud::api::{Offers, Provider};
-use winfer_core::cloud::{self, MOST, Order, Server};
+use winfer_core::cloud::setup::{State as Stage, Trouble, mark};
+use winfer_core::cloud::{self, Facts, MOST, Order, Server};
 use winfer_core::git_logins::{self, Login};
 use winfer_core::winfer_os::Installed;
 
@@ -44,8 +50,12 @@ pub(super) struct CloudUi {
     /// How it went with those made before, by name.
     last: Vec<(String, Result<String, String>)>,
     deleting: Vec<String>,
-    /// The user is being asked about one; the next question waits for that.
+    /// The cards' clocks are running.
+    ticking: bool,
+    /// A dialog asks the user about one; the next one waits for that.
     asking: bool,
+    /// The cards that ask the user, by setup: any number at once.
+    asks: HashMap<String, async_channel::Sender<bool>>,
 }
 
 impl CloudUi {
@@ -71,6 +81,23 @@ impl CloudUi {
     fn making(&self, name: &str) -> bool {
         self.now.iter().any(|n| n.0 == name)
     }
+}
+
+/// What the agent hears once the user agreed.
+const UNDER_WAY: &str = "It's being set up now, which takes two to four minutes; you'll be told here when it's ready. The logins are sent as part of it. Until then, go on with other work.";
+
+fn show_chat(pane: &str) -> Command {
+    match home_pane(pane) {
+        Some(HomePane::Conductor) => Command::OpenThread(None),
+        Some(HomePane::Task(t)) => Command::OpenThread(Some(t.to_string())),
+        None => Command::Focus(PaneRef::Id(pane.to_string())),
+    }
+}
+
+/// A server that's there already, for its card.
+fn facts_of(s: &Server) -> Facts {
+    let price = s.price.split(" a month").next().unwrap_or_default().to_string();
+    Facts { place: s.place.clone(), size: s.size.clone(), price, taxed: !s.price.contains("plus tax") }
 }
 
 /// Each server has its own toast.
@@ -176,7 +203,10 @@ fn provider(a: &Value, connected: &[Provider]) -> Result<Provider, String> {
 #[derive(Clone)]
 enum By {
     User,
-    Agent { call: String, who: String, pane: String },
+    /// The user, on the card of that setup.
+    Card(String),
+    /// `chat`: its pane shows a chat, which gets a card.
+    Agent { call: String, who: String, pane: String, chat: bool },
 }
 
 impl By {
@@ -188,7 +218,7 @@ impl By {
 
     fn title(&self, user: &str, agent: &str) -> String {
         match self {
-            By::User => user.to_string(),
+            By::User | By::Card(_) => user.to_string(),
             By::Agent { who, .. } => format!("{who} wants to {agent}"),
         }
     }
@@ -213,15 +243,27 @@ impl Logins {
         Self { accounts, git: git_logins::find(repos) }
     }
 
+    /// Only those the user agreed to, by [`Self::names`].
+    fn keep(&mut self, agreed: &[String]) {
+        let known = |l: Logins| l.names().iter().all(|n| agreed.contains(n));
+        self.accounts.retain(|a| known(Logins { accounts: vec![a.clone()], git: Vec::new() }));
+        self.git.retain(|l| known(Logins { accounts: Vec::new(), git: vec![l.clone()] }));
+    }
+
+    fn names(&self) -> Vec<String> {
+        let agent = |id: &str| Self::AGENTS.iter().find(|a| a.0 == id).map_or("", |a| a.1);
+        let mut names: Vec<String> = self.accounts.iter().map(|(_, label, provider)| format!("{}: {label}", agent(provider))).collect();
+        names.extend(self.git.iter().map(|l| format!("Git: {}", l.label())));
+        names
+    }
+
     /// For the question to the user.
     fn text(&self) -> String {
-        let agent = |id: &str| Self::AGENTS.iter().find(|a| a.0 == id).map_or("", |a| a.1);
-        let mut lines: Vec<String> = self.accounts.iter().map(|(_, label, provider)| format!("• {}: {label}", agent(provider))).collect();
-        lines.extend(self.git.iter().map(|l| format!("• Git: {}", l.label())));
-        if lines.is_empty() {
+        let names = self.names();
+        if names.is_empty() {
             return "There are no Claude, Codex or git logins here to send along.".into();
         }
-        format!("It gets these logins, kept in step with this machine until it's deleted or unpaired:\n{}", lines.join("\n"))
+        format!("It gets these logins, kept in step with this machine until it's deleted or unpaired:\n• {}", names.join("\n• "))
     }
 }
 
@@ -251,7 +293,7 @@ impl Root {
         if action == "status" {
             return ToolOutcome::Done(Ok(self.cloud.status()));
         }
-        let by = By::Agent { call: call.to_string(), who: who.to_string(), pane: pane.to_string() };
+        let by = By::Agent { call: call.to_string(), who: who.to_string(), pane: pane.to_string(), chat: self.has_chat(pane) };
         if action == "list" {
             crate::backend::background(move || match cloud::get().all_servers() {
                 Ok(s) => by.answer(true, list_text(&s, cloud::get().limit())),
@@ -295,8 +337,9 @@ impl Root {
     /// once the user has agreed. Others may be in the making; only the questions come one by one.
     fn ask_server(&mut self, p: Provider, want: Want, by: By, window: &mut Window, cx: &mut Context<Self>) {
         let repos = self.git_repos(cx);
+        let in_chat = matches!(by, By::Card(_) | By::Agent { chat: true, .. });
         cx.spawn_in(window, async move |this, cx| {
-            loop {
+            while !in_chat {
                 match this.update(cx, |this, _| std::mem::replace(&mut this.cloud.asking, true)) {
                     Ok(false) => break,
                     Ok(true) => cx.background_executor().timer(Duration::from_millis(300)).await,
@@ -304,28 +347,28 @@ impl Root {
                 }
             }
             let quote = crate::backend::background(move || {
-                let (job, about) = match want {
+                let (job, about, facts) = match want {
                     Want::New { name, size, place } => {
-                        let (order, about) = cloud::get().quote(p, &name, size.as_deref(), place.as_deref())?;
-                        (Job::Create(order), format!("{about}\n\nIt's billed to your {} account.", p.name()))
+                        let (order, about, facts) = cloud::get().quote_facts(p, &name, size.as_deref(), place.as_deref())?;
+                        (Job::Create(order), format!("{about}\n\nIt's billed to your {} account.", p.name()), facts)
                     }
-                    Want::Again(name) if cloud::get().servers(p)?.iter().any(|s| s.name == name) => {
+                    Want::Again(name) => {
+                        let server = cloud::get().servers(p)?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
                         let about = format!("{name} gets the newest WinferOS; work there stays.");
-                        (Job::SetUp(p, name), about)
+                        (Job::SetUp(p, name), about, facts_of(&server))
                     }
-                    Want::Again(name) => return Err(format!("There's no server named {name} at {} that winfer made.", p.name())),
                 };
-                Ok((job, about, Logins::find(&repos)))
+                Ok::<_, String>((job, about, facts, Logins::find(&repos)))
             })
             .await
             .unwrap_or_else(|_| Err("winfer couldn't look that up.".into()));
-            let (job, about, logins) = match quote {
+            let (job, about, facts, logins) = match quote {
                 Ok(q) => q,
                 Err(e) => {
                     by.answer(false, e.clone());
                     let _ = this.update(cx, |this, cx| {
-                        this.cloud.asking = false;
-                        if matches!(by, By::User) {
+                        this.cloud.asking &= in_chat;
+                        if !matches!(by, By::Agent { .. }) {
                             this.toast_err("Can't set that server up", e, cx);
                         }
                         cx.notify();
@@ -333,6 +376,9 @@ impl Root {
                     return;
                 }
             };
+            if in_chat {
+                return Self::ask_in_chat(&this, p, job, about, facts, logins, by, cx).await;
+            }
             let (title, ok) = match &job {
                 Job::Create(_) => (by.title("Order this server?", "order a server"), "Order"),
                 Job::SetUp(_, name) => (by.title(&format!("Set {name} up again?"), &format!("set {name} up again")), "Set up"),
@@ -350,12 +396,15 @@ impl Root {
                     return by.answer(false, "The user didn't agree. Nothing was ordered or changed.".into());
                 }
                 let pane = match &by {
-                    By::User => None,
+                    By::User | By::Card(_) => None,
                     By::Agent { pane, .. } => Some(pane.clone()),
                 };
-                match this.make_server(job, logins, pane, cx) {
-                    Ok(()) => by.answer(true, format!("The user agreed. {about} It's being set up now, which takes two to four minutes; you'll be told here when it's ready. The logins are sent as part of it. Until then, go on with other work.")),
+                let again = matches!(job, Job::SetUp(..));
+                let id = server_card::change(|s| s.add(p, job.name(), facts, logins.names(), again, None, now_ms()));
+                match this.make_server(job, logins, pane, id.clone(), cx) {
+                    Ok(()) => by.answer(true, format!("The user agreed. {about} {UNDER_WAY}")),
                     Err(e) => {
+                        server_card::change(|s| s.failed(&id, &e, now_ms()));
                         by.answer(false, e.clone());
                         if matches!(by, By::User) {
                             this.toast_err("Can't set that server up now", e, cx);
@@ -367,17 +416,195 @@ impl Root {
         .detach();
     }
 
-    /// In the background, with everything agents need there; `pane`'s agent is told how it went.
-    fn make_server(&mut self, job: Job, logins: Logins, pane: Option<String>, cx: &mut Context<Self>) -> Result<(), String> {
+    /// The same question on a card in the agent's chat, which then shows the setup.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_in_chat(this: &WeakEntity<Self>, p: Provider, job: Job, about: String, facts: Facts, logins: Logins, by: By, cx: &mut AsyncWindowContext) {
+        let names = logins.names();
+        let asked = this.update(cx, |this, cx| {
+            let (id, agreed) = match &by {
+                By::Card(id) => {
+                    // The user has seen this card; only sign-ins it didn't name need another look.
+                    let agreed = server_card::read(|s| s.get(id).is_some_and(|s| names.iter().all(|n| s.logins.contains(n))));
+                    server_card::change(|s| s.change(id, |s| {
+                        (s.logins, s.again) = (names.clone(), true);
+                        if !agreed {
+                            s.state = Stage::Asking;
+                        }
+                    }));
+                    (id.clone(), agreed)
+                }
+                By::Agent { pane, .. } => (server_card::change(|s| s.add(p, job.name(), facts, names.clone(), matches!(job, Job::SetUp(..)), Some(pane.clone()), now_ms())), false),
+                By::User => return None,
+            };
+            let (tx, answer) = async_channel::bounded(1);
+            if agreed {
+                let _ = tx.try_send(true);
+            } else {
+                this.cloud.asks.insert(id.clone(), tx);
+                if let By::Agent { who, pane, .. } = &by
+                    && !this.chat_on_screen(pane, cx)
+                {
+                    let what = if matches!(job, Job::Create(_)) { format!("{who} wants to order a server") } else { format!("{who} wants to set {} up again", job.name()) };
+                    this.push_toast(Toast::new(ToastKind::Agent, what).keyed(toast_key(job.name())).action("Show chat", show_chat(pane)), cx);
+                }
+            }
+            this.cards_changed(cx);
+            Some((id, answer))
+        });
+        let Ok(Some((id, answer))) = asked else { return };
+        let yes = answer.recv().await.unwrap_or(false);
+        let _ = this.update(cx, |this, cx| {
+            let marked = |text: String| format!("{text}{}", mark(&id));
+            if !yes {
+                server_card::change(|s| s.change(&id, |s| s.state = Stage::Declined));
+                by.answer(false, marked("The user didn't agree. Nothing was ordered or changed.".into()));
+            } else {
+                let pane = server_card::read(|s| s.get(&id).and_then(|s| s.chat.clone()));
+                match this.make_server(job, logins, pane, id.clone(), cx) {
+                    Ok(()) => by.answer(true, marked(format!("The user agreed. {about} {UNDER_WAY} The user sees all of this on a card in this chat, so don't repeat it."))),
+                    Err(e) => {
+                        server_card::change(|s| s.failed(&id, &e, now_ms()));
+                        by.answer(false, marked(e));
+                    }
+                }
+            }
+            server_card::save();
+            this.cards_changed(cx);
+        });
+    }
+
+    /// Whether that pane shows a chat, where a card can be.
+    fn has_chat(&self, pane: &str) -> bool {
+        home_pane(pane).is_some() || self.code_models.contains_key(pane)
+    }
+
+    /// Whether the user has that chat in front of them.
+    fn chat_on_screen(&self, pane: &str, cx: &App) -> bool {
+        if self.main_window_hidden() || !status::window_focused() {
+            return false;
+        }
+        if self.home_thread_on_screen(pane, cx) {
+            return true;
+        }
+        let s = self.state.read(cx);
+        s.view() == View::Workspace && s.pane(pane).is_some_and(|p| p.workspace_id == s.active_workspace_id)
+    }
+
+    /// Draws the chats again, whose cards show the setups.
+    fn cards_changed(&mut self, cx: &mut Context<Self>) {
+        for v in self.code_views.values().chain(self.home.views.values()).chain(self.thread_ui.tile_code_views.values()) {
+            v.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    /// A click on a setup's card.
+    pub(super) fn server_card_clicked(&mut self, event: ServerCardEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let find = |id: &str| server_card::read(|s| s.get(id).cloned());
+        match event {
+            ServerCardEvent::Answer(id, yes) => {
+                if let Some(ask) = self.cloud.asks.remove(&id) {
+                    let _ = ask.try_send(yes);
+                }
+            }
+            ServerCardEvent::Again(id) => {
+                if let Some(s) = find(&id)
+                    && let Some(p) = s.provider()
+                    && !self.cloud.making(&s.name)
+                {
+                    self.ask_server(p, Want::Again(s.name), By::Card(id), window, cx);
+                }
+            }
+            ServerCardEvent::SendLogins(id) => self.send_logins_again(id, cx),
+            ServerCardEvent::Delete(id) => {
+                if let Some(s) = find(&id)
+                    && let Some(p) = s.provider()
+                    && !self.cloud.deleting.contains(&s.name)
+                {
+                    self.ask_delete_server(p, s.name, By::User, window, cx);
+                }
+            }
+            ServerCardEvent::Open(id) => {
+                let Some(s) = find(&id) else { return };
+                let peer = winfer_core::connect::get().and_then(|c| c.peers().into_iter().find(|p| p.name == s.name && c.is_up(&p.peer_id)));
+                match peer {
+                    Some(peer) => self.open_remote_folder(&peer.peer_id, FolderFor::Workspace, window, cx),
+                    None => self.toast_err("Can't open a workspace there", format!("{} isn't connected right now.", s.name), cx),
+                }
+            }
+            ServerCardEvent::CopySsh(id) => {
+                if let Some(ssh) = find(&id).and_then(|s| s.ssh) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(ssh));
+                    self.toast("SSH command copied", cx);
+                }
+            }
+        }
+    }
+
+    /// Those a card named, as they are here now.
+    fn send_logins_again(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(setup) = server_card::read(|s| s.get(&id).cloned()) else { return };
+        if self.cloud.making(&setup.name) {
+            return;
+        }
+        let name = setup.name.clone();
+        server_card::change(|s| s.resume(&id, now_ms()));
+        self.server_step(&name, "Sending your sign-ins".into(), &id, false, cx);
+        self.keep_time(cx);
+        let repos = self.git_repos(cx);
+        cx.spawn(async move |this, cx| {
+            let mut logins = crate::backend::background(move || Logins::find(&repos)).await.unwrap_or_default();
+            logins.keep(&setup.logins);
+            let sent = Self::give_logins(&this, &name, logins, cx).await;
+            let _ = this.update(cx, |this, cx| {
+                this.cloud.now.retain(|n| n.0 != name);
+                server_card::change(|s| s.ready(&id, String::new(), sent.err().map(Trouble::Logins), now_ms()));
+                server_card::save();
+                this.cards_changed(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Moves the cards' clocks on for as long as something is being set up.
+    fn keep_time(&mut self, cx: &mut Context<Self>) {
+        if self.cloud.ticking {
+            return;
+        }
+        self.cloud.ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let on = this.update(cx, |this, cx| {
+                    this.cards_changed(cx);
+                    this.cloud.ticking = server_card::read(|s| s.running());
+                    this.cloud.ticking
+                });
+                if !on.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// In the background, with everything agents need there; `pane`'s agent is told how it went, and
+    /// the setup `id` follows it.
+    fn make_server(&mut self, job: Job, logins: Logins, pane: Option<String>, id: String, cx: &mut Context<Self>) -> Result<(), String> {
         if self.cloud.making(job.name()) {
             return Err(format!("{} is being set up already.", job.name()));
         }
+        // An agent in a terminal has neither a card nor a page that shows it.
+        let toasts = pane.as_ref().is_some_and(|p| !self.has_chat(p));
         enum News {
             Step(String),
             Over(Result<Installed, String>),
         }
         let name = job.name().to_string();
-        self.server_step(&name, "Starting".into(), cx);
+        server_card::change(|s| s.start(&id, now_ms()));
+        server_card::save();
+        self.server_step(&name, "Starting".into(), &id, toasts, cx);
+        self.keep_time(cx);
         let (tx, news) = async_channel::unbounded();
         crate::backend::background(move || {
             let mut step = |s: &str| {
@@ -394,7 +621,7 @@ impl Root {
             while let Ok(n) = news.recv().await {
                 match n {
                     News::Step(step) => {
-                        let _ = this.update(cx, |this, cx| this.server_step(&name, step, cx));
+                        let _ = this.update(cx, |this, cx| this.server_step(&name, step, &id, toasts, cx));
                     }
                     News::Over(r) => result = r,
                 }
@@ -403,13 +630,13 @@ impl Root {
             if let Ok(done) = &mut result
                 && done.paired.is_ok()
             {
-                let _ = this.update(cx, |this, cx| this.server_step(&name, "Sending your logins".into(), cx));
+                let _ = this.update(cx, |this, cx| this.server_step(&name, "Sending your sign-ins".into(), &id, toasts, cx));
                 let agents: Vec<String> = logins.accounts.iter().map(|a| a.2.clone()).collect();
                 sent = Self::give_logins(&this, &name, logins, cx).await;
                 // What didn't arrive is said once, by `sent`.
                 done.signed_out.retain(|a| !agents.contains(a));
             }
-            let _ = this.update(cx, |this, cx| this.server_made(&name, result, sent, pane, cx));
+            let _ = this.update(cx, |this, cx| this.server_made(&name, result, sent, pane, &id, cx));
         })
         .detach();
         Ok(())
@@ -458,8 +685,11 @@ impl Root {
         if bad.is_empty() { Ok(good.join(" ")) } else { Err(bad.join(" ")) }
     }
 
-    fn server_step(&mut self, name: &str, step: String, cx: &mut Context<Self>) {
-        self.toast_progress(toast_key(name), format!("Server {name}: {step}"), cx);
+    fn server_step(&mut self, name: &str, step: String, id: &str, toasts: bool, cx: &mut Context<Self>) {
+        if toasts {
+            self.toast_progress(toast_key(name), format!("Server {name}: {step}"), cx);
+        }
+        server_card::change(|s| s.step(id, &step, now_ms()));
         // It's in the provider's list from here on.
         if step.starts_with("Waiting") {
             self.reload_clouds(cx);
@@ -468,12 +698,29 @@ impl Root {
             Some(n) => n.1 = step,
             None => self.cloud.now.push((name.to_string(), step, Instant::now())),
         }
+        self.cards_changed(cx);
     }
 
     /// `sent`: how it went with the logins.
-    fn server_made(&mut self, name: &str, result: Result<Installed, String>, sent: Result<String, String>, pane: Option<String>, cx: &mut Context<Self>) {
+    fn server_made(&mut self, name: &str, result: Result<Installed, String>, sent: Result<String, String>, pane: Option<String>, id: &str, cx: &mut Context<Self>) {
         self.cloud.now.retain(|n| n.0 != name);
+        server_card::change(|s| match &result {
+            Ok(done) => {
+                let trouble = match (&done.paired, &sent) {
+                    (Err(e), _) => Some(Trouble::Unpaired(e.clone())),
+                    (_, Err(e)) => Some(Trouble::Logins(e.clone())),
+                    _ => None,
+                };
+                s.ready(id, done.ssh.clone(), trouble, now_ms());
+            }
+            Err(e) => s.failed(id, e, now_ms()),
+        });
+        server_card::save();
+        self.cards_changed(cx);
+        let chat = pane.clone().filter(|p| self.has_chat(p));
         match &result {
+            // The card says it.
+            _ if chat.as_ref().is_some_and(|p| self.chat_on_screen(p, cx)) => {}
             Ok(done) => {
                 let toast = Toast::new(ToastKind::Success, format!("The server {name} is ready")).keyed(toast_key(name));
                 let toast = match (&done.paired, &sent) {
@@ -481,9 +728,18 @@ impl Root {
                     (_, Err(e)) => toast.detail(format!("{e} “Set up again” sends them once more.")),
                     _ => toast,
                 };
-                self.push_toast(toast.action("Show machines", Command::Settings(Some("connect".into()))), cx);
+                self.push_toast(match &chat {
+                    Some(pane) => toast.action("Show chat", show_chat(pane)),
+                    None => toast.action("Show machines", Command::Settings(Some("connect".into()))),
+                }, cx);
             }
-            Err(e) => self.toast_update(toast_key(name), ToastKind::Error, format!("The server {name} isn't ready"), Some(e.clone()), cx),
+            Err(e) => {
+                let toast = Toast::new(ToastKind::Error, format!("The server {name} isn't ready")).keyed(toast_key(name)).detail(e.clone());
+                self.push_toast(match &chat {
+                    Some(pane) => toast.action("Show chat", show_chat(pane)),
+                    None => toast,
+                }, cx);
+            }
         }
         let result = result.map(|done| made_text(&done, &sent));
         if let Some(pane) = pane {
@@ -521,6 +777,9 @@ impl Root {
                 match result {
                     Ok(()) => {
                         this.cloud.last.retain(|l| l.0 != name);
+                        server_card::change(|s| s.deleted(&name));
+                        server_card::save();
+                        this.cards_changed(cx);
                         this.toast_update(toast_key(&name), ToastKind::Success, format!("The server {name} is deleted"), None, cx);
                     }
                     Err(e) => this.toast_update(toast_key(&name), ToastKind::Error, format!("Couldn't delete {name}: it may still cost money"), Some(e), cx),
@@ -694,6 +953,11 @@ impl Root {
         if let Some(state) = state {
             row = row.badge(state);
         }
+        if making.is_some()
+            && let Some(setup) = server_card::read(|all| all.of_server(&s.name).cloned())
+        {
+            row = row.extra(server_card::progress(c, &setup, now_ms()));
+        }
         let (p, idle) = (s.provider, making.is_none() && !deleting);
         if let Some(ip) = s.ip.clone().filter(|_| s.ready) {
             row = row.right(button(c, SharedString::from(format!("cloud-ssh-{}", s.id)), Some(IconName::Copy), "SSH command", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
@@ -736,6 +1000,15 @@ mod tests {
         let git = Login { url: "https://github.com".into(), user: "ann".into(), secret: "hush".into(), gh: true };
         let text = Logins { accounts: vec![("codex".into(), "Work".into(), "codex".into())], git: vec![git] }.text();
         assert!(text.contains("• Codex: Work\n• Git: github.com as ann") && !text.contains("hush"), "{text}");
+    }
+
+    #[test]
+    fn only_logins_the_user_agreed_to_are_sent_again() {
+        let account = |id: &str| (id.to_string(), id.to_string(), "codex".to_string());
+        let git = |user: &str| Login { url: "https://github.com".into(), user: user.into(), secret: "x".into(), gh: true };
+        let mut l = Logins { accounts: vec![account("Work"), account("New")], git: vec![git("ann"), git("bob")] };
+        l.keep(&["Codex: Work".into(), "Git: github.com as ann".into()]);
+        assert_eq!(l.names(), ["Codex: Work", "Git: github.com as ann"]);
     }
 
     #[test]

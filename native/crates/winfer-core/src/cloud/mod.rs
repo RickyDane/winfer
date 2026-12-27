@@ -8,6 +8,7 @@
 //! and each server's host key is known before the first connection.
 
 pub mod api;
+pub mod setup;
 
 use crate::reminders::write_json;
 use crate::winfer_os::{self, Installed, Machine};
@@ -80,6 +81,19 @@ pub struct Order {
     pub place: String,
     /// The most it may cost a month: the price they saw.
     pub monthly: f64,
+}
+
+/// An order in the user's words.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Facts {
+    /// "Frankfurt"
+    pub place: String,
+    /// "4 cores · 8 GB · 160 GB disk"
+    pub size: String,
+    /// "$40.00", a month.
+    pub price: String,
+    /// Whether the tax is in it.
+    pub taxed: bool,
 }
 
 pub struct Cloud {
@@ -231,6 +245,11 @@ impl Cloud {
     /// The order as it would go out, with its price: for the question to the user, and checked again
     /// before it's placed. Blocks.
     pub fn quote(&self, p: Provider, name: &str, size: Option<&str>, place: Option<&str>) -> Result<(Order, String), String> {
+        self.quote_facts(p, name, size, place).map(|(order, about, _)| (order, about))
+    }
+
+    /// The same, with what a card shows of it.
+    pub fn quote_facts(&self, p: Provider, name: &str, size: Option<&str>, place: Option<&str>) -> Result<(Order, String, Facts), String> {
         let name = name.trim().to_ascii_lowercase();
         if name.is_empty() {
             return Err("Give the server a name.".into());
@@ -262,7 +281,8 @@ impl Cloud {
         let (s, l, price) = offers.find(&size, &place)?;
         let text = offers.price_text(price);
         let about = format!("{} at {} in {} ({}): {}. It costs {text}, from the order until it's deleted.", name, p.name(), l.label, s.id, s.label());
-        Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly }, about))
+        let facts = Facts { place: l.label.clone(), size: s.label(), price: offers.money(price.monthly, 2), taxed: offers.taxed };
+        Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly }, about, facts))
     }
 
     /// Orders the server, puts WinferOS on it and pairs it. Blocks for two to four minutes; others

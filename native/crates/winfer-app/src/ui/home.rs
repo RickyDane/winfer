@@ -1390,7 +1390,7 @@ impl Root {
     }
 
     /// Whether the user sees `pane_id`'s chat right now (in Home or in an Overview thread tile).
-    fn home_thread_on_screen(&self, pane_id: &str, cx: &App) -> bool {
+    pub(super) fn home_thread_on_screen(&self, pane_id: &str, cx: &App) -> bool {
         if self.main_window_hidden() || !status::window_focused() {
             return false;
         }

@@ -235,6 +235,7 @@ pub struct VoiceAction(pub super::root::voice_strip::Action);
 impl EventEmitter<VoiceAction> for CodeView {}
 impl EventEmitter<super::root::thread_view::SubThreadEvent> for CodeView {}
 impl EventEmitter<super::setup_view::SetupActionEvent> for CodeView {}
+impl EventEmitter<super::root::server_card::ServerCardEvent> for CodeView {}
 
 impl Focusable for CodeView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -324,9 +325,14 @@ fn is_work_item(item: &Item) -> bool {
     matches!(item, Item::Tool { .. } | Item::Reasoning { .. }) && !is_chart(item) && !matches!(item, Item::Tool { name, ok, .. } if *ok != Some(false) && crate::code::media::is_media(name))
 }
 
-/// A `visualize` call drawn as a chart: its own row, never folded into a work group.
+/// A `visualize` call drawn as a chart, or a server's setup as its card: its own row, never folded
+/// into a work group.
 fn is_chart(item: &Item) -> bool {
-    matches!(item, Item::Tool { name, input, ok, .. } if crate::code::viz::report_of(name, input, *ok).is_some())
+    is_server(item) || matches!(item, Item::Tool { name, input, ok, .. } if crate::code::viz::report_of(name, input, *ok).is_some())
+}
+
+fn is_server(item: &Item) -> bool {
+    super::root::server_card::of(item).is_some()
 }
 
 /// Puts each sub-threads row right after what started it, so it scrolls with the transcript; under
@@ -389,7 +395,9 @@ fn push_row(rows: &mut Vec<DisplayRow>, items: &[Item], k: usize, open: &mut Opt
         rows.push(DisplayRow::Item(k));
         return;
     }
-    if let Some(DisplayRow::Report { items: charts, .. }) = open.and_then(|r| rows.get_mut(r)) {
+    if let Some(DisplayRow::Report { items: charts, .. }) = open.and_then(|r| rows.get_mut(r))
+        && is_server(&items[charts[0]]) == is_server(&items[k])
+    {
         charts.push(k);
         return;
     }
@@ -1025,6 +1033,13 @@ fn signature(item: &Item, env_flipped: &HashSet<String>, env_toggled: &HashMap<S
             // A page's snapshot arriving changes its height.
             if crate::code::media::is_media(name) {
                 super::media::revision().hash(&mut h);
+            }
+            if super::root::server_card::is_cloud(name) {
+                super::root::server_card::revision().hash(&mut h);
+                if let Some(s) = super::root::server_card::of(item) {
+                    let steps = format!("steps-{}", s.id);
+                    (env_flipped.contains(&steps), env_toggled.get(&steps)).hash(&mut h);
+                }
             }
             if ended.is_none() {
                 (now / 1000).hash(&mut h);
@@ -2921,7 +2936,13 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
 
 /// `visualize` calls as the one report they make up.
 fn report_row<'a>(env: &Env, key: &str, charts: impl Iterator<Item = &'a Item>) -> AnyElement {
+    let charts: Vec<&Item> = charts.collect();
+    let servers: Vec<_> = charts.iter().filter_map(|it| super::root::server_card::of(it)).collect();
+    if !servers.is_empty() {
+        return super::root::server_card::row(env, key, servers);
+    }
     let reports: Vec<_> = charts
+        .into_iter()
         .filter_map(|it| match it {
             Item::Tool { name, input, ok, .. } => crate::code::viz::report_of(name, input, *ok),
             _ => None,

@@ -1,0 +1,378 @@
+//! Servers being ordered and set up, as cards in the chat that asked for them: the question, how far
+//! it is, and what came of it. The setups themselves are `winfer_core::cloud::setup`; the clicks go to
+//! `settings_cloud.rs`. Mockup: mockups/server-setup.
+
+use super::settings_integrations::{HETZNER, VULTR, logo};
+use super::settings_kit::badge;
+use crate::code::state::Item;
+use crate::theme::{Colors, H_BTN_SM, R_LG, R_MD, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM};
+use crate::ui::code_view::{CodeView, Env, enter};
+use crate::ui::kit::{Look, Size as BtnSize, labeled};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::time::Duration;
+use winfer_core::cloud::api::Provider;
+use winfer_core::cloud::setup::{PARTS, Setup, Setups, State, Trouble, total};
+
+/// A click on a card (the setup's id), handled by `Root::server_card_clicked`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ServerCardEvent {
+    Answer(String, bool),
+    Again(String),
+    SendLogins(String),
+    Delete(String),
+    Open(String),
+    CopySsh(String),
+}
+
+thread_local! {
+    static SETUPS: RefCell<Option<Setups>> = const { RefCell::new(None) };
+    /// Bumped with every change, so that rows showing one are measured again.
+    static REVISION: Cell<u64> = const { Cell::new(0) };
+}
+
+fn file() -> PathBuf {
+    winfer_core::backend::data_dir().join("server-setups.json")
+}
+
+pub(super) fn read<T>(f: impl FnOnce(&Setups) -> T) -> T {
+    SETUPS.with(|s| f(s.borrow_mut().get_or_insert_with(|| if cfg!(test) { Setups::default() } else { Setups::load(&file()) })))
+}
+
+pub(super) fn change<T>(f: impl FnOnce(&mut Setups) -> T) -> T {
+    read(|_| ());
+    REVISION.set(REVISION.get() + 1);
+    SETUPS.with(|s| f(s.borrow_mut().as_mut().expect("just read")))
+}
+
+/// After what has to outlive winfer; a lost file only costs the cards.
+pub(super) fn save() {
+    if !cfg!(test) {
+        let _ = read(|s| s.save(&file()));
+    }
+}
+
+pub(crate) fn revision() -> u64 {
+    REVISION.get()
+}
+
+pub(crate) fn is_cloud(name: &str) -> bool {
+    name.strip_suffix(super::settings_cloud::TOOL).is_some_and(|before| before.is_empty() || before.ends_with(" · ") || before.ends_with("__"))
+}
+
+/// The setup a tool row stands for.
+pub(crate) fn of(item: &Item) -> Option<Setup> {
+    let Item::Tool { name, input, output, started, ended, .. } = item else { return None };
+    if !is_cloud(name) || (ended.is_some() && output.is_empty()) {
+        return None;
+    }
+    let text = |key: &str| input[key].as_str().unwrap_or_default();
+    read(|s| s.of_call(text("action"), text("name"), started.saturating_sub(5000), output).cloned())
+}
+
+/// "1:07"
+fn clock(ms: u64) -> String {
+    format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
+}
+
+fn mark(p: Option<Provider>, c: Colors, size: f32) -> Div {
+    let of = match p {
+        Some(Provider::Hetzner) => Some(&HETZNER),
+        Some(Provider::Vultr) => Some(&VULTR),
+        None => None,
+    };
+    div().size(px(size)).flex_shrink_0().flex().items_center().justify_center().rounded(R_MD).bg(Hsla { a: 0.06, ..c.fg }).children(of.map(|of| logo(of, (size * 0.53).round())))
+}
+
+/// How far along it is: a segment for each part, about as wide as it's long.
+pub(super) fn rail(c: Colors, s: &Setup, width: f32, names: bool) -> Div {
+    const SHARE: [f32; PARTS.len()] = [0.8, 1.0, 1.7, 0.7, 1.0];
+    let gap = if names { 6.0 } else { 4.0 };
+    let unit = (width - gap * (PARTS.len() - 1) as f32).max(0.0) / SHARE.iter().sum::<f32>();
+    let (at, over, failed) = (s.part(), matches!(s.state, State::Ready { .. }), matches!(s.state, State::Failed { .. }));
+    div().w(px(width)).flex().gap(px(gap)).children(PARTS.iter().enumerate().map(|(i, name)| {
+        let w = unit * SHARE[i];
+        let now = i == at && !over;
+        let bar = div().relative().w_full().h(px(4.0)).rounded(px(2.0)).overflow_hidden();
+        let bar = match (now, failed) {
+            _ if i < at || over => bar.bg(c.accent),
+            (true, true) => bar.bg(c.danger),
+            (true, false) => bar.bg(Hsla { a: 0.25, ..c.accent }).child(
+                div().absolute().top_0().h_full().w(px(w * 0.45)).rounded(px(2.0)).bg(c.accent)
+                    .with_animation(SharedString::from(format!("{}-{i}-{names}", s.id)), Animation::new(Duration::from_millis(3000)).repeat().with_max_fps(30.0), move |d, t| {
+                        // There and back, slowing down at the ends.
+                        let there = 0.5 - 0.5 * (t * std::f32::consts::TAU).cos();
+                        d.left(px(w * 0.55 * there))
+                    }),
+            ),
+            _ => bar.bg(Hsla { a: 0.1, ..c.fg }),
+        };
+        let color = if now && failed { c.danger } else if now { c.fg } else { c.muted };
+        div().w(px(w)).flex_shrink_0().flex().flex_col().gap(SP_3).child(bar)
+            .when(names, |d| d.child(div().truncate().text_size(T_SM).text_color(color).when(now, |d| d.font_weight(FontWeight::MEDIUM)).child(*name)))
+    }))
+}
+
+struct Draw<'a> {
+    c: Colors,
+    env: &'a Env,
+    s: &'a Setup,
+}
+
+impl Draw<'_> {
+    fn button(&self, id: &str, label: impl Into<SharedString>, look: Look, event: ServerCardEvent) -> AnyElement {
+        let view: WeakEntity<CodeView> = self.env.view.clone();
+        labeled(self.c, SharedString::from(format!("{id}-{}", self.s.id)), None, label, look, BtnSize::Md, true)
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |_, cx| cx.emit(event.clone()));
+            })
+            .into_any_element()
+    }
+
+    fn steps_key(&self) -> String {
+        format!("steps-{}", self.s.id)
+    }
+
+    fn steps_open(&self) -> bool {
+        self.env.open(&self.steps_key(), false)
+    }
+
+    fn steps_button(&self) -> AnyElement {
+        let (view, key, open) = (self.env.view.clone(), self.steps_key(), self.steps_open());
+        labeled(self.c, SharedString::from(key.clone()), None, if open { "Hide steps" } else { "Show steps" }, Look::Ghost, BtnSize::Md, true)
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |v, cx| v.toggle(&key, open, cx));
+            })
+            .into_any_element()
+    }
+
+    fn head(&self) -> Div {
+        let (c, s) = (self.c, self.s);
+        let month = format!("{}/month", s.price);
+        let now = self.env.now;
+        let (top, color, below) = match &s.state {
+            State::Asking if s.again => ("Set up again?".to_string(), c.fg, String::new()),
+            State::Asking => (month, c.fg, if s.taxed { "with tax" } else { "plus tax" }.to_string()),
+            State::Running => (clock(s.took(now)), c.fg, month),
+            State::Ready { .. } => ("Ready".to_string(), c.success, format!("in {}", clock(s.took(now)))),
+            State::Failed { there: false, .. } if !s.again => ("Not ordered".to_string(), c.danger, String::new()),
+            State::Failed { .. } => ("Not ready".to_string(), c.danger, format!("stopped at {}", clock(s.took(now)))),
+            State::Declined => (if s.again { "Not changed" } else { "Not ordered" }.to_string(), c.muted, String::new()),
+            State::Deleted => ("Deleted".to_string(), c.muted, String::new()),
+        };
+        let facts = [s.place.as_str(), s.size.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
+        div().flex().items_center().gap(SP_6).px(px(16.0)).py(px(14.0))
+            .child(mark(s.provider(), c, 34.0))
+            .child(div().flex_1().min_w_0()
+                .child(div().truncate().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(s.name.clone()))
+                .child(div().truncate().text_size(T_SM).text_color(c.muted).child(facts)))
+            .child(div().flex_shrink_0().flex().flex_col().items_end().text_size(T_MD)
+                .child(div().text_color(color).child(top))
+                .when(!below.is_empty(), |d| d.child(div().text_size(T_SM).text_color(c.muted).child(below))))
+    }
+
+    /// Lines under the server's name.
+    fn facts(&self, lines: Vec<(&'static str, String)>) -> Div {
+        let c = self.c;
+        div().flex().flex_col().gap(px(5.0)).pl(px(62.0)).pr(px(16.0)).text_size(T_SM).children(lines.into_iter().map(|(what, text)| {
+            div().flex().gap(SP_6).child(div().w(px(56.0)).flex_shrink_0().text_color(c.muted).child(what)).child(div().flex_1().min_w_0().text_color(c.fg).child(text))
+        }))
+    }
+
+    fn foot(&self, text: Div, buttons: Vec<AnyElement>) -> Div {
+        div().flex().flex_wrap().items_center().gap(SP_4).min_h(px(46.0)).px(px(16.0)).py(SP_4).mt(SP_6).border_t_1().border_color(self.c.border)
+            .child(text.flex_1().min_w(px(160.0)).text_size(T_SM).text_color(self.c.muted))
+            // Together on a line of their own when there's no room beside the text.
+            .when(!buttons.is_empty(), |d| d.child(div().ml_auto().flex().flex_wrap().justify_end().gap(SP_4).children(buttons)))
+    }
+
+    fn steps(&self) -> Div {
+        let (c, s) = (self.c, self.s);
+        const SAID: [&str; PARTS.len()] = ["Ordering the server", "Waiting for the server to start", "Putting WinferOS on it", "Pairing it with winfer", "Sending your sign-ins"];
+        let over = matches!(s.state, State::Ready { .. });
+        div().border_t_1().border_color(c.border).px(px(16.0)).py(SP_5).flex().flex_col().gap(SP_3).text_size(T_SM).children(SAID.iter().enumerate().map(|(i, said)| {
+            let (done, now) = (i < s.part() || over, i == s.part() && !over);
+            let (sign, color) = if done { ("✓", c.success) } else if now { ("›", c.fg) } else { ("·", c.subtle) };
+            let took = s.part_took(i).filter(|_| done).map(|ms| if ms < 60_000 { format!("{} s", ms.div_ceil(1000)) } else { clock(ms) });
+            div().flex().gap(SP_5).text_color(if now { c.fg } else { c.muted })
+                .child(div().w(px(14.0)).flex_shrink_0().text_center().text_color(color).child(sign))
+                .child(div().flex_1().min_w_0().child(*said))
+                .children(took)
+        }))
+    }
+
+    fn card(&self) -> Div {
+        use ServerCardEvent::*;
+        let (c, s) = (self.c, self.s);
+        let id = || s.id.clone();
+        let bold = |text: String| div().text_color(c.fg).font_weight(FontWeight::MEDIUM).child(text);
+        let card = frame(c).child(self.head());
+        let rail = || div().px(px(16.0)).child(rail(c, s, (self.env.width - 34.0).max(120.0), true));
+        let logins = if s.logins.is_empty() { "None: there are no Claude, Codex or git logins here".to_string() } else { s.logins.join(", ") };
+        let costs = || div().child(format!("{}/month until you delete it", s.price));
+        match &s.state {
+            State::Asking => {
+                let gets = if s.again { "The newest WinferOS; work there stays" } else { "WinferOS, paired with this winfer. Agents there can do anything on it" };
+                let mut lines = vec![("Gets", gets.to_string()), ("Sign-ins", if s.logins.is_empty() { logins } else { format!("{logins}. Kept in step with this machine until it's deleted or unpaired") })];
+                if !s.again {
+                    lines.push(("Billing", format!("To your {} account, from the order until you delete it", s.provider().map_or("cloud", |p| p.name()))));
+                }
+                let yes = if s.again { "Set up".to_string() } else { format!("Order for {}/month", s.price) };
+                card.child(self.facts(lines)).child(self.foot(div(), vec![self.button("no", "Cancel", Look::Line, Answer(id(), false)), self.button("yes", yes, Look::Primary, Answer(id(), true))]))
+            }
+            State::Running => {
+                let usual = if s.again { "usually done after a minute" } else { "usually ready after 3 minutes" };
+                let text = div().flex().flex_wrap().child(bold(s.step.clone())).child(format!(" · {usual}"));
+                card.child(rail()).child(self.foot(text, vec![self.steps_button()])).when(self.steps_open(), |d| d.child(self.steps()))
+            }
+            State::Ready { trouble } => {
+                let mut buttons = Vec::new();
+                let card = match trouble {
+                    None => {
+                        buttons.push(self.steps_button());
+                        card.child(self.facts(vec![("Paired", "with this winfer".into()), ("Signed in", logins)]))
+                    }
+                    Some(t) => {
+                        let (what, why, fix, event) = match t {
+                            Trouble::Unpaired(why) => ("It isn't paired with this winfer.", why, "Set up again", Again(id())),
+                            Trouble::Logins(why) => ("Not all sign-ins arrived.", why, "Send again", SendLogins(id())),
+                        };
+                        buttons.push(self.button("fix", fix, Look::Line, event));
+                        card.child(div().pl(px(62.0)).pr(px(16.0)).text_size(T_SM).child(div().text_color(c.warning).child(what)).child(div().text_color(c.muted).child(why.clone())))
+                    }
+                };
+                if s.ssh.is_some() {
+                    buttons.push(self.button("ssh", "Copy SSH command", Look::Line, CopySsh(id())));
+                }
+                if !matches!(trouble, Some(Trouble::Unpaired(_))) {
+                    buttons.push(self.button("open", "Open workspace", Look::Primary, Open(id())));
+                }
+                card.child(self.foot(costs(), buttons)).when(trouble.is_none() && self.steps_open(), |d| d.child(self.steps()))
+            }
+            State::Failed { why, there } => {
+                let text = div().child(bold(why.clone())).child(if *there { format!("The server is there and costs {}/month.", s.price) } else { "Nothing was ordered.".to_string() });
+                let buttons = if *there {
+                    vec![self.button("delete", "Delete server", Look::Danger, Delete(id())), self.button("again", "Set up again", Look::Primary, Again(id()))]
+                } else {
+                    Vec::new()
+                };
+                card.child(rail()).child(self.foot(text, buttons))
+            }
+            State::Declined | State::Deleted => card,
+        }
+    }
+
+    /// One of several.
+    fn line(&self, first: bool) -> Div {
+        let (c, s) = (self.c, self.s);
+        let named = (self.env.width * 0.28).clamp(70.0, 170.0);
+        let wide = (self.env.width - 34.0 - 28.0 - named - 84.0 - 36.0).max(40.0);
+        let (right, color, text) = match &s.state {
+            State::Ready { .. } => ("Ready".to_string(), c.success, format!("Paired and signed in after {}", clock(s.took(self.env.now)))),
+            State::Declined => ("Not ordered".into(), c.muted, String::new()),
+            State::Deleted => ("Deleted".into(), c.muted, String::new()),
+            _ => (clock(s.took(self.env.now)), c.fg, s.step.clone()),
+        };
+        div().flex().items_center().gap(SP_6).px(px(16.0)).py(SP_6).when(!first, |d| d.border_t_1().border_color(c.border))
+            .child(mark(s.provider(), c, 28.0))
+            .child(div().w(px(named)).flex_shrink_0()
+                .child(div().truncate().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(s.name.clone()))
+                .child(div().truncate().text_size(T_SM).text_color(c.muted).child(s.place.clone())))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(SP_3)
+                .when(s.costs() || s.state == State::Running, |d| d.child(rail(c, s, wide, false)))
+                .child(div().truncate().text_size(T_SM).text_color(c.muted).child(text)))
+            .child(div().w(px(84.0)).flex_shrink_0().flex().justify_end().child(if s.state == (State::Ready { trouble: None }) {
+                self.button("open", "Open", Look::Line, ServerCardEvent::Open(s.id.clone()))
+            } else {
+                div().text_size(T_MD).text_color(color).child(right).into_any_element()
+            }))
+    }
+}
+
+fn frame(c: Colors) -> Div {
+    div().w_full().border_1().border_color(c.edge).rounded(R_LG).bg(c.raised).overflow_hidden()
+}
+
+/// The setups of calls made in a row: one has its card; several share one, below which those that need
+/// the user have their own.
+pub(crate) fn row(env: &Env, key: &str, setups: Vec<Setup>) -> AnyElement {
+    let c = env.c;
+    let draw = |s| Draw { c, env, s };
+    let own = |s: &Setup| matches!(s.state, State::Asking | State::Failed { .. } | State::Ready { trouble: Some(_) });
+    let (alone, shared): (Vec<&Setup>, Vec<&Setup>) = if setups.len() == 1 { (setups.iter().collect(), Vec::new()) } else { setups.iter().partition(|s| own(s)) };
+    // One left over needs no list.
+    let (alone, shared) = if shared.len() == 1 { (setups.iter().collect(), Vec::new()) } else { (alone, shared) };
+    let list = (!shared.is_empty()).then(|| {
+        let sum = total(shared.iter().copied()).map(|t| div().text_color(c.muted).child(format!("{t}/month")));
+        frame(c)
+            .child(div().flex().justify_between().px(px(16.0)).py(SP_5).border_b_1().border_color(c.border).text_size(T_MD)
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("{} servers", shared.len()))).children(sum))
+            .children(shared.iter().enumerate().map(|(i, s)| draw(s).line(i == 0)))
+    });
+    enter(env, key, div().w_full().py(SP_4).flex().flex_col().gap(SP_5).children(list).children(alone.into_iter().map(|s| draw(s).card())))
+}
+
+/// On the provider's page in Settings: how far the server is.
+pub(super) fn progress(c: Colors, s: &Setup, now: u64) -> Div {
+    div().h(H_BTN_SM).flex().items_center().gap(SP_6).child(rail(c, s, 300.0, false)).child(badge(c.muted, clock(s.took(now))))
+}
+
+/// The setups of the `servers` demos (`code/demo.rs`): each server's name and its call's answer.
+#[cfg(debug_assertions)]
+pub(crate) fn demo(mode: &str) -> Vec<(String, String)> {
+    use winfer_core::cloud::{Facts, setup::mark};
+    let now = super::machines::now_ms();
+    let logins = || vec!["Claude: Personal".to_string(), "Codex: Work".into(), "Git: github.com as ann".into()];
+    let steps = ["Starting", "Waiting for the server to start", "Putting WinferOS on it", "Pairing it with winfer", "Sending your sign-ins"];
+    change(|all| {
+        let mut add = |p: Provider, name: &str, place: &str, price: &str, part: Option<usize>| {
+            let facts = Facts { place: place.into(), size: "4 cores · 8 GB · 160 GB disk".into(), price: price.into(), taxed: false };
+            let id = all.add(p, name, facts, logins(), false, None, now);
+            if let Some(part) = part {
+                let began = now - 94_000;
+                all.start(&id, began);
+                (0..=part).for_each(|i| all.step(&id, steps[i], began + [0, 6_000, 54_000, 85_000, 90_000][i]));
+            }
+            id
+        };
+        use Provider::{Hetzner, Vultr};
+        let ids = match mode {
+            "servers" => vec![add(Vultr, "vultr-fra", "Frankfurt", "$40.00", None), add(Vultr, "vultr-ams", "Amsterdam", "$40.00", Some(2))],
+            "servers-many" => vec![add(Vultr, "vultr-fra", "Frankfurt", "$40.00", Some(4)), add(Hetzner, "hetzner-nbg", "Nuremberg", "$11.50", Some(2)), add(Vultr, "vultr-ams", "Amsterdam", "$20.00", Some(1))],
+            _ => vec![add(Vultr, "vultr-fra", "Frankfurt", "$40.00", Some(4)), add(Hetzner, "hetzner-nbg", "Nuremberg", "€7.13", Some(4)), add(Vultr, "vultr-ams", "Amsterdam", "$40.00", Some(1))],
+        };
+        if mode != "servers" {
+            all.ready(&ids[0], "ssh agent@box".into(), None, now);
+        }
+        if mode == "servers-over" {
+            all.ready(&ids[1], "ssh agent@box".into(), Some(Trouble::Logins("Codex: Work didn't arrive.".into())), now);
+            all.failed(&ids[2], "The server doesn't take a login: connection refused.", now);
+        }
+        ids.iter().map(|id| (all.get(id).map(|s| s.name.clone()).unwrap_or_default(), format!("The user agreed.{}", mark(id)))).collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clock, is_cloud, of};
+    use crate::code::state::Item;
+    use serde_json::json;
+    use winfer_core::cloud::api::Provider;
+    use winfer_core::cloud::{Facts, setup};
+
+    #[test]
+    fn only_a_call_with_a_setup_is_a_card() {
+        assert!(is_cloud("winfer · cloud_servers") && is_cloud("mcp__winfer__cloud_servers") && is_cloud("cloud_servers") && !is_cloud("my_cloud_servers"));
+        assert_eq!((clock(7_900), clock(198_000)), ("0:07".into(), "3:18".into()));
+        let call = |action: &str, output: &str, ended: Option<u64>| Item::Tool { key: "k".into(), name: "winfer · cloud_servers".into(), title: String::new(), input: json!({ "action": action, "name": "box" }), output: output.into(), ok: ended.map(|_| true), diff: None, started: 1000, ended };
+        assert!(of(&call("create", "", None)).is_none());
+        let id = super::change(|s| s.add(Provider::Vultr, "box", Facts::default(), vec![], false, None, 1500));
+        assert_eq!(of(&call("create", "", None)).map(|s| s.id), Some(id.clone()));
+        assert!(of(&call("list", "", None)).is_none());
+        // Stopped before the user said anything.
+        assert!(of(&call("create", "", Some(2000))).is_none());
+        assert!(of(&call("create", &format!("Yes.{}", setup::mark(&id)), Some(2000))).is_some());
+    }
+}

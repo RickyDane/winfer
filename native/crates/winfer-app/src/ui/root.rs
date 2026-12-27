@@ -203,6 +203,8 @@ mod home_view;
 // Threads-first model & API consumed by sidebar (Phase 2) and focused thread / overview (Phase 3).
 #[path = "threads.rs"]
 pub mod threads;
+#[path = "server_card.rs"]
+pub(crate) mod server_card;
 #[path = "thread_view.rs"]
 pub(super) mod thread_view;
 #[path = "thread_overview.rs"]
@@ -1277,6 +1279,7 @@ impl Root {
             this.handle_setup_action(ev.clone(), window, cx);
         })
         .detach();
+        cx.subscribe_in(&view, window, |this, _, ev: &server_card::ServerCardEvent, window, cx| this.server_card_clicked(ev.clone(), window, cx)).detach();
         view
     }
 

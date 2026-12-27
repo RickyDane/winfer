@@ -42,8 +42,8 @@ pub(super) type Logo = LazyLock<Arc<Image>>;
 
 pub(super) static TEAMS: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/teams.svg")));
 
-static HETZNER: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/hetzner.svg")));
-static VULTR: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/vultr.svg")));
+pub(super) static HETZNER: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/hetzner.svg")));
+pub(super) static VULTR: Logo = LazyLock::new(|| logo_image(include_bytes!("../../assets/integrations/vultr.svg")));
 
 fn logo_image(svg: &[u8]) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.to_vec()))

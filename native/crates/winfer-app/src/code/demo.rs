@@ -211,6 +211,23 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             steps.push((300, Ev(json!({ "type": "text", "id": "ma2", "text": "Signing is the slow step; everything before it runs in parallel." }))));
             steps.push((200, Ev(json!({ "type": "turn_done" }))));
         }
+        // A server's setup as its card, in every state: `servers` (asked, under way), `servers-over`
+        // (ready, not everything arrived, failed) and `servers-many`.
+        "servers" | "servers-over" | "servers-many" => {
+            steps.truncate(2);
+            steps.push((100, Type("setup a medium sized, cost-efficient vultr machine\r")));
+            steps.push((100, Ev(json!({ "type": "turn_start" }))));
+            for (i, (name, mark)) in crate::ui::root::server_card::demo(mode).into_iter().enumerate() {
+                let id = format!("srv{i}");
+                if i > 0 && mode != "servers-many" {
+                    steps.push((50, Ev(json!({ "type": "text", "id": format!("st{i}"), "text": "I picked 4 cores and 8 GB in Frankfurt. The 2-core, 4 GB size would be $20." }))));
+                }
+                steps.push((50, Ev(json!({ "type": "tool_start", "id": id, "name": "winfer · cloud_servers", "title": "", "input": { "action": "create", "provider": "vultr", "name": name } }))));
+                steps.push((50, Ev(json!({ "type": "tool_end", "id": id, "ok": true, "output": mark }))));
+            }
+            steps.push((100, Ev(json!({ "type": "text", "id": "st", "text": "I'll tell you when it's ready." }))));
+            steps.push((100, Ev(json!({ "type": "turn_done" }))));
+        }
         "viz" => {
             steps.truncate(2);
             steps.push((300, Type("Show me how the build time splits up\r")));

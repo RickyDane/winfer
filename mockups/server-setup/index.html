@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Server setup in the chat</title>
+<style>
+  body { --b: var(--bg, #151517); --f: var(--fg, #ececee); --m: var(--muted, #9a9aa2); --a: var(--accent, #4f8cff);
+    --l: var(--border, #2a2a2e); --k: var(--card, #1c1c1f); --g: var(--good, #4cc38a); --w: var(--warn, #e5b454); --r: var(--bad, #f0616d);
+    --mo: var(--mono, ui-monospace, "SF Mono", Menlo, monospace);
+    margin: 0; background: var(--b); color: var(--f); font: 13px/1.5 var(--font, -apple-system, "Inter", "Helvetica Neue", sans-serif); -webkit-font-smoothing: antialiased; }
+  * { box-sizing: border-box; }
+  main { max-width: 800px; margin: 0 auto; padding: 24px 20px 40px; }
+  .cap { display: flex; align-items: center; gap: 10px; color: var(--m); font-size: 12px; margin: 36px 0 10px; }
+  .cap:first-child { margin-top: 0; }
+  .cap b { color: var(--f); font-weight: 600; }
+  .cap button { margin-left: auto; }
+  .me { width: fit-content; max-width: 80%; margin: 0 0 14px auto; padding: 9px 14px; border: 1px solid var(--l); border-radius: 12px; background: var(--k); }
+  .says { margin: 0 0 12px; }
+
+  .card { border: 1px solid var(--l); border-radius: 12px; background: var(--k); overflow: hidden; }
+  .head { display: flex; align-items: center; gap: 12px; padding: 14px 16px; }
+  .logo { width: 34px; height: 34px; flex: none; border-radius: 9px; display: grid; place-items: center; background: color-mix(in srgb, var(--f) 6%, transparent); }
+  .logo svg { width: 18px; height: 18px; display: block; }
+  .who { min-width: 0; flex: 1; }
+  .name { font-weight: 600; font-size: 14px; line-height: 1.35; }
+  .spec { color: var(--m); font-size: 12px; }
+  .right { text-align: right; flex: none; font-variant-numeric: tabular-nums; }
+  .right small { display: block; color: var(--m); font-size: 12px; }
+  .ok { color: var(--g); } .bad { color: var(--r); } .warn { color: var(--w); }
+
+  .rail { display: grid; grid-template-columns: .8fr 1fr 1.7fr .7fr 1fr; gap: 6px; padding: 2px 16px 0; }
+  .seg i { display: block; height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--f) 10%, transparent); overflow: hidden; position: relative; }
+  .seg span { display: block; margin-top: 7px; font-size: 12px; color: var(--m); white-space: nowrap; }
+  .seg.done i { background: var(--a); }
+  .seg.now span { color: var(--f); font-weight: 500; }
+  .seg.now i { background: color-mix(in srgb, var(--a) 25%, transparent); }
+  .seg.now i::after { content: ""; position: absolute; inset: 0; width: 45%; border-radius: 2px; background: var(--a); animation: run 1.5s cubic-bezier(.45,0,.55,1) infinite alternate; }
+  .seg.fail i { background: var(--r); } .seg.fail span { color: var(--r); font-weight: 500; }
+  @keyframes run { from { left: 0 } to { left: 55% } }
+
+  .foot { display: flex; align-items: center; gap: 8px; min-height: 46px; padding: 10px 16px; margin-top: 12px; border-top: 1px solid var(--l); color: var(--m); font-size: 12px; }
+  .foot .t { flex: 1; min-width: 0; }
+  .foot .t b { font-weight: 500; color: var(--f); }
+  .chev { border: 0; background: none; color: var(--m); font: inherit; cursor: pointer; padding: 3px 6px; border-radius: 6px; }
+  .chev:hover { color: var(--f); background: color-mix(in srgb, var(--f) 7%, transparent); }
+  .btn { font: 500 12px/1 var(--font, -apple-system, sans-serif); color: var(--f); background: none; border: 1px solid var(--l); border-radius: 7px; padding: 7px 11px; cursor: pointer; white-space: nowrap; }
+  .btn:hover { background: color-mix(in srgb, var(--f) 7%, transparent); }
+  .btn.main { background: var(--f); color: var(--b); border-color: var(--f); }
+  .btn.main:hover { opacity: .88; }
+  .btn.del { color: var(--r); }
+  :focus-visible { outline: 2px solid var(--a); outline-offset: 2px; }
+
+  .log { border-top: 1px solid var(--l); padding: 10px 16px 12px; font-size: 12px; }
+  .log div { display: flex; gap: 10px; padding: 3px 0; color: var(--m); }
+  .log div span:nth-child(2) { flex: 1; }
+  .log em { font-style: normal; font-variant-numeric: tabular-nums; }
+  .log .at { color: var(--f); }
+  .mark { width: 14px; flex: none; text-align: center; }
+
+  .facts { display: grid; grid-template-columns: auto 1fr; gap: 5px 18px; padding: 0 16px 2px 62px; font-size: 12px; margin: 0; }
+  .facts dt { color: var(--m); } .facts dd { margin: 0; }
+  .note { padding: 0 16px 2px 62px; font-size: 13px; }
+
+  .row { display: flex; align-items: center; gap: 12px; padding: 12px 16px; }
+  .row + .row { border-top: 1px solid var(--l); }
+  .row .logo { width: 28px; height: 28px; border-radius: 7px; } .row .logo svg { width: 15px; height: 15px; }
+  .row .who { flex: 0 0 170px; }
+  .mini { flex: 1; min-width: 0; }
+  .mini .rail { padding: 0; gap: 4px; } .mini .seg span { display: none; }
+  .mini p { margin: 6px 0 0; font-size: 12px; color: var(--m); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .right { width: 74px; }
+  .sum { padding: 11px 16px; border-bottom: 1px solid var(--l); display: flex; justify-content: space-between; font-weight: 600; }
+  .sum span { font-weight: 400; color: var(--m); }
+  @media (max-width: 560px) { .row { flex-wrap: wrap; } .row .who { flex: 1; } .mini { order: 3; flex-basis: 100%; } .foot { flex-wrap: wrap; } .foot .t { flex-basis: 100%; } .facts, .note { padding-left: 16px; } .seg span { font-size: 11px; overflow: hidden; text-overflow: ellipsis; } }
+  @media (prefers-reduced-motion: reduce) { .seg.now i::after { animation: none; width: 50%; } }
+</style>
+<main id="app"></main>
+<script>
+const LOGO = {
+  vultr: '<svg viewBox="0 0 24 24"><path fill="#007BFC" d="M8.36 2.172A1.194 1.194 0 0 0 7.348 1.6H1.2A1.2 1.2 0 0 0 0 2.8a1.211 1.211 0 0 0 .182.64l11.6 18.4a1.206 1.206 0 0 0 2.035 0l3.075-4.874a1.229 1.229 0 0 0 .182-.64 1.211 1.211 0 0 0-.182-.642zm10.349 8.68a1.206 1.206 0 0 0 2.035 0L21.8 9.178l2.017-3.2a1.211 1.211 0 0 0 .183-.64 1.229 1.229 0 0 0-.183-.64l-1.6-2.526a1.206 1.206 0 0 0-1.016-.571h-6.148a1.2 1.2 0 0 0-1.201 1.2 1.143 1.143 0 0 0 .188.64z"/></svg>',
+  hetzner: '<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="3" fill="#D50C2D"/><path fill="#fff" d="M4.602 4.025h2.244c.509 0 .716.215.716.717v5.64h8.883v-5.64c0-.509.215-.717.717-.717h2.229c.5 0 .71.23.724.717v14.516c0 .509-.215.717-.717.717h-2.23c-.51 0-.717-.215-.717-.717v-5.735H7.562v5.735c0 .516-.215.717-.716.717H4.602c-.51 0-.717-.208-.717-.717V4.742c0-.509.207-.717.717-.717z"/></svg>' };
+// The parts of a setup: [label, what winfer says while in it, seconds in this mockup]
+const PARTS = [["Order", "Ordering the server", 6], ["Start", "Waiting for the server to start", 48], ["WinferOS", "Putting WinferOS on it", 96], ["Pair", "Pairing", 9], ["Sign-ins", "Sending your sign-ins", 24]];
+const clock = s => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+const rail = (now, failed) => `<div class="rail">${PARTS.map((p, i) => `<div class="seg ${i < now ? "done" : i > now ? "" : failed ? "fail" : "now"}"><i></i><span>${p[0]}</span></div>`).join("")}</div>`;
+const head = (p, name, spec, a, b, cls = "") => `<div class="head"><div class="logo">${LOGO[p]}</div><div class="who"><div class="name">${name}</div><div class="spec">${spec}</div></div><div class="right"><span class="${cls}">${a}</span><small>${b}</small></div></div>`;
+const V = ["vultr", "vultr-fra", "Frankfurt · 4 cores · 8 GB · 160 GB disk"];
+const cap = (b, t, x = "") => `<div class="cap"><span><b>${b}</b> ${t}</span>${x}</div>`;
+const mini = (p, name, place, now, text, right, cls = "") => `<div class="row"><div class="logo">${LOGO[p]}</div><div class="who"><div class="name">${name}</div><div class="spec">${place}</div></div><div class="mini">${rail(now)}<p>${text}</p></div><div class="right ${cls}">${right}</div></div>`;
+
+document.getElementById("app").innerHTML =
+  cap("While it's set up.", "Plays 12 times faster than real.", '<button class="btn" id="again">Play again</button>') +
+  `<div class="me">setup a medium sized, cost-efficient vultr machine</div>
+   <p class="says">I picked 4 cores and 8 GB in Frankfurt. The 2-core, 4 GB size would be $20.</p><div class="card" id="live"></div>` +
+  cap("Before it's ordered.", "Takes the place of the system dialog.") +
+  `<div class="card">${head(...V, "$40/month", "plus tax")}
+    <dl class="facts"><dt>Gets</dt><dd>WinferOS, paired with this winfer</dd><dt>Sign-ins</dt><dd>Claude Code, Codex, GitHub</dd><dt>Billing</dt><dd>By the hour until you delete it</dd></dl>
+    <div class="foot"><span class="t"></span><button class="btn">Cancel</button><button class="btn main">Order for $40/month</button></div></div>` +
+  cap("Ready, but a sign-in didn't arrive.", "") +
+  `<div class="card">${head(...V, "Ready", "in 3:18", "ok")}
+    <div class="note"><span class="warn">Codex isn't signed in there.</span> Claude Code and GitHub are.</div>
+    <div class="foot"><span class="t">$40/month until you delete it</span><button class="btn">Send again</button><button class="btn main">Open workspace</button></div></div>` +
+  cap("It didn't work.", "Says that it costs money, and what to do.") +
+  `<div class="card">${head(...V, "Not ready", "stopped at 1:52", "bad")}${rail(1, true)}
+    <div class="foot"><span class="t"><b>The server doesn't take a login.</b> It's there and costs $40/month.</span><button class="btn del">Delete server</button><button class="btn main">Set up again</button></div></div>` +
+  cap("Several at once.", "One card, a line for each.") +
+  `<div class="card"><div class="sum">3 servers <span>$71.50/month</span></div>
+    ${mini("vultr", "vultr-fra", "Frankfurt", 5, "Paired and signed in", "Ready", "ok")}
+    ${mini("hetzner", "hetzner-nbg", "Nuremberg", 2, "Putting WinferOS on it", "1:34")}
+    ${mini("vultr", "vultr-ams", "Amsterdam", 1, "Waiting for the server to start", "0:21")}</div>`;
+
+const live = document.getElementById("live"), total = PARTS.reduce((n, p) => n + p[2], 0);
+let open = false, from = 0, shown = "";
+function draw() {
+  const t = Math.min(total, (performance.now() - from) / 1000 * 12);
+  let now = 0, start = 0;
+  while (now < PARTS.length && t >= start + PARTS[now][2]) start += PARTS[now++][2];
+  const over = now === PARTS.length, key = now + "/" + open;
+  if (key !== shown) {
+    shown = key;
+    let sum = 0;
+    const log = `<div class="log">${PARTS.map((p, i) => { sum += p[2]; return `<div class="${i === now ? "at" : ""}"><span class="mark ${i < now ? "ok" : ""}">${i < now ? "✓" : i === now ? "›" : "·"}</span><span>${p[1]}</span><em>${i < now ? p[2] + " s" : ""}</em></div>`; }).join("")}</div>`;
+    const more = `<button class="chev" id="more" aria-expanded="${open}">${open ? "Hide steps" : "Show steps"}</button>`;
+    live.innerHTML = over
+      ? head(...V, "Ready", "in " + clock(total), "ok") + `<dl class="facts"><dt>Paired</dt><dd>with this winfer</dd><dt>Signed in</dt><dd>Claude Code, Codex, GitHub</dd></dl><div class="foot"><span class="t">$40/month until you delete it</span>${more}<button class="btn">Copy SSH command</button><button class="btn main">Open workspace</button></div>` + (open ? log : "")
+      : head(...V, '<span id="clock"></span>', "$40/month") + rail(now) + `<div class="foot"><span class="t"><b>${PARTS[now][1]}</b> · usually ready after 3 minutes</span>${more}</div>` + (open ? log : "");
+    document.getElementById("more").onclick = () => { open = !open; draw(); };
+  }
+  const c = document.getElementById("clock");
+  if (c) c.textContent = clock(t);
+  if (!over) requestAnimationFrame(draw);
+}
+const play = () => { from = performance.now(); shown = ""; draw(); };
+document.getElementById("again").onclick = play;
+play();
+</script>
+</html>
