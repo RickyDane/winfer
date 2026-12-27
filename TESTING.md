@@ -1,7 +1,7 @@
 # winfer — manual test checklist
 
-Release build: `src-tauri/target/release/bundle/macos/winfer.app` (or the `.dmg` next to it).
-The build is unsigned (ad-hoc). App data lives in `~/Library/Application Support/dev.winfer.app/`.
+Release build: `native/scripts/bundle-macos.sh` puts `winfer.app` and its `.dmg` into `native/target/bundle` (signed ad hoc,
+unless `WINFER_SIGN_IDENTITY` is set). App data lives in `~/Library/Application Support/dev.winfer.native/`.
 
 Tick what works; note anything that doesn't (what you did, what you expected, what happened).
 

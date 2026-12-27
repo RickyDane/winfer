@@ -253,10 +253,10 @@ fn peers_that_couldnt_be_read_are_kept_and_read_again() {
     let names = |peers: Vec<Peer>| peers.into_iter().map(|p| p.name).collect::<Vec<_>>();
     persist().save_peers(&mut persist().config(), &[Peer::from_paired(&paired("old"), 7)]).unwrap();
 
-    // A folder in its place can't be read, like a keychain the user said no to.
+    // What isn't text can't be read, like a keychain the user said no to.
     let away = dir.join("away.json");
     std::fs::rename(&file, &away).unwrap();
-    std::fs::create_dir(&file).unwrap();
+    std::fs::write(&file, [0xff]).unwrap();
     let connect = Connect::new(persist(), Kind::Desktop, Arc::new(|_| {}));
     connect.start();
     assert!(connect.status().unread.is_some() && connect.peers().is_empty());
@@ -264,7 +264,7 @@ fn peers_that_couldnt_be_read_are_kept_and_read_again() {
     connect.add_peer(paired("new"), None);
     assert!(persist().config().has_peers);
 
-    std::fs::remove_dir(&file).unwrap();
+    // In one step: the new peer is being saved in the background, which mustn't find no file at all.
     std::fs::rename(&away, &file).unwrap();
     connect.read_again().unwrap();
     assert_eq!((names(connect.peers()), connect.unread()), (vec!["old".to_string(), "new".into()], None));

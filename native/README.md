@@ -1,31 +1,35 @@
 # winfer native
 
-The GPUI build of winfer. It stands beside the Tauri app in `../src-tauri` and doesn't change it.
+winfer itself: the app, built with Rust and GPUI, and `winferd`, which runs agents on servers. The Tauri app it
+replaced is no longer built; its backend in `../src-tauri/src` is still part of this one.
 
 ```sh
 cargo run -p winfer-app --bin winfer-native
 cargo test -p winfer-app
-cargo test -p winfer-backend   # the Tauri app's own backend tests, run through the shim
+cargo test -p winfer-core -p winfer-connect -p winferd
+cargo test -p winfer-backend   # the shared backend's own tests, run through the shim
 ```
 
-## How it reuses the Tauri app
+## The crates
 
 - `crates/winfer-backend` compiles `../src-tauri/src/*` by `#[path]`, unchanged. Only `lib.rs`, `menu.rs` and
   `undock.rs` are left out.
 - `crates/tauri*` are small stand-ins for the Tauri APIs those modules use. Events and channels end at closures the
   GPUI app registers (`AppHandle::listen_any`, `Channel::new`).
-- `crates/winfer-app` is the UI and the logic that lived in TypeScript.
-- Data lives in `dev.winfer.native`, apart from the Tauri app's `dev.winfer.app`. The saved snapshot has the same JSON.
-  Exceptions, hard-coded in the shared backend: accounts (`accounts.rs`) and harness settings (`harness/config.rs`) are
-  shared with the Tauri app, and `browser.log` is written to its folder.
+- `crates/winfer-core` is the state and logic without a UI, for the app and `winferd`; also WinferOS (`winfer_os.rs`),
+  servers at Hetzner, Vultr and instabox (`cloud/`), git logins and Teams.
+- `crates/winfer-app` is the UI.
+- `crates/winferd` runs agents on servers and pairs with desktops. `crates/winfer-connect` is the encrypted link between
+  machines ([protocol](../docs/connect/protocol.md)).
+- `crates/winfer-cef` shows the browser panel's pages as native views: CEF on macOS, WebView2 on Windows. Linux shows a
+  headless Chromium's picture.
+- `crates/winfer-desktop-helper` is the Mac app that holds Jarvis's permissions.
+- Data lives in `dev.winfer.native`. Accounts (`accounts.rs`), harness settings (`harness/config.rs`) and `browser.log`
+  are in the Tauri app's folder, `dev.winfer.app`: hard-coded in the shared backend.
 
-Decisions: plugins will run in an embedded wry webview (they are DOM and JS); voice will use native WebRTC.
+Plugins run in an embedded wry webview, as they are DOM and JS.
 
-## Status
-
-Not feature complete. `src/**` paths below are the Tauri frontend still to port.
-
-Done:
+## What there is
 
 - [x] Backend through the shim; agent subcommands (`mcp-stdio`, `mcp-filter`, `hook`, `statusline`, `code`)
 - [x] Workspace state and snapshot persistence, layout tree, presets, overview sync
@@ -73,6 +77,10 @@ Done:
   `list_reviews`/`review_action`, `machine_usage`, `update_server`, `pair_machine`, `install_winfer_os`,
   `list_sign_ins`/`push_sign_in`, `push_git_login`;
   a server's own agents reach paired machines the same way)
+- [x] WinferOS from a chat (`/os`), the command palette and `install_winfer_os`; servers for agents at Hetzner, Vultr and instabox
+  (Settings → Integrations, `cloud_servers`), set up, paired and signed in, each on its WinferOS channel
+- [x] Microsoft Teams (Settings → Integrations): messages that need the user, with drafts they send themselves
+- [x] iOS Simulators in the device mirror, on a Mac
 - [x] Android mirror: live H.264 (openh264) with screenshot fallback, tap, swipe, scroll, keys, emulator start
 - [x] Limit handoff ("Continue in …"); banked resets (Codex: listed and redeemed from the usage popover and Limits page; Claude: opens Claude Code's `/limit-reset`)
 - [x] Settings → Voice (with native microphone test), AI, winfer code, Mobile, Plugins, Skills
@@ -88,8 +96,10 @@ Partial:
 
 - [ ] Live voice on a ChatGPT plan (needs WebRTC; the API-key path works)
 
-Not started, roughly in priority order:
+Not started:
 
+- [ ] A native browser view on Linux
+- [ ] Installing WinferOS and ordering servers from Windows
 - [ ] A Linux installer (it ships as a `.tar.gz` of the binary); Windows code signing
 
 ## Packaging
@@ -106,10 +116,9 @@ On macOS, `WINFER_SIGN_IDENTITY` signs with a Developer ID and the hardened runt
 and staples (see the script); otherwise the app is ad-hoc signed.
 
 `.github/workflows/native.yml` runs the tests on macOS, Linux and Windows. Releases come from `release.yml`: every Nebula
-(`vX.Y.Z-N`) and stable (`vX.Y.Z`) build of the Tauri app also bundles the native app of the same version into the
-same release (`native-bundle`), with the version stamped into `Cargo.toml`. `native-updater-json` signs the update
-bundles with the Tauri app's updater key and writes `latest-native.json`, the native app's feed, next to the Tauri
-app's `latest.json`: on the release itself (stable apps read the latest release's) and on the `nebula-channel` release
+(`vX.Y.Z-N`) and stable (`vX.Y.Z`) release has the app's bundles (`native-bundle`), with the version stamped into
+`Cargo.toml`, and `winferd` for Linux and macOS. `native-updater-json` signs the update bundles and writes the update feed
+`latest-native.json`: on the release itself (stable apps read the latest release's) and on the `nebula-channel` release
 (Nebula apps). `src/updates.rs` checks the channel's feed, verifies the bundle against `plugins.updater.pubkey` in
 `src-tauri/tauri.conf.json`, moves it in place of the running app (the `.app` on macOS, the executable elsewhere; it
 needs write access to that folder) and relaunches; the new copy waits for the old one to quit. On Windows, installed

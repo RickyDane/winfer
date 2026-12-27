@@ -57,6 +57,8 @@ where you merge it with one click.
 
 ## ✨ Features
 
+🌌 marks what's in the [Nebula channel](#-stable-or-nebula) now and comes to everyone with the next stable release.
+
 ### 🏠 Home: one place for everything that's going on
 
 Tell **Home** what you want in plain words — *"add CSV export in web, fix the flaky login test in api,
@@ -68,12 +70,13 @@ you posted. Tasks that need you jump to the top of the sidebar.
   <img src="docs/screenshots/home.png" alt="Home: three tasks started from one message, one needs a decision, one ready to merge">
 </p>
 
-### 💬 winfer code, and every agent CLI you already use
+### 💬 WinferCode, and every agent CLI you already use
 
 winfer's own chat pane runs Claude, Codex, local and other models with markdown, tool rows and
 diffs, plans, approvals and questions you answer inline, a live sub-agent tree, `@` files,
-attachments and dictation. Prefer a terminal? Claude Code, Codex, OpenCode, Antigravity, Grok,
-Cursor and pi run in GPU-rendered terminal panes right next to it.
+attachments and dictation. Prefer a terminal? Claude Code, Codex, OpenCode, Antigravity, Grok Build,
+Cursor, Pi and Muse Code run in GPU-rendered terminal panes right next to it. 🌌 A Claude Code, Codex or
+Antigravity session can move into WinferCode from its menu and go on there.
 
 <p align="center">
   <img src="docs/screenshots/light.png" alt="A chat pane asking to run a command, next to the browser panel, in the light theme">
@@ -83,8 +86,8 @@ Cursor and pi run in GPU-rendered terminal panes right next to it.
 
 The side panel has a real Chromium. Agents open your app, click through it and take screenshots
 through Playwright MCP; pick an element with the crosshair to hand it to an agent, or send console
-errors with one click. Next to it: an **Android mirror** (phone or emulator over adb), a **terminal**
-and a **file viewer** for markdown, code, images and PDFs.
+errors with one click. Next to it: a **device mirror** (Android phones and emulators over adb, iOS
+Simulators on a Mac), a **terminal** and a **file viewer** for markdown, code, images and PDFs.
 
 <table>
   <tr>
@@ -126,12 +129,17 @@ with **Continue in …** (same worktree, with the task and its progress).
 
 - 🎙️ **Live voice.** Press <kbd>⌘</kbd> <kbd>⌥</kbd> <kbd>V</kbd> and talk: *"open two Claude panes and ask them
   to fix the login bug"*, *"what is Codex doing?"*, *"open the dev server and click Settings"*.
-- 🔗 **Winfer Connect.** Pair your machines and servers (end-to-end encrypted, direct on the LAN):
-  see their sessions in your sidebar, start agents there and get their notifications.
-- 📱 **Mobile.** Follow your threads, answer questions and approve from your phone.
+- 🔗 **WinferConnect.** Pair your machines and servers (end-to-end encrypted, direct on the LAN):
+  see their sessions in your sidebar, start agents there and get their notifications. 🌌 Update winfer,
+  WinferOS and the agents on all of them from here, and share your git logins with them.
+- ☁️ **Cloud servers.** 🌌 Order a server for agents at Hetzner, Vultr or instabox, see [WinferOS](#-winferos-a-machine-for-your-agents).
+- 💼 **Microsoft Teams.** 🌌 Hear about messages that need you, with a reply drafted by an agent. You send it.
+- 📝 **Transcripts.** 🌌 Have a meeting or a monologue written down on your computer, then get a summary or
+  start threads from it. Only the text is kept, never the sound.
+- 📱 **Mobile.** Follow your threads, start new ones, answer questions and approve from your phone's browser.
 - 🏁 **Orchestration.** Race agents on the same task, A/B test models, broadcast a prompt to many panes, save recipes.
 - 🌳 **Worktrees and branches** in the sidebar with their age and merge state; start an agent on any branch.
-- 🧩 **Plugins** from the store in Settings → Plugins: Knowledge graph, Harness Bench, Databases, Task Board,
+- 🧩 **Plugins** from the store in Settings → Plugins: Knowledge Base, winfer bench, Databases, Cosmos DB, Task Board,
   Prompt Library, Secrets, Telegram, Screen Recorder and more — or [write your own](docs/plugins/README.md).
 - ⌨️ **Every shortcut can be changed**; command palette, themes, resizable everything.
 
@@ -153,11 +161,24 @@ Settings → WinferConnect, then:
 curl -fsSL https://winfer.danehub.com/install.sh | sh -s -- --pair '<pair link>'
 ```
 
+### 💻 WinferOS: a machine for your agents
+
 **[WinferOS](https://github.com/RickyDane/WinferOS)** gives agents a whole machine of their own: a VM on
-your Mac, or a Debian 13 server. Type `/os install` in a winfer code chat (`/os install user@server` for a
-server), or ask an agent to do it; the machine then shows up under Settings → WinferConnect.
-No server yet? Connect **Hetzner**, **Vultr** or **instabox** under Settings → Integrations and ask an agent for one: you see the
-price and agree, and it comes set up, paired and signed in with your Claude, Codex and git logins.
+your Mac, or a Debian 13 server. Its own installer works with every winfer; this is what the app does for you:
+
+- 🌌 **Install it from a chat.** Type `/os install` in a WinferCode chat (`/os install user@server` for a server),
+  or ask an agent to do it. The machine then shows up under Settings → WinferConnect. Not from Windows yet.
+- 🌌 **Order a server.** Connect **Hetzner**, **Vultr** or **instabox** under Settings → Integrations, then order one
+  there or ask an agent for it. You see the price first and have to agree. It comes with WinferOS (Stable or Nebula, as you
+  choose), paired and signed in with your Claude, Codex and git logins. You set how many servers each provider may have.
+
+| | Starts from | Costs |
+| --- | --- | --- |
+| Hetzner | Debian 13, made into WinferOS | until you delete the server, also while it's off |
+| Vultr | WinferOS's own image | until you delete the server, also while it's off |
+| instabox | WinferOS's own image | while it runs, or nothing on the free plan; it can pause when idle |
+
+### 🌌 Stable or Nebula
 
 > [!TIP]
 > **Nebula channel** — every change on `main` ships right away as a pre-release (`vX.Y.Z-N`). Pick your
@@ -198,16 +219,16 @@ cargo run -p winfer-app --bin winfer-native   # run the app
 cargo test -p winfer-app                      # tests
 ```
 
-On macOS the browser panel shows pages as native views of an embedded Chromium (CEF), which only an
-app bundle can have:
+The browser panel shows pages as native views: WebView2 on Windows, and on macOS an embedded Chromium (CEF),
+which only an app bundle can have:
 
 ```sh
 brew install cmake ninja                # CEF's wrapper needs them
 cd native && scripts/dev-app-macos.sh   # a debug bundle; downloads CEF once, checked by hash
 ```
 
-Without it (and on Windows, Linux and other machines' workspaces) pages come as a picture of a
-headless Chromium. Packaging, the update feed and all development aids are described in
+Without it, on Linux and in other machines' workspaces, pages come as a live picture of a headless
+Chromium. Packaging, the update feed and all development aids are described in
 [native/README.md](native/README.md); the manual test checklist is in [TESTING.md](TESTING.md).
 
 The screenshots above come from the debug build's demo modes, with throwaway data and scripted
