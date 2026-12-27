@@ -142,14 +142,17 @@ impl Root {
     pub(super) fn page_integrations(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let open = self.page_tab(PAGE, LIST);
         if let Some(i) = INTEGRATIONS.iter().find(|i| i.id == open) {
-            let back = button(c, "integrations-back", Some(IconName::ArrowLeft), "All integrations", Look::Ghost, true)
-                .on_click(cx.listener(|this, _, _, cx| this.set_page_tab(PAGE, LIST, cx)));
+            // A page of its own below the integration's: a server.
+            let below = self.cloud_page_name(i.id);
+            let deeper = below.is_some();
+            let back = button(c, "integrations-back", Some(IconName::ArrowLeft), if deeper { i.label } else { "All integrations" }, Look::Ghost, true)
+                .on_click(cx.listener(move |this, _, _, cx| if deeper { this.leave_cloud_page(cx); } else { this.set_page_tab(PAGE, LIST, cx) }));
             // The button's own padding would push its text off the page's left edge.
             let head = div().mt(SP_3).ml(px(-10.0)).flex().items_center().gap(SP_3).text_size(T_MD)
                 .child(back)
                 .child(div().text_color(c.subtle).child("/"))
-                .child(logo(i.logo, 18.0))
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(i.label));
+                .when(!deeper, |d| d.child(logo(i.logo, 18.0)))
+                .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(below.unwrap_or_else(|| i.label.into())));
             return div().child(head).child((i.page)(self, c, cx));
         }
         let mut list = rows(c);

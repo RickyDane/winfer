@@ -11,7 +11,8 @@ pub mod api;
 pub mod setup;
 
 use crate::reminders::write_json;
-use crate::winfer_os::{self, Installed, Machine};
+use crate::version::Channel;
+use crate::winfer_os::{self, Installed, Machine, own_channel};
 use api::{Api, Found, Gate, Image, NewServer, Offers, Pauses, Provider};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -47,9 +48,19 @@ struct Known {
     price: String,
     /// Where it is, in words.
     place: String,
+    /// Its size, in words.
+    size: String,
     /// WinferOS is on it.
     ready: bool,
     peer: Option<String>,
+    /// The channel its WinferOS comes from; empty: this winfer's.
+    channel: String,
+}
+
+impl Known {
+    fn channel(&self) -> Channel {
+        Channel::parse(&self.channel).unwrap_or_else(own_channel)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -74,6 +85,33 @@ pub struct Server {
     pub price: String,
     /// WinferOS is on it; else its setup didn't finish.
     pub ready: bool,
+    /// The channel its WinferOS comes from.
+    pub channel: Channel,
+}
+
+/// A channel's newest WinferOS.
+#[derive(Clone, Debug, PartialEq)]
+pub struct System {
+    pub channel: Channel,
+    /// "2.1-5"; None if that couldn't be found out.
+    pub version: Option<String>,
+    /// It has no disk image, which the provider's servers start from.
+    pub no_image: bool,
+}
+
+/// The one a server gets if nobody chooses: this winfer's channel, where it can be had.
+pub fn usual_system(all: &[System]) -> Option<&System> {
+    all.iter().find(|s| s.channel == own_channel() && !s.no_image).or_else(|| all.iter().find(|s| !s.no_image))
+}
+
+/// What's asked for; the rest is up to winfer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wish<'a> {
+    pub size: Option<&'a str>,
+    pub place: Option<&'a str>,
+    /// When it's idle, where that can be chosen.
+    pub pause: bool,
+    pub channel: Option<Channel>,
 }
 
 /// What the user said yes to.
@@ -87,6 +125,8 @@ pub struct Order {
     pub monthly: f64,
     /// It pauses when idle.
     pub pause: bool,
+    /// Where its WinferOS comes from.
+    pub channel: Channel,
 }
 
 /// An order in the user's words.
@@ -243,13 +283,23 @@ impl Cloud {
         self.config.lock().servers.iter().any(|k| k.provider == provider && k.name == name)
     }
 
+    /// The channel a paired machine's WinferOS was ordered from, if it's a server from here: it stays there.
+    pub fn os_channel(&self, peer: &str) -> Option<Channel> {
+        self.config.lock().servers.iter().find(|k| k.peer.as_deref() == Some(peer)).and_then(|k| Channel::parse(&k.channel))
+    }
+
+    fn channel_of(&self, p: Provider, name: &str) -> Channel {
+        self.config.lock().servers.iter().find(|k| k.provider == p.id() && k.name == name).map_or_else(own_channel, Known::channel)
+    }
+
     /// The servers this winfer made there. Blocks.
     pub fn servers(&self, p: Provider) -> Result<Vec<Server>, String> {
         let found = self.api(p)?.servers()?;
         let config = self.config.lock();
         Ok(found.into_iter().map(|f| {
             let known = config.servers.iter().find(|k| k.provider == p.id() && k.name == f.name).cloned().unwrap_or_default();
-            Server { provider: p, id: f.id, name: f.name, ip: f.ip, running: f.running, size: f.size, place: if known.place.is_empty() { f.place } else { known.place }, price: known.price, ready: known.ready }
+            let channel = known.channel();
+            Server { provider: p, id: f.id, name: f.name, ip: f.ip, running: f.running, size: if known.size.is_empty() { f.size } else { known.size.clone() }, place: if known.place.is_empty() { f.place } else { known.place }, channel, price: known.price, ready: known.ready }
         }).collect())
     }
 
@@ -274,11 +324,11 @@ impl Cloud {
     /// The order as it would go out, with its price: for the question to the user, and checked again
     /// before it's placed. Blocks.
     pub fn quote(&self, p: Provider, name: &str, size: Option<&str>, place: Option<&str>) -> Result<(Order, String), String> {
-        self.quote_facts(p, name, size, place, false).map(|(order, about, _)| (order, about))
+        self.quote_facts(p, name, Wish { size, place, ..Wish::default() }).map(|(order, about, _)| (order, about))
     }
 
-    /// The same, with what a card shows of it. `pause`: when it's idle, where that can be chosen.
-    pub fn quote_facts(&self, p: Provider, name: &str, size: Option<&str>, place: Option<&str>, pause: bool) -> Result<(Order, String, Facts), String> {
+    /// The same, with what a card shows of it.
+    pub fn quote_facts(&self, p: Provider, name: &str, wish: Wish) -> Result<(Order, String, Facts), String> {
         let name = name.trim().to_ascii_lowercase();
         if name.is_empty() {
             return Err("Give the server a name.".into());
@@ -288,7 +338,7 @@ impl Cloud {
             return Err("A server's name can't end with a dash.".into());
         }
         // Meanwhile, as it's asked elsewhere.
-        let os = std::thread::spawn(self.newest_os());
+        let systems = std::thread::spawn(self.systems(p));
         let servers = self.all_servers()?;
         let limit = self.limit();
         if servers.len() >= limit as usize {
@@ -298,11 +348,11 @@ impl Cloud {
             return Err(format!("There's a machine named {name} already."));
         }
         let offers = self.offers(p)?;
-        let size = match size {
+        let size = match wish.size {
             Some(s) => s.to_string(),
             None => offers.usual().ok_or(format!("{} has no server for that right now.", p.name()))?.0.id.clone(),
         };
-        let place = match place {
+        let place = match wish.place {
             Some(l) => l.to_string(),
             None => {
                 let s = offers.sizes.iter().find(|s| s.id == size).ok_or(format!("There's no size “{size}”."))?;
@@ -311,11 +361,21 @@ impl Cloud {
         };
         let (s, l, price) = offers.find(&size, &place)?;
         let text = offers.price_text(price);
-        let first = p == Provider::Vultr && self.api(p)?.images().is_ok_and(|all| !all.iter().any(|i| i.ready));
-        let wait = if first { " Before the order, Vultr has to fetch WinferOS's image, once for all servers: that usually takes a minute or two and costs next to nothing." } else { "" };
+        let systems = systems.join().map_err(|_| "winfer couldn't look WinferOS up.")?;
+        let os = match wish.channel {
+            Some(c) => systems.iter().find(|s| s.channel == c),
+            None => usual_system(&systems),
+        };
+        let os = os.ok_or("There's no WinferOS to be had right now.")?.clone();
+        if os.no_image {
+            return Err(format!("WinferOS {} ({}) has no disk image, which servers at {} start from. Choose the other channel.", os.version.unwrap_or_default(), os.channel.id(), p.name()));
+        }
+        let channel = os.channel;
+        let first = p == Provider::Vultr && self.api(p)?.images().is_ok_and(|all| !all.iter().any(|i| i.ready && Channel::of_version(&i.version) == channel));
+        let wait = if first { " Before the order, Vultr has to fetch WinferOS's image, once for all servers of that channel: that usually takes a minute or two and costs next to nothing." } else { "" };
         let pause = match offers.pauses {
             Pauses::Never => false,
-            Pauses::Choice => pause,
+            Pauses::Choice => wish.pause,
             Pauses::Always => true,
         };
         let idle = if pause { " It pauses after 30 idle minutes, and is offline then until somebody wakes it." } else { "" };
@@ -326,60 +386,76 @@ impl Cloud {
         };
         // Nobody can choose or tell where instabox puts it.
         let shown = if p == Provider::Instabox { String::new() } else { l.label.clone() };
-        let facts = Facts { place: shown, size: s.label(), price: offers.money(price.monthly, 2), taxed: offers.taxed, os: os.join().ok().flatten(), pauses: pause };
-        Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly, pause }, about, facts))
+        let facts = Facts { place: shown, size: s.label(), price: offers.money(price.monthly, 2), taxed: offers.taxed, os: os.version, pauses: pause };
+        let about = format!("{about} It gets WinferOS{} from the {} channel.", facts.os.as_ref().map(|v| format!(" {v}")).unwrap_or_default(), if channel == Channel::Stable { "Stable" } else { "Nebula" });
+        Ok((Order { provider: p, name, size: s.id.clone(), place: l.id.clone(), monthly: price.monthly, pause, channel }, about, facts))
     }
 
     /// Orders the server, puts WinferOS on it and pairs it. Blocks for two to four minutes; others
     /// can be made meanwhile.
     pub fn create(&self, order: &Order, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
         let _working = self.work_on(&order.name)?;
-        let image = self.image(order.provider, step)?;
+        let image = self.image(order.provider, order.channel, step)?;
         self.place(order, image.as_ref(), step)?;
         // For the next server; this one gets the newest WinferOS from the installer.
-        let _ = self.fetch_newest(order.provider);
+        let _ = self.fetch_newest(order.provider, order.channel);
         self.set_up_now(order.provider, &order.name, step).map_err(|e| {
             format!("{e} The server {} is there{}: set it up again or delete it in Settings → Integrations → {}.", order.name, if order.monthly == 0.0 { "" } else { " and costs money" }, order.provider.name())
         })
     }
 
-    /// Looks up the newest WinferOS on this winfer's channel, which every setup ends with, whichever
-    /// image the server starts from. Blocks when called.
-    pub fn newest_os(&self) -> impl FnOnce() -> Option<String> + Send + 'static {
+    /// The channel's newest WinferOS. Blocks.
+    pub fn newest_os(&self, channel: Channel) -> Option<String> {
+        crate::os_update::newest(channel).ok()
+    }
+
+    /// Looks up each channel's newest WinferOS, which every setup ends with, whichever image the server
+    /// starts from. Blocks when called.
+    pub fn systems(&self, p: Provider) -> impl FnOnce() -> [System; 2] + Send + 'static {
         #[cfg(test)]
         let test = self.base.is_some();
         #[cfg(not(test))]
         let test = false;
-        move || if test { Some("2.1-5".into()) } else { crate::os_update::newest(crate::winfer_os::own_channel()).ok() }
+        let look = move |channel| {
+            let version = match channel {
+                Channel::Stable if test => Some("2.0".to_string()),
+                Channel::Nebula if test => Some("2.1-5".to_string()),
+                _ => crate::os_update::newest(channel).ok(),
+            };
+            let missing = |v: &str| if test { v == "2.0" } else { matches!(find_image(v), Err(ureq::Error::StatusCode(404))) };
+            System { channel, no_image: p != Provider::Hetzner && version.as_deref().is_some_and(missing), version }
+        };
+        move || {
+            let nebula = std::thread::spawn(move || look(Channel::Nebula));
+            [look(Channel::Stable), nebula.join().unwrap_or(System { channel: Channel::Nebula, version: None, no_image: false })]
+        }
     }
 
-    /// The newest WinferOS on this winfer's channel and where its image is: the address GitHub leads to
+    /// The channel's newest WinferOS and where its image is: the address GitHub leads to
     /// (good for less than an hour), as Vultr doesn't follow it there.
-    fn release(&self) -> Result<(String, String), String> {
+    fn release(&self, channel: Channel) -> Result<(String, String), String> {
         #[cfg(test)]
         if self.base.is_some() {
             return Ok(("2.1-5".into(), "https://github.com/image.raw".into()));
         }
-        let version = crate::os_update::newest(crate::winfer_os::own_channel())?;
-        let url = crate::winfer_os::image(&version);
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
-        match agent.head(&url).call() {
-            Ok(r) => Ok((version, ureq::ResponseExt::get_uri(&r).to_string())),
+        let version = crate::os_update::newest(channel)?;
+        match find_image(&version) {
+            Ok(url) => Ok((version, url)),
             Err(ureq::Error::StatusCode(404)) => Err(format!("WinferOS {version} has no disk image.")),
             Err(e) => Err(format!("Couldn't look for WinferOS's image: {e}")),
         }
     }
 
-    /// Has the provider fetch the newest image if it isn't there or on its way, and takes out older ones
-    /// that nobody needs anymore. Doesn't wait for it. What's there then.
-    pub fn fetch_newest(&self, p: Provider) -> Result<Vec<Image>, String> {
+    /// Has the provider fetch the channel's newest image if it isn't there or on its way, and takes out
+    /// older ones that nobody needs anymore. Doesn't wait for it. What's there then of that channel.
+    pub fn fetch_newest(&self, p: Provider, channel: Channel) -> Result<Vec<Image>, String> {
         if p != Provider::Vultr {
             return Ok(Vec::new());
         }
         let _deciding = self.images.lock();
         let api = self.api(p)?;
-        let mut all = api.images()?;
-        let (version, url) = match self.release() {
+        let mut all = images_of(&api, channel)?;
+        let (version, url) = match self.release(channel) {
             Ok(r) => r,
             // The ones there are do, too.
             Err(_) if !all.is_empty() => return Ok(all),
@@ -402,17 +478,17 @@ impl Cloud {
 
     /// The image to start a server from: the newest that's ready, or else the one being fetched, once it
     /// is. None where the provider's Debian does.
-    fn image(&self, p: Provider, step: &mut dyn FnMut(&str)) -> Result<Option<Image>, String> {
+    fn image(&self, p: Provider, channel: Channel, step: &mut dyn FnMut(&str)) -> Result<Option<Image>, String> {
         if p != Provider::Vultr {
             return Ok(None);
         }
         let newest = |all: &[Image]| all.iter().filter(|i| i.ready).max_by(|a, b| crate::version::compare_versions(&a.version, &b.version)).cloned();
         step("Looking for WinferOS's image");
         let api = self.api(p)?;
-        if let Some(image) = newest(&api.images()?) {
+        if let Some(image) = newest(&images_of(&api, channel)?) {
             return Ok(Some(image));
         }
-        self.fetch_newest(p)?;
+        self.fetch_newest(p, channel)?;
         step(FETCHING);
         let deadline = Instant::now() + IMAGE_WAIT;
         while Instant::now() < deadline {
@@ -421,7 +497,7 @@ impl Cloud {
             #[cfg(not(test))]
             let pause = IMAGE_LOOK;
             std::thread::sleep(pause);
-            match api.images() {
+            match images_of(&api, channel) {
                 Ok(all) if all.is_empty() => return Err("Vultr couldn't fetch WinferOS's image, so nothing was ordered. Try again.".into()),
                 Ok(all) => {
                     if let Some(image) = newest(&all) {
@@ -434,7 +510,7 @@ impl Cloud {
             }
         }
         // Stuck: the next try starts over.
-        for image in api.images().unwrap_or_default().iter().filter(|i| !i.ready) {
+        for image in images_of(&api, channel).unwrap_or_default().iter().filter(|i| !i.ready) {
             let _ = api.delete_image(image);
         }
         Err("Vultr didn't get done fetching WinferOS's image, so nothing was ordered. Try again.".into())
@@ -457,6 +533,7 @@ impl Cloud {
         let (mut now, _) = self.quote(order.provider, &order.name, Some(&order.size), Some(&order.place))?;
         // A plan may have it so.
         now.pause |= order.pause;
+        now.channel = order.channel;
         if now.monthly > order.monthly + 0.005 {
             return Err("It costs more now than you were shown, so nothing was ordered. Try again.".into());
         }
@@ -475,10 +552,10 @@ impl Cloud {
         let (host_private, host_public) = self.host_key()?;
         // Written down first: whatever happens from here on, a server that's there can be reached.
         let offers = api.offers();
-        let (price, place) = offers.as_ref().ok().and_then(|f| f.find(&o.size, &o.place).ok().map(|(_, l, p)| (if p.monthly == 0.0 { "free".into() } else { f.price_text(p) }, l.label.clone()))).unwrap_or_default();
+        let (price, place, size) = offers.as_ref().ok().and_then(|f| f.find(&o.size, &o.place).ok().map(|(s, l, p)| (if p.monthly == 0.0 { "free".into() } else { f.price_text(p) }, l.label.clone(), s.label()))).unwrap_or_default();
         self.save(|c| {
             c.servers.retain(|k| !(k.provider == o.provider.id() && k.name == o.name));
-            c.servers.push(Known { provider: o.provider.id().into(), name: o.name.clone(), host_keys: if gated { Vec::new() } else { vec![host_public.clone()] }, price, place, ..Known::default() });
+            c.servers.push(Known { provider: o.provider.id().into(), name: o.name.clone(), host_keys: if gated { Vec::new() } else { vec![host_public.clone()] }, price, place, size, channel: o.channel.id().into(), ..Known::default() });
         })?;
         step("Ordering the server");
         let data = user_data(&host_private, &host_public);
@@ -557,7 +634,7 @@ impl Cloud {
         let machine = Machine { name: Some(name.into()), host: Some(if gated { ip.clone() } else { format!("root@{ip}") }), ..Machine::default() }.checked()?;
         let mut tries = 1;
         let mut done = loop {
-            match winfer_os::install_with(&machine, Some(&self.dir.join("bin")), step) {
+            match winfer_os::install_with(&machine, Some(&self.dir.join("bin")), Some(self.channel_of(p, name)), step) {
                 Ok(done) => break done,
                 // New servers drop connections now and then; the installer picks up where it was.
                 Err(e) if tries < 4 && dropped(&e) => step("It didn't answer, trying again"),
@@ -587,7 +664,7 @@ impl Cloud {
             return Ok(());
         }
         step("Putting WinferOS on it");
-        let (version, url) = self.release()?;
+        let (version, url) = self.release(self.channel_of(api.provider, name))?;
         // Comes from outside and goes into a command line there.
         let fine = |s: &str, more: &[u8]| s.bytes().all(|b| b.is_ascii_alphanumeric() || more.contains(&b));
         if !fine(&version, b".-") {
@@ -784,6 +861,17 @@ fn dropped(error: &str) -> bool {
     ["inferd isn't running", "Can't work on ", "timed out", "Connection reset", "Connection closed", "closed by remote host", "Broken pipe"].iter().any(|w| error.contains(w))
 }
 
+/// Where a version's disk image is right now.
+fn find_image(version: &str) -> Result<String, ureq::Error> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
+    agent.head(&crate::winfer_os::image(version)).call().map(|r| ureq::ResponseExt::get_uri(&r).to_string())
+}
+
+/// WinferOS's images at the provider that are of this channel.
+fn images_of(api: &Api, channel: Channel) -> Result<Vec<Image>, api::Fail> {
+    Ok(api.images()?.into_iter().filter(|i| Channel::of_version(&i.version) == channel).collect())
+}
+
 /// For a shell.
 fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
@@ -913,7 +1001,7 @@ mod tests {
     fn a_quote_says_what_and_how_much() {
         let (c, dir) = cloud(server(shop(json!([]))).0);
         let (order, about) = c.quote(Provider::Hetzner, " Box ", None, None).unwrap();
-        assert_eq!(order, Order { provider: Provider::Hetzner, name: "box".into(), size: "cx".into(), place: "fsn1".into(), monthly: 6.53, pause: false });
+        assert_eq!(order, Order { provider: Provider::Hetzner, name: "box".into(), size: "cx".into(), place: "fsn1".into(), monthly: 6.53, pause: false, channel: Channel::Nebula });
         assert!(about.contains("box at Hetzner in Falkenstein, DE") && about.contains("€6.53 a month"), "{about}");
         for bad in ["", "a b", "-x", "x-", "a;b"] {
             assert!(c.quote(Provider::Hetzner, bad, None, None).is_err(), "{bad}");
@@ -923,12 +1011,45 @@ mod tests {
     }
 
     #[test]
+    fn a_server_stays_on_the_channel_it_was_ordered_from() {
+        let (c, dir) = cloud(server(shop(json!([]))).0);
+        let wish = |channel| Wish { channel, ..Wish::default() };
+        let (order, about, facts) = c.quote_facts(Provider::Hetzner, "box", wish(Some(Channel::Stable))).unwrap();
+        assert!(order.channel == Channel::Stable && facts.os.as_deref() == Some("2.0") && about.contains("2.0 from the Stable channel"), "{about}");
+        // A development build's own is Nebula.
+        assert_eq!(c.quote_facts(Provider::Hetzner, "box", wish(None)).unwrap().0.channel, Channel::Nebula);
+        c.save(|s| s.servers.extend([
+            Known { provider: "hetzner".into(), name: "box".into(), peer: Some("p1".into()), channel: "stable".into(), ..Known::default() },
+            Known { provider: "hetzner".into(), name: "old".into(), peer: Some("p2".into()), ..Known::default() },
+        ])).unwrap();
+        assert_eq!((c.channel_of(Provider::Hetzner, "box"), c.channel_of(Provider::Hetzner, "old")), (Channel::Stable, Channel::Nebula));
+        // One from before there was a choice follows winfer's, as it did.
+        assert_eq!((c.os_channel("p1"), c.os_channel("p2"), c.os_channel("p3")), (Some(Channel::Stable), None, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_channel_without_an_image_is_only_for_servers_that_need_none() {
+        let (c, dir) = cloud(server(|_, path| (200, if path == "orgs" { json!({"orgs": [{"tier": "free", "allowedSpecs": [{"vcpus": 4, "memMiB": 8192, "persistentDiskGiB": 20}]}]}) } else { json!({"machines": []}) })).0);
+        c.connect(Provider::Instabox, "key").unwrap();
+        let e = c.quote_facts(Provider::Instabox, "box", Wish { channel: Some(Channel::Stable), ..Wish::default() }).unwrap_err();
+        assert!(e.contains("2.0 (stable) has no disk image"), "{e}");
+        let at = |p| c.systems(p)().map(|s| s.no_image);
+        assert_eq!((at(Provider::Hetzner), at(Provider::Instabox)), ([false, false], [true, false]));
+        // Where winfer's own can't be had, the other one will do.
+        let system = |channel, no_image| System { channel, version: None, no_image };
+        assert_eq!(usual_system(&[system(Channel::Stable, false), system(Channel::Nebula, true)]).unwrap().channel, Channel::Stable);
+        assert_eq!(usual_system(&[system(Channel::Stable, true), system(Channel::Nebula, true)]), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_quote_says_when_a_server_pauses() {
         let quote = |tier: &'static str, pause: bool| {
             let (base, _) = server(move |_, path| (200, if path == "orgs" { json!({"orgs": [{"tier": tier, "allowedSpecs": [{"vcpus": 4, "memMiB": 8192, "persistentDiskGiB": 20}]}]}) } else { json!({"machines": []}) }));
             let (c, dir) = cloud(base);
             c.connect(Provider::Instabox, "key").unwrap();
-            let got = c.quote_facts(Provider::Instabox, "box", None, None, pause).unwrap();
+            let got = c.quote_facts(Provider::Instabox, "box", Wish { pause, ..Wish::default() }).unwrap();
             let _ = std::fs::remove_dir_all(dir);
             (got.0.pause, got.2.pauses, got.1)
         };
@@ -1052,9 +1173,9 @@ mod tests {
         // Somebody else's isn't ours.
         images.lock().push(json!({"id": "theirs", "description": "backup", "status": "complete"}));
         let mut steps = Vec::new();
-        let image = c.image(Provider::Vultr, &mut |s| steps.push(s.to_string())).unwrap().unwrap();
+        let image = c.image(Provider::Vultr, Channel::Nebula, &mut |s| steps.push(s.to_string())).unwrap().unwrap();
         assert_eq!((image.version.as_str(), steps.last().unwrap().as_str()), ("2.1-5", FETCHING));
-        let order = Order { provider: Provider::Vultr, name: "box".into(), size: "s".into(), place: "fra".into(), monthly: 1.0, pause: false };
+        let order = Order { provider: Provider::Vultr, name: "box".into(), size: "s".into(), place: "fra".into(), monthly: 1.0, pause: false, channel: Channel::Nebula };
         c.order(&order, Some(&image), &mut |_| {}).unwrap();
         let sent = |what: &str| asked.lock().unwrap().iter().filter(|(a, _)| a == what).map(|(_, b)| b.clone()).collect::<Vec<_>>();
         let made = &sent("POST instances")[0];
@@ -1062,10 +1183,15 @@ mod tests {
         assert_eq!(sent("POST snapshots/create-from-url"), [json!({"url": "https://github.com/image.raw", "description": "winfer-abc WinferOS 2.1-5", "uefi": true})]);
         // An older one is used at once, and goes when the newest is there.
         images.lock()[1] = json!({"id": "old", "description": "winfer-abc WinferOS 2.1-4", "status": "complete"});
-        assert_eq!(c.image(Provider::Vultr, &mut |_| {}).unwrap().unwrap().id, "old");
-        assert_eq!(c.fetch_newest(Provider::Vultr).unwrap().len(), 2);
-        images.lock()[2]["status"] = json!("complete");
-        assert_eq!(c.fetch_newest(Provider::Vultr).unwrap().len(), 1);
+        assert_eq!(c.image(Provider::Vultr, Channel::Nebula, &mut |_| {}).unwrap().unwrap().id, "old");
+        // The other channel's stays out of it.
+        images.lock().push(json!({"id": "stable", "description": "winfer-abc WinferOS 2.0", "status": "complete"}));
+        assert_eq!(c.image(Provider::Vultr, Channel::Nebula, &mut |_| {}).unwrap().unwrap().id, "old");
+        assert_eq!(c.image(Provider::Vultr, Channel::Stable, &mut |_| {}).unwrap().unwrap().id, "stable");
+        assert_eq!(c.fetch_newest(Provider::Vultr, Channel::Nebula).unwrap().len(), 2);
+        images.lock()[3]["status"] = json!("complete");
+        assert_eq!(c.fetch_newest(Provider::Vultr, Channel::Nebula).unwrap().len(), 1);
+        assert!(images.lock().iter().any(|i| i["id"] == "stable"));
         assert_eq!(sent("POST snapshots/create-from-url").len(), 2);
         c.disconnect(Provider::Vultr).unwrap();
         assert_eq!(images.lock().iter().map(|i| i["id"].clone()).collect::<Vec<_>>(), [json!("theirs")]);

@@ -3,9 +3,8 @@
 //! `settings_cloud.rs`. Mockup: mockups/server-setup.
 
 use super::settings_integrations::{HETZNER, INSTABOX, VULTR, WINFEROS, logo};
-use super::settings_kit::badge;
 use crate::code::state::Item;
-use crate::theme::{Colors, H_BTN_SM, R_LG, R_MD, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM};
+use crate::theme::{Colors, R_LG, R_MD, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM};
 use crate::ui::code_view::{CodeView, Env, enter};
 use crate::assets::AppIcon;
 use crate::ui::code_pickers;
@@ -77,7 +76,7 @@ pub(crate) fn of(item: &Item) -> Option<Setup> {
 }
 
 /// "1:07"
-fn clock(ms: u64) -> String {
+pub(super) fn clock(ms: u64) -> String {
     format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
 }
 
@@ -91,7 +90,7 @@ pub(super) fn free(price: &str) -> bool {
 }
 
 /// "$40/month", or "Free".
-fn a_month(price: &str) -> String {
+pub(super) fn a_month(price: &str) -> String {
     if free(price) { "Free".into() } else { format!("{price}/month") }
 }
 
@@ -115,26 +114,37 @@ const FACT_LINE: f32 = 19.0;
 const FACT_MARK: f32 = 14.0;
 
 /// The WinferOS a server gets, and what it's made from there: "WinferOS 2.1-5 · full custom image".
-pub(super) fn gets(p: Option<Provider>, os: Option<&str>) -> AnyElement {
-    let made = match p {
-        Some(Provider::Vultr | Provider::Instabox) => " · full custom image",
-        Some(Provider::Hetzner) => " · modified Debian 13",
-        None => "",
-    };
+fn gets(p: Option<Provider>, os: Option<&str>) -> AnyElement {
+    let made = p.map(|p| format!(" · {}", made_from(p))).unwrap_or_default();
     marked(Some(logo(&WINFEROS, FACT_MARK)), format!("{}{made}", os_name(os)))
+}
+
+/// What WinferOS is put on there.
+pub(super) fn made_from(p: Provider) -> &'static str {
+    match p {
+        Provider::Vultr | Provider::Instabox => "full custom image",
+        Provider::Hetzner => "modified Debian 13",
+    }
+}
+
+pub(super) fn os_logo(size: f32) -> AnyElement {
+    logo(&WINFEROS, size)
 }
 
 fn os_name(version: Option<&str>) -> String {
     version.map_or("WinferOS".into(), |v| format!("WinferOS {v}"))
 }
 
-pub(super) fn billing(p: Option<Provider>, free: bool) -> AnyElement {
-    let text = match p {
+fn billing(p: Option<Provider>, free: bool) -> AnyElement {
+    marked(p.map(|p| provider_logo(p, FACT_MARK)), bill_text(p, free))
+}
+
+pub(super) fn bill_text(p: Option<Provider>, free: bool) -> String {
+    match p {
         Some(Provider::Instabox) if free => "Free on your instabox plan".to_string(),
         Some(Provider::Instabox) => "To your instabox account while it runs, out of your plan's credits first".into(),
         p => format!("To your {} account, from the order until you delete it", p.map_or("cloud", |p| p.name())),
-    };
-    marked(p.map(|p| provider_logo(p, FACT_MARK)), text)
+    }
 }
 
 /// The agent or git host of a sign-in ("Codex: Work"), and what it's called there.
@@ -437,11 +447,6 @@ pub(crate) fn row(env: &Env, key: &str, setups: Vec<Setup>) -> AnyElement {
             .children(shared.iter().enumerate().map(|(i, s)| draw(s).line(i == 0)))
     });
     enter(env, key, div().w_full().py(SP_4).flex().flex_col().gap(SP_5).children(list).children(alone.into_iter().map(|s| draw(s).card())))
-}
-
-/// On the provider's page in Settings: how far the server is.
-pub(super) fn progress(c: Colors, s: &Setup, now: u64) -> Div {
-    div().h(H_BTN_SM).flex().items_center().gap(SP_6).child(rail(c, s, 300.0, None)).child(badge(c.muted, clock(s.took(now))))
 }
 
 /// The setups of the `servers` demos (`code/demo.rs`): each server's name and its call's answer.

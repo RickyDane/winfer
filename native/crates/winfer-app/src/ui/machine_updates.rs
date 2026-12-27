@@ -32,6 +32,11 @@ const RESTART_WAIT: Duration = Duration::from_secs(3 * 60);
 const DOCKER_PULL: &str = "docker pull ghcr.io/rickydane/winferd";
 const DOCKER_NOTE: &str = "It runs in Docker: pull the new image and recreate the container.";
 
+/// Where a machine's WinferOS comes from, if that was chosen when it was ordered: it stays there.
+fn os_channel(peer: &str) -> Option<Channel> {
+    winfer_core::cloud::get().os_channel(peer)
+}
+
 #[derive(Default)]
 struct PeerUpdates {
     report: Option<Report>,
@@ -151,7 +156,7 @@ impl Root {
                 continue;
             }
             u.asked = Some(Instant::now());
-            self.connect_request(&p.peer_id, json!({"t": "updates.get", "fresh": fresh, "channel": channel}), None);
+            self.connect_request(&p.peer_id, json!({"t": "updates.get", "fresh": fresh, "channel": channel, "osChannel": os_channel(&p.peer_id).map(|c| c.id())}), None);
         }
     }
 
@@ -348,7 +353,10 @@ impl Root {
         }
         let Some(step) = u.plan.start_next() else { return };
         let (msg, wait) = match &step {
-            Step::Agent(id) => (json!({"t": "provider.update", "provider": id, "channel": self.updates.channel().id()}), AGENT_WAIT),
+            Step::Agent(id) => {
+                let channel = os_channel(peer).filter(|_| id == os_update::ID).unwrap_or(self.updates.channel());
+                (json!({"t": "provider.update", "provider": id, "channel": channel.id()}), AGENT_WAIT)
+            }
             Step::Winfer => (json!({"t": "server.update", "channel": self.updates.channel().id()}), WINFER_WAIT),
         };
         let id = self.connect_request(peer, msg, None);
@@ -571,7 +579,7 @@ impl Root {
         let step = Step::Agent(a.id.clone());
         let clickable = m.up() && a.outdated && a.updatable && matches!(standing, Standing::Idle | Standing::Failed(_));
         // Its agents can't become root there, so somebody has to do it: a click copies the command.
-        let by_hand = (a.id == os_update::ID && a.outdated && !a.updatable).then(|| self.updates_of(&m.peer).map(|r| os_update::by_hand(self.updates.channel(), &r.winfer.version))).flatten();
+        let by_hand = (a.id == os_update::ID && a.outdated && !a.updatable).then(|| self.updates_of(&m.peer).map(|r| os_update::by_hand(os_channel(&m.peer).unwrap_or(self.updates.channel()), &r.winfer.version))).flatten();
         let (color, tip) = match &standing {
             Standing::Failed(e) => (c.danger, format!("Couldn't update {}: {e}", a.name)),
             Standing::Running => (c.accent, format!("Updating {}…", a.name)),

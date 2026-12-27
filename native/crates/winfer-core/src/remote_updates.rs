@@ -30,10 +30,11 @@ fn agent_json(status: &provider_updates::VersionStatus) -> Value {
 }
 
 /// The answer to `updates.get`: `winfer` is this machine's own (see [`Winfer::json`]), the agent
-/// CLIs are asked here. Blocking: runs each CLI and asks for its newest version.
-pub fn report(winfer: &Winfer) -> Value {
+/// CLIs are asked here. `asked`: the message, whose `osChannel` says where WinferOS is to come from if not
+/// from winfer's channel. Blocking: runs each CLI and asks for its newest version.
+pub fn report(winfer: &Winfer, asked: &Value) -> Value {
     // (WinferCode comes with winfer: nothing of its own to update.)
-    let channel = winfer.channel.as_deref().and_then(Channel::parse);
+    let channel = asked["osChannel"].as_str().or(winfer.channel.as_deref()).and_then(Channel::parse);
     // WinferOS, on a machine that runs it, goes along as one of them.
     let os = std::thread::spawn(move || os_update::here(channel));
     let mut agents: Vec<Value> = tauri::async_runtime::block_on(provider_updates::providers_versions()).iter().filter(|s| s.id != "winfer").map(agent_json).collect();

@@ -780,10 +780,10 @@ impl Host {
             }
             // What can be updated here: this winferd and the agent CLIs (asks for the newest versions).
             "updates.get" if !peer.starts_with("phone:") => {
-                let (peer, id, channel) = (peer.to_string(), msg["id"].clone(), asked_channel(msg));
+                let (peer, msg, channel) = (peer.to_string(), msg.clone(), asked_channel(msg));
                 std::thread::spawn(move || {
-                    let mut answer = winfer_core::remote_updates::report(&crate::update::told(channel));
-                    answer["id"] = id;
+                    let mut answer = winfer_core::remote_updates::report(&crate::update::told(channel), &msg);
+                    answer["id"] = msg["id"].clone();
                     send_to(&peer, answer);
                 });
             }

@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Cloud servers in Settings: two designs</title>
+<style>
+  :root { --b: #f5f5f7; --page: #ffffff; --f: #1a1a1d; --m: #65656d; --s: #96969e; --l: #e4e4e8; --l2: #d2d2d8; --a: #2f63e6; --g: #1a8a52; --w: #a86a00; --r: #cf3340; --on: #fff; color-scheme: light; }
+  :root.dark { --b: #0f0f11; --page: #161618; --f: #ececee; --m: #9a9aa2; --s: #6c6c74; --l: #27272b; --l2: #37373d; --a: #4f8cff; --g: #4cc38a; --w: #e5b454; --r: #f0616d; --on: #161618; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--b); color: var(--f); font: 13px/1.5 -apple-system, "Helvetica Neue", Inter, sans-serif; -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--a); outline-offset: 2px; }
+  svg { display: block; flex: none; }
+  .sub { color: var(--m); } .small { font-size: 12px; } .good { color: var(--g); } .bad { color: var(--r); } .warn { color: var(--w); }
+
+  /* The mockup's own controls */
+  .bar { display: flex; flex-wrap: wrap; gap: 10px 22px; padding: 14px 24px; border-bottom: 1px solid var(--l); font-size: 12px; align-items: center; }
+  .bar div { display: flex; gap: 2px; align-items: center; } .bar span { color: var(--s); margin-right: 6px; }
+  .bar button { border: 0; background: none; padding: 4px 9px; border-radius: 6px; color: var(--m); }
+  .bar button[aria-pressed=true] { background: color-mix(in srgb, var(--f) 9%, transparent); color: var(--f); font-weight: 500; }
+
+  .win { max-width: 860px; margin: 24px auto 40px; background: var(--page); border: 1px solid var(--l); border-radius: 14px; padding: 22px 36px 36px; position: relative; min-height: 660px; }
+  .crumb { display: flex; align-items: center; gap: 8px; margin-bottom: 24px; color: var(--m); }
+  .crumb button { border: 0; background: none; padding: 0; color: var(--m); display: flex; gap: 7px; align-items: center; } .crumb button:hover { color: var(--f); }
+  .crumb b { color: var(--f); font-weight: 500; display: flex; gap: 7px; align-items: center; } .crumb i { font-style: normal; color: var(--s); }
+  h1 { font-size: 19px; line-height: 1.3; font-weight: 600; margin: 0; letter-spacing: -.01em; }
+  h2 { font-size: 13px; font-weight: 600; margin: 0; }
+  .top { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 16px; } .top > :first-child { flex: 1; min-width: 0; } .top p { margin: 3px 0 0; color: var(--m); max-width: 56ch; }
+
+  .btn { border: 1px solid var(--l2); background: none; border-radius: 7px; padding: 5px 12px; font-size: 12.5px; font-weight: 500; white-space: nowrap; display: inline-flex; gap: 7px; align-items: center; justify-content: center; }
+  .btn:hover { background: color-mix(in srgb, var(--f) 6%, transparent); }
+  .btn.main { background: var(--f); border-color: var(--f); color: var(--on); } .btn.main:hover { opacity: .88; }
+  .btn.quiet { border-color: transparent; color: var(--m); padding: 5px 8px; } .btn.quiet:hover { color: var(--f); }
+  .btn.del { color: var(--r); border-color: transparent; }
+  .btn.big { padding: 9px 14px; font-size: 13px; width: 100%; }
+  .sq { width: 28px; padding: 5px 0; }
+
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--g); }
+  .dot.off { background: none; box-shadow: inset 0 0 0 1.5px var(--s); } .dot.bad { background: var(--r); }
+  .dot.busy { background: var(--a); animation: beat 1.4s ease-in-out infinite alternate; } @keyframes beat { to { opacity: .35 } }
+
+  .rail { display: grid; grid-template-columns: .5fr .9fr 2.6fr .7fr .9fr; gap: 5px; }
+  .seg i { display: block; height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--f) 10%, transparent); position: relative; overflow: hidden; }
+  .seg.done i { background: var(--a); } .seg.now i { background: color-mix(in srgb, var(--a) 25%, transparent); }
+  .seg.now i::after { content: ""; position: absolute; inset: 0; width: 45%; border-radius: 2px; background: var(--a); animation: run 1.5s cubic-bezier(.45,0,.55,1) infinite alternate; } @keyframes run { to { left: 55% } }
+  .seg.fail i { background: var(--r); }
+  .seg span { display: block; margin-top: 7px; font-size: 12px; line-height: 1.35; color: var(--m); white-space: nowrap; } .seg em { font-style: normal; display: block; color: var(--s); } .seg.now span { color: var(--f); font-weight: 500; } .seg.now em { font-weight: 400; color: var(--m); }
+
+  /* Rows with hairlines, no cards */
+  .list { border-top: 1px solid var(--l); }
+  .row { display: flex; align-items: center; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--l); }
+  .row .who { flex: 1; min-width: 0; } .row .nm { font-weight: 500; font-size: 13.5px; } .row .acts { display: flex; gap: 4px; align-items: center; }
+  .more { border-bottom: 1px solid var(--l); padding: 2px 0 18px 22px; margin-top: -1px; }
+  .row.open { border-bottom: 0; }
+  button.row { width: 100%; background: none; border-width: 0 0 1px; text-align: left; } button.row:hover { background: color-mix(in srgb, var(--f) 3%, transparent); }
+  .facts { display: grid; grid-template-columns: 84px 1fr; gap: 7px 12px; margin: 0; font-size: 12.5px; } .facts dt { color: var(--m); } .facts dd { margin: 0; min-width: 0; } .facts .ins { display: flex; flex-wrap: wrap; gap: 3px 14px; align-items: center; } .ins > span { display: inline-flex; gap: 6px; align-items: center; }
+  code { font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
+  .sect { margin-top: 38px; } .sect h2 { margin-bottom: 10px; }
+  .set { display: flex; align-items: center; gap: 14px; padding: 11px 0; border-bottom: 1px solid var(--l); } .set > :first-child { flex: 1; }
+  .step { display: inline-flex; border: 1px solid var(--l2); border-radius: 7px; align-items: center; } .step button { border: 0; background: none; width: 26px; height: 26px; color: var(--m); } .step b { font-weight: 500; min-width: 18px; text-align: center; }
+
+  .in { width: 100%; border: 1px solid var(--l2); background: var(--page); border-radius: 7px; padding: 7px 11px; height: 34px; }
+  .sel { display: flex; justify-content: space-between; align-items: center; text-align: left; }
+  label.l { display: block; font-size: 12px; font-weight: 500; margin: 0 0 6px; }
+  .f { margin-bottom: 18px; }
+  .sw { width: 28px; height: 16px; border-radius: 9px; border: 0; padding: 2px; background: color-mix(in srgb, var(--f) 18%, transparent); flex: none; } .sw::after { content: ""; display: block; width: 12px; height: 12px; border-radius: 50%; background: #fff; transition: margin .15s; } .sw[aria-pressed=true] { background: var(--a); } .sw[aria-pressed=true]::after { margin-left: 12px; }
+
+  .chan { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px; border-radius: 9px; background: color-mix(in srgb, var(--f) 7%, transparent); }
+  .chan button { border: 0; background: none; border-radius: 6px; padding: 5px 10px; display: flex; justify-content: center; gap: 7px; } .chan button[aria-checked=true] { background: var(--page); box-shadow: 0 1px 2px #0003; font-weight: 500; } .chan button:disabled { color: var(--s); cursor: default; } .chan .sub { font-weight: 400; }
+  .dark .chan button[aria-checked=true] { background: #313136; }
+
+  /* A: the dialog */
+  .veil { position: absolute; inset: 0; background: color-mix(in srgb, #000 34%, transparent); border-radius: 14px; display: grid; place-items: start center; padding-top: 56px; }
+  .dlg { width: min(560px, calc(100% - 32px)); background: var(--page); border: 1px solid var(--l2); border-radius: 14px; box-shadow: 0 18px 50px #0005; overflow: hidden; }
+  .dlg header { display: flex; align-items: center; gap: 10px; padding: 16px 20px 0; font-size: 15px; font-weight: 600; } .dlg header .btn { margin-left: auto; }
+  .dlg .in2 { padding: 16px 20px 18px; } .two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .tile { border: 1px solid var(--l2); background: none; border-radius: 9px; padding: 11px 12px; text-align: left; line-height: 1.45; } .tile:hover { border-color: var(--s); }
+  .tile[aria-pressed=true] { border-color: var(--a); box-shadow: inset 0 0 0 1px var(--a); } .tile b { display: block; font-weight: 600; font-size: 13.5px; } .tile span { display: block; color: var(--m); font-size: 12px; } .tile em { font-style: normal; display: block; margin-top: 7px; font-weight: 500; }
+  .dlg footer { border-top: 1px solid var(--l); padding: 12px 20px; display: flex; align-items: center; gap: 8px; } .dlg footer > :first-child { flex: 1; }
+
+  /* B: pages */
+  .cols { display: grid; grid-template-columns: minmax(0, 1fr) 256px; gap: 40px; }
+  .side { border-left: 1px solid var(--l); padding-left: 28px; }
+  .size { display: grid; grid-template-columns: 16px 74px 62px 1fr auto; gap: 10px; align-items: center; width: 100%; border: 0; border-bottom: 1px solid var(--l); background: none; text-align: left; padding: 10px 4px 10px 0; } .size:hover { background: color-mix(in srgb, var(--f) 3%, transparent); }
+  .rad { width: 15px; height: 15px; border-radius: 50%; border: 1.5px solid var(--l2); } .size[aria-checked=true] .rad { border: 4.5px solid var(--a); } .size[aria-checked=true] { font-weight: 500; } .size .sub { font-weight: 400; }
+  .price { font-size: 26px; line-height: 1.15; font-weight: 600; letter-spacing: -.02em; } .price small { font-size: 13px; font-weight: 400; color: var(--m); letter-spacing: 0; }
+  .gets { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; font-size: 12.5px; } .gets li { display: flex; gap: 10px; } .gets svg, .gets .ic { margin-top: 2px; } .gets span span { display: block; color: var(--m); font-size: 12px; }
+  .line { margin: 0; padding: 0; list-style: none; } .line li { display: grid; grid-template-columns: 18px 1fr auto; gap: 14px; position: relative; padding-bottom: 20px; }
+  .line li::before { content: ""; position: absolute; left: 8px; top: 21px; bottom: 1px; width: 1.5px; background: var(--l2); } .line li:last-child::before { display: none; } .line li.done::before { background: var(--a); }
+  .bul { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--l2); margin-top: 1px; display: grid; place-items: center; } .done .bul { background: var(--a); border-color: var(--a); color: #fff; }
+  .now .bul { border-color: color-mix(in srgb, var(--a) 28%, transparent); border-top-color: var(--a); animation: spin .9s linear infinite; } @keyframes spin { to { transform: rotate(360deg) } }
+  .fail .bul { background: var(--r); border-color: var(--r); color: #fff; font: 700 11px/1 sans-serif; } .line .todo { color: var(--s); } .line .now b, .line .fail b { font-weight: 600; } .line b { font-weight: 500; } .line li > :last-child { color: var(--m); }
+  .clock { font-size: 26px; line-height: 1.15; font-weight: 600; letter-spacing: -.02em; }
+  .cmd { display: flex; align-items: center; gap: 8px; border: 1px solid var(--l); border-radius: 7px; padding: 5px 5px 5px 11px; } .cmd code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .none { text-align: center; padding: 60px 0 64px; border-block: 1px solid var(--l); } .none p { margin: 4px auto 18px; color: var(--m); max-width: 44ch; } .none svg { margin: 0 auto 14px; }
+  @media (max-width: 720px) { .win { padding: 18px 18px 28px; margin: 12px; } .cols { grid-template-columns: 1fr; gap: 26px; } .side { border-left: 0; border-top: 1px solid var(--l); padding: 22px 0 0; } .seg em, .hide { display: none; } .seg span { font-size: 11px; overflow: hidden; text-overflow: ellipsis; } .row { flex-wrap: wrap; } }
+  @media (prefers-reduced-motion: reduce) { *, ::after { animation: none !important; } }
+</style>
+<div class="bar" id="bar"></div>
+<main class="win" id="win"></main>
+<script>
+const svg = (d, s = 14) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const I = { back: '<path d="m15 18-6-6 6-6"/>', next: '<path d="m9 18 6-6-6-6"/>', down: '<path d="m6 9 6 6 6-6"/>', plus: '<path d="M12 5v14M5 12h14"/>', x: '<path d="M18 6 6 18M6 6l12 12"/>', dots: '<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/>', ok: '<path d="m5 12 5 5 9-10" stroke-width="3"/>', copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/>', key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9m-4 4 3 3"/>', moon: '<path d="M20 14A8 8 0 1 1 10 4a7 7 0 0 0 10 10z"/>', link: '<path d="M10 14 21 3m-6 0h6v6M19 14v6H4V5h6"/>', card: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18"/>' };
+const LOGO = {
+  vultr: s => `<svg width="${s}" height="${s}" viewBox="0 0 24 24"><path fill="#007BFC" d="M8.36 2.172A1.194 1.194 0 0 0 7.348 1.6H1.2A1.2 1.2 0 0 0 0 2.8a1.211 1.211 0 0 0 .182.64l11.6 18.4a1.206 1.206 0 0 0 2.035 0l3.075-4.874a1.229 1.229 0 0 0 .182-.64 1.211 1.211 0 0 0-.182-.642zm10.349 8.68a1.206 1.206 0 0 0 2.035 0L21.8 9.178l2.017-3.2a1.211 1.211 0 0 0 .183-.64 1.229 1.229 0 0 0-.183-.64l-1.6-2.526a1.206 1.206 0 0 0-1.016-.571h-6.148a1.2 1.2 0 0 0-1.201 1.2 1.143 1.143 0 0 0 .188.64z"/></svg>`,
+  hetzner: s => `<svg width="${s}" height="${s}" viewBox="0 0 24 24"><rect width="24" height="24" rx="3" fill="#D50C2D"/><path fill="#fff" d="M4.602 4.025h2.244c.509 0 .716.215.716.717v5.64h8.883v-5.64c0-.509.215-.717.717-.717h2.229c.5 0 .71.23.724.717v14.516c0 .509-.215.717-.717.717h-2.23c-.51 0-.717-.215-.717-.717v-5.735H7.562v5.735c0 .516-.215.717-.716.717H4.602c-.51 0-.717-.208-.717-.717V4.742c0-.509.207-.717.717-.717z"/></svg>`,
+  instabox: s => `<svg width="${s}" height="${s}" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#000"/><g stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="m6 11 11-7M9 13 20 6M12 15l11-7M16 18l11-6M16 21l11-6M16 24l11-6M16 27l11-6M5 16l9-1M5 19l9-3M5 22l9-4M8 24l6-3"/></g></svg>`,
+  os: s => `<svg width="${s}" height="${s}" viewBox="100 100 824 824"><rect x="100" y="100" width="824" height="824" rx="190" fill="#a3d936"/><rect x="190" y="190" width="644" height="400" rx="66" fill="#101218"/><path d="m290 300 106 90-106 90" fill="none" stroke="#c9f56b" stroke-width="54" stroke-linecap="round" stroke-linejoin="round"/><rect x="446" y="456" width="150" height="48" rx="24" fill="#c9f56b"/><rect x="190" y="616" width="644" height="218" rx="66" fill="#101218"/><circle cx="290" cy="725" r="28" fill="#4ade80"/><rect x="346" y="703" width="220" height="44" rx="22" fill="#8fb93c"/></svg>` };
+const P = {
+  hetzner: { name: "Hetzner", place: "Falkenstein", tax: "with tax", image: "modified Debian 13", cur: "€", rate: "€0.0089 an hour", bill: "Billed by Hetzner until you delete it", secs: [4, 22, 71, 8, 12],
+    sizes: [[2, 4, 40, 4.15], [4, 8, 80, 6.53], [8, 16, 160, 11.29], [16, 32, 320, 20.81], [4, 16, 160, 37]], how: "In Hetzner's console: your project → Security → API tokens, with read and write." },
+  vultr: { name: "Vultr", place: "Frankfurt", tax: "plus tax", image: "full custom image", cur: "$", rate: "$0.0550 an hour", bill: "Billed by Vultr until you delete it", secs: [5, 48, 62, 9, 14],
+    sizes: [[2, 4, 80, 20], [4, 8, 160, 40], [6, 16, 320, 80], [8, 32, 640, 160]], how: "On Vultr's website: Account → API. Allow your address there, or any." },
+  instabox: { name: "instabox", place: "", tax: "", image: "full custom image", cur: "$", rate: "", bill: "Free on your instabox plan", secs: [3, 10, 62, 6, 9],
+    sizes: [[4, 8, 20, 0]], how: "In instabox's dashboard: API keys. It needs a card on file, also on the free plan.", pause: "Pauses after 30 idle minutes" } };
+const STEPS = [["Order", "Order placed", "Ordering the server"], ["Start", "Server started", "Waiting for the server to start"], ["WinferOS", "WinferOS put on it", "Putting WinferOS on it"], ["Pair", "Paired with this winfer", "Pairing it with winfer"], ["Sign-ins", "Sign-ins sent", "Sending your sign-ins"]];
+const S = { ch: "nebula", design: "B", p: "instabox", screen: "new", size: 1, all: false, t0: 0, open: "agents", dark: matchMedia("(prefers-color-scheme: dark)").matches };
+for (const [k, v] of new URLSearchParams(location.search)) S[k] = v === "true" ? true : v === "false" ? false : k === "size" ? +v : v;
+const SPEED = 6, clock = s => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+const p = () => P[S.p], size = () => p().sizes[Math.min(S.size, p().sizes.length - 1)];
+const _ = 0, spec = z => `${z[0]} cores · ${z[1]} GB`, money = z => z[3] ? p().cur + (Number.isInteger(z[3]) ? z[3] : z[3].toFixed(2)) : "Free", month = z => z[3] ? money(z) + "/month" : "Free";
+const about = z => [p().place, spec(z), `${z[2]} GB disk`].filter(Boolean).join(" · ");
+const btn = (t, cls = "", go = "", ic = "") => `<button class="btn ${cls}" ${go ? `data-go="${go}"` : ""}>${ic ? svg(I[ic]) : ""}${t}</button>`;
+const signins = `<div class="ins"><span><i class="ic" style="width:12px;height:12px;border-radius:4px;background:var(--f)"></i>Codex: Default</span><span><i class="ic" style="width:12px;height:12px;border-radius:50%;background:#d97757"></i>Claude: Personal, Work</span><span><i class="ic" style="width:12px;height:12px;border-radius:50%;border:2.5px solid var(--f)"></i>github.com as ann</span></div>`;
+// Stable 2.0 has no disk image, which Vultr and instabox start from.
+const noStable = () => S.p !== "hetzner", channel = () => noStable() ? "nebula" : S.ch, os = () => channel() === "nebula" ? "2.1-5" : "2.0";
+const chan = () => `<label class="l">WinferOS</label><div class="chan" role="radiogroup"><button role="radio" data-set="ch:stable" aria-checked="${channel() === "stable"}" ${noStable() ? "disabled" : ""}>Stable <span class="sub">2.0</span></button><button role="radio" data-set="ch:nebula" aria-checked="${channel() === "nebula"}">Nebula <span class="sub">2.1-5</span></button></div><p class="small sub" style="margin:6px 0 0">${noStable() ? `Stable 2.0 has no image for ${p().name} yet.` : channel() === "nebula" ? "Pre-release: newest features first. The server stays on this channel when it's updated." : "The server stays on this channel when it's updated."}</p>`;
+const crumb = (...rest) => `<nav class="crumb"><button data-go="servers">${svg(I.back)}${rest.length ? p().name : "All integrations"}</button><i>/</i>${rest.length ? `<b>${rest[0]}</b>` : `<b>${LOGO[S.p](16)}${p().name}</b>`}</nav>`;
+
+// How far the setup is: [part, seconds in it, total]
+function at() {
+  if (S.screen === "failed") return [2, 21, p().secs[0] + p().secs[1] + 21];
+  let t = S.freeze ? +S.freeze : (performance.now() - S.t0) / 1000 * SPEED, sum = 0;
+  const all = p().secs.reduce((a, b) => a + b);
+  for (let i = 0; i < 5; i++) { if (t < sum + p().secs[i]) return [i, t - sum, t]; sum += p().secs[i]; }
+  return [5, 0, all];
+}
+const rail = (names, now = at(), failed = S.screen === "failed") => `<div class="rail">${STEPS.map((s, i) => `<div class="seg ${i < now[0] ? "done" : i > now[0] ? "" : failed ? "fail" : "now"}"><i></i>${names ? `<span>${s[0]}<em>${i < now[0] ? clock(p().secs[i]) : i === now[0] ? clock(now[1]) : "–"}</em></span>` : ""}</div>`).join("")}</div>`;
+const account = () => `<section class="sect"><h2>Account</h2><div class="list">
+  <div class="set"><span>Servers allowed <span class="sub">over all providers, for you and agents</span></span><span class="step"><button aria-label="Fewer">−</button><b>3</b><button aria-label="More">+</button></span></div>
+  <div class="set"><span>API key <span class="sub">in this machine's keychain</span></span>${btn("Disconnect", "quiet")}</div></div></section>`;
+const top_ = (sub, right) => `<div class="top"><div><h1>Servers</h1><p>${sub}</p></div>${right}</div>`;
+const intro = () => S.p === "instabox" ? "Servers winfer made here. A paused one costs nothing and wakes when you need it." : "Servers winfer made here. They cost money until you delete them, also when they're off.";
+const second = () => S.p === "instabox" ? ["nightly", "off", "Paused", "Wake up"] : ["builds", "", "Ready", "Open"];
+const none = () => `<div class="none">${LOGO[S.p](34)}<h1>No servers yet</h1><p>Order one here, or ask an agent: “Order a server at ${p().name}”. You see the price first either way.</p>${btn("New server", "main", "new", "plus")}</div>`;
+const connect = () => `${crumb()}<div class="top"><div><h1>Connect ${p().name}</h1><p>Then you or your agents can order servers here. winfer puts WinferOS on them, pairs them and signs them in.</p></div></div>
+  <div class="f" style="max-width:460px"><label class="l">API key</label><div style="display:flex;gap:8px"><input class="in" placeholder="Paste it here">${btn("Connect", "main", "none")}</div><p class="small sub" style="margin:8px 0 0">${p().how}</p>
+  <p style="margin:14px 0 0;display:flex;gap:6px">${btn(`Open ${p().name}`, "", "", "link")}${btn(`Use ${S.p.toUpperCase()}_API_KEY from your secrets`, "", "none", "key")}</p></div>
+  <p class="small sub" style="max-width:56ch;margin-top:28px">The key stays in this machine's keychain, agents never see it. Nothing is ordered or deleted before you agree, and winfer only touches servers it made.</p>`;
+
+/* ---------- A: everything in the list ---------- */
+const factsA = () => `<dl class="facts"><dt>System</dt><dd class="ins"><span>${LOGO.os(14)}WinferOS ${os()} · ${p().image}</span></dd><dt>Sign-ins</dt><dd>${signins}</dd><dt>Billing</dt><dd>${p().bill}</dd>${p().pause ? `<dt>Pausing</dt><dd>${p().pause}</dd>` : ""}<dt>SSH</dt><dd><code>ssh -F … ${S.p === "instabox" ? "m_agrlr6" : "agent@203.0.113.7"}</code> ${btn("Copy", "quiet")}</dd></dl><div style="display:flex;gap:4px;margin:14px 0 0 -8px">${btn("Set up again", "quiet")}${btn("Delete server", "del")}</div>`;
+function listA() {
+  const z = size(), n = at(), busy = S.screen === "setup" && n[0] < 5, failed = S.screen === "failed", z2 = p().sizes[0], [n2, off, st, act] = second();
+  const row1 = busy || failed
+    ? `<div class="row open"><i class="dot ${failed ? "bad" : "busy"}"></i><div class="who"><div class="nm">agents</div><div class="sub small">${about(z)}</div></div><div style="text-align:right">${failed ? '<span class="bad">Not ready</span>' : clock(n[2])}<div class="sub small">${month(z)}</div></div></div>
+       <div class="more">${rail(true)}<div style="display:flex;align-items:center;gap:6px;margin-top:14px" class="small sub"><span style="flex:1">${failed ? `<b style="font-weight:500;color:var(--f)">The download of WinferOS stopped.</b> The server is there${z[3] ? " and costs money" : ""}.` : `<b style="font-weight:500;color:var(--f)">${STEPS[n[0]][2]}</b> · usually ready after ${S.p === "instabox" ? "a minute and a half" : "3 minutes"}`}</span>${failed ? btn("Delete server", "del") + btn("Set up again", "main", "setup") : ""}</div></div>`
+    : `<div class="row ${S.open ? "open" : ""}"><i class="dot"></i><div class="who"><div class="nm">agents</div><div class="sub small">${about(z)}</div></div><div class="sub hide" style="width:96px;text-align:right">${month(z)}</div><div class="acts">${btn("Open")}<button class="btn quiet sq" data-toggle aria-label="Details">${svg(S.open ? '<path d="m18 15-6-6-6 6"/>' : I.down)}</button></div></div>${S.open ? `<div class="more">${factsA()}</div>` : ""}`;
+  return `${crumb()}${top_(intro(), btn("New server", "main", "new", "plus"))}<div class="list">${row1}
+    <div class="row"><i class="dot ${off}"></i><div class="who"><div class="nm">${n2}</div><div class="sub small">${st === "Paused" ? "Paused · " : ""}${about(z2)}</div></div><div class="sub hide" style="width:96px;text-align:right">${month(z2)}</div><div class="acts">${btn(act)}<button class="btn quiet sq" aria-label="Details">${svg(I.down)}</button></div></div></div>${account()}`;
+}
+function dialogA() {
+  const z = size(), zs = p().sizes, names = ["Small", "Medium", "Large"];
+  return `<div class="veil"><div class="dlg" role="dialog" aria-label="New server"><header>${LOGO[S.p](18)}New server<button class="btn quiet sq" data-go="servers" aria-label="Close">${svg(I.x)}</button></header><div class="in2">
+    <div class="${p().place ? "two" : ""} f"><div><label class="l">Name</label><input class="in" value="agents"></div>${p().place ? `<div><label class="l">Location</label><button class="in sel">${p().place}${svg(I.down)}</button></div>` : ""}</div>
+    <div class="f"><label class="l">Size</label><div class="tiles">${zs.slice(0, 3).map((x, i) => `<button class="tile" data-size="${i}" aria-pressed="${x === z}"><b>${zs.length > 1 ? names[i] : "Your plan's size"}</b><span>${spec(x)}</span><span>${x[2]} GB disk</span><em>${month(x)}</em></button>`).join("")}</div>${zs.length > 3 ? `<button class="btn quiet" style="margin:6px 0 0 -8px">All ${zs.length} sizes ${svg(I.down)}</button>` : ""}</div>
+    <div class="f">${chan()}</div><dl class="facts"><dt>Gets</dt><dd class="ins"><span>${LOGO.os(14)}WinferOS ${os()} · ${p().image}</span></dd><dt>Sign-ins</dt><dd>${signins}</dd>${p().pause ? `<dt>Pausing</dt><dd>${p().pause}, and after 2 to 8 hours of running</dd>` : ""}</dl></div>
+    <footer><span><b style="font-weight:600;font-size:15px">${month(z)}</b> <span class="sub small">${z[3] ? p().tax + ", until you delete it" : "on your plan"}</span></span>${btn("Cancel", "", "servers")}${btn(z[3] ? "Order server" : "Create server", "main", "order")}</footer></div></div>`;
+}
+
+/* ---------- B: a page for each server ---------- */
+const gets = (extra = "") => `<ul class="gets"><li>${LOGO.os(16)}<span>WinferOS ${os()}<span>${p().image}</span></span></li><li>${svg(I.key, 16)}<span>Your sign-ins<span>Codex: Default<br>Claude: Personal, Work<br>github.com as ann</span></span></li>${p().pause ? `<li>${svg(I.moon, 16)}<span>${p().pause}<span>and after 2 to 8 hours of running. Offline then until you wake it.</span></span></li>` : ""}${extra}</ul>`;
+function newB() {
+  const z = size(), zs = p().sizes, shown = S.all ? zs : zs.slice(0, 3);
+  return `${crumb("New server")}<h1 style="margin-bottom:22px;display:flex;gap:10px;align-items:center">${LOGO[S.p](22)}New server at ${p().name}</h1><div class="cols"><div>
+    <div class="f"><label class="l">Name</label><input class="in" value="agents"></div>
+    ${p().place ? `<div class="f"><label class="l">Location</label><button class="in sel">${p().place}${svg(I.down)}</button></div>` : ""}
+    <div class="f"><label class="l">Size</label><div class="list" role="radiogroup">${shown.map((x, i) => `<button class="size" role="radio" data-size="${i}" aria-checked="${x === z}"><i class="rad"></i><span>${x[0]} cores</span><span>${x[1]} GB</span><span class="sub">${x[2]} GB disk</span><span>${month(x)}</span></button>`).join("")}</div>${zs.length > 3 && !S.all ? `<button class="btn quiet" data-all style="margin:6px 0 0 -8px">Show all ${zs.length} sizes</button>` : ""}</div>
+    <div class="f">${chan()}</div>
+    ${S.p === "instabox" ? `<p class="small sub" style="margin:0">Your free plan allows one server of this size. instabox picks the location.</p>` : ""}</div>
+    <aside class="side"><div class="price">${z[3] ? `${money(z)} <small>a month</small>` : "Free"}</div><p class="small sub" style="margin:4px 0 16px">${z[3] ? `${p().rate}, ${p().tax}.<br>${p().bill}.` : "On your instabox plan"}</p>
+      ${btn(z[3] ? "Order server" : "Create server", "main big", "order")}<div style="margin-top:24px">${gets()}</div></aside></div>`;
+}
+const steps = n => `<ol class="line">${STEPS.map((s, i) => { const f = S.screen === "failed" && i === n[0], c = i < n[0] ? "done" : f ? "fail" : i === n[0] ? "now" : "todo"; return `<li class="${c}"><span class="bul">${i < n[0] ? svg(I.ok, 11) : f ? "!" : ""}</span><span><b>${i < n[0] ? s[1] : s[2]}</b>${f ? '<br><span class="sub">The download of WinferOS stopped.</span>' : ""}</span><span>${i < n[0] ? clock(p().secs[i]) : i === n[0] ? clock(n[1]) : ""}</span></li>`; }).join("")}</ol>`;
+function serverB() {
+  const z = size(), n = at(), failed = S.screen === "failed", ready = !failed && n[0] === 5;
+  const headR = ready ? btn("Open workspace", "main") : failed ? btn("Set up again", "main", "setup") : "";
+  const state = ready ? '<span class="good">Ready</span>' : failed ? '<span class="bad">Not ready</span>' : "Being set up";
+  return `${crumb("agents")}<div class="top" style="align-items:center;margin-bottom:26px"><div><h1>agents</h1><p>${state} · ${about(z)}</p></div>${headR}</div><div class="cols"><div>${ready
+    ? `<div class="f"><label class="l">Connect in a terminal</label><div class="cmd"><code>ssh -F ~/.winfer/cloud/ssh_config ${S.p === "instabox" ? "m_agrlr6sz4z" : "agent@203.0.113.7"}</code>${btn("Copy", "quiet", "", "copy")}</div></div>
+       <div class="list" style="margin-top:26px"><div class="set"><span>Set up in ${clock(n[2])}<br><span class="sub small">Set it up again for the newest WinferOS or to send your sign-ins again. Work there stays.</span></span>${btn("Set up again")}</div><div class="set"><span>Delete server<br><span class="sub small">With everything on it. Work that wasn't pushed is lost.</span></span>${btn("Delete…", "del")}</div></div>`
+    : `${steps(n)}${failed ? `<div style="margin:4px 0 0 32px">${btn("Delete server", "del")}</div>` : `<p class="small sub" style="margin:2px 0 0 32px">Usually ready after ${S.p === "instabox" ? "a minute and a half" : "3 minutes"}. You can close this; winfer tells you when it's done.</p>`}`}</div>
+    <aside class="side">${ready ? `<div class="price">${z[3] ? `${money(z)} <small>a month</small>` : "Free"}</div><p class="small sub" style="margin:4px 0 22px">${p().bill}</p>` : `<div class="clock">${clock(n[2])}</div><p class="small sub" style="margin:4px 0 22px">${z[3] ? month(z) + " " + p().tax : p().bill}</p>`}${gets()}</aside></div>`;
+}
+function listB() {
+  const z = size(), n = at(), z2 = p().sizes[0], [n2, off, st] = second(), busy = S.running && n[0] < 5;
+  const row = (dot, nm, sub, mid, right, go) => `<button class="row" data-go="${go}"><i class="dot ${dot}"></i><span class="who"><span class="nm" style="display:block">${nm}</span><span class="sub small">${sub}</span></span><span class="hide" style="width:210px">${mid}</span><span style="width:92px;text-align:right">${right}</span><span class="sub">${svg(I.next)}</span></button>`;
+  return `${crumb()}${top_(intro(), btn("New server", "main", "new", "plus"))}<div class="list">
+    ${busy ? row("busy", "agents", about(z), `${rail(false)}<span class="small sub" style="display:block;margin-top:6px">${STEPS[n[0]][2]}</span>`, clock(n[2]), "setup-keep") : row("", "agents", about(z), '<span class="sub">Ready</span>', month(z), "ready")}
+    ${row(off, n2, about(z2), `<span class="sub">${st}</span>`, month(z2), "ready")}</div>${account()}`;
+}
+
+const SCREENS = [["connect", "Not connected"], ["none", "No servers"], ["new", "New server"], ["setup", "Setting up"], ["failed", "Failed"], ["ready", "Ready"], ["servers", "Servers"]];
+function draw() {
+  document.documentElement.classList.toggle("dark", !!S.dark);
+  const opt = (k, v, t) => `<button data-set="${k}:${v}" aria-pressed="${String(S[k]) === String(v)}">${t}</button>`;
+  document.getElementById("bar").innerHTML = `<div><span>Design</span>${opt("design", "A", "A · In the list")}${opt("design", "B", "B · Own page")}</div><div><span>Provider</span>${Object.entries(P).map(([k, v]) => opt("p", k, v.name)).join("")}</div><div><span>Screen</span>${SCREENS.map(([k, t]) => opt("screen", k, t)).join("")}</div><div>${opt("dark", false, "Light")}${opt("dark", true, "Dark")}</div>`;
+  const A = S.design === "A";
+  document.getElementById("win").innerHTML = S.screen === "connect" ? connect() : S.screen === "none" ? crumb() + none() + account()
+    : S.screen === "new" ? (A ? crumb() + none() + account() + dialogA() : newB())
+    : A ? listA() : S.screen === "servers" ? listB() : S.screen === "ready" ? (S.freeze = 9999, serverB()) : serverB();
+}
+function go(to) {
+  if (to === "order" || to === "setup") { S.t0 = performance.now(); S.running = true; to = "setup"; }
+  if (to === "setup-keep") to = "setup";
+  delete S.freeze;
+  S.screen = to; draw();
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  const d = b.dataset;
+  if (d.go) go(d.go);
+  else if (d.set) { const [k, v] = d.set.split(":"); if (k === "screen") go(v); else { S[k] = k === "dark" ? v === "true" : v; if (k === "p") { S.size = 1; S.all = false; } draw(); } }
+  else if (d.size) { S.size = +d.size; draw(); }
+  else if ("all" in d) { S.all = true; draw(); }
+  else if ("toggle" in d) { S.open = S.open ? "" : "agents"; draw(); }
+});
+// Only what moves is drawn again, so that bars and spinners don't start over.
+let seen = -1, sec = -1;
+setInterval(() => {
+  if (S.freeze || !(S.screen === "setup" || S.running && S.screen === "servers")) return;
+  const n = at(), s = Math.floor(n[2]);
+  if (n[0] !== seen || s !== sec) { seen = n[0]; sec = s; draw(); }
+}, 170);
+if (S.screen === "setup" && !S.freeze) { S.t0 = performance.now(); S.running = true; }
+draw();
+</script>
+</html>

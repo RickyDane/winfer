@@ -35,7 +35,7 @@ pub(crate) fn installer(channel: Channel) -> &'static str {
 
 /// The channel this winfer's machines get. A development build is ahead of the release, and so must be the
 /// winferd it talks to.
-pub(crate) fn own_channel() -> Channel {
+pub fn own_channel() -> Channel {
     if cfg!(debug_assertions) { Channel::Nebula } else { Channel::of_version(env!("CARGO_PKG_VERSION")) }
 }
 
@@ -202,19 +202,28 @@ pub fn running() -> bool {
 /// 20 seconds, and the download the first time. `step` hears what's being done.
 pub fn install(machine: &Machine, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
     let _running = Running::start()?;
-    install_with(machine, None, step)
+    install_with(machine, None, None, step)
 }
 
 /// The same for a server that only `ssh`, a program in this folder, knows how to reach (cloud's).
-/// Any number of them at once.
-pub fn install_with(machine: &Machine, ssh: Option<&Path>, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
+/// Any number of them at once. `channel`: where WinferOS comes from, unless it's this winfer's.
+pub fn install_with(machine: &Machine, ssh: Option<&Path>, channel: Option<Channel>, step: &mut dyn FnMut(&str)) -> Result<Installed, String> {
     step("Getting the installer");
-    let mut script = Script::get()?;
+    let channel = channel.unwrap_or_else(own_channel);
+    let mut script = Script::get(channel)?;
     script.ssh = ssh.map(Path::to_path_buf);
-    let out = script.run(&machine.install_args(), None, INSTALL_WAIT, step)?;
+    let mut args = machine.install_args();
+    args.extend(fitting_winferd(channel, env!("CARGO_PKG_VERSION")));
+    let out = script.run(&args, None, INSTALL_WAIT, step)?;
     let (mut done, peers) = Installed::parse(&out)?;
     done.paired = pair(&script, &machine.installed_as(&done.name), &peers, step);
     Ok(done)
+}
+
+/// A stable WinferOS brings the stable winferd, which may not know yet what a Nebula build of winfer asks
+/// of it: then it gets the winferd of that build.
+fn fitting_winferd(channel: Channel, own: &str) -> Vec<String> {
+    if channel == Channel::Stable && Channel::of_version(own) == Channel::Nebula { vec!["--winferd-version".into(), format!("v{own}")] } else { Vec::new() }
 }
 
 /// Pairs the machine with this winfer, unless it is already; that turns on Winfer Connect. Comes last: a
@@ -275,13 +284,13 @@ impl Drop for Script {
 }
 
 impl Script {
-    fn get() -> Result<Self, String> {
+    fn get(channel: Channel) -> Result<Self, String> {
         if let Some(path) = std::env::var_os(INSTALLER_ENV).filter(|p| !p.is_empty()) {
             return Ok(Self { path: path.into(), temporary: false, ssh: None });
         }
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build().into();
         let get = |url: &str| agent.get(url).call().and_then(|mut r| r.body_mut().read_to_string());
-        let text = match own_channel() {
+        let text = match channel {
             // Until the channel has a build, the release will do.
             Channel::Nebula => get(NEBULA_INSTALLER).or_else(|e| if matches!(e, ureq::Error::StatusCode(404)) { get(INSTALLER) } else { Err(e) }),
             Channel::Stable => get(INSTALLER),

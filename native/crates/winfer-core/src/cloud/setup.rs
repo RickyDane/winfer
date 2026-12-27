@@ -222,7 +222,7 @@ impl Setups {
         self.change(id, |s| {
             let there = s.costs();
             // The card says the rest itself.
-            let why = why.split(&format!(" The server {} is there and costs money", s.name)).next().unwrap_or(why).trim().to_string();
+            let why = why.split(&format!(" The server {} is there", s.name)).next().unwrap_or(why).trim().to_string();
             (s.ended, s.state) = (Some(now), State::Failed { why, there });
         });
     }

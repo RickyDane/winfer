@@ -875,7 +875,7 @@ impl Root {
 
     /// `updates.get`: a paired machine asks what can be updated on this one.
     pub(super) fn answer_updates_get(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
-        let (peer, id) = (peer.to_string(), msg["id"].clone());
+        let (peer, id, asked) = (peer.to_string(), msg["id"].clone(), msg.clone());
         let (channel, current) = (self.asked_channel(msg), self.updates.version.clone());
         // "Local only": no checks but the ones someone asks for; what's known is still told.
         let known = (crate::local_tier::on() && msg["fresh"] != true).then(|| {
@@ -894,7 +894,7 @@ impl Root {
             if let Ok(found) = &found {
                 let _ = this.update(cx, |this, cx| this.show_found(channel, found, cx));
             }
-            let Ok(mut answer) = backend::background(move || remote_updates::report(&winfer)).await else { return };
+            let Ok(mut answer) = backend::background(move || remote_updates::report(&winfer, &asked)).await else { return };
             answer["id"] = id;
             crate::connect::send(&peer, answer);
         })
