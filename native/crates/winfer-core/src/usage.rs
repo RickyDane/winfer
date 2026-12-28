@@ -449,14 +449,38 @@ pub fn failover_target<'a>(provider: &str, current: &str, list: &'a [Account], s
     list.iter().find(|a| a.provider == provider && a.id != current && usable(a, now) && has_usage_left(a, snapshots, now))
 }
 
+/// The readings as they count for an agent on `model`: an Antigravity account's quotas run out
+/// apart, so only the model's own one stays (all of them when the model isn't known).
+pub fn readings_for<'a>(snapshots: &'a HashMap<String, Snapshot>, provider: &str, model: Option<&str>) -> std::borrow::Cow<'a, HashMap<String, Snapshot>> {
+    use std::borrow::Cow;
+    let Some(pool) = model.filter(|_| provider == "agy").and_then(winfer_backend::accounts::agy_pool) else { return Cow::Borrowed(snapshots) };
+    let mut own = snapshots.clone();
+    for (_, s) in own.iter_mut().filter(|(k, _)| k.split(':').next() == Some("agy")) {
+        // Without named groups there's one limit for all.
+        if s.windows.iter().any(|w| window_pool(w) == Some(pool)) {
+            s.windows.retain(|w| window_pool(w).is_none_or(|p| p == pool));
+        }
+    }
+    Cow::Owned(own)
+}
+
+/// Which of an Antigravity account's quotas a window is of, when it says.
+pub fn window_pool(w: &UsageWindow) -> Option<&'static str> {
+    let gemini = |s: &str| s.to_lowercase().contains("gemini");
+    if w.kind == "gemini" {
+        return Some("gemini");
+    }
+    split_group(&w.label).1.map(|group| if gemini(group) { "gemini" } else { "other" })
+}
+
 /// The provider whose accounts a WinferCode model runs on ("claude/opus"): None for the others.
 pub fn model_provider(model: &str) -> Option<&'static str> {
-    ["claude", "codex"].into_iter().find(|p| model.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    winfer_backend::accounts::PROVIDERS.into_iter().find(|p| model.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
 }
 
 /// The account new agents start on: the first with usage left (`None` = the default sign-in).
 pub fn start_account(provider: &str, list: &[Account], now: f64) -> Option<String> {
-    if provider != "claude" && provider != "codex" {
+    if !winfer_backend::accounts::PROVIDERS.contains(&provider) {
         return None;
     }
     let first = list.iter().filter(|a| a.provider == provider).find(|a| usable(a, now))?;
@@ -1168,17 +1192,16 @@ pub fn load_accounts() -> (Vec<Account>, Vec<(String, Snapshot)>) {
     (parsed, cached)
 }
 
-/// Which accounts to poll now: the default sign-ins (unless turned off), Antigravity, and every
-/// extra account that's on and signed in, each when its interval and backoff allow.
+/// Which accounts to poll now: the default sign-ins (unless turned off) and every extra account
+/// that's on and signed in, each when its interval and backoff allow.
 pub fn due_targets(accounts: &[Account], poll: &HashMap<String, PollState>, manual: bool, now: f64) -> Vec<(String, Option<String>)> {
     let off = |id: &str| accounts.iter().any(|a| a.id == id && !a.enabled);
     let mut targets: Vec<(String, Option<String>)> = Vec::new();
-    for p in ["claude", "codex"] {
+    for p in winfer_backend::accounts::PROVIDERS {
         if !off(&default_account_id(p)) {
             targets.push((p.to_string(), None));
         }
     }
-    targets.push(("agy".to_string(), None));
     targets.extend(accounts.iter().filter(|a| a.enabled && a.signed_in && !a.id.ends_with(":default")).map(|a| (a.provider.clone(), Some(a.id.clone()))));
     targets.retain(|(provider, account)| {
         let key = account.as_deref().map_or_else(|| provider.clone(), usage_key);
@@ -1470,12 +1493,55 @@ mod stale_snapshot_tests {
     }
 
     #[test]
-    fn only_claude_and_codex_models_have_accounts() {
+    fn claude_codex_and_antigravity_models_have_accounts() {
         assert_eq!(model_provider("claude/opus"), Some("claude"));
         assert_eq!(model_provider("codex/gpt-6"), Some("codex"));
         assert_eq!(model_provider("claudex/a"), None);
-        assert_eq!(model_provider("agy/gemini"), None);
+        assert_eq!(model_provider("agy/gemini"), Some("agy"));
+        assert_eq!(model_provider("agy"), Some("agy"));
+        assert_eq!(model_provider("opencode/x"), None);
         assert_eq!(model_provider("gpt-6"), None);
+    }
+
+    fn agy(id: &str) -> Account {
+        Account { id: id.into(), provider: "agy".into(), label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until: None, dir: String::new() }
+    }
+
+    fn group(kind: &str, label: &str, used: f64) -> UsageWindow {
+        UsageWindow { kind: kind.into(), label: label.into(), used_percent: used, resets_at: Some(NOW + HOUR) }
+    }
+
+    #[test]
+    fn antigravity_accounts_start_pool_and_are_polled_like_the_others() {
+        let mut list = [agy("agy:default"), agy("agy:account-2")];
+        assert_eq!(start_account("agy", &list, NOW), None, "the default sign-in");
+        list[0].exhausted_until = Some(NOW + HOUR);
+        assert_eq!(start_account("agy", &list, NOW).as_deref(), Some("agy:account-2"));
+        assert_eq!(start_account("opencode", &list, NOW), None);
+        assert_eq!(pool_keys("agy", &list), ["agy", "agy:account-2"]);
+        let agys = |list: &[Account]| due_targets(list, &HashMap::new(), true, NOW).into_iter().filter(|t| t.0 == "agy").map(|t| t.1).collect::<Vec<_>>();
+        assert_eq!(agys(&list), [None, Some("agy:account-2".to_string())]);
+        // Turned off, the default one isn't asked either.
+        list[0].enabled = false;
+        assert_eq!(agys(&list), [Some("agy:account-2".to_string())]);
+        list[1].signed_in = false;
+        assert!(agys(&list).is_empty());
+    }
+
+    #[test]
+    fn an_antigravity_agent_moves_by_its_own_models_quota() {
+        let list = [agy("agy:default"), agy("agy:account-2")];
+        let reading = |gemini: f64, other: f64| Snapshot { windows: vec![group("week-0", "Weekly (Gemini Models)", gemini), group("week-1", "Weekly (Claude and GPT Models)", other)], at: NOW, ..Default::default() };
+        // The other account has Gemini left, but nothing of the rest.
+        let snapshots = HashMap::from([("agy".to_string(), reading(100.0, 100.0)), ("agy:account-2".to_string(), reading(10.0, 100.0))]);
+        let to = |model: Option<&str>| failover_target("agy", "agy:default", &list, &readings_for(&snapshots, "agy", model), NOW).map(|a| a.id.clone());
+        assert_eq!(to(Some("agy/gemini-4-neon")).as_deref(), Some("agy:account-2"));
+        assert_eq!(to(Some("claude-opus-5-5")), None);
+        assert_eq!(to(None), None, "not known: any limit counts");
+        // One limit for everything has no groups to pick from.
+        let plain = HashMap::from([("agy".to_string(), Snapshot { windows: vec![group("week", "Weekly", 50.0)], at: NOW, ..Default::default() })]);
+        assert_eq!(readings_for(&plain, "agy", Some("claude-opus-5-5"))["agy"].windows.len(), 1);
+        assert!(matches!(readings_for(&plain, "claude", Some("claude/opus")), std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]

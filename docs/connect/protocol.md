@@ -215,9 +215,9 @@ the user confirms), `install_winfer_os` (makes a machine with WinferOS's install
 | `workspace.new` | client | `path`, `name?` → `ack {ok, workspaceId}` (an existing workspace for that folder is reused) |
 | `workspace.remove` | client | `workspaceId` → `ack {ok}`: its sessions close, the folder and worktrees stay (servers and desktops) |
 | `git.clone` | client | `url`, `branch?`, `parent` → `ack {ok, workspaceId, path}` once cloned (into `parent/<repo>`) |
-| `account.push` | either | `provider` (`claude`/`codex`), `accountId` (the sender's), `label`, `parts` → `ack {ok, accountId (the receiver's), label}` |
+| `account.push` | either | `provider` (`claude`/`codex`/`agy`), `accountId` (the sender's), `label`, `parts` (named texts: Claude `credentials` and `account`, Codex `auth`, Antigravity `oauth`; one that's no use is refused, and so is a provider an older winfer doesn't know) → `ack {ok, accountId (the receiver's), label}` |
 | `git.login` | desktop | `logins: [{url (`https://host[:port]`), user, secret, gh?}]`, `all?` (others given from here before go), `name?`, `email?` → `ack {ok, urls, error?}`; not `ok`: none of these logins is there now |
-| `account.sync` | either | `accountId` (the receiver's), `parts`: a linked sign-in changed (refresh) |
+| `account.sync` | either | `accountId` (the receiver's), `parts`: a linked sign-in changed: a refresh, as Claude and Codex rotate their refresh tokens. Google doesn't, so each copy of an Antigravity one renews itself and only a new sign-in (another refresh token) is sent |
 | `account.state` | either | `accountId` (the receiver's), `signedOut`: this side's copy of a linked sign-in is signed out (or back); the pusher shows "Signed out on ‹machine›" |
 
 ### Git logins

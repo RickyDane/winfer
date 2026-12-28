@@ -1,11 +1,19 @@
-//! Several Claude Code / Codex sign-ins, used in order: when one account's plan runs out, agents
-//! continue on the next.
+//! Several Claude Code / Codex / Antigravity sign-ins, used in order: when one account's plan runs
+//! out, agents continue on the next.
 //!
-//! The first account of each agent is its default sign-in (`~/.claude`, `~/.codex`). Every other
+//! The first account of each agent is its default sign-in (`~/.claude`, `~/.codex`, `~/.gemini`). Every other
 //! account gets its own config dir (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`) under winfer's data dir,
 //! which keeps its credentials apart: Claude Code names its Keychain entry after the config dir,
 //! Codex keeps `auth.json` in it. Sessions, settings and skills are symlinked from the default
 //! dir, so a session started on one account resumes on another.
+//!
+//! Antigravity (`agy`) has no variable for its folder but a flag, `--gemini_dir=<dir>`
+//! ([`args_for`]), which has to come before any subcommand. The flag alone isn't enough: agy looks in
+//! the system keyring first, where there's one item for the whole machine, whatever the folder. With
+//! `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` it never asks the keyring and keeps the sign-in in
+//! `<dir>/antigravity-cli/antigravity-oauth-token`, so accounts can run side by side with the user's
+//! own HOME. Its shared CLI server is one per folder too. Older CLIs ignore the variable and would
+//! mix the accounts, so they get none ([`check`]).
 //!
 //! The list lives in a JSON file (not the app's database) because `winfer code` reads it too.
 
@@ -21,7 +29,7 @@ pub const DEFAULT: &str = "default";
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     pub id: String,
-    /// "claude" or "codex".
+    /// "claude", "codex" or "agy".
     pub provider: String,
     pub label: String,
     #[serde(default = "yes")]
@@ -38,7 +46,8 @@ struct File {
     /// In failover order.
     #[serde(default)]
     accounts: Vec<Account>,
-    /// Account id → when its usage resets (unix ms); 0 when unknown.
+    /// Account id → when its usage resets (unix ms); 0 when unknown. `<id>#<pool>` when only one
+    /// of the account's quotas is out ([`agy_pool`]).
     #[serde(default)]
     exhausted: BTreeMap<String, i64>,
     /// The user turned off moving agents to another account at a usage limit.
@@ -64,7 +73,26 @@ pub struct Entry {
     pub exhausted_until: Option<i64>,
 }
 
-pub const PROVIDERS: [&str; 2] = ["claude", "codex"];
+pub const PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
+
+/// Antigravity's quotas, which run out apart: Gemini's, and the one of the other vendors' models.
+pub const AGY_POOLS: [&str; 2] = ["gemini", "other"];
+
+/// Which of [`AGY_POOLS`] an Antigravity model uses (`agy/gemini-4-neon`, `claude-opus-5-5`); None
+/// when no model is named.
+pub fn agy_pool(model: &str) -> Option<&'static str> {
+    let model = model.trim().to_ascii_lowercase();
+    let name = model.strip_prefix("agy/").unwrap_or(&model);
+    if name.is_empty() || name == "agy" || name == "default" {
+        return None;
+    }
+    Some(if name.contains("gemini") { "gemini" } else { "other" })
+}
+
+/// The key an account's run-out is marked under: the account, or one of its quotas.
+pub fn pool_key(id: &str, pool: Option<&str>) -> String {
+    pool.map_or_else(|| id.to_string(), |p| format!("{id}#{p}"))
+}
 
 fn base() -> PathBuf {
     if cfg!(test) {
@@ -123,6 +151,9 @@ pub fn default_dir(provider: &str) -> Option<PathBuf> {
     let (var, name) = match provider {
         "claude" => ("CLAUDE_CONFIG_DIR", ".claude"),
         "codex" => ("CODEX_HOME", ".codex"),
+        // Tests link folders into it: never the real one.
+        "agy" if cfg!(test) => return Some(base().join("home/.gemini")),
+        "agy" => return dirs::home_dir().map(|h| h.join(".gemini")),
         _ => return None,
     };
     crate::env::env_var(var)
@@ -147,7 +178,12 @@ pub fn config_dir(provider: &str, account: Option<&str>) -> Option<PathBuf> {
 
 /// Whether the agent itself sees this dir as overridden (Claude Code's Keychain naming).
 pub fn overridden(id: &str) -> bool {
-    !is_default(id) || crate::env::env_var(if provider_of(id) == "claude" { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" }).is_some()
+    let var = match provider_of(id) {
+        "claude" => "CLAUDE_CONFIG_DIR",
+        "codex" => "CODEX_HOME",
+        _ => return !is_default(id),
+    };
+    !is_default(id) || crate::env::env_var(var).is_some()
 }
 
 /// What an account shares with the default dir. Never credentials or the account record.
@@ -155,6 +191,13 @@ fn shared(provider: &str) -> &'static [&'static str] {
     match provider {
         "claude" => &["projects", "settings.json", "CLAUDE.md", "agents", "commands", "skills", "plugins", "todos", "file-history", "shell-snapshots", "plans"],
         "codex" => &["sessions", "archived_sessions", "config.toml", "AGENTS.md", "prompts", "skills", "history.jsonl", "rules"],
+        // Not `daemon` (the shared CLI server's address), `plugin_data` or `mcp`: they belong to the sign-in.
+        // `presence` has the locks of the open conversations, so it goes with them.
+        "agy" => &[
+            "GEMINI.md", "config", "skills", "agents",
+            "antigravity-cli/settings.json", "antigravity-cli/keybindings.json", "antigravity-cli/history.jsonl", "antigravity-cli/agents", "antigravity-cli/plugins", "antigravity-cli/knowledge",
+            "antigravity-cli/conversations", "antigravity-cli/conversation_summaries.db", "antigravity-cli/brain", "antigravity-cli/implicit", "antigravity-cli/annotations", "antigravity-cli/media_cas", "antigravity-cli/presence",
+        ],
         _ => &[],
     }
 }
@@ -166,7 +209,42 @@ pub fn ensure_links(id: &str) -> Result<(), String> {
     }
     let provider = provider_of(id);
     let (Some(dir), Some(primary)) = (dir(id), default_dir(provider)) else { return Err(format!("Unknown account {id}")) };
+    if provider == "agy" {
+        for name in ["antigravity-cli/settings.json", "antigravity-cli/keybindings.json"] {
+            adopt_rewritten(&primary.join(name), &dir.join(name)).map_err(|e| format!("Couldn't link {name}: {e}"))?;
+        }
+        seed_agy_onboarding(&primary, &dir);
+    }
     link_shared(&primary, &dir, shared(provider))
+}
+
+/// A shared file the agent saved by replacing it is no longer a link: what was saved goes to the
+/// default dir (unless that one is newer), and the link is made again.
+fn adopt_rewritten(source: &Path, target: &Path) -> std::io::Result<()> {
+    if !target.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(());
+    }
+    if modified_ms(target) > modified_ms(source) {
+        if let Some(parent) = source.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = source.with_extension("winfer-tmp");
+        std::fs::copy(target, &tmp)?;
+        std::fs::rename(&tmp, source)?;
+    }
+    std::fs::remove_file(target)
+}
+
+/// Antigravity's first-run setup, once done for the default sign-in, isn't asked again: it would
+/// take the first text typed into a terminal pane.
+fn seed_agy_onboarding(primary: &Path, dir: &Path) {
+    let name = "antigravity-cli/cache/onboarding.json";
+    let done = |p: &Path| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some_and(|v| v["onboardingComplete"] == true);
+    let (source, target) = (primary.join(name), dir.join(name));
+    if done(&source) && !done(&target) {
+        let _ = target.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::copy(source, target);
+    }
 }
 
 fn link_shared(primary: &Path, dir: &Path, names: &[&str]) -> Result<(), String> {
@@ -174,6 +252,9 @@ fn link_shared(primary: &Path, dir: &Path, names: &[&str]) -> Result<(), String>
     for name in names {
         let source = primary.join(name);
         let target = dir.join(name);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         if target.symlink_metadata().is_ok() {
             // A shared folder deleted from the default dir leaves the link dangling, and the agent
             // can't write through it (e.g. Claude Code's plan files): make the folder again.
@@ -237,14 +318,114 @@ pub fn env_for(id: Option<&str>) -> Vec<(String, String)> {
     if let Err(e) = ensure_links(id) {
         eprintln!("winfer: account {id}: {e}");
     }
-    let var = if provider_of(id) == "claude" { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" };
-    vec![(var.to_string(), dir.to_string_lossy().into_owned())]
+    let (var, value) = match provider_of(id) {
+        "claude" => ("CLAUDE_CONFIG_DIR", dir.to_string_lossy().into_owned()),
+        "agy" => ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1".into()),
+        _ => ("CODEX_HOME", dir.to_string_lossy().into_owned()),
+    };
+    vec![(var.to_string(), value)]
 }
 
-fn exhausted_until(file: &File, id: &str, now: i64) -> Option<i64> {
-    let until = *file.exhausted.get(id)?;
+/// The arguments that run an agent on this account, before all others; goes with [`env_for`].
+/// Only Antigravity takes its folder this way.
+pub fn args_for(id: Option<&str>) -> Vec<String> {
+    let Some(id) = id.filter(|id| !is_default(id) && provider_of(id) == "agy") else { return Vec::new() };
+    dir(id).map(|d| vec![format!("--gemini_dir={}", d.to_string_lossy())]).unwrap_or_default()
+}
+
+/// The oldest Antigravity CLI seen to keep sign-ins apart (see the top of this file).
+const AGY_MIN: [u32; 3] = [1, 5, 25];
+
+fn agy_separates(version: Option<&str>) -> Result<(), String> {
+    let Some(version) = version else { return Err("winfer can't tell which Antigravity CLI this is, so it only uses its default sign-in.".into()) };
+    let mut parts = version.split(|c: char| !c.is_ascii_digit()).map(|p| p.parse::<u32>().unwrap_or(0));
+    let have = [parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0)];
+    if have >= AGY_MIN {
+        return Ok(());
+    }
+    Err(format!("Antigravity {version} has one sign-in for the whole machine. Update it (agy update) to use several accounts."))
+}
+
+/// Whether the agent can run on this account without mixing it up with another. An Antigravity
+/// CLI that isn't installed can't mix anything.
+pub fn check(id: Option<&str>) -> Result<(), String> {
+    let agy = id.is_some_and(|id| !is_default(id) && provider_of(id) == "agy");
+    if !agy || cfg!(test) || crate::env::find_command("agy").is_none() {
+        return Ok(());
+    }
+    agy_separates(crate::usage::agy_version().as_deref())
+}
+
+/// Where an Antigravity account keeps its sign-in as a file (the default one also in the keyring).
+pub fn agy_token_file(id: &str) -> Option<PathBuf> {
+    dir(id).map(|d| d.join("antigravity-cli/antigravity-oauth-token"))
+}
+
+/// An Antigravity sign-in, `{ token: { access_token, refresh_token, expiry, … }, id_token_email, … }`:
+/// None when `text` isn't one that can be used.
+pub fn agy_parse(text: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    v["token"]["refresh_token"].as_str().is_some_and(|t| !t.trim().is_empty()).then_some(v)
+}
+
+fn agy_file(id: &str) -> Option<Value> {
+    agy_parse(&std::fs::read_to_string(agy_token_file(id)?).ok()?)
+}
+
+/// An account's Antigravity sign-in, from where agy itself reads it: the keyring first for the
+/// default one, its file for the others.
+pub fn agy_sign_in(id: &str) -> Option<Value> {
+    if is_default(id) && !cfg!(test) {
+        if let Some(v) = crate::usage::agy_keyring() {
+            return Some(v);
+        }
+    }
+    agy_file(id)
+}
+
+/// Whether the default Antigravity sign-in is there, and its email. Asking the keyring starts a
+/// process, so its answer holds for a while.
+fn agy_default() -> (bool, Option<String>) {
+    static KEYRING: std::sync::Mutex<Option<(std::time::Instant, (bool, Option<String>))>> = std::sync::Mutex::new(None);
+    if let Some(v) = agy_file(&default_id("agy")) {
+        return (true, agy_email(&v));
+    }
+    if cfg!(test) {
+        return (false, None);
+    }
+    let mut seen = KEYRING.lock().unwrap();
+    if let Some((_, found)) = seen.as_ref().filter(|(at, _)| at.elapsed().as_secs() < 15) {
+        return found.clone();
+    }
+    let found = crate::usage::agy_keyring().map_or((false, None), |v| (true, agy_email(&v)));
+    *seen = Some((std::time::Instant::now(), found.clone()));
+    found
+}
+
+fn agy_email(v: &Value) -> Option<String> {
+    v["id_token_email"].as_str().and_then(non_empty_email)
+}
+
+fn marked_until(file: &File, key: &str, now: i64) -> Option<i64> {
+    let until = *file.exhausted.get(key)?;
     let effective = if until > 0 { until } else { i64::MAX };
     (effective > now).then_some(until)
+}
+
+/// Until when the whole account is out: marked so, or each of its quotas is.
+fn exhausted_until(file: &File, id: &str, now: i64) -> Option<i64> {
+    marked_until(file, id, now).or_else(|| {
+        if provider_of(id) != "agy" {
+            return None;
+        }
+        let pools: Option<Vec<i64>> = AGY_POOLS.iter().map(|p| marked_until(file, &pool_key(id, Some(p)), now)).collect();
+        pools?.into_iter().min()
+    })
+}
+
+/// Until when the account is out for a model that uses `pool` (None: for any).
+fn exhausted_in(file: &File, id: &str, pool: Option<&str>, now: i64) -> Option<i64> {
+    exhausted_until(file, id, now).or_else(|| marked_until(file, &pool_key(id, Some(pool?)), now))
 }
 
 /// The email a sign-in belongs to: Claude Code records it in `.claude.json`'s `oauthAccount`
@@ -266,7 +447,7 @@ fn codex_email(auth: &Value) -> Option<String> {
     claims["email"].as_str().and_then(non_empty_email)
 }
 
-fn email(id: &str) -> Option<String> {
+pub fn email(id: &str) -> Option<String> {
     let dir = dir(id)?;
     match provider_of(id) {
         "claude" => {
@@ -287,6 +468,8 @@ fn email(id: &str) -> Option<String> {
             let auth: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
             codex_email(&auth)
         }
+        "agy" if is_default(id) => agy_default().1,
+        "agy" => agy_email(&agy_file(id)?),
         _ => None,
     }
 }
@@ -320,6 +503,8 @@ fn has_sign_in(id: &str) -> bool {
     let Some(dir) = dir(id) else { return false };
     match provider_of(id) {
         "codex" => dir.join("auth.json").is_file(),
+        "agy" if is_default(id) => agy_default().0,
+        "agy" => agy_file(id).is_some() && check(Some(id)).is_ok(),
         _ => claude_signed_in(&dir, claude_record(id).as_deref(), cfg!(target_os = "macos"), is_default(id) && claude_env_token()),
     }
 }
@@ -330,6 +515,7 @@ fn sign_in_files(id: &str) -> Vec<PathBuf> {
     let Some(dir) = dir(id) else { return Vec::new() };
     match provider_of(id) {
         "codex" => vec![dir.join("auth.json")],
+        "agy" => agy_token_file(id).into_iter().collect(),
         _ => vec![dir.join(".credentials.json")],
     }
 }
@@ -355,24 +541,34 @@ fn signed_in_with(file: &File, id: &str, now: i64) -> bool {
 
 /// The accounts to try for an agent, in order: enabled, signed in and not out of usage.
 pub fn pick(provider: &str, exclude: &[&str]) -> Option<String> {
-    let file = load();
-    let now = now_ms();
-    first_usable(&file, provider, exclude, now, |id| signed_in_with(&file, id, now))
+    pick_in(provider, None, exclude)
 }
 
-fn first_usable(file: &File, provider: &str, exclude: &[&str], now: i64, signed_in: impl Fn(&str) -> bool) -> Option<String> {
+/// [`pick`], for a model that uses the quota `pool` ([`agy_pool`]).
+pub fn pick_in(provider: &str, pool: Option<&str>, exclude: &[&str]) -> Option<String> {
+    let file = load();
+    let now = now_ms();
+    first_usable(&file, provider, pool, exclude, now, |id| signed_in_with(&file, id, now))
+}
+
+fn first_usable(file: &File, provider: &str, pool: Option<&str>, exclude: &[&str], now: i64, signed_in: impl Fn(&str) -> bool) -> Option<String> {
     file.accounts
         .iter()
         .filter(|a| a.provider == provider && a.enabled && !exclude.contains(&a.id.as_str()))
-        .find(|a| exhausted_until(file, &a.id, now).is_none() && signed_in(&a.id))
+        .find(|a| exhausted_in(file, &a.id, pool, now).is_none() && signed_in(&a.id))
         .map(|a| a.id.clone())
 }
 
 /// Whether the account is enabled, signed in and has usage left.
 pub fn usable(id: &str) -> bool {
+    usable_in(id, None)
+}
+
+/// [`usable`], for a model that uses the quota `pool`.
+pub fn usable_in(id: &str, pool: Option<&str>) -> bool {
     let file = load();
     let now = now_ms();
-    file.accounts.iter().any(|a| a.id == id && a.enabled) && exhausted_until(&file, id, now).is_none() && signed_in_with(&file, id, now)
+    file.accounts.iter().any(|a| a.id == id && a.enabled) && exhausted_in(&file, id, pool, now).is_none() && signed_in_with(&file, id, now)
 }
 
 /// Records that the agent said the account isn't signed in ("Not logged in · Please run
@@ -412,7 +608,8 @@ pub fn set_auto_switch(on: bool) -> Result<(), String> {
     save(&file)
 }
 
-/// Records that an account ran out of usage (until `reset_at`, unix ms, if known).
+/// Records that an account ran out of usage (until `reset_at`, unix ms, if known). `id` may be a
+/// [`pool_key`]: only that quota is out.
 pub fn mark_exhausted(id: &str, reset_at: Option<i64>) {
     let mut file = load();
     let until = reset_at.filter(|&t| t > now_ms()).unwrap_or_else(|| now_ms() + UNKNOWN_RESET_MS);
@@ -422,9 +619,16 @@ pub fn mark_exhausted(id: &str, reset_at: Option<i64>) {
 
 pub fn clear_exhausted(id: &str) {
     let mut file = load();
-    if file.exhausted.remove(id).is_some() {
+    if forget_exhausted(&mut file, id) {
         let _ = save(&file);
     }
+}
+
+/// Drops the account's marks, its quotas' too.
+fn forget_exhausted(file: &mut File, id: &str) -> bool {
+    let before = file.exhausted.len();
+    file.exhausted.retain(|key, _| key.split('#').next() != Some(id));
+    file.exhausted.len() != before
 }
 
 pub fn list() -> Vec<Entry> {
@@ -446,6 +650,8 @@ fn add(provider: &str, label: &str) -> Result<Account, String> {
     if !PROVIDERS.contains(&provider) {
         return Err(format!("Accounts aren't supported for {provider}"));
     }
+    // Any account but the default one will do to ask.
+    check(Some(&format!("{provider}:new")))?;
     let mut file = load();
     let id = (2..).map(|n| format!("{provider}:account-{n}")).find(|id| !file.accounts.iter().any(|a| &a.id == id) && !dir(id).is_some_and(|d| d.exists())).unwrap();
     let account = Account { id: id.clone(), provider: provider.into(), label: if label.trim().is_empty() { format!("Account {}", id.rsplit('-').next().unwrap_or("2")) } else { label.trim().into() }, enabled: true };
@@ -479,7 +685,7 @@ pub fn accounts_remove(id: String) -> Result<(), String> {
     }
     let mut file = load();
     file.accounts.retain(|a| a.id != id);
-    file.exhausted.remove(&id);
+    forget_exhausted(&mut file, &id);
     file.signed_out.remove(&id);
     save(&file)?;
     if let Some(dir) = dir(&id) {
@@ -555,18 +761,24 @@ pub struct Login {
 
 #[tauri::command]
 pub fn accounts_login(id: String) -> Result<Login, String> {
+    check(Some(&id))?;
     ensure_links(&id)?;
     clear_signed_out(&id);
     let command = match provider_of(&id) {
-        "claude" => "claude /login",
-        "codex" => "codex login",
+        "claude" => "claude /login".to_string(),
+        "codex" => "codex login".to_string(),
+        // Quoted for the shell it's typed into: the folder can have spaces in its path.
+        "agy" => {
+            let args = args_for(Some(&id)).iter().map(|a| format!("'{}' ", a.replace('\'', r"'\''"))).collect::<String>();
+            format!("agy {args}login")
+        }
         p => return Err(format!("Accounts aren't supported for {p}")),
     };
     let mut env: BTreeMap<String, String> = env_for(Some(&id)).into_iter().collect();
     if is_default(&id) {
         env.clear();
     }
-    Ok(Login { command: command.into(), env })
+    Ok(Login { command, env })
 }
 
 #[cfg(test)]
@@ -663,14 +875,92 @@ mod tests {
         let mut file = File { accounts: vec![account("claude:default"), account("claude:account-2"), account("claude:account-3")], ..Default::default() };
         // The default account is first, but a pushed one is the one signed in.
         let pushed = |id: &str| id != "claude:default";
-        assert_eq!(first_usable(&file, "claude", &[], 0, pushed).as_deref(), Some("claude:account-2"));
-        assert_eq!(first_usable(&file, "claude", &[], 0, |_| true).as_deref(), Some("claude:default"));
-        assert_eq!(first_usable(&file, "claude", &[], 0, |_| false), None);
+        assert_eq!(first_usable(&file, "claude", None, &[], 0, pushed).as_deref(), Some("claude:account-2"));
+        assert_eq!(first_usable(&file, "claude", None, &[], 0, |_| true).as_deref(), Some("claude:default"));
+        assert_eq!(first_usable(&file, "claude", None, &[], 0, |_| false), None);
         // Out of usage, or excluded: the next signed-in one.
         file.exhausted.insert("claude:account-2".into(), 10);
-        assert_eq!(first_usable(&file, "claude", &[], 0, pushed).as_deref(), Some("claude:account-3"));
-        assert_eq!(first_usable(&file, "claude", &["claude:account-3"], 0, pushed), None);
-        assert_eq!(first_usable(&file, "codex", &[], 0, |_| true), None);
+        assert_eq!(first_usable(&file, "claude", None, &[], 0, pushed).as_deref(), Some("claude:account-3"));
+        assert_eq!(first_usable(&file, "claude", None, &["claude:account-3"], 0, pushed), None);
+        assert_eq!(first_usable(&file, "codex", None, &[], 0, |_| true), None);
+    }
+
+    #[test]
+    fn antigravitys_quotas_run_out_apart() {
+        assert_eq!((agy_pool("agy/gemini-4-neon"), agy_pool("claude-opus-5-5"), agy_pool("agy/"), agy_pool("")), (Some("gemini"), Some("other"), None, None));
+        let account = |id: &str| Account { id: id.into(), provider: "agy".into(), label: id.into(), enabled: true };
+        let mut file = File { accounts: vec![account("agy:default"), account("agy:account-2")], ..Default::default() };
+        let pick = |file: &File, pool: Option<&str>| first_usable(file, "agy", pool, &[], 5, |_| true);
+        // Only its Claude quota is out: Gemini goes on there, Claude moves.
+        file.exhausted.insert(pool_key("agy:default", Some("other")), 10);
+        assert_eq!(pick(&file, Some("gemini")).as_deref(), Some("agy:default"));
+        assert_eq!(pick(&file, None).as_deref(), Some("agy:default"));
+        assert_eq!(pick(&file, Some("other")).as_deref(), Some("agy:account-2"));
+        assert_eq!(exhausted_until(&file, "agy:default", 5), None);
+        // Both: the account is out, until the first is back.
+        file.exhausted.insert(pool_key("agy:default", Some("gemini")), 20);
+        assert_eq!(exhausted_until(&file, "agy:default", 5), Some(10));
+        assert_eq!(pick(&file, None).as_deref(), Some("agy:account-2"));
+        assert_eq!(exhausted_until(&file, "agy:default", 15), None);
+        // "Try again now" drops both, and nothing of another account's.
+        file.exhausted.insert(pool_key("agy:account-2", Some("gemini")), 20);
+        assert!(forget_exhausted(&mut file, "agy:default"));
+        assert_eq!(file.exhausted.keys().collect::<Vec<_>>(), ["agy:account-2#gemini"]);
+    }
+
+    #[test]
+    fn antigravity_accounts_keep_their_own_sign_in_and_share_the_rest() {
+        // `default_dir` and the accounts are in a temp folder in tests.
+        let home = default_dir("agy").unwrap();
+        assert!(home.starts_with(std::env::temp_dir()));
+        std::fs::create_dir_all(home.join("antigravity-cli/cache")).unwrap();
+        std::fs::write(home.join("antigravity-cli/settings.json"), r#"{"a":1}"#).unwrap();
+        std::fs::write(home.join("antigravity-cli/cache/onboarding.json"), r#"{"onboardingComplete":true}"#).unwrap();
+        std::fs::write(home.join("antigravity-cli/antigravity-oauth-token"), r#"{"token":{"refresh_token":"made-up"},"id_token_email":"a@b.c"}"#).unwrap();
+        let id = "agy:unit-test";
+        let dir = dir(id).unwrap();
+        ensure_links(id).unwrap();
+        ensure_links(id).unwrap();
+        for name in ["config", "skills", "antigravity-cli/conversations", "antigravity-cli/brain", "antigravity-cli/settings.json"] {
+            assert!(dir.join(name).is_symlink(), "{name} is shared");
+        }
+        assert!(dir.join("antigravity-cli/cache/onboarding.json").is_file(), "set up already");
+        for name in ["antigravity-cli/antigravity-oauth-token", "antigravity-cli/daemon", "antigravity-cli/plugin_data"] {
+            assert!(dir.join(name).symlink_metadata().is_err(), "{name} is the sign-in's own");
+        }
+        // Only the default one is signed in.
+        assert!(has_sign_in("agy:default") && !has_sign_in(id));
+        assert_eq!((email("agy:default").as_deref(), email(id)), (Some("a@b.c"), None));
+        // An empty or broken file (agy cut off while writing) isn't a sign-in.
+        for text in ["", "{", r#"{"token":{"refresh_token":""}}"#, "[]"] {
+            std::fs::write(agy_token_file(id).unwrap(), text).unwrap();
+            assert!(!has_sign_in(id), "{text:?}");
+        }
+        std::fs::write(agy_token_file(id).unwrap(), r#"{"token":{"refresh_token":"other"},"id_token_email":"d@e.f"}"#).unwrap();
+        assert_eq!((has_sign_in(id), email(id).as_deref()), (true, Some("d@e.f")));
+        // It runs with its folder and without the keyring; the default one as it always did.
+        assert_eq!(env_for(Some(id)), [("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(), "1".to_string())]);
+        assert_eq!(args_for(Some(id)), [format!("--gemini_dir={}", dir.display())]);
+        assert!(args_for(Some("agy:default")).is_empty() && env_for(Some("agy:default")).is_empty() && args_for(Some("claude:account-2")).is_empty());
+        assert_eq!(accounts_login(id.into()).unwrap().command, format!("agy '--gemini_dir={}' login", dir.display()));
+        assert_eq!(accounts_login("agy:default".into()).unwrap().command, "agy login");
+        // Settings saved on the account by replacing the file reach the shared one, and stay linked.
+        let settings = dir.join("antigravity-cli/settings.json");
+        std::fs::remove_file(&settings).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&settings, r#"{"a":2}"#).unwrap();
+        ensure_links(id).unwrap();
+        assert!(settings.is_symlink());
+        assert_eq!(std::fs::read_to_string(home.join("antigravity-cli/settings.json")).unwrap(), r#"{"a":2}"#);
+        remove_account_dir(&dir);
+        assert!(!dir.exists() && home.join("antigravity-cli/brain").is_dir() && agy_token_file("agy:default").unwrap().is_file());
+    }
+
+    #[test]
+    fn an_older_antigravity_gets_no_second_account() {
+        assert!(agy_separates(Some("1.6.4")).is_ok() && agy_separates(Some("1.5.25")).is_ok() && agy_separates(Some("2.0")).is_ok());
+        assert!(agy_separates(Some("1.5.24")).unwrap_err().contains("agy update"));
+        assert!(agy_separates(Some("1.5.10")).is_err() && agy_separates(None).is_err());
     }
 
     #[test]

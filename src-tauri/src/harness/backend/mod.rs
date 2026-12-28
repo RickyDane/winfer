@@ -155,7 +155,7 @@ pub struct Opts {
     /// The model subagents run on (None: the main one) and their effort.
     pub sub_model: Option<String>,
     pub sub_effort: Option<String>,
-    /// The Claude Code / Codex account to run on (see accounts.rs); None = the default sign-in.
+    /// The Claude Code / Codex / Antigravity account to run on (see accounts.rs); None = the default sign-in.
     pub account: Option<String>,
 }
 
@@ -166,20 +166,23 @@ impl Opts {
     }
 }
 
-/// The account a new Claude Code / Codex bridge runs on: the session's own while it has usage,
-/// else the first with usage left (None: the default sign-in, or another kind of backend).
-pub fn account_for(kind: Kind, saved: Option<&str>) -> Option<String> {
-    let provider = match kind {
-        Kind::Claude => "claude",
-        Kind::Codex => "codex",
+/// The account a new Claude Code / Codex / Antigravity bridge runs `model` on: the session's own
+/// while it has usage, else the first with usage left (None: the default sign-in, or another kind
+/// of backend).
+pub fn account_for(kind: Kind, model: &str, saved: Option<&str>) -> Option<String> {
+    let (provider, pool) = match kind {
+        Kind::Claude => ("claude", None),
+        Kind::Codex => ("codex", None),
+        Kind::Agy => ("agy", crate::accounts::agy_pool(model)),
         _ => return None,
     };
-    if let Some(saved) = saved.filter(|s| crate::accounts::provider_of(s) == provider) {
-        if crate::accounts::usable(saved) {
+    let saved = saved.filter(|s| crate::accounts::provider_of(s) == provider);
+    if let Some(saved) = saved {
+        if crate::accounts::usable_in(saved, pool) {
             return Some(saved.to_string());
         }
     }
-    crate::accounts::pick(provider, &[]).or_else(|| saved.map(String::from))
+    crate::accounts::pick_in(provider, pool, &[]).or_else(|| saved.map(String::from))
 }
 
 /// Borrowed pairs of an owned environment, for [`LineProcess::spawn`].
@@ -224,22 +227,66 @@ pub fn usage_limit(text: &str) -> Option<Option<i64>> {
     })
 }
 
+/// [`usage_limit`] for Antigravity: "Individual quota reached. … Resets in 73h57m49s.",
+/// "Third-party quota reached", Google's 429 `RESOURCE_EXHAUSTED` (winfer-core's `quota` knows the
+/// same texts).
+pub fn quota_reached(text: &str) -> Option<Option<i64>> {
+    let lower = text.to_lowercase();
+    let hit = ["quota reached", "quota exceeded", "quota exhausted", "quota limit reached"].iter().any(|p| lower.contains(p)) || lower.contains("resource_exhausted") && lower.contains("429");
+    hit.then(|| {
+        let said = ["resets in ", "reset in ", "try again in ", "retry in ", "retry after "].iter().find_map(|p| lower.split_once(p)).map(|(_, rest)| span_ms(rest))?;
+        (said > 0).then(|| now_ms() + said)
+    })
+}
+
+/// The time span `text` starts with ("73h57m49s", "2 hours 5 min") in ms; 0 when there's none.
+fn span_ms(text: &str) -> i64 {
+    let (mut total, mut rest) = (0.0, text.trim_start());
+    loop {
+        let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
+        let Ok(n) = rest[..digits].parse::<f64>() else { break };
+        let unit = rest[digits..].trim_start();
+        let len = unit.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(unit.len());
+        total += n * match unit.chars().next().filter(|_| len > 0) {
+            Some('d') => 86_400_000.0,
+            Some('h') => 3_600_000.0,
+            Some('m') if !unit.starts_with("ms") => 60_000.0,
+            Some('s') => 1000.0,
+            _ => break,
+        };
+        rest = unit[len..].trim_start_matches([' ', ',']);
+    }
+    total as i64
+}
+
+/// Whether an Antigravity error says its account isn't signed in (or no longer).
+pub fn needs_sign_in(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["authentication required", "not signed in", "credentials are expired or revoked", "please sign in"].iter().any(|p| lower.contains(p))
+}
+
 /// Usage left this low (%) on the account counts as out, so the next turn starts on another.
 pub const LOW_LEFT: f64 = 2.0;
 
 /// Moves an agent off its account (out of usage until `reset_at`): the next one to use, or None
 /// when there's no other account with usage left.
 pub fn next_account(provider: &str, current: Option<&str>, reset_at: Option<i64>) -> Option<String> {
+    next_account_in(provider, None, current, reset_at)
+}
+
+/// [`next_account`], when only the account's quota `pool` is out.
+pub fn next_account_in(provider: &str, pool: Option<&str>, current: Option<&str>, reset_at: Option<i64>) -> Option<String> {
     let current = current.map_or_else(|| crate::accounts::default_id(provider), String::from);
+    let out = crate::accounts::pool_key(&current, pool);
     if !crate::accounts::auto_switch() {
         // A real limit is still recorded, so new agents start elsewhere; a merely low one isn't.
         if reset_at.is_some() {
-            crate::accounts::mark_exhausted(&current, reset_at);
+            crate::accounts::mark_exhausted(&out, reset_at);
         }
         return None;
     }
-    crate::accounts::mark_exhausted(&current, reset_at);
-    crate::accounts::pick(provider, &[current.as_str()])
+    crate::accounts::mark_exhausted(&out, reset_at);
+    crate::accounts::pick_in(provider, pool, &[current.as_str()])
 }
 
 /// What a bridge sends to carry on after moving off an account that wasn't signed in, when the
@@ -1099,7 +1146,19 @@ mod preload_tests {
 
 #[cfg(test)]
 mod account_tests {
-    use super::{signed_out, usage_limit};
+    use super::{needs_sign_in, now_ms, quota_reached, signed_out, span_ms, usage_limit};
+
+    #[test]
+    fn recognizes_antigravitys_stops() {
+        let at = quota_reached("error: Individual quota reached. Contact your administrator to enable overages. Resets in 73h57m49s.\nAGY_ERROR: {}").unwrap().unwrap();
+        assert!((at - now_ms() - 266_269_000).abs() < 5_000);
+        assert_eq!(quota_reached("Third-party quota reached."), Some(None));
+        assert_eq!(quota_reached("429 RESOURCE_EXHAUSTED"), Some(None));
+        assert_eq!(quota_reached("no space left on device"), None);
+        assert_eq!((span_ms("2 hours, 5 min"), span_ms("1d 2h"), span_ms("soon"), span_ms("5")), (7_500_000, 93_600_000, 0, 0));
+        assert!(needs_sign_in("Authentication required") && needs_sign_in("Error: not signed in (saved credentials are expired or revoked); run 'agy login' to sign in"));
+        assert!(!needs_sign_in("Third-party quota reached."));
+    }
 
     #[test]
     fn recognizes_usage_limits() {

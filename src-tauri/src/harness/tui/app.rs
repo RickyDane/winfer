@@ -475,7 +475,7 @@ impl App {
             bg_owner: String::new(),
             sub_model: self.config.subagent_for(self.kind.id()).0,
             sub_effort: self.config.subagent_for(self.kind.id()).1,
-            account: backend::account_for(self.kind, self.saved.account.as_deref()),
+            account: backend::account_for(self.kind, &self.model, self.saved.account.as_deref()),
         };
         self.saved.account = opts.account.clone();
         self.handle = Some(backend::start(self.kind, opts, etx));

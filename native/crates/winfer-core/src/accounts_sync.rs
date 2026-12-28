@@ -3,9 +3,14 @@
 //! rotate their refresh tokens, so whichever side refreshes sends the new sign-in to the other
 //! (`account.sync`); otherwise each would sign the other out.
 //!
+//! Antigravity's (Google's) refresh token stays the same when it's used, on any number of machines:
+//! each copy renews its own hourly access token, and only a new sign-in goes to the other side
+//! ([`fingerprint`]).
+//!
 //! A sign-in travels as named parts: Claude `credentials` (the OAuth JSON Claude Code keeps in the
 //! macOS Keychain or `.credentials.json`) and `account` (its `oauthAccount` record); Codex `auth`
-//! (`auth.json`).
+//! (`auth.json`); Antigravity `oauth` (its token file, which is also what it keeps in the system
+//! keyring for the default sign-in).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -81,18 +86,29 @@ fn sign_out(id: &str) {
         return;
     }
     let Some(dir) = accounts::dir(id) else { return };
+    if accounts::provider_of(id) == "agy" {
+        if let Some(file) = accounts::agy_token_file(id) {
+            let _ = std::fs::remove_file(file);
+        }
+        agy_keyring_clear();
+        return;
+    }
     for file in [".credentials.json", "auth.json"] {
         let _ = std::fs::remove_file(dir.join(file));
     }
     #[cfg(target_os = "macos")]
-    {
+    if accounts::provider_of(id) == "claude" {
         let _ = std::process::Command::new("security").args(["delete-generic-password", "-s", &claude_service(id, &dir)]).output();
     }
 }
 
+/// Tells whether a sign-in is another one than before. Antigravity's by its refresh token alone:
+/// its access token changes every hour on each machine, which is no news to the other.
 pub fn fingerprint(parts: &Parts) -> String {
     let mut h = Sha256::new();
     for (k, v) in parts {
+        let oauth = (k == "oauth").then(|| accounts::agy_parse(v)).flatten();
+        let v = oauth.as_ref().and_then(|o| o["token"]["refresh_token"].as_str()).unwrap_or(v);
         h.update((k.len() as u32).to_be_bytes());
         h.update(k.as_bytes());
         h.update((v.len() as u32).to_be_bytes());
@@ -131,6 +147,47 @@ fn keychain_write(service: &str, secret: &str) -> Result<(), String> {
     crate::usage_auth::keychain_write_secret(service, None, secret)
 }
 
+/// go-keyring's (and so Antigravity's) form of a secret.
+fn go_keyring(secret: &str) -> String {
+    use base64::Engine as _;
+    format!("go-keyring-base64:{}", base64::engine::general_purpose::STANDARD.encode(secret))
+}
+
+/// Replaces the default Antigravity sign-in in the system keyring. The secret goes in on stdin.
+#[cfg(target_os = "macos")]
+fn agy_keyring_write(secret: &str) -> Result<(), String> {
+    crate::usage_auth::keychain_write_secret("gemini", Some("antigravity"), &go_keyring(secret))
+}
+
+#[cfg(target_os = "linux")]
+fn agy_keyring_write(secret: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("secret-tool").args(["store", "--label=gemini", "service", "gemini", "username", "antigravity"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    child.stdin.take().ok_or("no stdin")?.write_all(go_keyring(secret).as_bytes()).map_err(|e| e.to_string())?;
+    if child.wait().is_ok_and(|s| s.success()) { Ok(()) } else { Err("The keyring didn't take the sign-in.".into()) }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn agy_keyring_write(_: &str) -> Result<(), String> {
+    Err("The keyring can't be written here.".into())
+}
+
+fn agy_keyring_clear() {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/security").args(["delete-generic-password", "-s", "gemini", "-a", "antigravity"]).output();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("secret-tool").args(["clear", "service", "gemini", "username", "antigravity"]).output();
+}
+
+/// The token file's text in a pushed Antigravity sign-in, only what agy itself keeps in it.
+fn agy_text(parts: &Parts) -> Result<String, String> {
+    let v = accounts::agy_parse(parts.get("oauth").ok_or("no Antigravity sign-in in it")?).ok_or("a broken Antigravity sign-in")?;
+    let kept: serde_json::Map<String, Value> = ["token", "auth_method", "id_token_email"].iter().filter(|k| !v[**k].is_null()).map(|k| (k.to_string(), v[*k].clone())).collect();
+    Ok(Value::Object(kept).to_string())
+}
+
 /// This machine's sign-in for an account.
 pub fn read(id: &str) -> Result<Parts, String> {
     let dir = accounts::dir(id).ok_or_else(|| format!("unknown account {id}"))?;
@@ -152,6 +209,10 @@ pub fn read(id: &str) -> Result<Parts, String> {
         "codex" => {
             let auth = std::fs::read_to_string(dir.join("auth.json")).map_err(|_| "Not signed in to Codex on this account.")?;
             parts.insert("auth".into(), auth);
+        }
+        "agy" => {
+            let v = accounts::agy_sign_in(id).ok_or("Not signed in to Antigravity on this account.")?;
+            parts.insert("oauth".into(), v.to_string());
         }
         other => return Err(format!("{other} sign-ins can't be shared")),
     }
@@ -204,6 +265,14 @@ pub fn write(id: &str, parts: &Parts) -> Result<(), String> {
             }
         }
         "codex" => write_private(&dir.join("auth.json"), parts.get("auth").ok_or("no Codex sign-in in it")?)?,
+        "agy" => {
+            let text = agy_text(parts)?;
+            // agy asks the keyring first for its default sign-in: a one there has to go, too.
+            if id == accounts::default_id("agy") && winfer_backend::usage::agy_keyring().is_some() {
+                agy_keyring_write(&text)?;
+            }
+            write_private(&accounts::agy_token_file(id).ok_or("unknown account")?, &text)?;
+        }
         other => return Err(format!("{other} sign-ins can't be shared")),
     }
     // Signed in now, whatever its agent said before.
@@ -212,13 +281,19 @@ pub fn write(id: &str, parts: &Parts) -> Result<(), String> {
 }
 
 /// Who a sign-in belongs to, from its parts: Claude's account and organisation (one person can
-/// have a personal and a team plan), Codex's email and ChatGPT account. None when it doesn't say.
+/// have a personal and a team plan), Codex's email and ChatGPT account, Antigravity's Google
+/// account. None when it doesn't say.
 pub fn identity(provider: &str, parts: &Parts) -> Option<String> {
     match provider {
         "claude" => claude_identity(&serde_json::from_str(parts.get("account")?).ok()?),
         "codex" => codex_identity(&serde_json::from_str(parts.get("auth")?).ok()?),
+        "agy" => agy_identity(accounts::agy_parse(parts.get("oauth")?)?["id_token_email"].as_str()?),
         _ => None,
     }
+}
+
+fn agy_identity(email: &str) -> Option<String> {
+    Some(email.trim().to_lowercase()).filter(|e| !e.is_empty())
 }
 
 fn claude_identity(account: &Value) -> Option<String> {
@@ -242,6 +317,7 @@ fn identity_here(id: &str) -> Option<String> {
     match accounts::provider_of(id) {
         "claude" => claude_identity(&serde_json::from_str::<Value>(&std::fs::read_to_string(accounts::claude_record(id)?).ok()?).ok()?["oauthAccount"]),
         "codex" => codex_identity(&serde_json::from_str(&std::fs::read_to_string(accounts::dir(id)?.join("auth.json")).ok()?).ok()?),
+        "agy" => agy_identity(&accounts::email(id)?),
         _ => None,
     }
 }
@@ -284,16 +360,28 @@ fn target_for(peer: &str, provider: &str, label: &str, who: Option<&str>) -> Res
     accounts::accounts_add(provider.to_string(), label.to_string()).map(|a| a.id)
 }
 
+/// The sign-in in an `account.push`, refused before an account is made for it if it's no use.
+fn pushed_parts(provider: &str, msg: &Value) -> Result<Parts, String> {
+    let parts: Parts = serde_json::from_value(msg["parts"].clone()).unwrap_or_default();
+    if !accounts::PROVIDERS.contains(&provider) || parts.is_empty() {
+        return Err("That sign-in can't be used here.".into());
+    }
+    if provider == "agy" {
+        agy_text(&parts)?;
+    }
+    Ok(parts)
+}
+
 /// `account.push` from a paired machine: puts the sign-in here and links the two. The reply's
 /// `accountId` is this machine's account.
 pub fn on_push(peer: &str, msg: &Value) -> Value {
     let provider = msg["provider"].as_str().unwrap_or_default();
     let remote = msg["accountId"].as_str().unwrap_or_default().to_string();
     let label = msg["label"].as_str().unwrap_or("Pushed").to_string();
-    let parts: Parts = serde_json::from_value(msg["parts"].clone()).unwrap_or_default();
-    if !accounts::PROVIDERS.contains(&provider) || parts.is_empty() {
-        return json!({"t": "ack", "ok": false, "error": "That sign-in can't be used here."});
-    }
+    let parts = match pushed_parts(provider, msg) {
+        Ok(parts) => parts,
+        Err(e) => return json!({"t": "ack", "ok": false, "error": e}),
+    };
     // Pushed again: the same account here.
     let existing = with_links(|l| l.iter().find(|x| x.peer == peer && x.remote == remote).map(|x| x.local.clone()));
     let who = identity(provider, &parts);
@@ -414,5 +502,44 @@ mod tests {
         let jwt = format!("h.{}.s", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"email":"a@b.c"}"#));
         let codex = Parts::from([("auth".into(), json!({"tokens": {"id_token": jwt, "account_id": "acc"}}).to_string())]);
         assert_eq!(identity("codex", &codex).as_deref(), Some("a@b.c/acc"));
+        assert_eq!(identity("agy", &agy("r", "t")).as_deref(), Some("a@b.c"));
+        assert_eq!(identity("agy", &Parts::from([("oauth".into(), json!({"token": {"refresh_token": "r"}}).to_string())])), None);
+    }
+
+    fn agy(refresh: &str, access: &str) -> Parts {
+        let v = json!({"token": {"access_token": access, "refresh_token": refresh, "expiry": "2026-12-28T11:00:00Z", "token_type": "Bearer"}, "auth_method": "consumer", "id_token_email": "A@b.c"});
+        Parts::from([("oauth".into(), v.to_string())])
+    }
+
+    #[test]
+    fn an_antigravity_copy_is_only_news_when_signed_in_again() {
+        // Each machine renews its own access token; sending those would only overwrite each other's.
+        assert_eq!(fingerprint(&agy("r1", "monday")), fingerprint(&agy("r1", "tuesday")));
+        assert_ne!(fingerprint(&agy("r1", "monday")), fingerprint(&agy("r2", "monday")));
+        // Claude's and Codex's refresh tokens change with every renewal: all of it counts.
+        let codex = |t: &str| Parts::from([("auth".into(), json!({"token": {"refresh_token": "r", "access_token": t}}).to_string())]);
+        assert_ne!(fingerprint(&codex("a")), fingerprint(&codex("b")));
+    }
+
+    #[test]
+    fn a_pushed_sign_in_is_checked_before_it_is_used() {
+        let push = |provider: &str, parts: Value| pushed_parts(provider, &json!({"parts": parts}));
+        assert!(push("agy", json!(agy("r", "t"))).is_ok());
+        assert!(push("codex", json!({"auth": "{}"})).is_ok());
+        for bad in [json!({}), json!(null), json!("x"), json!({"oauth": 1}), json!({"oauth": ""}), json!({"oauth": "{"}), json!({"oauth": "[]"}), json!({"auth": "{}"}), json!({"oauth": "{\"token\":{\"access_token\":\"t\"}}"}), json!({"oauth": "{\"token\":{\"refresh_token\":\" \"}}"})] {
+            assert!(push("agy", bad.clone()).is_err(), "{bad}");
+        }
+        assert!(push("opencode", json!({"oauth": "{}"})).is_err());
+        // Only what agy keeps is written, and it reads back as the same sign-in.
+        let mut v: Value = serde_json::from_str(&agy("r", "t")["oauth"]).unwrap();
+        v["extra"] = json!("no");
+        let text = agy_text(&Parts::from([("oauth".into(), v.to_string())])).unwrap();
+        assert!(!text.contains("extra"));
+        assert_eq!(fingerprint(&Parts::from([("oauth".into(), text)])), fingerprint(&agy("r", "t")));
+    }
+
+    #[test]
+    fn the_keyring_form_is_go_keyrings() {
+        assert_eq!(go_keyring("{\"a\":1}"), "go-keyring-base64:eyJhIjoxfQ==");
     }
 }

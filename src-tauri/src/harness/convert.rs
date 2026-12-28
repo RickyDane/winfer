@@ -182,7 +182,7 @@ fn locate(source: &Source) -> Result<(String, PathBuf), String> {
             let open: Vec<String> = source.pid.map(open_files).unwrap_or_default().iter().filter_map(|p| agy_id(p)).collect();
             let id = match known {
                 Some(id) => id.to_string(),
-                None => pick_agy(&open, &agy_subagents(&home), agy_last(&home, &source.cwd).as_deref(), source.shared)?,
+                None => pick_agy(&open, &agy_subagents(&home), agy_latest(&source.cwd).as_deref(), source.shared)?,
             };
             let log = home.join("brain").join(&id).join(".system_generated/logs/transcript.jsonl");
             if !log.is_file() {
@@ -233,6 +233,18 @@ fn agy_last(home: &Path, cwd: &str) -> Option<String> {
     let all: Value = serde_json::from_str(&std::fs::read_to_string(home.join("cache/last_conversations.json")).ok()?).ok()?;
     let real = std::fs::canonicalize(cwd).ok().map(|p| p.to_string_lossy().into_owned());
     all[cwd].as_str().or_else(|| all[real?.as_str()].as_str()).filter(|id| is_uuid(id)).map(String::from)
+}
+
+/// [`agy_last`] over all accounts: each has its own note of them (the conversations are shared),
+/// so the one written to last is it.
+pub(crate) fn agy_latest(cwd: &str) -> Option<String> {
+    let homes: Vec<PathBuf> = crate::accounts::list().into_iter().filter(|e| e.account.provider == "agy").map(|e| Path::new(&e.dir).join("antigravity-cli")).collect();
+    agy_latest_in(&homes, cwd)
+}
+
+fn agy_latest_in(homes: &[PathBuf], cwd: &str) -> Option<String> {
+    let written = |home: &Path, id: &str| std::fs::metadata(home.join("conversations").join(format!("{id}.db"))).and_then(|m| m.modified()).ok();
+    homes.iter().filter_map(|home| agy_last(home, cwd).map(|id| (written(home, &id), id))).max_by_key(|(at, _)| *at).map(|(_, id)| id)
 }
 
 /// The conversations Antigravity's agents started for their subagents.
@@ -352,6 +364,25 @@ mod tests {
         assert_eq!(agy_id(Path::new("/h/conversation_summaries.db")), None);
         assert_eq!(codex_id(Path::new(&format!("/s/2026/12/26/rollout-2026-12-26T10-30-19-{a}.jsonl"))), Some(a));
         assert_eq!(codex_id(Path::new("/s/history.jsonl")), None);
+    }
+
+    #[test]
+    fn the_latest_antigravity_conversation_is_found_on_any_account() {
+        let root = std::env::temp_dir().join(format!("winfer-agy-latest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ids = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"];
+        let homes: Vec<PathBuf> = ["one", "two"].iter().map(|n| root.join(n)).collect();
+        for (i, (home, id)) in homes.iter().zip(ids).enumerate() {
+            std::fs::create_dir_all(home.join("cache")).unwrap();
+            std::fs::create_dir_all(home.join("conversations")).unwrap();
+            std::fs::write(home.join("cache/last_conversations.json"), serde_json::json!({ "/r": id }).to_string()).unwrap();
+            let db = std::fs::File::create(home.join(format!("conversations/{id}.db"))).unwrap();
+            db.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000 - i as u64)).unwrap();
+        }
+        assert_eq!(agy_latest_in(&homes, "/r").as_deref(), Some(ids[0]));
+        assert_eq!(agy_latest_in(&homes[1..], "/r").as_deref(), Some(ids[1]));
+        assert_eq!(agy_latest_in(&homes, "/other"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Converts a real session: `CONVERT=agy:<id or empty>:<cwd>[:<pid>] cargo test converts_a_real -- --ignored --nocapture`.

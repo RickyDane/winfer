@@ -506,8 +506,17 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
             };
             let launcher = crate::env::launcher(command)
                 .ok_or_else(|| format!("{} isn't installed (no `{command}` on PATH)", provider.name))?;
+            let account = req.account.as_deref().filter(|a| crate::accounts::provider_of(a) == provider.id);
+            crate::accounts::check(account)?;
             let mut cmd = CommandBuilder::new(&launcher.program);
             cmd.args(&launcher.args);
+            cmd.args(crate::accounts::args_for(account));
+            // `--continue` takes the conversation the account itself had last, not one that moved here.
+            if provider.id == "agy" && req.resume && crate::accounts::has_alternatives("agy") {
+                if let Some(id) = crate::harness::convert::agy_latest(&resolve_cwd(req.cwd.as_deref()).to_string_lossy()) {
+                    provider.resume_args = vec!["--conversation".into(), id];
+                }
+            }
             let opencode_v2 = provider.id == "opencode" && providers::opencode_v2(&launcher);
             // OpenCode 1 has no `--auto`; its config allows everything instead (see agent_env).
             let config_approve = req.auto_approve && provider.id == "opencode" && !opencode_v2;

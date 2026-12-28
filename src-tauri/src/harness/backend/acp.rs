@@ -119,6 +119,26 @@ pub trait Agent {
     }
     /// The process is gone for good (or winfer code is stopping).
     fn on_exit(&mut self, _cx: &Ctx) {}
+    /// The agent has several accounts to move between (its id in accounts.rs); [`Agent::command`]
+    /// starts it on the one in [`Opts::account`].
+    fn accounts(&self) -> Option<&'static str> {
+        None
+    }
+    /// Which of the account's quotas `model` uses, when they run out apart.
+    fn pool(&self, _model: &str) -> Option<&'static str> {
+        None
+    }
+}
+
+/// Why a session leaves its account.
+#[derive(Debug, Clone, PartialEq)]
+enum Leave {
+    /// Out of usage: the agent's error, and when it resets (unix ms).
+    Limit(String, Option<i64>),
+    /// Not signed in: the agent's error.
+    SignedOut(String),
+    /// The app sent the session to this account ([`Cmd::Failover`]).
+    Sent(String),
 }
 
 /// What a request of ours was for, by its JSON-RPC id.
@@ -226,13 +246,17 @@ pub struct Client<A: Agent> {
     turn_base: u64,
     /// A turn the agent started on its own (a background wake-up), and its latest activity.
     unprompted: Option<Instant>,
+    /// The session is to leave its account; nothing is sent until that's settled.
+    leaving: Option<Leave>,
+    /// The last message sent, to send again when it never reached the agent.
+    sent: Option<UserMsg>,
 }
 
 /// How long an agent's own turn stays open without activity.
 const UNPROMPTED_QUIET: Duration = Duration::from_secs(3);
 
 /// Runs `agent` over ACP until winfer code stops it or the process exits.
-pub fn run<A: Agent>(agent: A, opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
+pub fn run<A: Agent>(agent: A, mut opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     let mut c = Client::new(agent, &opts, events);
     crate::harness::bg::set_mode(&c.bg_owner, c.mode);
     let mut proc = match c.spawn(&opts, &me) {
@@ -263,6 +287,8 @@ pub fn run<A: Agent>(agent: A, opts: Opts, rx: Receiver<In>, me: Sender<In>, eve
             Some(cmd) => Some(Some(In::Cmd(cmd))),
             None => super::recv_until(&rx, wait),
         };
+        // The process ended, with this reason.
+        let mut ended = None;
         match msg {
             None => {
                 c.exit();
@@ -286,10 +312,11 @@ pub fn run<A: Agent>(agent: A, opts: Opts, rx: Receiver<In>, me: Sender<In>, eve
             Some(Some(In::Closed)) if stale_exits > 0 => stale_exits -= 1,
             Some(Some(In::Closed)) if proc.is_none() => {}
             Some(Some(In::Closed)) => {
-                let reason = proc.as_mut().map(|p| p.exit_reason()).unwrap_or_default();
-                c.exit();
-                let _ = c.events.send(Ev::Exited(format!("{} stopped: {reason}", c.agent.name())));
-                return;
+                let reason = proc.take().map(|mut p| p.exit_reason()).unwrap_or_default();
+                if c.leaving.is_none() {
+                    c.leaving = c.why_leave(&reason);
+                }
+                ended = Some(reason);
             }
             Some(Some(In::Cmd(cmd))) => {
                 idle.touch(Instant::now());
@@ -315,6 +342,33 @@ pub fn run<A: Agent>(agent: A, opts: Opts, rx: Receiver<In>, me: Sender<In>, eve
                     return;
                 }
             }
+        }
+        // Off to another account: a new process there takes the session up.
+        let moved = c.leave(opts.account.as_deref(), ended.is_some());
+        if let Some((account, msg)) = moved {
+            opts.account = Some(account);
+            if let Some(mut p) = proc.take() {
+                p.terminate();
+                let mut cmds = Vec::new();
+                stale_exits += usize::from(!super::drain_closed(&rx, &mut cmds));
+                held.extend(cmds);
+            }
+            match c.spawn(&opts, &me) {
+                Ok(p) => {
+                    proc = Some(p);
+                    idle.on_wake();
+                    c.restart(msg);
+                }
+                Err(e) => {
+                    c.exit();
+                    let _ = c.events.send(Ev::Exited(format!("{} didn't restart: {e}", c.agent.name())));
+                    return;
+                }
+            }
+        } else if let Some(reason) = ended {
+            c.exit();
+            let _ = c.events.send(Ev::Exited(format!("{} stopped: {reason}", c.agent.name())));
+            return;
         }
         let now = Instant::now();
         idle.sync(proc.is_some(), c.can_sleep(), now);
@@ -367,10 +421,90 @@ impl<A: Agent> Client<A> {
             turn_tokens: TurnTokens::default(),
             turn_base: 0,
             unprompted: None,
+            leaving: None,
+            sent: None,
+        }
+    }
+
+    /// What an agent's error (or its last words) means for its account, if it has several.
+    fn why_leave(&self, text: &str) -> Option<Leave> {
+        self.agent.accounts()?;
+        if let Some(reset) = super::quota_reached(text) {
+            return Some(Leave::Limit(text.to_string(), reset));
+        }
+        super::needs_sign_in(text).then(|| Leave::SignedOut(text.to_string()))
+    }
+
+    /// Settles [`Client::leaving`]: the account to go on with and what to send there, or None
+    /// (staying, with the agent's error shown; `ended`: the caller reports that).
+    fn leave(&mut self, current: Option<&str>, ended: bool) -> Option<(String, Option<UserMsg>)> {
+        self.leaving.as_ref()?;
+        let provider = self.agent.accounts()?;
+        let pool = self.agent.pool(&self.model).or_else(|| self.agent.pool(&self.shown_model));
+        self.leave_with(provider, current, ended, |why| match why {
+            Leave::Limit(_, reset) => super::next_account_in(provider, pool, current, *reset),
+            Leave::SignedOut(_) => super::next_signed_in(provider, current),
+            Leave::Sent(to) => (*to != super::account_id(provider, current)).then(|| to.clone()),
+        })
+    }
+
+    fn leave_with(&mut self, provider: &str, current: Option<&str>, ended: bool, next: impl FnOnce(&Leave) -> Option<String>) -> Option<(String, Option<UserMsg>)> {
+        let why = self.leaving.take()?;
+        let Some(to) = next(&why) else {
+            match why {
+                Leave::Limit(e, _) | Leave::SignedOut(e) if !ended => {
+                    // Without a session there's nothing to go on with.
+                    if self.session.is_none() && !self.asleep {
+                        self.resume = None;
+                        self.emit(Ev::Exited(format!("{} couldn't start a session: {e}", self.agent.name())));
+                    } else {
+                        self.emit(Ev::Error(e));
+                        self.flush();
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        };
+        let notice = match &why {
+            Leave::Limit(_, reset) => super::switched_notice(current, &to, *reset, provider),
+            Leave::SignedOut(_) => super::signed_out_notice(current, &to, provider),
+            Leave::Sent(_) => super::switched_notice(current, &to, None, provider),
+        };
+        // The turn its process left open.
+        if self.busy && !self.prompts.is_empty() {
+            self.prompts.clear();
+            self.end_turn(false);
+        }
+        self.emit(Ev::Notice(notice));
+        self.emit(super::ran_out(provider, current, &to));
+        let known = self.session.is_some() || self.resume.is_some();
+        let msg = match why {
+            Leave::Limit(..) | Leave::Sent(_) if known => Some(UserMsg { text: super::CONTINUE_PROMPT.into(), ..Default::default() }),
+            // It never got to the agent, so it goes again (one still queued goes by itself).
+            _ => self.sent.take(),
+        };
+        Some((to, msg))
+    }
+
+    /// A new process, on another account, takes the session up, starting with `msg`.
+    fn restart(&mut self, msg: Option<UserMsg>) {
+        self.asleep = false;
+        self.outbox.clear();
+        self.pending.clear();
+        self.prompts.clear();
+        self.resume = self.session.take().or_else(|| self.resume.take());
+        self.start();
+        if let Some(msg) = msg {
+            if !self.busy {
+                self.start_turn();
+            }
+            self.queue.push_front(msg);
         }
     }
 
     fn spawn(&self, opts: &Opts, me: &Sender<In>) -> Result<LineProcess, String> {
+        crate::accounts::check(opts.account.as_deref())?;
         let (program, args, env) = self.agent.command(opts);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         LineProcess::spawn(&program, &args, &env, &opts.cwd, me.clone())
@@ -425,7 +559,7 @@ impl<A: Agent> Client<A> {
 
     /// Ready for prompts: the session is there and its settings applied.
     fn ready(&self) -> bool {
-        self.session.is_some() && !self.asleep && !self.pending.values().any(|p| matches!(p, Pending::Init | Pending::Session | Pending::Model | Pending::Config | Pending::Effort))
+        self.session.is_some() && !self.asleep && self.leaving.is_none() && !self.pending.values().any(|p| matches!(p, Pending::Init | Pending::Session | Pending::Model | Pending::Config | Pending::Effort))
     }
 
     fn can_sleep(&self) -> bool {
@@ -585,8 +719,14 @@ impl<A: Agent> Client<A> {
                 let name = self.agent.name();
                 self.emit(Ev::Notice(format!("{name}'s sub-agents can't be stopped on their own; Esc stops the turn.")));
             }
-            // Only Claude Code and Codex have accounts to move between.
-            Cmd::Failover(_) => {}
+            Cmd::Failover(_) if self.agent.accounts().is_none() => {}
+            Cmd::Failover(to) => {
+                if self.busy || self.session.is_none() {
+                    self.emit(Ev::Notice("Not moved to another account: the agent is working.".into()));
+                } else {
+                    self.leaving = Some(Leave::Sent(to));
+                }
+            }
             Cmd::Shutdown => return false,
         }
         true
@@ -631,6 +771,9 @@ impl<A: Agent> Client<A> {
         let Some(msg) = self.queue.pop_front() else { return };
         if !self.busy {
             self.start_turn();
+        }
+        if self.agent.accounts().is_some() {
+            self.sent = Some(msg.clone());
         }
         let mut text = self.agent.prompt_text(&msg);
         // Commands go as they are (the system prompt waits for the first real message).
@@ -744,6 +887,11 @@ impl<A: Agent> Client<A> {
             }
             Pending::Session => {
                 if let Some(e) = error {
+                    // Another account may be signed in: the session (or a new one) opens there.
+                    self.leaving = self.why_leave(&e);
+                    if self.leaving.is_some() {
+                        return;
+                    }
                     if self.resume.take().is_some() {
                         // The session is gone: start a new one.
                         self.emit(Ev::Notice(format!("Couldn't continue the {name} session ({e}); starting a new one.")));
@@ -809,7 +957,11 @@ impl<A: Agent> Client<A> {
         let last = self.prompts.is_empty();
         let ok = error.is_none();
         if let Some(e) = error {
-            self.emit(Ev::Error(e));
+            // Reported (or worked around) once the next account is picked.
+            self.leaving = self.why_leave(&e);
+            if self.leaving.is_none() {
+                self.emit(Ev::Error(e));
+            }
         }
         let now = Instant::now();
         let u = &result["usage"];
@@ -1490,6 +1642,112 @@ pub(crate) mod tests {
         c.on_message(&ask(2, "/elsewhere/plan.md"));
         assert_eq!(c.outbox.pop().unwrap()["result"]["outcome"]["optionId"], "y");
         assert!(!rx.try_iter().any(|e| matches!(e, Ev::Approval(_))));
+    }
+
+    /// An agent with several accounts, like Antigravity.
+    struct Many;
+
+    impl Agent for Many {
+        fn name(&self) -> &'static str {
+            "Antigravity"
+        }
+        fn command(&self, _: &Opts) -> (String, Vec<String>, Vec<(String, String)>) {
+            ("agent".into(), Vec::new(), Vec::new())
+        }
+        fn mode_value(&self, _: Mode) -> &'static str {
+            "build"
+        }
+        fn tool_title(&self, _: &str, _: &Value) -> String {
+            String::new()
+        }
+        fn accounts(&self) -> Option<&'static str> {
+            Some("agy")
+        }
+    }
+
+    fn many(session: Option<&str>) -> (Client<Many>, Receiver<Ev>) {
+        let (tx, rx) = channel();
+        let mut c = Client::new(Many, &opts(Mode::Ask), tx);
+        c.session = session.map(String::from);
+        (c, rx)
+    }
+
+    fn msg(text: &str) -> UserMsg {
+        UserMsg { text: text.into(), ..Default::default() }
+    }
+
+    const QUOTA: &str = "Individual quota reached. Resets in 73h57m49s.";
+
+    #[test]
+    fn a_session_out_of_quota_goes_on_with_another_account() {
+        let (mut c, rx) = many(Some("s1"));
+        c.on_cmd(Cmd::Send(msg("Fix it")));
+        c.on_cmd(Cmd::Send(msg("Then test it")));
+        let id = c.prompts[0];
+        c.outbox.clear();
+        c.on_message(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": QUOTA } }));
+        assert!(matches!(c.leaving, Some(Leave::Limit(_, Some(_)))));
+        assert!(c.outbox.is_empty(), "the next message waits for the account");
+        let (to, go_on) = c.leave_with("agy", None, false, |_| Some("agy:account-2".into())).unwrap();
+        assert_eq!((to.as_str(), go_on.as_ref().map(|m| m.text.as_str())), ("agy:account-2", Some(super::super::CONTINUE_PROMPT)));
+        let evs: Vec<Ev> = rx.try_iter().collect();
+        assert!(!evs.iter().any(|e| matches!(e, Ev::Error(_))), "worked around, not reported");
+        assert!(evs.iter().any(|e| matches!(e, Ev::Account { id, from } if id == "agy:account-2" && from.as_deref() == Some("agy:default"))));
+        // The new process resumes the same session, and what was queued follows.
+        c.restart(go_on);
+        c.on_message(&json!({ "jsonrpc": "2.0", "id": c.seq, "result": { "agentCapabilities": { "sessionCapabilities": { "resume": {} } } } }));
+        let last = c.outbox.last().unwrap().clone();
+        assert_eq!((last["method"].as_str(), last["params"]["sessionId"].as_str()), (Some("session/resume"), Some("s1")));
+        c.on_message(&json!({ "jsonrpc": "2.0", "id": last["id"], "result": {} }));
+        assert_eq!(c.outbox.last().unwrap()["params"]["prompt"][0]["text"], super::super::CONTINUE_PROMPT);
+        assert_eq!(c.queue.len(), 1);
+    }
+
+    #[test]
+    fn without_another_account_the_error_shows() {
+        let (mut c, rx) = many(Some("s1"));
+        c.on_cmd(Cmd::Send(msg("Fix it")));
+        let id = c.prompts[0];
+        c.on_message(&json!({ "jsonrpc": "2.0", "id": id, "error": { "message": QUOTA } }));
+        assert!(c.leave_with("agy", None, false, |_| None).is_none());
+        let evs: Vec<Ev> = rx.try_iter().collect();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Error(t) if t.contains("quota"))));
+        assert!(c.leaving.is_none() && !c.busy);
+        // An agent without accounts reports it as before.
+        let (mut c, rx) = client(Mode::Ask);
+        c.on_cmd(Cmd::Send(msg("Fix it")));
+        let id = c.prompts[0];
+        c.on_message(&json!({ "jsonrpc": "2.0", "id": id, "error": { "message": QUOTA } }));
+        assert!(c.leaving.is_none() && rx.try_iter().any(|e| matches!(e, Ev::Error(_))));
+    }
+
+    #[test]
+    fn a_signed_out_account_hands_the_first_message_on() {
+        let (mut c, rx) = many(None);
+        c.start();
+        c.on_cmd(Cmd::Send(msg("Hello")));
+        c.on_message(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": {} } }));
+        c.on_message(&json!({ "jsonrpc": "2.0", "id": 2, "error": { "code": -32000, "message": "Authentication required" } }));
+        assert!(matches!(c.leaving, Some(Leave::SignedOut(_))));
+        let (_, again) = c.leave_with("agy", None, false, |_| Some("agy:account-2".into())).unwrap();
+        assert!(again.is_none(), "it's still queued");
+        c.restart(again);
+        c.on_message(&json!({ "jsonrpc": "2.0", "id": c.seq, "result": { "agentCapabilities": {} } }));
+        c.on_message(&json!({ "jsonrpc": "2.0", "id": c.seq, "result": { "sessionId": "s2" } }));
+        assert_eq!(c.outbox.last().unwrap()["params"]["prompt"][0]["text"], "Hello");
+        assert_eq!(rx.try_iter().filter(|e| matches!(e, Ev::TurnStart)).count(), 1);
+    }
+
+    #[test]
+    fn the_app_moves_an_idle_session_only() {
+        let (mut c, rx) = many(Some("s1"));
+        c.on_cmd(Cmd::Failover("agy:account-2".into()));
+        assert_eq!(c.leaving, Some(Leave::Sent("agy:account-2".into())));
+        // Where it already is: nothing to do.
+        assert!(c.leave(Some("agy:account-2"), false).is_none() && c.leaving.is_none());
+        c.on_cmd(Cmd::Send(msg("Fix it")));
+        c.on_cmd(Cmd::Failover("agy:account-2".into()));
+        assert!(c.leaving.is_none() && rx.try_iter().any(|e| matches!(e, Ev::Notice(t) if t.contains("working"))));
     }
 
     #[test]

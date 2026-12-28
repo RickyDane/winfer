@@ -48,7 +48,7 @@ pub enum Ev {
     /// Something the agent should hear about its `bg` tasks (one exited unseen, the user stopped
     /// one): the TUI sends it as the next message (backends with their own queue don't emit it).
     BgNote(String),
-    /// The bridge moved to another Claude Code / Codex account (see accounts.rs), by id;
+    /// The bridge moved to another Claude Code / Codex / Antigravity account (see accounts.rs), by id;
     /// `from`: the one it left because that one is out of usage.
     Account { id: String, from: Option<String> },
     /// Out of usage on every account: the session waits until `until` (unix ms) to continue, with
@@ -1030,7 +1030,7 @@ pub enum Cmd {
     Undo { files: bool },
     /// Stop one background task (a subagent), by its `TaskEv` id.
     StopTask(String),
-    /// Move to this Claude Code / Codex account (by id) now: stop waiting for a usage limit and
+    /// Move to this Claude Code / Codex / Antigravity account (by id) now: stop waiting for a usage limit and
     /// continue there. Ignored by other backends, and while the agent works.
     Failover(String),
     Shutdown,

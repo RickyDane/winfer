@@ -140,7 +140,7 @@ impl Serve {
             bg_owner: String::new(),
             sub_model: cfg.subagent_for(self.kind.id()).0,
             sub_effort: cfg.subagent_for(self.kind.id()).1,
-            account: backend::account_for(self.kind, self.saved.account.as_deref()),
+            account: backend::account_for(self.kind, &self.model, self.saved.account.as_deref()),
         };
         self.saved.account = opts.account.clone();
         // Which account it runs on, if its agent has accounts (empty: not an account's agent).

@@ -1009,9 +1009,10 @@ pub async fn usage_codex_redeem_reset(credit_id: Option<String>, account: Option
 const AGY_QUOTA_URL: &str = "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus";
 const AGY_DAILY_QUOTA_URL: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 
-/// Antigravity's stored sign-in (go-keyring: service "gemini", user "antigravity"), as
-/// `{ token: { access_token, expiry, … }, … }`. Antigravity renews it itself while it runs.
-fn agy_credentials() -> Option<Value> {
+/// Antigravity's sign-in in the system keyring (go-keyring: service "gemini", user "antigravity"),
+/// as `{ token: { access_token, expiry, … }, … }`: the default one's. Antigravity renews it itself
+/// while it runs. Any account's: [`crate::accounts::agy_sign_in`].
+pub fn agy_keyring() -> Option<Value> {
     #[cfg(target_os = "macos")]
     let out = Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"])
@@ -1160,29 +1161,37 @@ pub fn agy_gemini_window(body: &Value) -> Option<Window> {
 
 const AGY_FALLBACK_VERSION: &str = "1.5.20";
 
+/// The installed Antigravity CLI's version. Asked again every ten minutes: it updates itself.
+pub fn agy_version() -> Option<String> {
+    static SEEN: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap();
+    // Without an answer sooner, in case it just didn't start.
+    if let Some((_, version)) = seen.as_ref().filter(|(at, v)| at.elapsed().as_secs() < if v.is_some() { 600 } else { 30 }) {
+        return version.clone();
+    }
+    let version = crate::env::launcher("agy")
+        .and_then(|launcher| {
+            crate::env::no_window(
+                Command::new(&launcher.program)
+                    .args(&launcher.args)
+                    .arg("--version")
+                    .env("PATH", crate::env::path_var())
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null()),
+            )
+            .output()
+            .ok()
+        })
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_claude_version(&String::from_utf8_lossy(&o.stdout)));
+    *seen = Some((std::time::Instant::now(), version.clone()));
+    version
+}
+
 /// The Antigravity CLI's own `User-Agent` (`antigravity/cli/<version>`). Cloud Code Assist leaves
 /// the Gemini group out of the quota summary for any other client, including plain `antigravity`.
-fn agy_user_agent() -> &'static str {
-    static UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    UA.get_or_init(|| {
-        let version = crate::env::launcher("agy")
-            .and_then(|launcher| {
-                crate::env::no_window(
-                    Command::new(&launcher.program)
-                        .args(&launcher.args)
-                        .arg("--version")
-                        .env("PATH", crate::env::path_var())
-                        .stdin(Stdio::null())
-                        .stderr(Stdio::null()),
-                )
-                .output()
-                .ok()
-            })
-            .filter(|o| o.status.success())
-            .and_then(|o| parse_claude_version(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_else(|| AGY_FALLBACK_VERSION.to_string());
-        format!("antigravity/cli/{version}")
-    })
+fn agy_user_agent() -> String {
+    format!("antigravity/cli/{}", agy_version().unwrap_or_else(|| AGY_FALLBACK_VERSION.to_string()))
 }
 
 fn agy_fetch_quota_status(agent: &ureq::Agent, token: &str) -> Result<Value, ureq::Error> {
@@ -1213,12 +1222,14 @@ fn agy_error_message(e: ureq::Error) -> String {
     .to_string()
 }
 
-/// Antigravity's plan limits, as its `/usage` shows them, with its own sign-in.
+/// Antigravity's plan limits, as its `/usage` shows them, with an account's own sign-in (None: the
+/// default one's).
 #[tauri::command]
-pub async fn usage_agy() -> Result<Snapshot, String> {
+pub async fn usage_agy(account: Option<String>) -> Result<Snapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         crate::net_lock::check_cloud("the usage meters")?;
-        let token = agy_credentials().and_then(|a| agy_token(&a, now_ms()))
+        let id = account.unwrap_or_else(|| crate::accounts::default_id("agy"));
+        let token = crate::accounts::agy_sign_in(&id).and_then(|a| agy_token(&a, now_ms()))
             .ok_or("Antigravity sign-in unavailable or expired. Run agy once to renew it, then refresh.")?;
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(10))).build().into();
         let daily = match agy_daily_call(&agent, &token, "retrieveUserQuotaSummary") {
@@ -1928,7 +1939,7 @@ mod tests {
     #[test]
     #[ignore]
     fn agy_live_on_this_machine() {
-        println!("{:#?}", tauri::async_runtime::block_on(usage_agy()));
+        println!("{:#?}", tauri::async_runtime::block_on(usage_agy(None)));
     }
 
     #[test]

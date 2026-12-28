@@ -6,9 +6,9 @@
 //!   coordinating with Claude Code's `.oauth_refresh.lock` directory lock and persisting the
 //!   rotated credentials back to the exact store (macOS Keychain or `.credentials.json`) while
 //!   preserving every existing field.
-//! - **Antigravity (`agy`)**: Google OAuth access tokens expire every hour. When expired and
+//! - **Antigravity (`agy`)**, each account: Google OAuth access tokens expire every hour. When expired and
 //!   stored credentials have a refresh token, we fall back to `agy usage --json`, which renews
-//!   the Keychain token through `agy`'s own OAuth flow and returns live quota data.
+//!   the Keychain (or the account's file) token through `agy`'s own OAuth flow and returns live quota data.
 
 use crate::usage::{Snapshot, UsageErrorKind, UsageWindow, now_ms};
 use parking_lot::Mutex;
@@ -624,40 +624,16 @@ pub(crate) fn refresh_claude_account(account: Option<&str>, failed_access_token:
 
 // ---- Antigravity (`agy`) fallback renewal via `agy usage --json` ----
 
-/// Whether Antigravity has a stored sign-in with a refresh token on this machine.
-fn agy_has_stored_refresh_token() -> bool {
-    #[cfg(target_os = "macos")]
-    let out = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok();
-    #[cfg(target_os = "linux")]
-    let out = Command::new("secret-tool")
-        .args(["lookup", "service", "gemini", "username", "antigravity"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let out: Option<std::process::Output> = None;
+/// Whether an Antigravity account has a stored sign-in with a refresh token on this machine.
+fn agy_has_stored_refresh_token(id: &str) -> bool {
+    accounts::agy_sign_in(id).is_some_and(|v| v["token"]["refresh_token"].as_str().is_some_and(|s| !s.trim().is_empty()))
+}
 
-    let Some(out) = out.filter(|o| o.status.success()) else { return false };
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let decoded = match raw.strip_prefix("go-keyring-base64:") {
-        Some(b64) => {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        }
-        None => serde_json::from_str::<Value>(&raw).ok(),
-    };
-    decoded
-        .and_then(|v| v["token"]["refresh_token"].as_str().map(|s| !s.trim().is_empty()))
-        .unwrap_or(false)
+/// The arguments that ask an Antigravity account's usage: its folder goes before the subcommand.
+fn agy_usage_args(id: &str) -> Vec<String> {
+    let mut args = accounts::args_for(Some(id));
+    args.extend(["usage".into(), "--json".into()]);
+    args
 }
 
 /// Parses `agy usage --json` output into a [`Snapshot`] matching `winfer_backend::usage::agy_summary_windows`.
@@ -715,12 +691,13 @@ enum AgyCliRefresh {
 }
 
 /// Runs `agy usage --json` when Antigravity's short-lived access token expired, letting `agy`
-/// renew its own Keychain token and returning the parsed quota snapshot.
-fn refresh_agy_via_cli() -> AgyCliRefresh {
-    if winfer_backend::net_lock::check_cloud("the usage meters").is_err() {
+/// renew the account's own token and returning the parsed quota snapshot.
+fn refresh_agy_via_cli(account: Option<&str>) -> AgyCliRefresh {
+    let id = account.map_or_else(|| accounts::default_id("agy"), String::from);
+    if winfer_backend::net_lock::check_cloud("the usage meters").is_err() || accounts::check(Some(&id)).is_err() {
         return AgyCliRefresh::NotAttempted;
     }
-    if !agy_has_stored_refresh_token() {
+    if !agy_has_stored_refresh_token(&id) {
         return AgyCliRefresh::NotAttempted;
     }
     let _guard = AGY_REFRESH_LOCK.lock();
@@ -729,7 +706,8 @@ fn refresh_agy_via_cli() -> AgyCliRefresh {
     };
     let mut cmd = Command::new(&launcher.program);
     cmd.args(&launcher.args)
-        .args(["usage", "--json"])
+        .args(agy_usage_args(&id))
+        .envs(accounts::env_for(Some(&id)))
         .env("PATH", winfer_backend::env::path_var())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -836,7 +814,7 @@ pub fn fetch_with_meta(provider: &str, account: Option<String>) -> FetchResult {
                 },
             }
         }
-        "agy" => match tauri::async_runtime::block_on(usage::usage_agy()) {
+        "agy" => match tauri::async_runtime::block_on(usage::usage_agy(account.clone())) {
             Ok(s) => FetchResult {
                 outcome: parse(serde_json::to_value(s).ok()).map_or(Fetch::None, Fetch::Ok),
                 credentials_refreshed: false,
@@ -850,13 +828,13 @@ pub fn fetch_with_meta(provider: &str, account: Option<String>) -> FetchResult {
                     UsageErrorKind::Transient
                 };
                 if kind == UsageErrorKind::AuthExpired {
-                    match refresh_agy_via_cli() {
+                    match refresh_agy_via_cli(account.as_deref()) {
                         AgyCliRefresh::Renewed(snap) => {
                             return FetchResult { outcome: Fetch::Ok(snap), credentials_refreshed: true };
                         }
                         AgyCliRefresh::RanWithoutSnapshot => {
                             // Older `agy` builds might refresh Keychain without matching the JSON schema; retry once.
-                            if let Ok(s) = tauri::async_runtime::block_on(usage::usage_agy())
+                            if let Ok(s) = tauri::async_runtime::block_on(usage::usage_agy(account))
                                 && let Some(snap) = parse(serde_json::to_value(s).ok())
                             {
                                 return FetchResult { outcome: Fetch::Ok(snap), credentials_refreshed: true };
@@ -1010,6 +988,14 @@ attributes:
             doc: json!({ "claudeAiOauth": { "accessToken": "tok-new", "refreshToken": "rt-new", "expiresAt": now - 1 } }),
         };
         assert!(!credentials_changed_to_valid(Some(&expired), Some("tok-old"), Some("rt-old"), now));
+    }
+
+    #[test]
+    fn agy_asks_each_accounts_usage_in_its_own_folder() {
+        assert_eq!(agy_usage_args("agy:default"), ["usage", "--json"]);
+        let args = agy_usage_args("agy:account-9");
+        assert!(args[0].starts_with("--gemini_dir=") && args[0].ends_with("account-9"), "before the subcommand");
+        assert_eq!(args[1..], ["usage", "--json"]);
     }
 
     #[test]

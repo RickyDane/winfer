@@ -114,7 +114,11 @@ pub fn models() -> Vec<ModelInfo> {
 /// `agy models`' output, or None if it fails or takes longer than 8 seconds.
 fn list_models() -> Option<String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let proc = LineProcess::spawn("agy", &["models".to_string()], &[], &std::env::temp_dir(), tx).ok()?;
+    // The default sign-in may be out: any signed-in account can list them.
+    let account = crate::accounts::pick("agy", &[]);
+    let mut args = crate::accounts::args_for(account.as_deref());
+    args.push("models".to_string());
+    let proc = LineProcess::spawn("agy", &args, &super::env_pairs(&crate::accounts::env_for(account.as_deref())), &std::env::temp_dir(), tx).ok()?;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let mut out = String::new();
     loop {
@@ -1369,8 +1373,18 @@ impl Agent for Agy {
         "Antigravity"
     }
 
-    fn command(&self, _opts: &Opts) -> (String, Vec<String>, Vec<(String, String)>) {
-        ("agy".into(), vec!["acp".into()], Vec::new())
+    fn command(&self, opts: &Opts) -> (String, Vec<String>, Vec<(String, String)>) {
+        let mut args = crate::accounts::args_for(opts.account.as_deref());
+        args.push("acp".into());
+        ("agy".into(), args, opts.account_env())
+    }
+
+    fn accounts(&self) -> Option<&'static str> {
+        Some("agy")
+    }
+
+    fn pool(&self, model: &str) -> Option<&'static str> {
+        crate::accounts::agy_pool(model)
     }
 
     /// Legacy specs carry the effort in the model id (`gemini-4-neon-high`).
@@ -1621,6 +1635,14 @@ mod tests {
         assert_eq!(c.agent.mode_value(Mode::YoloPlan), "plan");
         assert_eq!(c.agent.model("gemini-4-neon-xhigh"), ("gemini-4-neon".into(), Some("xhigh".into())));
         assert_eq!(c.agent.effort_option(), "thought_level");
+        assert_eq!((c.agent.accounts(), c.agent.pool("gemini-4-neon"), c.agent.pool("claude-opus-5-5")), (Some("agy"), Some("gemini"), Some("other")));
+        // An account's folder comes before the subcommand; the default sign-in runs plain.
+        let mut o = opts(Mode::Ask);
+        assert_eq!(c.agent.command(&o), ("agy".into(), vec!["acp".into()], Vec::new()));
+        o.account = Some("agy:command-test".into());
+        let (_, args, env) = c.agent.command(&o);
+        assert!(args[0].starts_with("--gemini_dir=") && args[0].ends_with("command-test") && args[1] == "acp");
+        assert_eq!(env, [("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(), "1".to_string())]);
         assert!(c.agent.auto_allow("call_mcp_tool", &json!({ "ServerName": "winfer", "ToolName": "bg" })));
         assert!(c.agent.auto_allow("mcp_winfer_open_url", &json!({})));
         assert!(!c.agent.auto_allow("call_mcp_tool", &json!({ "ServerName": "github" })));

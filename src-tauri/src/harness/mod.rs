@@ -317,12 +317,12 @@ fn headless(launch: tui::app::Launch, json: bool) -> i32 {
         kind,
         backend::Opts {
             cwd,
+            account: backend::account_for(kind, &model, None),
             model,
             effort: session::effort_level(&session::pick_effort(None, launch.effort.as_deref(), cfg.effort.as_deref())),
             ultracode: cfg.ultracode,
             mode,
             resume: None,
-            account: backend::account_for(kind, None),
             system: launch.system,
             mcp: config::mcp_servers(&cfg),
             allowed_commands: cfg.allowed_commands.clone(),
