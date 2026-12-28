@@ -63,7 +63,7 @@ Plugins run in an embedded wry webview, as they are DOM and JS.
   notifications with the agent's question and Approve/Decline/Reply
 - [x] Branch dialog (local/remote, new branch, pull latest, as agent or workspace); sidebar worktree list with
   open/resume, menus, remove, bulk clean-up and selection
-- [x] Settings → Accounts (add, sign in, order, enable, remove) and account failover for terminal panes;
+- [x] Settings → Accounts (Claude Code, Codex, Antigravity: add, sign in, order, enable, remove) and account failover for terminal panes;
   Settings → Usage (cost/token charts, models, by task, limits with projections, tool stats)
 - [x] Title bar: provider menu on New (usage left, default star, per-model start), live-voice button, TLS toggle in the browser, pane notes, review "send back", full Diagnostics page (memory timeline, log folder, crash log)
 - [x] Mobile bridge: same wire protocol (mirror, threads, send, choose, approve, new pane). Chat panes (winfer code) stream their live thread to the phone and hand it their exact approvals and question forms, answered from the phone; plugin approvals show on the phone too

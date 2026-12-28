@@ -152,6 +152,7 @@ fn login_of(name: &str) -> (&str, &str) {
     match name.split_once(": ") {
         Some(("Claude", label)) => ("claude", label),
         Some(("Codex", label)) => ("codex", label),
+        Some(("Antigravity", label)) => ("agy", label),
         Some(("Git", label)) if label.starts_with("github.com ") => ("github", label),
         Some(("Git", label)) => ("git", label),
         _ => ("", name),
@@ -173,7 +174,7 @@ fn by_service(names: &[String]) -> Vec<(&str, String)> {
 /// The sign-ins a server gets, after each service's logo; `kept`: also says for how long.
 pub(super) fn sign_ins(c: Colors, names: &[String], kept: bool) -> AnyElement {
     if names.is_empty() {
-        return "None: there are no Claude, Codex or git logins here".into_any_element();
+        return "None: there are no Claude, Codex, Antigravity or git logins here".into_any_element();
     }
     let list = div().flex().flex_wrap().gap_x(px(14.0)).children(by_service(names).into_iter().map(|(of, labels)| {
         let icon = |i: IconName| Icon::new(i).size(px(FACT_MARK)).flex_shrink_0().text_color(c.fg).into_any_element();
@@ -497,6 +498,7 @@ mod tests {
     fn a_sign_in_gets_the_logo_of_its_service() {
         assert_eq!(login_of("Claude: Personal"), ("claude", "Personal"));
         assert_eq!(login_of("Codex: Work: EU"), ("codex", "Work: EU"));
+        assert_eq!(login_of("Antigravity: Default"), ("agy", "Default"));
         assert_eq!(login_of("Git: github.com as ann"), ("github", "github.com as ann"));
         assert_eq!(login_of("Git: github.com.evil.org as ann").0, "git");
         // What it doesn't know is shown as it is.

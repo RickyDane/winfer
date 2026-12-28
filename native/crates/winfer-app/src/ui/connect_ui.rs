@@ -345,7 +345,7 @@ pub(super) fn agent_tools() -> Vec<Value> {
             "address": {"type": "string", "description": "For address: host:port"},
             "name": {"type": "string", "description": "For link: the server's name (default: its host name)"}
         }, "required": ["mode"]}}),
-        json!({"name": "list_sign_ins", "description": "List this machine's agent sign-ins (Claude Code, Codex accounts): id, label, signed in or not, and the machines each is pushed to; and the machines that have its git logins.", "inputSchema": {"type": "object", "properties": {}}}),
+        json!({"name": "list_sign_ins", "description": "List this machine's agent sign-ins (Claude Code, Codex and Antigravity accounts): id, label, signed in or not, and the machines each is pushed to; and the machines that have its git logins.", "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "push_sign_in", "description": "Sign a paired machine in with this machine's agent accounts (from list_sign_ins): one, several, or all signed-in ones (every provider, every account). Each copy stays in step with this one when either refreshes; an account already signed in there as the same person is reused, not duplicated. The user approves each call in a dialog.", "inputSchema": {"type": "object", "properties": {
             "account": {"type": "string", "description": "Account id from list_sign_ins (e.g. claude:default), several comma-separated, or \"all\" (the default) for every signed-in account"},
             "machine": machine

@@ -311,7 +311,7 @@ pub fn pane_activity(status: AgentStatus, chat: Option<Activity>, limited: bool)
 }
 
 pub(crate) fn limit_reply(text: &str) -> bool {
-    text.chars().count() <= MAX_LIMIT_REPLY && (is_limit_message(text) || is_quota_stop(text))
+    text.chars().count() <= MAX_LIMIT_REPLY && (is_limit_message("", text) || is_quota_stop(text))
 }
 
 /// What a session stopped at a usage limit or quota says about it; None when none holds it.
@@ -338,7 +338,7 @@ pub fn ended_activity(items: &[Item]) -> Activity {
         .take_while(|i| !matches!(i, Item::User { .. }))
         .find(|i| matches!(i, Item::Text { .. } | Item::Tool { .. } | Item::Notice { error: true, .. }));
     match last {
-        Some(Item::Notice { text, .. }) if is_limit_message(text) || is_quota_stop(text) => Activity::Limited,
+        Some(Item::Notice { text, .. }) if is_limit_message("", text) || is_quota_stop(text) => Activity::Limited,
         Some(Item::Notice { .. }) => Activity::Failed,
         Some(Item::Text { text, .. }) if limit_reply(text) => Activity::Limited,
         _ => Activity::Quiet,
@@ -738,7 +738,7 @@ pub fn home_tools(conductor: bool, agent: Option<&str>) -> Vec<Value> {
             "continue": { "type": "boolean", "description": "Also tell each switched agent that was stopped at a usage limit or quota to continue where it left off" }, "reason": { "type": "string", "description": "One line: why (shown on the task)" }
         }, "required": ["reason"] } }));
     }
-    tools.push(json!({ "name": "failover_agent", "description": "Move an agent stopped at a usage limit to another signed-in account of the same provider that has usage left, now: cancels its wait for the reset and tells it to continue. For a task: its orchestrator and its agents that are stopped at a limit. Answers with the account it moved to, or why it couldn't. Claude Code and Codex only (also as WinferCode's model).", "inputSchema": { "type": "object", "properties": { "target": { "type": "string", "description": if conductor { "A pane (\"workspace/N\") or a task (\"task 3\")" } else { "A pane (its number in list_panes) or your task (\"task 3\")" } } }, "required": ["target"] } }));
+    tools.push(json!({ "name": "failover_agent", "description": "Move an agent stopped at a usage limit to another signed-in account of the same provider that has usage left, now: cancels its wait for the reset and tells it to continue. For a task: its orchestrator and its agents that are stopped at a limit. Answers with the account it moved to, or why it couldn't. Claude Code, Codex and Antigravity only (also as WinferCode's model).", "inputSchema": { "type": "object", "properties": { "target": { "type": "string", "description": if conductor { "A pane (\"workspace/N\") or a task (\"task 3\")" } else { "A pane (its number in list_panes) or your task (\"task 3\")" } } }, "required": ["target"] } }));
     tools
 }
 
@@ -1851,12 +1851,11 @@ impl Root {
         let chat = self.code_models.get(&pane.id).map(|m| chat_activity(&m.read(cx).state, false));
         let mut status = pane.status;
         let mut limited = self.usage.wakes.iter().any(|w| w.pane_id == pane.id);
-        let agy = pane.provider == "agy";
         if chat.is_none()
-            && (agy || ACCOUNT_PROVIDERS.contains(&pane.provider.as_str()))
+            && ACCOUNT_PROVIDERS.contains(&pane.provider.as_str())
             && let Some(session) = SESSIONS.get(&pane.id)
             && let tail = session.read_text(6)
-            && if agy { is_quota_stop(&tail) } else { is_limit_message(&tail) }
+            && is_limit_message(&pane.provider, &tail)
         {
             if status != AgentStatus::Working {
                 limited = true;

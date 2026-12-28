@@ -170,10 +170,12 @@ impl Root {
         }
         // The account it ran on has its conversation, also when that was the default one (none
         // named): not the one a new agent would start on by now.
-        pane.account_id = pane.account_id.or_else(|| match launched {
-            Some((ran, _)) => ran.account_id,
-            None => self.account_for_start(&pane.provider),
-        });
+        if pane.account_id.is_none() {
+            pane.account_id = match launched {
+                Some((ran, _)) => ran.account_id,
+                None => self.account_for_pane(&pane),
+            };
+        }
         Some((pane, settings))
     }
 

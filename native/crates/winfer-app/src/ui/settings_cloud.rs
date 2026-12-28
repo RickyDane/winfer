@@ -276,8 +276,9 @@ struct Logins {
 }
 
 impl Logins {
-    /// The agents WinferOS comes with.
-    const AGENTS: [(&str, &str); 2] = [("claude", "Claude"), ("codex", "Codex")];
+    /// The agents with sign-ins to give. WinferOS comes with the first two; Antigravity's is there
+    /// once its CLI is installed.
+    const AGENTS: [(&str, &str); 3] = [("claude", "Claude"), ("codex", "Codex"), ("agy", "Antigravity")];
 
     /// Slow: asks git and the GitHub CLI.
     fn find(repos: &[String]) -> Self {
@@ -304,7 +305,7 @@ impl Logins {
     fn text(&self) -> String {
         let names = self.names();
         if names.is_empty() {
-            return "There are no Claude, Codex or git logins here to send along.".into();
+            return "There are no Claude, Codex, Antigravity or git logins here to send along.".into();
         }
         format!("It gets these logins, kept in step with this machine until it's deleted or unpaired:\n• {}", names.join("\n• "))
     }
@@ -1048,7 +1049,7 @@ pub(super) mod tests {
 
     #[test]
     fn the_question_names_the_logins_but_no_secret() {
-        assert!(Logins::default().text().contains("no Claude, Codex or git logins"));
+        assert!(Logins::default().text().contains("no Claude, Codex, Antigravity or git logins"));
         let git = Login { url: "https://github.com".into(), user: "ann".into(), secret: "hush".into(), gh: true };
         let text = Logins { accounts: vec![("codex".into(), "Work".into(), "codex".into())], git: vec![git] }.text();
         assert!(text.contains("• Codex: Work\n• Git: github.com as ann") && !text.contains("hush"), "{text}");

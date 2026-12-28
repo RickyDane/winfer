@@ -402,16 +402,8 @@ impl Root {
                     this.save_usage_cache();
                 }
 
-                let claude_default_disabled = this.usage.accounts.iter().any(|a| a.id == "claude:default" && !a.enabled);
-                let codex_default_disabled = this.usage.accounts.iter().any(|a| a.id == "codex:default" && !a.enabled);
-                let mut targets: Vec<(String, Option<String>)> = Vec::new();
-                if !claude_default_disabled {
-                    targets.push(("claude".to_string(), None));
-                }
-                if !codex_default_disabled {
-                    targets.push(("codex".to_string(), None));
-                }
-                targets.push(("agy".to_string(), None));
+                let off = |p: &str| this.usage.accounts.iter().any(|a| a.id == default_account_id(p) && !a.enabled);
+                let mut targets: Vec<(String, Option<String>)> = accounts::PROVIDERS.into_iter().filter(|p| !off(p)).map(|p| (p.to_string(), None)).collect();
                 let extras: Vec<(String, Option<String>)> = this
                     .usage
                     .accounts
@@ -513,7 +505,7 @@ impl Root {
         let now = now_ms();
         let key = snapshot.provider.clone();
         snapshot.keep_resets(self.usage.snapshots.get(&key));
-        let mut exhausted = Vec::new();
+        let exhausted = super::failover::run_out(&snapshot.windows, now);
         for w in &snapshot.windows {
             let points = self.usage.samples.entry(window_key(&key, w)).or_default();
             if points.last().is_none_or(|(t, u)| *u != w.used_percent || now - t > 60_000.0) {
@@ -523,9 +515,6 @@ impl Root {
                 }
             }
             let left = left_now(w, now);
-            if left <= 0.0 {
-                exhausted.push(w.resets_at);
-            }
             for threshold in WARN_AT {
                 let id = format!("{}:{}", window_key(&key, w), threshold);
                 if left <= threshold && self.usage.warned.insert(id) {
@@ -548,8 +537,8 @@ impl Root {
         self.mark_out(&key, &snapshot.windows, cx);
         self.usage.snapshots.insert(key.clone(), snapshot);
         self.save_usage_cache();
-        if let Some(reset) = exhausted.into_iter().next() {
-            self.on_account_exhausted(&key, reset, cx);
+        for (pool, reset) in exhausted {
+            self.on_account_exhausted(&key, pool, reset, cx);
         }
         cx.notify();
     }
@@ -618,7 +607,7 @@ impl Root {
         if let Some((provider, id)) = self.agent_account(&pane.id, cx) {
             return (provider.to_string(), usage_key(&id));
         }
-        if pane.provider == "claude" || pane.provider == "codex" {
+        if accounts::PROVIDERS.contains(&pane.provider.as_str()) {
             let id = pane.account_id.clone().unwrap_or_else(|| default_account_id(&pane.provider));
             return (pane.provider.clone(), usage_key(&id));
         }
@@ -767,7 +756,8 @@ impl Root {
         let minutes = a["minutes"].as_f64();
         if minutes.is_none() {
             let current = if key.contains(':') { key.clone() } else { default_account_id(&key) };
-            let other = failover_target(&provider, &current, &self.usage.accounts, &self.usage.snapshots, now);
+            let model = self.agent_model(&me.id, cx);
+            let other = failover_target(&provider, &current, &self.usage.accounts, &readings_for(&self.usage.snapshots, &provider, model.as_deref()), now);
             if let Some(other) = other.filter(|_| accounts::auto_switch()) {
                 return Ok(format!("No need to wait: your account still has another one to fall back on (\"{}\"). When this account runs out of usage, winfer moves you to it and resumes your session. Keep working.", other.label));
             }

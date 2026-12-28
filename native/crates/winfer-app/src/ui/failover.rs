@@ -4,7 +4,7 @@
 
 use super::accounts::{ACCOUNT_PROVIDERS, default_account};
 use super::home::{Activity, TaskMode, address, chat_stop_text, find_task};
-use super::usage::{Account, OUT_LEFT, Snapshot, UsageWindow, failover_target, has_usage_left, left_now, model_provider, tightest, usage_key};
+use super::usage::{Account, OUT_LEFT, Snapshot, UsageWindow, failover_target, has_usage_left, left_now, model_provider, readings_for, tightest, usage_key, window_pool};
 use super::*;
 use crate::code::protocol::Cmd;
 use crate::voice::{HomePane, home_pane, task_pane};
@@ -54,7 +54,7 @@ pub(super) enum Blocked {
 impl Blocked {
     pub fn text(&self) -> String {
         match self {
-            Self::Unsupported => "unsupported agent: only Claude Code and Codex (also as WinferCode's model) on this machine have accounts to switch between".into(),
+            Self::Unsupported => "unsupported agent: only Claude Code, Codex and Antigravity (also as WinferCode's model) on this machine have accounts to switch between".into(),
             Self::NotRunning => "it isn't running (a message to it starts it on an account with usage left)".into(),
             Self::Working => "it's working".into(),
             Self::NoAccount(name) => format!("no other {name} account has usage left: wait for the reset (usage_status shows each account)"),
@@ -90,8 +90,35 @@ pub(super) fn out_until(windows: &[UsageWindow], now: f64) -> Option<f64> {
     windows.iter().filter(|w| matches!(w.kind.as_str(), "session" | "week") && left_now(w, now) <= 0.0).filter_map(|w| w.resets_at.filter(|r| *r > now)).reduce(f64::max)
 }
 
+/// The same for one of an Antigravity account's quotas: its 5-hour or weekly limit at 0.
+fn pool_out_until(windows: &[UsageWindow], pool: &str, now: f64) -> Option<f64> {
+    windows.iter().filter(|w| window_pool(w) == Some(pool) && left_now(w, now) <= 0.0).filter_map(|w| w.resets_at.filter(|r| *r > now)).reduce(f64::max)
+}
+
+/// The limits of a reading that are at 0: the first one's reset, by quota where an account has
+/// several (None: the whole account's).
+pub(super) fn run_out(windows: &[UsageWindow], now: f64) -> Vec<(Option<&'static str>, Option<f64>)> {
+    let mut out: Vec<(Option<&'static str>, Option<f64>)> = Vec::new();
+    for w in windows.iter().filter(|w| left_now(w, now) <= 0.0) {
+        // Claude's per-model limits ("Weekly (Opus)") aren't quotas of their own.
+        let pool = window_pool(w).filter(|_| windows.iter().any(|w| window_pool(w) == Some("gemini")));
+        if !out.iter().any(|(p, _)| *p == pool) {
+            out.push((pool, w.resets_at));
+        }
+    }
+    out
+}
+
 impl Root {
-    /// The Claude Code / Codex account an agent runs on: (provider, account id). `pane_id`: a
+    /// The model a pane here or a Home orchestrator runs, as far as it's known.
+    pub(super) fn agent_model(&self, pane_id: &str, cx: &App) -> Option<String> {
+        match self.code_models.get(pane_id).cloned().or_else(|| self.home_model(pane_id)) {
+            Some(model) => Some(model.read(cx).state.model.clone()),
+            None => self.state.read(cx).pane(pane_id)?.model.clone(),
+        }
+    }
+
+    /// The Claude Code / Codex / Antigravity account an agent runs on: (provider, account id). `pane_id`: a
     /// pane here or a Home orchestrator.
     pub(super) fn agent_account(&self, pane_id: &str, cx: &App) -> Option<(&'static str, String)> {
         if let Some(model) = self.code_models.get(pane_id).cloned().or_else(|| self.home_model(pane_id)) {
@@ -154,7 +181,9 @@ impl Root {
                 continue;
             }
             let Some((provider, current)) = self.agent_account(&id, cx) else { continue };
-            if let Some(to) = ends_wait(provider, &current, &self.usage.accounts, &self.usage.snapshots, now_ms()).cloned() {
+            let model = self.agent_model(&id, cx);
+            let to = ends_wait(provider, &current, &self.usage.accounts, &readings_for(&self.usage.snapshots, provider, model.as_deref()), now_ms()).cloned();
+            if let Some(to) = to {
                 self.move_agent(&id, &to, false, cx);
             }
         }
@@ -163,13 +192,26 @@ impl Root {
     /// A reading that leaves an account nothing marks it out, so new agents start on another.
     pub(super) fn mark_out(&mut self, key: &str, windows: &[UsageWindow], cx: &mut Context<Self>) {
         let provider = key.split(':').next().unwrap_or(key);
-        let Some(until) = out_until(windows, now_ms()) else { return };
-        if !self.has_alternatives(provider) || !self.failover.marked.insert(format!("{key}:{until}")) {
+        let now = now_ms();
+        let mut out: Vec<(Option<&str>, f64)> = out_until(windows, now).map(|until| (None, until)).into_iter().collect();
+        if provider == "agy" {
+            out.extend(backend_accounts::AGY_POOLS.into_iter().filter_map(|p| Some((Some(p), pool_out_until(windows, p, now)?))));
+        }
+        if !self.has_alternatives(provider) {
             return;
         }
         let id = if key.contains(':') { key.to_string() } else { default_account(key) };
+        let marks: Vec<(String, f64)> = out.into_iter().map(|(pool, until)| (backend_accounts::pool_key(&id, pool), until))
+            .filter(|(mark, until)| self.failover.marked.insert(format!("{key}:{mark}:{until}"))).collect();
+        if marks.is_empty() {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let _ = backend::background(move || backend_accounts::accounts_mark_exhausted(id, Some(until as i64))).await;
+            let _ = backend::background(move || {
+                for (mark, until) in marks {
+                    backend_accounts::accounts_mark_exhausted(mark, Some(until as i64));
+                }
+            }).await;
             let _ = this.update(cx, |this, cx| this.reload_accounts(cx));
         })
         .detach();
@@ -273,17 +315,18 @@ impl Root {
             }
         };
         let account = self.agent_account(id, cx);
+        let readings = readings_for(&self.usage.snapshots, account.as_ref().map_or("", |a| a.0), Some(&model));
         // When the text doesn't say: the session's own wait, else the account's reading.
         let reset = quota_stop(&text, now, minute_of_day(now))
             .and_then(|q| q.reset_in_ms)
             .or_else(|| paused.map(|at| at as f64 - now))
             .or_else(|| {
                 let (_, current) = account.as_ref()?;
-                let w = tightest(self.usage.snapshots.get(&usage_key(current)), now).filter(|w| left_now(w, now) <= OUT_LEFT)?;
+                let w = tightest(readings.get(&usage_key(current)), now).filter(|w| left_now(w, now) <= OUT_LEFT)?;
                 w.resets_at.map(|r| r - now)
             })
             .filter(|ms| *ms > 0.0);
-        let next = account.as_ref().map(|(provider, current)| (self.state.read(cx).provider_name(provider), failover_target(provider, current, &self.usage.accounts, &self.usage.snapshots, now).map(|a| a.label.clone())));
+        let next = account.as_ref().map(|(provider, current)| (self.state.read(cx).provider_name(provider), failover_target(provider, current, &self.usage.accounts, &readings, now).map(|a| a.label.clone())));
         Some(stop_text(&model, reset, next.as_ref().map(|(name, to)| (name.as_str(), to.as_deref()))))
     }
 
@@ -298,7 +341,9 @@ impl Root {
         let account = self.agent_account(id, cx);
         let agent = account.as_ref().map_or_else(String::new, |(p, _)| self.state.read(cx).provider_name(p));
         let activity = self.unit_activity(id, cx);
-        let to = choose(account.as_ref().map(|(p, a)| (*p, a.as_str())), &agent, activity == Some(Activity::Working), &self.usage.accounts, &self.usage.snapshots, now_ms())?.clone();
+        let model = self.agent_model(id, cx);
+        let readings = readings_for(&self.usage.snapshots, account.as_ref().map_or("", |a| a.0), model.as_deref());
+        let to = choose(account.as_ref().map(|(p, a)| (*p, a.as_str())), &agent, activity == Some(Activity::Working), &self.usage.accounts, &readings, now_ms())?.clone();
         if activity.is_none() {
             return Err(Blocked::NotRunning);
         }
@@ -330,7 +375,7 @@ fn stop_text(model: &str, reset_in: Option<f64>, accounts: Option<(&str, Option<
 #[cfg(test)]
 mod tests {
     // Named, not `*`: gpui's `test` macro would shadow `#[test]`.
-    use super::{Account, Activity, Blocked, HashMap, Snapshot, Target, UsageWindow, Value, chat_stop_text, choose, ends_wait, json, out_until, parse_target, stop_text};
+    use super::{Account, Activity, Blocked, HashMap, Snapshot, Target, UsageWindow, Value, chat_stop_text, choose, ends_wait, json, out_until, parse_target, pool_out_until, run_out, stop_text};
     use super::super::home::ended_activity;
     use crate::code::home_event::{self, HomeEvent};
     use crate::code::state::{CodeState, Item};
@@ -424,5 +469,17 @@ mod tests {
         assert_eq!(out_until(&[window("session", 100.0), window("week", 40.0)], NOW), Some(NOW + HOUR));
         assert_eq!(out_until(&[window("session", 90.0), window("week-opus", 100.0)], NOW), None);
         assert_eq!(out_until(&[window("week", 100.0)], NOW + 2.0 * HOUR), None);
+    }
+
+    #[test]
+    fn antigravitys_quotas_go_out_one_by_one() {
+        let group = |kind: &str, group: &str, used: f64| UsageWindow { label: format!("Weekly ({group})"), ..window(kind, used) };
+        let windows = [group("week-0", "Gemini Models", 40.0), group("week-1", "Claude and GPT Models", 100.0)];
+        assert_eq!(out_until(&windows, NOW), None, "the account still has Gemini");
+        assert_eq!((pool_out_until(&windows, "gemini", NOW), pool_out_until(&windows, "other", NOW)), (None, Some(NOW + HOUR)));
+        assert_eq!(run_out(&windows, NOW), [(Some("other"), Some(NOW + HOUR))]);
+        // Claude Code's per-model limit is one of the account's.
+        assert_eq!(run_out(&[window("session", 10.0), group("week-opus", "Opus", 100.0)], NOW), [(None, Some(NOW + HOUR))]);
+        assert!(run_out(&[window("session", 10.0)], NOW).is_empty());
     }
 }

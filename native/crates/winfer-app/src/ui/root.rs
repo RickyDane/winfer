@@ -1172,7 +1172,7 @@ impl Root {
         let session = SESSIONS.get_or_create(id, &self.events);
         self.keep_settled_down(id, &session, cx);
         let (state, events) = (self.state.clone(), self.events.clone());
-        let account = self.state.read(cx).pane(id).and_then(|p| self.account_for_start(&p.provider));
+        let account = self.state.read(cx).pane(id).and_then(|p| self.account_for_pane(p));
         let view = cx.new(|cx| {
             let mut v = TerminalView::new(session, state, events, cx);
             v.start_account = account;
@@ -1212,7 +1212,7 @@ impl Root {
             settings.system_prompt = format!("{}\n\n{split}", settings.system_prompt.trim());
         }
         if pane.account_id.is_none() {
-            pane.account_id = self.account_for_start(&pane.provider);
+            pane.account_id = self.account_for_pane(&pane);
         }
         let session = SESSIONS.get_or_create(id, &self.events);
         session.resize(200, 50);

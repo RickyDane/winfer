@@ -1,10 +1,10 @@
-//! Several Claude Code / Codex sign-ins (port of `features/accounts`): Settings → Accounts, and
+//! Several Claude Code / Codex / Antigravity sign-ins (port of `features/accounts`): Settings → Accounts, and
 //! failover: a terminal pane whose account runs out of usage restarts on the next account once
 //! its agent stops, resumes its session and is told to continue.
 
 use crate::theme::{T_MD, T_SM, T_XS};
 use super::commands::Command;
-use super::usage::{Account, Wake, is_snapshot_unusable, is_window_unverified_reset, left_now, overall_left, tightest, usage_key};
+use super::usage::{Account, UsageWindow, Wake, has_usage_left, is_snapshot_unusable, is_window_unverified_reset, left_now, least_window, overall_left, readings_for, start_account, tightest, usage_key, window_pool};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use std::time::Instant;
 use winfer_backend::accounts as backend_accounts;
 
-pub const ACCOUNT_PROVIDERS: [&str; 2] = ["claude", "codex"];
+pub const ACCOUNT_PROVIDERS: [&str; 3] = backend_accounts::PROVIDERS;
 
 pub const CONTINUE_PROMPT: &str = "The previous request stopped because the account ran out of usage. winfer switched to another account: continue where you left off.";
 
@@ -28,8 +28,22 @@ static LIMIT_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(usage limit reached|you'?ve hit your ([\w-]+ )?limit|you have hit your ([\w-]+ )?limit|5-hour limit reached|weekly limit reached|out of extra usage)").unwrap()
 });
 
-pub fn is_limit_message(text: &str) -> bool {
-    LIMIT_TEXT.is_match(text)
+/// Whether a terminal agent's last lines say its limit is reached, in that agent's words.
+pub fn is_limit_message(provider: &str, text: &str) -> bool {
+    if provider == "agy" { winfer_core::quota::is_quota_stop(text) } else { LIMIT_TEXT.is_match(text) }
+}
+
+/// The Accounts page's limits of a reading: the plan's (5-hour and weekly), or for Antigravity's
+/// separate quotas the one of each that runs out first.
+fn page_limits(windows: &[UsageWindow], now: f64) -> Vec<UsageWindow> {
+    let plan: Vec<&UsageWindow> = windows.iter().filter(|w| w.kind != "month-credit").collect();
+    if !plan.iter().any(|w| window_pool(w).is_some()) {
+        return plan.into_iter().take(2).cloned().collect();
+    }
+    backend_accounts::AGY_POOLS.into_iter().zip(["Gemini", "Other"]).filter_map(|(pool, label)| {
+        let w = least_window(plan.iter().copied().filter(|w| window_pool(w) == Some(pool)), now)?;
+        Some(UsageWindow { label: label.into(), ..w.clone() })
+    }).collect()
 }
 
 pub fn default_account(provider: &str) -> String {
@@ -102,6 +116,23 @@ impl Root {
         pane.account_id.clone().unwrap_or_else(|| default_account(&pane.provider))
     }
 
+    /// Which of its account's quotas a terminal pane uses, when they run out apart.
+    fn pane_pool(pane: &Pane) -> Option<&'static str> {
+        pane.model.as_deref().filter(|_| pane.provider == "agy").and_then(backend_accounts::agy_pool)
+    }
+
+    /// The account a pane's agent starts on: the first with usage left (None: the default sign-in).
+    pub(super) fn account_for_pane(&self, pane: &Pane) -> Option<String> {
+        if Self::pane_pool(pane).is_none() {
+            return self.account_for_start(&pane.provider);
+        }
+        // Not one that only has the other quota left.
+        let now = now_ms();
+        let readings = readings_for(&self.usage.snapshots, &pane.provider, pane.model.as_deref());
+        let left: Vec<Account> = self.usage.accounts.iter().filter(|a| a.provider == pane.provider && has_usage_left(a, &readings, now)).cloned().collect();
+        start_account(&pane.provider, &left, now)
+    }
+
     /// Output from a pane: the newest lines may carry the agent's usage-limit message.
     pub(super) fn check_limit_output(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(pane) = self.state.read(cx).pane(id).cloned() else { return };
@@ -112,7 +143,7 @@ impl Root {
             return;
         }
         let Some(tail) = SESSIONS.get(id).map(|s| s.read_text(6)) else { return };
-        if !is_limit_message(&tail) {
+        if !is_limit_message(&pane.provider, &tail) {
             return;
         }
         self.failover.checked_at.insert(id.to_string(), Instant::now());
@@ -131,7 +162,7 @@ impl Root {
             cx.background_executor().timer(Duration::from_secs(4)).await;
             let _ = this.update(cx, |this, cx| {
                 let now = now_ms();
-                let w = tightest(this.usage.snapshots.get(&key), now).cloned();
+                let w = tightest(readings_for(&this.usage.snapshots, &pane.provider, pane.model.as_deref()).get(&key), now).cloned();
                 if w.as_ref().is_some_and(|w| left_now(w, now) > 1.0) {
                     return;
                 }
@@ -142,13 +173,15 @@ impl Root {
         .detach();
     }
 
-    /// An account's limit was reached: panes working on it move once they stop.
-    pub(super) fn on_account_exhausted(&mut self, key: &str, reset_at: Option<f64>, cx: &mut Context<Self>) {
-        if !self.failover.exhausted.insert(format!("{key}:{}", reset_at.unwrap_or(0.0))) {
+    /// An account's limit was reached (`pool`: only this quota of it): panes working on it move
+    /// once they stop.
+    pub(super) fn on_account_exhausted(&mut self, key: &str, pool: Option<&str>, reset_at: Option<f64>, cx: &mut Context<Self>) {
+        if !self.failover.exhausted.insert(format!("{key}:{}{}", pool.unwrap_or_default(), reset_at.unwrap_or(0.0))) {
             return;
         }
         let panes: Vec<Pane> = self.state.read(cx).all_panes().filter(|p| {
             ACCOUNT_PROVIDERS.contains(&p.provider.as_str()) && usage_key(&Self::pane_account(p)) == key && p.status == AgentStatus::Working
+                && (pool.is_none() || Self::pane_pool(p).is_none_or(|own| Some(own) == pool))
         }).cloned().collect();
         for pane in panes {
             if self.has_alternatives(&pane.provider) {
@@ -209,7 +242,7 @@ impl Root {
         // A mark with its own reset time stays as it is.
         let mark = limited && self.usage.accounts.iter().any(|a| a.id == from && a.exhausted_until.is_none());
         let now = now_ms();
-        let reset_at = tightest(self.usage.snapshots.get(&usage_key(&from)), now).filter(|w| left_now(w, now) <= 1.0).and_then(|w| w.resets_at);
+        let reset_at = tightest(readings_for(&self.usage.snapshots, &pane.provider, pane.model.as_deref()).get(&usage_key(&from)), now).filter(|w| left_now(w, now) <= 1.0).and_then(|w| w.resets_at);
         self.move_pane(pane, reset_at, Some(to), mark, cx);
     }
 
@@ -230,13 +263,14 @@ impl Root {
         let from = Self::pane_account(&pane);
         let name = self.state.read(cx).provider_name(&pane.provider);
         let provider = pane.provider.clone();
+        let pool = Self::pane_pool(&pane);
         cx.spawn(async move |this, cx| {
             let (f, p) = (from.clone(), provider.clone());
             let next = backend::background(move || {
                 if mark {
-                    backend_accounts::accounts_mark_exhausted(f.clone(), reset_at.map(|r| r as i64));
+                    backend_accounts::accounts_mark_exhausted(backend_accounts::pool_key(&f, pool), reset_at.map(|r| r as i64));
                 }
-                to.or_else(|| backend_accounts::accounts_pick(p, vec![f]))
+                to.or_else(|| backend_accounts::pick_in(&p, pool, &[&f]))
             })
             .await
             .ok()
@@ -462,7 +496,7 @@ impl Root {
         .detach();
     }
 
-    /// Opens a terminal that signs the account in (`claude /login`, `codex login`) in its own config dir.
+    /// Opens a terminal that signs the account in (`claude /login`, `codex login`, `agy login`) in its own config dir.
     fn sign_in(&mut self, id: String, label: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let account = id.clone();
@@ -636,14 +670,12 @@ impl Root {
                 } {
                     let key = usage_key(&account.id);
                     let poll = self.usage.poll.get(&key);
-                    // The plan's limits (the 5-hour and weekly windows), tightest first.
-                    let mut windows: Vec<&super::usage::UsageWindow> = snap.windows.iter().filter(|w| w.kind != "month-credit").collect();
+                    let mut windows = page_limits(&snap.windows, now);
                     if windows.is_empty() {
-                        windows = tightest(Some(snap), now).into_iter().collect();
+                        windows = tightest(Some(snap), now).into_iter().cloned().collect();
                     }
-                    windows.truncate(2);
                     let mut lims = div().flex().flex_col().gap(SP_2);
-                    for w in windows {
+                    for w in &windows {
                         lims = lims.child(account_limit_with_state(w, is_window_unverified_reset(w, snap, poll, now), now, c));
                     }
                     lims
@@ -902,15 +934,26 @@ fn signed_out_on(links: &[winfer_core::accounts_sync::Link], machines: &[(String
 
 #[cfg(test)]
 mod tests {
-    use super::is_limit_message;
+    use super::{UsageWindow, is_limit_message, page_limits};
 
     #[test]
-    fn limit_messages_from_both_clis() {
-        assert!(is_limit_message("⎿ You've hit your limit · resets 5pm"));
-        assert!(is_limit_message("You've hit your 5-hour limit · resets 1:30am (Europe/Berlin)"));
-        assert!(is_limit_message("You've hit your weekly limit"));
-        assert!(is_limit_message("■ Usage limit reached. Try again later."));
-        assert!(is_limit_message("Weekly limit reached"));
-        assert!(!is_limit_message("Checking the rate limiter code"));
+    fn limit_messages_from_each_cli() {
+        assert!(is_limit_message("claude", "⎿ You've hit your limit · resets 5pm"));
+        assert!(is_limit_message("claude", "You've hit your 5-hour limit · resets 1:30am (Europe/Berlin)"));
+        assert!(is_limit_message("claude", "You've hit your weekly limit"));
+        assert!(is_limit_message("codex", "■ Usage limit reached. Try again later."));
+        assert!(is_limit_message("claude", "Weekly limit reached"));
+        assert!(!is_limit_message("claude", "Checking the rate limiter code"));
+        assert!(is_limit_message("agy", "Individual quota reached. Resets in 73h57m49s."));
+        assert!(!is_limit_message("agy", "Checking the quota code") && !is_limit_message("claude", "Third-party quota reached"));
+    }
+
+    #[test]
+    fn the_page_shows_antigravitys_quotas_apart() {
+        let w = |kind: &str, label: &str, used: f64| UsageWindow { kind: kind.into(), label: label.into(), used_percent: used, resets_at: None };
+        let shown = |ws: &[UsageWindow]| page_limits(ws, 0.0).into_iter().map(|w| (w.label, w.used_percent)).collect::<Vec<_>>();
+        let agy = [w("week-0", "Weekly (Gemini Models)", 20.0), w("session-0", "5-hour (Gemini Models)", 60.0), w("week-1", "Weekly (Claude and GPT Models)", 90.0), w("session-1", "5-hour (Claude and GPT Models)", 5.0)];
+        assert_eq!(shown(&agy), [("Gemini".to_string(), 60.0), ("Other".to_string(), 90.0)]);
+        assert_eq!(shown(&[w("session", "5-hour", 1.0), w("week", "Weekly", 2.0), w("month-credit", "Credits", 3.0)]), [("5-hour".to_string(), 1.0), ("Weekly".to_string(), 2.0)]);
     }
 }
