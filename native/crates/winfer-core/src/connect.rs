@@ -198,6 +198,14 @@ pub fn peer_of(device: &str) -> Option<&str> {
     device.strip_prefix("connect:")
 }
 
+/// A paired machine for a phone's list of them (`machines.get`), as far as the link tells.
+pub fn phone_row(p: &winfer_connect::PeerView) -> Value {
+    json!({
+        "id": p.peer_id, "name": p.name, "server": p.kind == Kind::Server,
+        "online": p.link.via.is_some(), "via": p.link.via, "rttMs": p.link.via.and(p.link.rtt_ms), "lastSeen": p.last_seen,
+    })
+}
+
 const PHONE: &str = "phone:";
 
 /// A phone as a stream peer (terminals, panel frames): `phone:<device id>`.
@@ -212,4 +220,19 @@ pub fn is_phone(peer: &str) -> bool {
 /// A peer's name, for "from ‹machine›" in the activity log.
 pub fn peer_name(peer: &str) -> Option<String> {
     get()?.peers().into_iter().find(|p| p.peer_id == peer).map(|p| p.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_phone_hears_no_more_than_it_shows() {
+        let mut p = winfer_connect::PeerView { peer_id: "p".into(), name: "box".into(), kind: Kind::Server, created_at: 1, last_seen: Some(2), notify: true, memory: true, link: Default::default() };
+        p.link.rtt_ms = Some(9);
+        assert_eq!(phone_row(&p), json!({"id": "p", "name": "box", "server": true, "online": false, "via": null, "rttMs": null, "lastSeen": 2}));
+        p.link.via = Some("lan");
+        let up = phone_row(&p);
+        assert_eq!((&up["online"], &up["via"], &up["rttMs"]), (&json!(true), &json!("lan"), &json!(9)));
+    }
 }

@@ -34,7 +34,31 @@ export interface FormQuestion {
 }
 
 /** Protocol extensions a machine answers (`welcome.features`); see "Features" in docs/mobile/protocol.md. */
-export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "start.files" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs" | "transcripts" | "pictures";
+export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "start.files" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs" | "transcripts" | "pictures" | "machines";
+
+/** Feature `machines`: a machine paired with the computer (or server) through WinferConnect. A server leaves out what follows `lastSeen`. */
+export interface ConnectedMachine {
+  id: string;
+  name: string;
+  server: boolean;
+  online: boolean;
+  via: "lan" | "relay" | null;
+  rttMs: number | null;
+  lastSeen: number | null;
+  /** "macOS 26.1 · arm64" */
+  system?: string | null;
+  version?: string | null;
+  /** The newer version it could get. */
+  update?: string | null;
+  /** Percent; like memory and disk only while it's online. */
+  cpu?: number | null;
+  /** Used and total bytes. */
+  memory?: [number, number] | null;
+  disk?: [number, number] | null;
+  threads?: number;
+  working?: number;
+  waiting?: number;
+}
 
 /** Feature `transcripts`: something said, `at` ms after the start. */
 export interface TranscriptSegment {
@@ -413,6 +437,7 @@ export type PhoneMsg =
   | { t: "choose"; paneId: string; option: number; text?: string }
   | { t: "config.get"; paneId: string }
   | { t: "models.get"; provider: string }
+  | { t: "machines.get" }
   | { t: "usage.get"; range?: UsageRange }
   | { t: "pane.set"; paneId: string; model?: string; effort?: string; mode?: string; ultracode?: boolean }
   | { t: "pane.new"; workspaceId: string; provider?: string; text?: string; model?: string; effort?: string; mode?: string; worktree?: boolean; files?: UploadedFile[] }
@@ -564,6 +589,8 @@ export type DesktopMsg =
   | { t: "models"; id?: string; provider: string; models: ModelOption[]; defaultModel?: string | null; defaultEffort?: string | null; defaultEfforts?: string[] }
   | { t: "usage"; id?: string; providers: UsageProvider[]; tokens?: UsageTokens | null; now: number; autoSwitch?: boolean }
   | ({ t: "changes"; id?: string } & Changes)
+  /** `on`: WinferConnect is switched on there. */
+  | { t: "machines"; id?: string; on: boolean; items: ConnectedMachine[] }
   | ({ t: "media"; id?: string } & MediaData)
   | { t: "diff"; id?: string; paneId: string; path: string; diff: string; cut?: boolean }
   | { t: "ack"; id: string; ok: boolean; error?: string; paneId?: string; value?: unknown; received?: number }

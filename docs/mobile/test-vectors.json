@@ -20,7 +20,8 @@
       "usage.accounts",
       "push.prefs",
       "transcripts",
-      "pictures"
+      "pictures",
+      "machines"
     ],
     "welcome": {
       "t": "welcome",
@@ -42,7 +43,8 @@
         "usage.accounts",
         "push.prefs",
         "transcripts",
-        "pictures"
+        "pictures",
+        "machines"
       ],
       "pushCategories": [
         "needs",

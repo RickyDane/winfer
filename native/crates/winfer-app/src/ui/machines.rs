@@ -120,6 +120,21 @@ impl MachineInfo {
     }
 }
 
+/// Adds what's known of a machine to its row on a phone. How it's doing only while it's there to say so.
+fn phone_details(mut row: Value, m: &MachineView, [working, waiting, threads]: [usize; 3]) -> Value {
+    let info = m.info.as_ref();
+    let stats = info.and_then(|i| i.stats.as_ref()).filter(|_| m.up());
+    let pair = |p: Option<(f64, f64)>| p.map(|(used, total)| json!([used, total]));
+    row["system"] = json!(info.map(MachineInfo::system).filter(|s| !s.is_empty()));
+    row["version"] = json!(info.map(|i| i.version.clone()).filter(|v| !v.is_empty()));
+    row["update"] = json!(m.update);
+    row["cpu"] = json!(stats.and_then(Stats::cpu_pct).map(f32::round));
+    row["memory"] = json!(stats.and_then(|s| pair(s.mem)));
+    row["disk"] = json!(stats.and_then(|s| pair(s.disk)));
+    (row["threads"], row["working"], row["waiting"]) = (json!(threads), json!(working), json!(waiting));
+    row
+}
+
 fn os_label(os: &str) -> String {
     match os {
         "macos" => "macOS".into(),
@@ -518,6 +533,18 @@ impl Root {
             docker: server.is_some_and(|s| s.docker),
             up_since: live.and_then(|l| l.up_since),
         }
+    }
+
+    /// The machines paired with this one, for a phone's list (`machines.get`).
+    pub(super) fn phone_machines(&self) -> Value {
+        let status = crate::connect::get().map(|c| c.status());
+        let on = status.as_ref().is_some_and(|s| s.enabled);
+        let items: Vec<Value> = status.map(|s| s.peers).unwrap_or_default().iter().map(|p| {
+            let m = self.machine_view_of(p);
+            let (working, waiting, _, threads) = self.machine_sessions(&p.peer_id);
+            phone_details(crate::connect::phone_row(p), &m, [working, waiting, threads])
+        }).collect();
+        json!({ "t": "machines", "on": on, "items": items })
     }
 
     /// A surface that shows live machine numbers calls this while it's drawn: they're then
@@ -978,7 +1005,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{MachineCard, MachineInfo, MachineView, Reach, Stats, battery_text, uptime};
+    use super::{MachineCard, MachineInfo, MachineView, Reach, Stats, battery_text, uptime, phone_details};
     use serde_json::{Value, json};
     use std::time::Duration;
 
@@ -1046,6 +1073,16 @@ mod tests {
         assert_eq!(s.battery.as_ref().map(|b| b.percent), Some(72));
         assert_eq!(battery_text(s.battery.as_ref().unwrap()), "5 h 3 min left");
         assert_eq!(uptime(266400), "3 d 2 h");
+    }
+
+    #[test]
+    fn a_phone_gets_the_numbers_only_of_a_machine_thats_there() {
+        let info = MachineInfo::parse(&json!({"version": "0.50.0", "os": "linux", "osName": "Debian 13", "arch": "x86_64", "stats": {"cpus": 4, "cpu": 12.6, "memTotal": 8e9, "memUsed": 2e9}}));
+        let view = |reach| MachineView { peer: "p".into(), name: "box".into(), server: true, reach, via: None, rtt: None, last_seen: None, error: None, relay_connected: true, created_at: 0, notify: true, memory: true, info: Some(info.clone()), update: Some("0.51.0".into()), docker: false, up_since: None };
+        let up = phone_details(json!({"id": "p"}), &view(Reach::Up), [1, 0, 3]);
+        assert_eq!(up, json!({"id": "p", "system": "Debian 13 · x64", "version": "0.50.0", "update": "0.51.0", "cpu": 13.0, "memory": [2e9, 8e9], "disk": null, "threads": 3, "working": 1, "waiting": 0}));
+        let off = phone_details(json!({"id": "p"}), &view(Reach::Offline), [0, 0, 3]);
+        assert!(off["cpu"].is_null() && off["memory"].is_null() && off["system"] == "Debian 13 · x64", "{off}");
     }
 
     #[test]

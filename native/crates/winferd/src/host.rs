@@ -608,6 +608,11 @@ impl Host {
                     send_to(&peer, info);
                 });
             }
+            // The phone's list of the machines paired with this server.
+            "machines.get" if peer.starts_with("phone:") => {
+                let status = connect::get().map(|c| c.status());
+                reply(json!({"t": "machines", "on": status.as_ref().is_some_and(|s| s.enabled), "items": status.map_or_else(Vec::new, |s| s.peers.iter().map(connect::phone_row).collect())}));
+            }
             "panes.get" => {
                 if !peer.starts_with("phone:") {
                     connect::subscribe(peer);

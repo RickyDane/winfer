@@ -5,6 +5,8 @@ export type Route =
   | { name: "overview" }
   | { name: "settings"; page: "main" | "notifications" | "machines" }
   | { name: "machine"; id: string }
+  // A machine connected to a paired one through WinferConnect.
+  | { name: "connected"; id: string }
   | { name: "pane"; id: string }
   | { name: "task"; id: string; paneId?: string }
   | { name: "project"; workspaceId: string }
@@ -50,6 +52,8 @@ export function parseRoute(hash: string): Route {
   if (h === "/settings/machines") return { name: "settings", page: "machines" };
   const machine = h.match(/^\/settings\/machine\/(.+)$/);
   if (machine) return { name: "machine", id: dec(machine[1]) };
+  const connected = h.match(/^\/settings\/connected\/(.+)$/);
+  if (connected) return { name: "connected", id: dec(connected[1]) };
   if (h === "/pair") return { name: "pair", step: "welcome" };
   if (h === "/pair/paste") return { name: "pair", step: "paste" };
   return { name: "threads" };
@@ -71,7 +75,7 @@ export function tabOf(r: Route): Tab | null {
 // slides out: deeper screens push in from the right, tabs cross-fade.
 export const DEPTH: Record<Route["name"], number> = {
   threads: 0, start: 0, overview: 0, settings: 0, pair: 0,
-  pane: 1, task: 1, project: 1, usage: 1, transcripts: 1, machine: 2,
+  pane: 1, task: 1, project: 1, usage: 1, transcripts: 1, machine: 2, connected: 1,
   browser: 2, android: 2, terminal: 2, files: 2, changes: 2,
 };
 export const depthOf = (r: Route) => DEPTH[r.name] + (r.name === "settings" && r.page !== "main" ? 1 : 0) + ((r.name === "changes" && r.path) || (r.name === "transcripts" && r.id) ? 1 : 0);

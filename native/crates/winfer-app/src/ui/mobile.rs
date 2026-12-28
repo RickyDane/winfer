@@ -911,6 +911,11 @@ impl Root {
             if matches!(kind.as_str(), "panel.get" | "panel.frameDone" | "browser.call" | "android.call" | "files.call") {
                 return self.on_phone_panel(&device, &kind, &req, reply, cx);
             }
+            if kind == "machines.get" {
+                // (Their numbers are asked for more often while the phone looks.)
+                self.watch_machines(cx);
+                return reply(self.phone_machines());
+            }
             if kind == "transcripts.call" {
                 return reply(self.on_phone_transcripts(&req, window, cx));
             }

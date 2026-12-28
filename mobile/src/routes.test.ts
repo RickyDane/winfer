@@ -33,6 +33,7 @@ describe("parseRoute", () => {
     expect(parseRoute("#/settings/notifications")).toEqual({ name: "settings", page: "notifications" });
     expect(parseRoute("#/settings/machines")).toEqual({ name: "settings", page: "machines" });
     expect(parseRoute("#/settings/machine/abc")).toEqual({ name: "machine", id: "abc" });
+    expect(parseRoute("#/settings/connected/a%2Fb")).toEqual({ name: "connected", id: "a/b" });
     expect(parseRoute("#/pair")).toEqual({ name: "pair", step: "welcome" });
     expect(parseRoute("#/pair/paste")).toEqual({ name: "pair", step: "paste" });
   });

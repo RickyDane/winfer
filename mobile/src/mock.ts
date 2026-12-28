@@ -2,7 +2,7 @@
 import { BaseClient } from "./client";
 import { MockPanel } from "./mockPanel";
 import { MockTranscripts } from "./mockTranscripts";
-import type { DesktopMsg, HomeTask, Message, ModelOption, Pane, PhoneMsg, Provider, Workspace } from "./protocol";
+import type { ConnectedMachine, DesktopMsg, HomeTask, Message, ModelOption, Pane, PhoneMsg, Provider, Workspace } from "./protocol";
 import { shownText } from "./upload";
 
 const now = Date.now();
@@ -139,7 +139,7 @@ const MODES_DESKTOP = [
 ];
 
 /** Every protocol extension (`?mock=1&legacy=1`: none, as an older desktop). */
-const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "start.files", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts", "pictures"];
+const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "start.files", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts", "pictures", "machines"];
 const legacy = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("legacy");
 
 /** The demo thread's changed files and a diff per file. */
@@ -492,8 +492,20 @@ const THREADS: Record<string, Message[]> = {
   "p-idle": [],
 };
 
+/** What the demo computer is connected to; a server says less of them. */
+function connectedMachines(server: boolean): ConnectedMachine[] {
+  const now = Date.now();
+  const all: ConnectedMachine[] = [
+    { id: "studio", name: "Mac Studio", server: false, online: true, via: "lan", rttMs: 3, lastSeen: now, system: "macOS 26.1 · arm64", version: "0.1.114", update: null, cpu: 24, memory: [38e9, 64e9], disk: [620e9, 1000e9], threads: 5, working: 2, waiting: 1 },
+    { id: "agents", name: "agents", server: true, online: true, via: "relay", rttMs: 41, lastSeen: now, system: "Debian 13 · x64", version: "0.1.112", update: "0.1.114", cpu: 7, memory: [1.9e9, 8e9], disk: [12e9, 40e9], threads: 1, working: 0, waiting: 0 },
+    { id: "nightly", name: "nightly", server: true, online: false, via: null, rttMs: null, lastSeen: now - 5 * 3_600_000, system: "Debian 13 · x64", version: "0.1.110", update: null, cpu: null, memory: null, disk: null, threads: 2, working: 0, waiting: 0 },
+  ];
+  return server ? all.slice(0, 1).map(({ id, name, server, online, via, rttMs, lastSeen }) => ({ id, name, server, online, via, rttMs: rttMs && rttMs + 20, lastSeen })) : all;
+}
+
 export class MockClient extends BaseClient {
   readonly name: string;
+  private server: boolean;
   private panes: Pane[];
   private threads: Record<string, Message[]> = structuredClone(THREADS);
   private n = 100;
@@ -510,6 +522,7 @@ export class MockClient extends BaseClient {
   constructor(name = "Mock desktop", server = false) {
     super();
     this.name = name;
+    this.server = server;
     this.panes = (server ? [...PANES.filter((p) => !p.home), REMOTE_PANE] : PANES).map((p) => structuredClone(p));
     // An older desktop: none of the protocol extensions' fields.
     if (legacy())
@@ -688,6 +701,8 @@ export class MockClient extends BaseClient {
           },
         };
       }
+      case "machines.get":
+        return { t: "machines", id, on: true, items: connectedMachines(this.server) };
       case "models.get": {
         const entry = PROVIDER_MODELS[msg.provider] ?? { models: [], defaultEfforts: [] };
         return {
