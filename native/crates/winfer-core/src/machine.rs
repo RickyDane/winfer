@@ -23,6 +23,8 @@ pub fn info(version: &str) -> Value {
         "stats": stats(),
         // What it can do that older ones can't.
         "caps": [crate::remote_updates::CAP],
+        // Whose server it is, if it's one at a provider winfer knows.
+        "cloud": crate::cloud::identity::Identity::own().map(|i| i.to_json()),
     })
 }
 

@@ -45,6 +45,9 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
                     if !paired.is_empty() {
                         crate::accounts_sync::retain_peers(&paired);
                         crate::git_logins::retain_peers(&paired);
+                        if !server {
+                            crate::cloud::get().retain_peers(&paired);
+                        }
                     }
                 }
                 app.emit("connect://changed", ())
@@ -62,6 +65,9 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
                     let paired: Vec<String> = c.peers().into_iter().map(|p| p.peer_id).filter(|p| *p != peer).collect();
                     crate::accounts_sync::retain_peers(&paired);
                     crate::git_logins::retain_peers(&paired);
+                    if !server {
+                        crate::cloud::get().retain_peers(&paired);
+                    }
                 }
                 Ok(())
             }

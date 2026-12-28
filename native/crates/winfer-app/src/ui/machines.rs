@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use winfer_connect::PeerView;
 use winfer_connect::pairing::Kind;
+use winfer_core::cloud::identity::Identity;
 
 /// Samples kept of each link's round trip and each machine's CPU: five minutes at one per tick.
 pub(super) const KEEP: usize = 120;
@@ -97,12 +98,14 @@ pub struct MachineInfo {
     pub stats: Option<Stats>,
     /// What it can do that an older winfer can't.
     pub caps: Vec<String>,
+    /// Whose server it is, at a provider winfer knows.
+    pub cloud: Option<Identity>,
 }
 
 impl MachineInfo {
     pub fn parse(v: &Value) -> MachineInfo {
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-        MachineInfo { version: s("version"), os: s("os"), os_name: s("osName"), arch: s("arch"), form: v["form"].as_str().map(str::to_string), stats: Stats::parse(&v["stats"]), caps: v["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect() }
+        MachineInfo { version: s("version"), os: s("os"), os_name: s("osName"), arch: s("arch"), form: v["form"].as_str().map(str::to_string), stats: Stats::parse(&v["stats"]), caps: v["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect(), cloud: Identity::parse(&v["cloud"]) }
     }
 
     /// "macOS 26.1 · arm64".
@@ -491,7 +494,7 @@ impl Root {
         let mirror = self.connect.mirrors.get(&p.peer_id);
         let server = mirror.and_then(|m| m.server.as_ref());
         // What it said itself; a winferd from before `machine.get` says it in its mirror.
-        let info = live.and_then(|l| l.info.clone()).or_else(|| server.map(|s| MachineInfo { version: s.version.clone(), os: s.os.clone(), os_name: String::new(), arch: s.arch.clone(), form: None, stats: s.stats.clone(), caps: Vec::new() }));
+        let info = live.and_then(|l| l.info.clone()).or_else(|| server.map(|s| MachineInfo { version: s.version.clone(), os: s.os.clone(), os_name: String::new(), arch: s.arch.clone(), form: None, stats: s.stats.clone(), caps: Vec::new(), cloud: None }));
         let reach = match p.link.via {
             Some(_) => Reach::Up,
             None if p.link.relay_connected => Reach::Waiting,
@@ -630,6 +633,7 @@ impl Root {
             if std::mem::take(&mut live.said_gone) {
                 self.toast(format!("{name} is back"), cx);
             }
+            self.forget_cloud_check(peer);
             return;
         }
         if !live.seen_up {
@@ -656,6 +660,9 @@ impl Root {
     pub(super) fn on_machine_info(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
         let info = MachineInfo::parse(msg);
         self.machine_runs(peer, &info.version, cx);
+        if let Some(who) = &info.cloud {
+            self.link_cloud_server(peer, who, cx);
+        }
         let live = self.connect.machines.peers.entry(peer.to_string()).or_default();
         if let Some(cpu) = info.stats.as_ref().and_then(Stats::cpu_pct) {
             push(&mut live.cpu, cpu);

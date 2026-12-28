@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use winfer_core::cloud::api::{Offers, Pauses, Provider};
 use winfer_core::cloud::setup::{State as Stage, Trouble, mark};
+use winfer_core::cloud::identity::Identity;
 use winfer_core::cloud::{self, Facts, MOST, Order, Server, Wish};
 use winfer_core::git_logins::{self, Login};
 use winfer_core::version::Channel;
@@ -36,6 +37,8 @@ mod server_page;
 pub(super) const TOOL: &str = "cloud_servers";
 /// Older than this, a page that's opened asks the provider again.
 const FRESH: Duration = Duration::from_secs(60);
+/// How often a paired machine that's a cloud server is looked for in the user's accounts.
+const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// What one provider's page shows.
 #[derive(Default)]
@@ -63,6 +66,8 @@ pub(super) struct CloudUi {
     last: Vec<(String, Result<String, String>)>,
     deleting: Vec<String>,
     waking: Vec<String>,
+    /// When each paired machine was last looked for in the user's accounts.
+    checked: HashMap<String, Instant>,
     /// The cards' clocks are running.
     ticking: bool,
     /// A dialog asks the user about one; the next one waits for that.
@@ -180,7 +185,7 @@ pub(super) fn health(p: Provider) -> Health {
 }
 
 pub(super) fn tool() -> Value {
-    json!({"name": TOOL, "description": "Servers for agents at the user's Hetzner, Vultr or instabox account (Settings → Integrations connects it): WinferOS (at Vultr and instabox its own full image, at Hetzner put on Debian 13), paired with this winfer and signed in with the user's Claude, Codex and git logins, so agents can work there at once. They cost money from the order until they're deleted; those at instabox only while they run, or nothing on its free plan. list: the servers winfer made, with prices. options: a provider's sizes, locations and prices. create: orders one, sets it up, pairs it and sends the logins; the user is shown the price and the logins and has to agree, there's a limit to how many there may be at each provider, it takes two to four minutes, several can be made at the same time, and you're told here when each is ready. set_up: finishes one whose setup failed, or updates one and sends the logins again (the user has to agree). delete: deletes one with everything on it (the user has to agree). wake: starts one at instabox that has paused, which its agents and spawn_remote_agent need first. status: how far the ones being made are. Only order one when the user wants a server, and offer to delete it when it's no longer needed.", "inputSchema": {"type": "object", "properties": {
+    json!({"name": TOOL, "description": "Servers for agents at the user's Hetzner, Vultr or instabox account (Settings → Integrations connects it): WinferOS (at Vultr and instabox its own full image, at Hetzner put on Debian 13), paired with this winfer and signed in with the user's Claude, Codex and git logins, so agents can work there at once. They cost money from the order until they're deleted; those at instabox only while they run, or nothing on its free plan. list: the servers winfer made, with prices, and paired machines that are servers in the account. options: a provider's sizes, locations and prices. create: orders one, sets it up, pairs it and sends the logins; the user is shown the price and the logins and has to agree, there's a limit to how many there may be at each provider, it takes two to four minutes, several can be made at the same time, and you're told here when each is ready. set_up: finishes one whose setup failed, or updates one and sends the logins again (the user has to agree). delete: deletes one with everything on it (the user has to agree). wake: starts one at instabox that has paused, which its agents and spawn_remote_agent need first. status: how far the ones being made are. Only order one when the user wants a server, and offer to delete it when it's no longer needed.", "inputSchema": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["list", "options", "create", "set_up", "delete", "wake", "status"]},
         "provider": {"type": "string", "enum": ["hetzner", "vultr", "instabox"], "description": "Needed for options, create, set_up and delete, unless only one is connected"},
         "name": {"type": "string", "description": "For create, set_up, delete and wake: the server's name (letters, digits, dashes)"},
@@ -207,10 +212,14 @@ fn list_text(servers: &[Server], limits: &[(Provider, u32)]) -> String {
         let state = match (s.ready, s.running) {
             (false, _) => "setup not finished",
             (true, true) => "running",
+            (true, false) if s.linked.is_some() => "not running",
             (true, false) if s.provider == Provider::Instabox => "paused (action wake starts it)",
             (true, false) => "not running (still costs money)",
         };
         out.push_str(&format!("\n- {} at {}: {state}, {}, {}{}{}", s.name, s.provider.name(), address(s).unwrap_or("no address yet"), s.size, if s.provider == Provider::Instabox { String::new() } else { format!(" in {}", s.place) }, if s.price.is_empty() { String::new() } else { format!(", {}", s.price) }));
+        if s.linked.is_some() {
+            out.push_str(", paired with this winfer but not made by it: set_up, delete and wake don't work on it");
+        }
     }
     out
 }
@@ -459,6 +468,9 @@ impl Root {
                     }
                     Want::Again(name) => {
                         let server = cloud::get().servers(p)?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
+                        if server.linked.is_some() {
+                            return Err(format!("{name} wasn't made by this winfer, so winfer doesn't set it up."));
+                        }
                         let about = format!("{name} gets the newest WinferOS; work there stays.");
                         (Job::SetUp { p, name, update: server.ready }, about, facts_of(&server))
                     }
@@ -1060,6 +1072,39 @@ impl Root {
         .detach();
     }
 
+    /// A paired machine said it's a server at a provider: it shows on that one's page, if it's in the account.
+    pub(super) fn link_cloud_server(&mut self, peer: &str, who: &Identity, cx: &mut Context<Self>) {
+        let p = who.provider;
+        if self.cloud.is_demo() || !cloud::get().connected(p) || self.cloud.checked.get(peer).is_some_and(|t| t.elapsed() < CHECK_EVERY) {
+            return;
+        }
+        self.cloud.checked.insert(peer.to_string(), Instant::now());
+        let (peer, who) = (peer.to_string(), who.clone());
+        cx.spawn(async move |this, cx| {
+            // One that fails is tried again with the next check.
+            let Ok(Ok(Some(name))) = crate::backend::background(move || cloud::get().link(&peer, &who)).await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.toast(format!("{name} is on your {} page now (Settings → Integrations)", p.name()), cx);
+                this.reload_clouds(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Its link is new: what it says next is looked up at once.
+    pub(super) fn forget_cloud_check(&mut self, peer: &str) {
+        self.cloud.checked.remove(peer);
+    }
+
+    /// The account is new: the machines that are paired already may be in it.
+    fn link_cloud_servers(&mut self, p: Provider, cx: &mut Context<Self>) {
+        let there: Vec<(String, Identity)> = self.connect.machines.peers.iter().filter_map(|(peer, live)| Some((peer.clone(), live.info.as_ref()?.cloud.clone().filter(|w| w.provider == p)?))).collect();
+        for (peer, who) in there {
+            self.forget_cloud_check(&peer);
+            self.link_cloud_server(&peer, &who, cx);
+        }
+    }
+
     fn reload_clouds(&mut self, cx: &mut Context<Self>) {
         for p in Provider::ALL {
             // Pages that were never opened ask when they are.
@@ -1131,6 +1176,7 @@ impl Root {
             let _ = this.update_in(cx, |this, window, cx| {
                 if result.is_ok() {
                     input.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.link_cloud_servers(p, cx);
                 }
                 let shop = this.cloud.shop(p);
                 shop.connecting = false;
@@ -1269,7 +1315,7 @@ pub(super) mod tests {
     fn agents_read_what_there_is_and_what_it_costs() {
         let text = options_text(Provider::Hetzner, &offers());
         assert!(text.contains("- m (2 cores · 4 GB · 40 GB disk): €6.00 in a, b") && text.contains("€12.00 in a; €14.00 in b") && text.contains("b = Bonn"), "{text}");
-        let server = |ready, running| Server { provider: Provider::Vultr, id: "1".into(), name: "box".into(), ip: Some("1.2.3.4".into()), running, size: "m".into(), place: "a".into(), price: "$6.00 a month".into(), ready, channel: winfer_core::version::Channel::Nebula };
+        let server = |ready, running| Server { provider: Provider::Vultr, id: "1".into(), name: "box".into(), ip: Some("1.2.3.4".into()), running, size: "m".into(), place: "a".into(), price: "$6.00 a month".into(), ready, channel: winfer_core::version::Channel::Nebula, linked: None };
         let limits = [(Provider::Vultr, 3), (Provider::Instabox, 1)];
         assert!(list_text(&[], &limits).contains("3 at Vultr, 1 at instabox"));
         assert!(list_text(&[server(false, true)], &limits).contains("box at Vultr: setup not finished, 1.2.3.4"));
@@ -1277,6 +1323,8 @@ pub(super) mod tests {
         // Instabox's have no address, only a name of its own, and pause.
         let paused = list_text(&[Server { provider: Provider::Instabox, ip: Some("m_123".into()), price: "free".into(), ..server(true, false) }], &limits);
         assert!(paused.contains("box at instabox: paused (action wake") && paused.ends_with(", free") && !paused.contains("m_123"), "{paused}");
+        let linked = list_text(&[Server { linked: Some("p".into()), price: String::new(), ..server(true, true) }], &limits);
+        assert!(linked.contains("box at Vultr: running") && linked.contains("not made by it"), "{linked}");
         assert!(!text.contains("pause") && options_text(Provider::Instabox, &Offers { pauses: Pauses::Always, ..offers() }).contains("plan is free"));
     }
 

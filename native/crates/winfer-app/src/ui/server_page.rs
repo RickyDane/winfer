@@ -295,7 +295,7 @@ impl Root {
 
     fn shown_server(&mut self, p: Provider, name: &str) -> Shown {
         let server = self.cloud.shop(p).servers.iter().flatten().flatten().find(|s| s.name == name).cloned();
-        let setup = server_card::read(|all| all.of_server(name).cloned()).filter(|s| s.provider() == Some(p) && matches!(s.state, Stage::Running | Stage::Ready { .. } | Stage::Failed { .. }));
+        let setup = server_card::read(|all| all.of_server(name).cloned()).filter(|_| server.as_ref().is_none_or(|s| s.linked.is_none())).filter(|s| s.provider() == Some(p) && matches!(s.state, Stage::Running | Stage::Ready { .. } | Stage::Failed { .. }));
         let how = match (&server, setup.as_ref().map(|s| &s.state)) {
             _ if self.cloud.making(name) => How::Making,
             _ if self.cloud.deleting.iter().any(|d| d == name) => How::Deleting,
@@ -333,9 +333,9 @@ impl Root {
             .when(!refreshing, |d| d.on_click(cx.listener(move |this, _, _, cx| this.load_cloud(p, cx))));
         let busy = !self.cloud.now.is_empty() || self.cloud.asking || !self.cloud.deleting.is_empty();
         // (A key that no longer works can always go.)
-        let free = !busy && !matches!(&self.cloud.shop(p).servers, Some(Ok(all)) if !all.is_empty());
+        let free = !busy && !matches!(&self.cloud.shop(p).servers, Some(Ok(all)) if all.iter().any(|s| s.linked.is_none()));
         let leave = button(c, "cloud-disconnect", Some(IconName::Unplug), "Disconnect", Look::Ghost, free)
-            .tooltip(move |window, cx| Tooltip::new(if free { "Removes the API key from this machine's keychain" } else { "You can disconnect once there are no servers left" }).build(window, cx))
+            .tooltip(move |window, cx| Tooltip::new(if free { "Removes the API key from this machine's keychain" } else { "You can disconnect once the servers winfer made are gone" }).build(window, cx))
             .when(free, |d| d.on_click(cx.listener(move |this, _, _, cx| this.disconnect_cloud(p, cx))));
         Some(div().flex_shrink_0().flex().items_center().gap(SP_3).child(allowed).child(div().ml(SP_3).w(px(1.0)).h(px(16.0)).bg(c.border_strong)).child(refresh).child(leave))
     }
@@ -366,8 +366,8 @@ impl Root {
         // An empty page has the button in its middle.
         let actions = div().when(!empty, |d| d.child(new("cloud-new", cx)));
         let hint = match p {
-            Provider::Instabox => "The ones winfer made. A paused one costs next to nothing, and is offline until you wake it.",
-            _ => "The ones winfer made. They cost money until you delete them, also when they're off.",
+            Provider::Instabox => "The ones winfer made, and paired machines from this account. A paused one costs next to nothing, and is offline until you wake it.",
+            _ => "The ones winfer made, and paired machines from this account. They cost money until you delete them, also when they're off.",
         };
         // The image that new servers start from, at Vultr.
         let image = self.cloud.shop(p).image.clone().map(|state| div().mt(SP_7).flex().gap(SP_4).text_size(T_SM).text_color(c.muted)
@@ -414,7 +414,19 @@ impl Root {
             let name = name.to_string();
             button(c, "server-delete", Some(IconName::Trash), "Delete server", Look::Danger, idle).when(idle, |d| d.on_click(cx.listener(move |this, _, window, cx| this.ask_delete_server(p, name.clone(), By::User, window, cx))))
         };
+        let linked = s.server.as_ref().and_then(|s| s.linked.clone());
         let act = match &s.how {
+            How::Ready if let Some(peer) = linked.clone() => {
+                let name = name.to_string();
+                Some(button(c, "server-open", Some(IconName::FolderOpen), "Open workspace", Look::Primary, true).on_click(cx.listener(move |this, _, window, cx| {
+                    if winfer_core::connect::get().is_some_and(|c| c.is_up(&peer)) {
+                        this.open_remote_folder(&peer, FolderFor::Workspace, window, cx);
+                    } else {
+                        this.toast_err("Can't open a workspace there", format!("{name} isn't connected right now."), cx);
+                    }
+                })))
+            }
+            _ if linked.is_some() => None,
             How::Ready => {
                 let name = name.to_string();
                 Some(button(c, "server-open", Some(IconName::FolderOpen), "Open workspace", Look::Primary, true).on_click(cx.listener(move |this, _, window, cx| this.open_on_server(&name, window, cx))))
@@ -433,6 +445,10 @@ impl Root {
                     .child(div().flex_shrink_0().flex().items_center().gap(px(5.0)).text_color(s.how.color(c)).child(s.how.icon(c, 14.0, "server-how".into())).child(s.words()))
                     .child(s.spec(c))))
             .children(act);
+        if linked.is_some() {
+            let text = format!("It's here because it's paired with this winfer and in your {0} account. This winfer didn't make it, so it's updated on its machine page and deleted at {0}. Unpaired, it leaves this list.", p.name());
+            return page.pt(px(34.0)).child(head).child(note(c, IconName::Link, text));
+        }
         let main = if s.ready() { self.server_settings(&s, again("server-again", "Update", Look::Plain, cx).into_any_element(), delete(cx).into_any_element(), c, cx) } else {
             let there = matches!(s.how, How::Failed(_, true));
             let note = match &s.how {
@@ -515,7 +531,7 @@ impl Root {
             Provider::Instabox => "free",
         };
         let place = if free { "" } else { "Frankfurt" };
-        let server = |name: &str, running: bool, ready: bool| Server { provider: p, id: name.into(), name: name.into(), ip: Some("203.0.113.7".into()), running, size: "4 cores · 8 GB · 160 GB disk".into(), place: place.into(), price: price.into(), ready, channel: Channel::Nebula };
+        let server = |name: &str, running: bool, ready: bool| Server { provider: p, id: name.into(), name: name.into(), ip: Some("203.0.113.7".into()), running, size: "4 cores · 8 GB · 160 GB disk".into(), place: place.into(), price: price.into(), ready, channel: Channel::Nebula, linked: None };
         let shop = self.cloud.shop(p);
         (shop.asked, shop.loading) = (Some(Instant::now()), false);
         shop.servers = Some(Ok(match how {

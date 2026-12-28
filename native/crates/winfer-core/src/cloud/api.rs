@@ -6,6 +6,7 @@
 //! pause ([`Pauses`]), and cost nothing on its free plan.
 
 use base64::Engine;
+use super::identity::Identity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -309,6 +310,38 @@ impl Api {
         let all = self.call("GET", &path, None)?;
         // Checked here, too: nothing without the mark may ever be taken for ours.
         Ok(list(&all, key).filter(|s| self.ours(s) && s["state"] != "deleting").map(|s| self.found(s)).collect())
+    }
+
+    /// The server with that id, whoever made it. None once it's gone.
+    pub fn server(&self, id: &str) -> Result<Option<Found>, Fail> {
+        Ok(self.look(id)?.map(|s| self.found(&s)))
+    }
+
+    fn look(&self, id: &str) -> Result<Option<Value>, Fail> {
+        let (path, key) = match self.provider {
+            Provider::Hetzner => (format!("servers/{id}"), "server"),
+            Provider::Vultr => (format!("instances/{id}"), "instance"),
+            Provider::Instabox => (format!("machines/{id}"), ""),
+        };
+        match self.call("GET", &path, None) {
+            Ok(s) => Ok(Some(if key.is_empty() { s } else { s[key].clone() }).filter(|s| !text(&s["id"]).is_empty() && s["state"] != "deleting")),
+            Err(f) if f.status == 404 => Ok(None),
+            Err(f) => Err(f),
+        }
+    }
+
+    /// The server a paired machine says it is, if it's in this account, and whether this winfer made it.
+    pub fn whose(&self, who: &Identity) -> Result<Option<(Found, bool)>, Fail> {
+        let there = match &who.id {
+            Some(id) => self.look(id)?,
+            // It doesn't know its id: its name has to do, if only one has it.
+            None => {
+                let all = self.call("GET", "machines?limit=100", None)?;
+                let mut named = list(&all, "machines").filter(|s| s["state"] != "deleting" && !who.host.is_empty() && [&s["name"], &s["id"]].iter().any(|n| text(n).eq_ignore_ascii_case(&who.host)));
+                named.next().filter(|_| named.next().is_none()).cloned()
+            }
+        };
+        Ok(there.map(|s| (self.found(&s), self.ours(&s))))
     }
 
     fn ours(&self, s: &Value) -> bool {
