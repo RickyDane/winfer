@@ -54,6 +54,8 @@ pub struct RemotePane {
     pub background: Vec<Value>,
     /// A forked task's orchestrator there: in no workspace, so never in its numbered pane list.
     pub orchestrator: bool,
+    /// It has a private screen there now, which the device panel can show.
+    pub screen: bool,
 }
 
 impl Mirror {
@@ -93,6 +95,7 @@ impl RemotePane {
             model: v["model"].as_str().or_else(|| v["config"]["model"].as_str()).filter(|m| !m.is_empty()).map(str::to_string),
             background: v["background"].as_array().cloned().unwrap_or_default(),
             orchestrator: false,
+            screen: v["screen"] == true,
         })
     }
 }
@@ -238,6 +241,8 @@ pub(super) struct ConnectClient {
     dev_pushed: bool,
     #[cfg(debug_assertions)]
     dev_folder: bool,
+    #[cfg(debug_assertions)]
+    dev_screen: bool,
     /// `WINFER_NATIVE_CONNECT_SPAWN`'s workspace request, once sent.
     dev_spawn: Option<String>,
     /// The dev spawn's `pane.new` request, then the pane it made (`WINFER_NATIVE_CONNECT_OPEN=spawned`).
@@ -561,6 +566,12 @@ impl Root {
     /// info) always do.
     pub(super) fn peer_supports_worktree_branch(&self, peer: &str) -> bool {
         self.connect.mirrors.get(peer).and_then(|m| m.server.as_ref()).is_none_or(|sv| sv.caps.iter().any(|c| c == "worktree_branch"))
+    }
+
+    /// Shows the private screen of the agent in `pane` on `peer` in the device panel.
+    pub(super) fn watch_screen(&mut self, peer: String, pane: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.android.update(cx, |a, cx| a.watch_screen(peer, pane, cx));
+        self.execute(Command::SidePanel { panel: SidePanel::Device, show: true }, window, cx);
     }
 
     /// Opens a paired machine's session: agent sessions open in Focused Thread view as real
@@ -2368,6 +2379,16 @@ impl Root {
                         self.open_menu(point(px(150.0), px(380.0)), Some(want.into()), items, cx);
                     }
                 }
+            }
+        }
+        // Development aid: watch the first remote agent's screen, as its header's button does
+        // (`WINFER_NATIVE_CONNECT_SCREEN=1`).
+        #[cfg(debug_assertions)]
+        if std::env::var_os("WINFER_NATIVE_CONNECT_SCREEN").is_some() && !self.connect.dev_screen {
+            let first = self.connect.mirrors.iter().find_map(|(peer, m)| m.panes.iter().find(|p| p.screen).map(|p| (peer.clone(), p.id.clone())));
+            if let Some((peer, pane)) = first {
+                self.connect.dev_screen = true;
+                self.watch_screen(peer, pane, window, cx);
             }
         }
         // Development aid: open the first remote pane as a tile once it's known ("1", or its

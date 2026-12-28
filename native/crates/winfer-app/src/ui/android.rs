@@ -3,9 +3,11 @@
 //! else from `adb screenrecord` with `adb shell input`, decoded with openh264; else screenshots.
 //!
 //! Also the phones, emulators and iOS Simulators of paired machines (Winfer Connect), and this
-//! Mac's simulators: those go through `devices.rs` on the machine they're on (`Hosted`).
+//! Mac's simulators: those go through `devices.rs` on the machine they're on (`Hosted`). So do the
+//! private screens of agents on paired servers (`winferd screen`), which take a mouse and a keyboard.
 
 use crate::theme::{H_BTN, H_BTN_SM, H_HEADER, H_INPUT, H_NAV, H_TITLEBAR, ICON, ICON_SM, ICON_XS, R_LG, R_MD, R_SM, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
+use crate::ui::browser::shortcuts;
 use crate::ui::kit::{self, Look};
 use crate::backend;
 use crate::model::AppState;
@@ -134,6 +136,39 @@ impl Pick {
             Pick::Hosted { id, .. } => id,
         }
     }
+
+    /// An agent's private screen, not a phone.
+    fn is_screen(&self) -> bool {
+        matches!(self, Pick::Hosted { platform: SCREEN, .. })
+    }
+
+    fn icon(&self) -> Icon {
+        Icon::new(if self.is_screen() { IconName::Monitor } else { IconName::Smartphone })
+    }
+}
+
+const SCREEN: &str = "screen";
+
+actions!(device_stage, [StageTab, StageBackTab]);
+
+/// What a key press sends to an agent's screen: text as it's typed, everything else by name.
+fn screen_key(k: &Keystroke, mac: bool) -> Option<Value> {
+    let m = k.modifiers;
+    if m.platform {
+        return None;
+    }
+    if (!m.control || shortcuts::is_alt_gr(&m, k.key_char.as_deref(), mac))
+        && let Some(text) = k.key_char.as_ref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+    {
+        return Some(json!({"kind": "text", "text": text}));
+    }
+    let mut chord = String::new();
+    for (on, name) in [(m.control, "ctrl+"), (m.alt, "alt+"), (m.shift, "shift+")] {
+        if on {
+            chord.push_str(name);
+        }
+    }
+    Some(json!({"kind": "key", "key": chord + &k.key}))
 }
 
 /// A device the selected machine offers: its name, and what and where it is.
@@ -208,6 +243,10 @@ struct Hosted {
 }
 
 impl Hosted {
+    fn is_screen(&self) -> bool {
+        self.platform == SCREEN
+    }
+
     fn live(&self) -> bool {
         self.info.as_ref().is_some_and(|i| i["live"] == true)
     }
@@ -334,8 +373,19 @@ fn device_demo() -> bool {
     cfg!(debug_assertions) && std::env::var_os("WINFER_NATIVE_DEVICE_DEMO").is_some()
 }
 
+/// `WINFER_NATIVE_DEVICE_DEMO=screen:<picture>`: two made-up agents' screens instead, the first one
+/// showing that picture.
+fn screen_demo() -> Option<std::path::PathBuf> {
+    std::env::var("WINFER_NATIVE_DEVICE_DEMO").ok().filter(|_| device_demo())?.strip_prefix("screen:").map(Into::into)
+}
+
 /// The demo device's screen: a light settings list.
 fn demo_screen() -> Option<Arc<RenderImage>> {
+    if let Some(picture) = screen_demo() {
+        let rgba = ::image::open(picture).ok()?.into_rgba8();
+        let (w, h) = rgba.dimensions();
+        return render_image(rgba.into_raw(), w, h);
+    }
     let (w, h) = (360u32, 780u32);
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     let tints = [[91, 141, 239], [139, 124, 255], [95, 211, 141], [242, 184, 75]];
@@ -566,6 +616,12 @@ impl AndroidPanel {
                         if let Some(ios) = ios {
                             this.lists.insert(None, Ok(json!({"ios": ios})));
                         }
+                        if screen_demo().is_some() {
+                            this.lists.insert(None, Ok(json!({"screens": [
+                                {"id": "p-1", "name": "Checkout in the desktop app", "width": 1280, "height": 800, "window": "Shop"},
+                                {"id": "p-2", "name": "Dark mode", "width": 1280, "height": 800, "window": "Settings"},
+                            ]})));
+                        }
                         if let Ok(status) = &status {
                             this.status = Some(status.clone());
                         }
@@ -631,15 +687,42 @@ impl AndroidPanel {
     }
 
     fn pick(&mut self, pick: &Pick, cx: &mut Context<Self>) {
-        let (machine, id) = (self.machine.clone(), pick.id().to_string());
+        self.save_pick(pick, self.machine.clone(), cx);
+        self.sync_device(cx);
+    }
+
+    fn save_pick(&mut self, pick: &Pick, machine: Option<String>, cx: &mut Context<Self>) {
+        let (id, screen) = (pick.id().to_string(), pick.is_screen());
+        // Its stream ended, but it may run again under the same id: connect anew.
+        if self.hosted.as_ref().is_some_and(|h| h.id == id && h.error.is_some()) {
+            self.stop_mirror();
+        }
         self.state.update(cx, |s, cx| {
             if let Pick::Local(serial) = pick {
                 s.rest.insert("androidSerial".into(), Value::String(serial.clone()));
             }
-            s.rest.insert("devicePick".into(), json!({"machine": machine, "id": id}));
+            s.rest.insert("devicePick".into(), json!({"machine": machine, "id": id, "screen": screen}));
             cx.notify();
         });
+    }
+
+    /// The device picked last on the selected machine.
+    fn saved_pick<'a>(&self, cx: &'a App) -> Option<&'a Value> {
+        self.state.read(cx).rest.get("devicePick").filter(|p| p["machine"].as_str() == self.machine.as_deref())
+    }
+
+    /// The agent's screen picked last isn't there (any more).
+    fn screen_gone(&self, cx: &App) -> bool {
+        self.saved_pick(cx).is_some_and(|p| p["screen"] == true && !self.picks().iter().any(|d| Some(d.pick.id()) == p["id"].as_str()))
+    }
+
+    /// Shows the private screen of agent `id` on `machine`.
+    pub fn watch_screen(&mut self, machine: String, id: String, cx: &mut Context<Self>) {
+        // First, so no other device is connected meanwhile.
+        self.save_pick(&Pick::Hosted { machine: Some(machine.clone()), platform: SCREEN, id, name: String::new() }, Some(machine.clone()), cx);
+        self.pick_machine(Some(machine.clone()), cx);
         self.sync_device(cx);
+        self.refresh(Some(machine), cx);
     }
 
     /// The selected machine's devices that can be mirrored.
@@ -674,6 +757,15 @@ impl AndroidPanel {
             let pick = Pick::Hosted { machine: machine.clone(), platform: "ios", id: udid.clone(), name: name.clone() };
             out.push(Device { pick, name, detail, stop: Some(("ios", udid)) });
         }
+        for d in list.iter().flat_map(|l| l["screens"].as_array().into_iter().flatten()) {
+            let id = d["id"].as_str().unwrap_or_default().to_string();
+            let window = d["window"].as_str().unwrap_or_default();
+            // The agent's thread names it; its window says what's on it.
+            let name = [d["name"].as_str().unwrap_or_default(), window, "Screen"].into_iter().find(|n| !n.is_empty()).unwrap_or_default().to_string();
+            let detail = if window.is_empty() || window == name { "Agent's screen".to_string() } else { format!("Agent's screen · {window}") };
+            let pick = Pick::Hosted { machine: machine.clone(), platform: SCREEN, id: id.clone(), name: name.clone() };
+            out.push(Device { pick, name, detail, stop: Some((SCREEN, id)) });
+        }
         out
     }
 
@@ -687,9 +779,10 @@ impl AndroidPanel {
         self.stopping.retain(|(m, id), done| m != machine || !*done || listed.contains(id));
     }
 
-    /// The selected machine's devices that can be shut down and aren't already being.
+    /// The selected machine's devices that can be shut down and aren't already being. Not agents'
+    /// screens: they work on those.
     fn stoppable(&self) -> Vec<Stop> {
-        self.picks().into_iter().filter_map(|d| d.stop).filter(|(_, id)| !self.is_stopping(id)).collect()
+        self.picks().into_iter().filter_map(|d| d.stop).filter(|(platform, id)| *platform != SCREEN && !self.is_stopping(id)).collect()
     }
 
     /// Asks before "Shut down all" (or takes the question back).
@@ -765,7 +858,9 @@ impl AndroidPanel {
     fn on_status(&mut self, status: Result<Value, String>, cx: &mut Context<Self>) {
         match status {
             Ok(mut s) => {
-                if device_demo() {
+                if screen_demo().is_some() {
+                    s["devices"] = json!([]);
+                } else if device_demo() {
                     s["devices"] = json!([
                         {"serial": "emulator-5554", "avd": "Pixel_9", "model": "Pixel 9", "emulator": true, "state": "device"},
                         {"serial": "R5CX20ABCDE", "model": "Galaxy S25", "state": "device"},
@@ -783,12 +878,16 @@ impl AndroidPanel {
         self.status.iter().flat_map(|s| s["devices"].as_array().into_iter().flatten()).filter(|d| d["state"] == "device").cloned().collect()
     }
 
-    /// The device shown: the one picked last on this machine, else the first.
+    /// The device shown: the one picked last on this machine, else the first. Never another one for an
+    /// agent's screen that ended: what the user is typing would go there.
     fn current(&self, cx: &App) -> Option<Device> {
         let mut picks = self.picks();
         picks.retain(|d| !self.is_stopping(d.pick.id()));
+        if self.screen_gone(cx) {
+            return None;
+        }
         let rest = &self.state.read(cx).rest;
-        let saved = rest.get("devicePick").filter(|p| p["machine"].as_str() == self.machine.as_deref()).and_then(|p| p["id"].as_str());
+        let saved = self.saved_pick(cx).and_then(|p| p["id"].as_str());
         let saved = saved.or(if self.machine.is_none() { rest.get("androidSerial").and_then(Value::as_str) } else { None });
         picks.iter().find(|d| Some(d.pick.id()) == saved).or(picks.first()).cloned()
     }
@@ -1054,6 +1153,16 @@ impl AndroidPanel {
         true
     }
 
+    /// The other mouse buttons, and the pointer without one, for an agent's screen; phones have neither.
+    fn screen_mouse(&mut self, kind: &str, action: &str, button: &str, at: Point<Pixels>) {
+        if !self.hosted.as_ref().is_some_and(Hosted::is_screen) {
+            return;
+        }
+        if let Some((x, y)) = self.picture_point(at) {
+            self.hosted_input(json!({"kind": kind, "action": action, "button": button, "x": x, "y": y}));
+        }
+    }
+
     fn flush_hosted_scroll(&mut self) {
         if let Some(((x, y), h, v)) = self.scroll_pending.take() {
             self.last_scroll = Some(Instant::now());
@@ -1102,6 +1211,20 @@ impl AndroidPanel {
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let k = &event.keystroke;
+        if self.hosted.as_ref().is_some_and(Hosted::is_screen) {
+            let mac = cfg!(target_os = "macos");
+            // This computer's clipboard is pasted by typing it: the screen has one of its own.
+            if shortcuts::primary_mod(&k.modifiers, mac) && k.key.eq_ignore_ascii_case("v") {
+                cx.stop_propagation();
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()).filter(|t| !t.is_empty()) {
+                    self.hosted_input(json!({"kind": "text", "text": text}));
+                }
+            } else if let Some(input) = screen_key(k, mac) {
+                cx.stop_propagation();
+                self.hosted_input(input);
+            }
+            return;
+        }
         if k.modifiers.platform || k.modifiers.control {
             return;
         }
@@ -1132,6 +1255,15 @@ impl AndroidPanel {
             } else {
                 self.key(code);
             }
+        }
+    }
+
+    /// Tab, which would move winfer's own focus otherwise. Phones and simulators don't take it that way.
+    fn on_tab(&mut self, back: bool, cx: &mut Context<Self>) {
+        if self.hosted.as_ref().is_some_and(Hosted::is_screen) {
+            self.hosted_input(json!({"kind": "key", "key": if back { "shift+tab" } else { "tab" }}));
+        } else {
+            cx.propagate();
         }
     }
 
@@ -1363,7 +1495,7 @@ impl AndroidPanel {
         out
     }
 
-    fn render_empty(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn render_empty(&mut self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let center = |body: Div| div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(SP_3).p(SP_7).text_center().text_size(T_SM).text_color(c.muted).child(body).into_any_element();
         let list = self.lists.get(&self.machine);
         let android = match &self.machine {
@@ -1375,12 +1507,22 @@ impl AndroidPanel {
             },
         };
         let ios = list.and_then(|l| l.as_ref().ok()).map(|l| l["ios"].clone()).unwrap_or_default();
+        if self.screen_gone(cx) {
+            let others = self.render_others(c, cx);
+            return div().flex_1().min_h_0().flex().flex_col()
+                .child(center(div().flex().flex_col().items_center().gap(SP_3)
+                    .child(Icon::new(IconName::Monitor).size(ICON).text_color(c.subtle))
+                    .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("This screen isn't open"))
+                    .child(div().child("It has ended, or it's just starting. It shows here as soon as its agent opens it."))))
+                .children(others)
+                .into_any_element();
+        }
         let here = self.machine.is_none();
         let mut intro = div().flex().flex_col().items_center().gap(SP_3).text_center()
             .child(div().size(H_INPUT).flex().items_center().justify_center().rounded(R_MD).bg(c.hover).text_color(c.muted).child(Icon::new(IconName::Smartphone).size(ICON)))
             .child(div().pt(SP_2).text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("No device running"));
         if android["adb"] != true && ios["simctl"] != true {
-            return center(intro.child(div().text_size(T_SM).text_color(c.muted).child(if here { "adb isn't installed. Install Android Studio's platform-tools (macOS: brew install android-platform-tools)." } else { "That machine has neither adb (Android) nor Xcode's simulators." })));
+            return center(intro.child(div().text_size(T_SM).text_color(c.muted).child(if here { "adb isn't installed. Install Android Studio's platform-tools (macOS: brew install android-platform-tools)." } else { if list.is_some_and(|l| l.as_ref().is_ok_and(|l| l["screens"].is_array())) { "When an agent there opens an app with a window, its screen shows here. For Android, install adb there." } else { "That machine has neither adb (Android) nor Xcode's simulators." } })));
         }
         intro = intro.child(div().text_size(T_SM).text_color(c.muted).child(if here { "Connect a phone with USB debugging on, or start an emulator or simulator." } else { "Start an emulator or simulator there, or connect a phone to it." }));
         if android["adb"] != true {
@@ -1409,10 +1551,13 @@ impl AndroidPanel {
             None => self.mirror.as_ref().map_or((0, None), |m| (m.frames, m.error.clone())),
         } };
         let ios = self.hosted.as_ref().is_some_and(|h| h.platform == "ios");
+        let screen = self.current(cx).is_some_and(|d| d.pick.is_screen());
         // A simulator without AXe or idb can only be watched.
         let view_only = self.hosted.as_ref().is_some_and(|h| h.info.is_some() && !h.input());
         let entity = cx.entity();
-        let stage = div().id("android-stage").relative().flex_1().min_h_0().overflow_hidden().bg(c.app).track_focus(&self.focus)
+        let stage = div().id("android-stage").relative().flex_1().min_h_0().overflow_hidden().bg(c.app).track_focus(&self.focus).key_context("DeviceStage")
+            .on_action(cx.listener(|this, _: &StageTab, _, cx| this.on_tab(false, cx)))
+            .on_action(cx.listener(|this, _: &StageBackTab, _, cx| this.on_tab(true, cx)))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.on_key(e, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| {
                 this.focus.focus(window, cx);
@@ -1421,9 +1566,23 @@ impl AndroidPanel {
                 }
             }))
             // With scrcpy the finger follows the pointer live; screenrecord mode replays the drag on release.
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, _| {
                 if this.touching && e.pressed_button == Some(MouseButton::Left) {
                     this.touch(Touch::Move, e.position);
+                } else if this.focus.is_focused(window) && this.last_move.is_none_or(|t| t.elapsed() > Duration::from_millis(30)) {
+                    // Only once clicked: passing over the panel doesn't take the pointer from the agent.
+                    this.last_move = Some(Instant::now());
+                    this.screen_mouse("move", "", "", e.position);
+                }
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                this.focus.focus(window, cx);
+                this.screen_mouse("touch", "down", "right", e.position)
+            }))
+            .on_mouse_up(MouseButton::Right, cx.listener(|this, e: &MouseUpEvent, _, _| this.screen_mouse("touch", "up", "right", e.position)))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(|this, e: &MouseUpEvent, window, _| {
+                if this.focus.is_focused(window) {
+                    this.screen_mouse("touch", "up", "right", e.position)
                 }
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, e: &MouseUpEvent, _, _| {
@@ -1486,7 +1645,8 @@ impl AndroidPanel {
         // The box leaves room for the phone's frame around the picture and, on both sides so the
         // picture stays centred, for the column of navigation buttons beside it.
         let area = self.area;
-        let side = H_BTN + SP_2 * 2.0 + SP_7;
+        // An agent's screen has neither.
+        let side = if screen { px(0.0) } else { H_BTN + SP_2 * 2.0 + SP_7 };
         let mut fit = div().absolute().top(SP_6 + BEZEL).bottom(SP_6 + BEZEL).left(SP_6 + BEZEL + side).right(SP_6 + BEZEL + side).flex().items_center().justify_center()
             .child(canvas(move |bounds, _, cx| entity.update(cx, |this, cx| if this.area != bounds {
                 this.area = bounds;
@@ -1504,7 +1664,8 @@ impl AndroidPanel {
             // A phone's screen corners: rounder on a phone than on a tablet's wider screen.
             let radius = px((width.min(width / ratio) * 0.08).min(f32::from(R_LG) * 2.0));
             side_left = (aw + width) / 2.0 + f32::from(BEZEL + SP_7);
-            fit = fit.child(div().flex_shrink_0().p(BEZEL).rounded(radius + BEZEL).bg(c.ink).border_1().border_color(c.border_strong).shadow_lg()
+            let (radius, bezel) = if screen { (R_SM, px(0.0)) } else { (radius, BEZEL) };
+            fit = fit.child(div().flex_shrink_0().p(bezel).rounded(radius + bezel).bg(c.ink).border_1().border_color(c.border_strong).shadow_lg()
                 .child(img(ImageSource::Render(image)).w(px(width)).h(px((width / ratio).floor())).rounded(radius).object_fit(ObjectFit::Fill)));
         } else {
             fit = fit.child(div().size_full().flex().flex_col().items_center().justify_center().gap(SP_4).p(SP_7).text_center().text_size(T_SM).text_color(c.subtle).child(match error {
@@ -1517,33 +1678,33 @@ impl AndroidPanel {
             .when(!ios, |d| d.child(nav("android-back", IconName::ArrowLeft, "Back").on_click(cx.listener(|this, _, _, _| this.button("back", KEY_BACK)))))
             .child(nav("android-home", IconName::House, "Home").on_click(cx.listener(|this, _, _, _| this.button("home", KEY_HOME))))
             .when(!ios, |d| d.child(nav("android-recents", IconName::LayoutGrid, "Recent apps").on_click(cx.listener(|this, _, _, _| this.button("recents", KEY_RECENTS)))));
-        fit = fit.child(div().absolute().top_0().bottom_0().left(px(side_left)).flex().items_center().child(column));
+        fit = fit.when(!screen, |d| d.child(div().absolute().top_0().bottom_0().left(px(side_left)).flex().items_center().child(column)));
         let stage = stage.child(fit);
         div().flex_1().min_h_0().overflow_hidden().flex().flex_col().child(stage)
             .when(view_only, |d| d.child(div().flex_shrink_0().px(SP_6).py(SP_3).text_center().text_size(T_XS).text_color(c.warning).child(format!("View only: install AXe on {} to tap and type (brew install cameroncooke/axe/axe).", if self.machine.is_none() { "this Mac" } else { "that Mac" }))))
             .children(self.render_others(c, cx))
     }
 
-    /// The mirror's state for the top bar: what it shows (and from where) and in which colour.
-    fn mirror_status(&self, c: Colors) -> (String, Hsla) {
+    /// The mirror's state for the top bar, and in which colour. The picker beside it names the machine.
+    fn mirror_status(&self, c: Colors) -> (&'static str, Hsla) {
         if device_demo() {
-            return ("Live".into(), c.success);
+            return ("Live", c.success);
         }
-        let (frames, failed, how, machine) = match &self.hosted {
+        let (frames, failed, how) = match &self.hosted {
             Some(h) => {
                 let how = if h.info.is_none() { "Connecting" } else if h.live() { "Live" } else { "Screenshots" };
-                (h.frames, h.error.is_some(), how, h.machine.as_ref())
+                (h.frames, h.error.is_some(), how)
             }
-            None => self.mirror.as_ref().map_or((0, false, "Connecting", None), |m| {
+            None => self.mirror.as_ref().map_or((0, false, "Connecting"), |m| {
                 let how = match m.mode {
                     Mode::Scrcpy => "Live",
                     Mode::Stream => "Live · slow input",
                     Mode::Screenshots => "Screenshots",
                 };
-                (m.frames, m.error.is_some(), how, None)
+                (m.frames, m.error.is_some(), how)
             }),
         };
-        let (how, color) = if failed {
+        if failed {
             ("Disconnected", c.danger)
         } else if frames == 0 {
             ("Connecting", c.accent)
@@ -1551,10 +1712,6 @@ impl AndroidPanel {
             (how, c.success)
         } else {
             (how, c.muted)
-        };
-        match machine {
-            Some(m) => (format!("{how} · on {}", crate::connect::peer_name(m).unwrap_or_else(|| "another machine".into())), color),
-            None => (how.to_string(), color),
         }
     }
 
@@ -1582,7 +1739,7 @@ impl AndroidPanel {
                 .hover(move |s| s.bg(c.active).text_color(c.fg))
                 .tooltip(kit::tip(d.detail.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| this.pick(&pick, cx)))
-                .child(Icon::new(IconName::Smartphone).size(ICON_XS).flex_shrink_0())
+                .child(d.pick.icon().size(ICON_XS).flex_shrink_0())
                 .child(div().min_w_0().truncate().child(d.name)));
         }
         foot = foot.child(chips);
@@ -1637,7 +1794,7 @@ impl AndroidPanel {
         self.picks().into_iter().map(|d| {
             let stopping = self.is_stopping(d.pick.id());
             let detail = if stopping { "Shutting down…".to_string() } else { d.detail };
-            Choice { on: current.as_ref() == Some(&d.pick), target: Target::Device(d.pick), icon: Icon::new(IconName::Smartphone), name: d.name, detail, stop: d.stop.filter(|_| !stopping) }
+            Choice { on: current.as_ref() == Some(&d.pick), icon: d.pick.icon(), target: Target::Device(d.pick), name: d.name, detail, stop: d.stop.filter(|_| !stopping) }
         }).collect()
     }
 
@@ -1760,7 +1917,10 @@ impl AndroidPanel {
                     .when(!detail.is_empty(), |d| d.child(div().truncate().text_size(px(10.0)).text_color(c.subtle).child(detail))))
                 .when(on, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).flex_shrink_0().text_color(c.accent)))
                 .when_some(stop, |d, stop| d.child(div().id(("device-stop", i)).flex_shrink_0().rounded_sm().p_1().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.app).text_color(c.danger))
-                    .tooltip(|window, cx| Tooltip::new("Shut down").build(window, cx))
+                    .tooltip({
+                        let tip = if stop.0 == SCREEN { "End this screen and what runs on it" } else { "Shut down" };
+                        move |window, cx| Tooltip::new(tip).build(window, cx)
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // Not a pick of the row.
                         cx.stop_propagation();
@@ -1865,8 +2025,9 @@ impl AndroidPanel {
         if self.machine.is_none() && self.status.is_none() {
             return div().size_full().flex().flex_col().when(switchable, |d| d.child(top)).child(div().flex_1().flex().items_center().justify_center().text_size(T_SM).text_color(c.subtle).child("Looking for devices…")).into_any_element();
         }
-        top = match current {
-            Some(_) => {
+        top = match &current {
+            Some(shown) => {
+                let screen = shown.pick.is_screen();
                 let devices = self.device_choices(cx);
                 let (status, color) = self.mirror_status(c);
                 let action = |id: &'static str, icon: IconName, tip: &'static str| kit::icon_button(c, id, true).tooltip(kit::tip(tip)).child(Icon::new(icon).size(ICON_SM));
@@ -1874,8 +2035,9 @@ impl AndroidPanel {
                     .child(div().flex_shrink_0().h(px(20.0)).flex().items_center().gap(SP_3).px(SP_4).rounded_full().bg(c.soft(color)).text_size(T_XS).text_color(color)
                         .child(div().size(SP_3).rounded_full().bg(color))
                         .child(status))
-                    .child(div().flex_1())
-                    .child(action("android-power", IconName::Power, "Power button").on_click(cx.listener(|this, _, _, _| this.button("power", KEY_POWER))))
+                    // What the pickers leave, which grow up to their full width first.
+                    .child(div().ml_auto())
+                    .when(!screen, |d| d.child(action("android-power", IconName::Power, "Power button").on_click(cx.listener(|this, _, _, _| this.button("power", KEY_POWER)))))
                     .child(action("android-reconnect", IconName::RefreshCw, "Reconnect").on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))))
             }
             None => top.child(div().flex_1().min_w_0().text_color(c.muted).child("No device")),
@@ -1925,6 +2087,60 @@ mod tests {
         assert_eq!(vcx.read(|cx| panel.read(cx).phone_state(cx))["current"], "S1");
         vcx.update(|_, cx| panel.update(cx, |p, cx| p.phone_select("a1".into(), cx)));
         assert_eq!(vcx.read(|cx| panel.read(cx).phone_state(cx))["current"], "a1");
+    }
+
+    #[gpui_kit::test]
+    fn agents_screens_are_listed_by_their_thread_and_not_shut_down_with_devices(cx: &mut gpui_kit::TestAppContext) {
+        use super::AndroidPanel;
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+        use serde_json::json;
+
+        cx.update(gpui_kit::init);
+        let (panel, vcx) = cx.add_window_view(|_, cx| {
+            let app = cx.new(|_| AppState::new());
+            let mut panel = AndroidPanel::new(app, cx);
+            panel.lists.insert(Some("box".into()), Ok(json!({"android": {"adb": false, "devices": []}, "ios": {}, "screens": [
+                {"id": "p-1", "name": "Fix the menu", "width": 1280, "height": 800, "window": "Editor"},
+                {"id": "p-2", "name": null, "width": 1280, "height": 800, "window": "Shop"},
+                {"id": "p-3", "width": 1280, "height": 800, "window": null},
+            ]})));
+            panel
+        });
+        vcx.update(|_, cx| panel.update(cx, |p, cx| {
+            p.watch_screen("box".into(), "p-2".into(), cx);
+            let picks = p.picks();
+            assert_eq!(picks.iter().map(|d| (d.name.as_str(), d.detail.as_str())).collect::<Vec<_>>(), [("Fix the menu", "Agent's screen · Editor"), ("Shop", "Agent's screen"), ("Screen", "Agent's screen")]);
+            assert!(picks.iter().all(|d| d.pick.is_screen() && d.stop.is_some()));
+            assert!(p.stoppable().is_empty());
+            assert_eq!(p.current(cx).map(|d| d.name).as_deref(), Some("Shop"));
+            // It ended: nothing else takes its place, as the user may be typing. Until another is picked.
+            let first = p.picks()[0].pick.clone();
+            p.lists.get_mut(&Some("box".into())).unwrap().as_mut().unwrap()["screens"].as_array_mut().unwrap().remove(1);
+            assert!(p.current(cx).is_none() && p.screen_gone(cx));
+            p.pick(&first, cx);
+            assert_eq!(p.current(cx).map(|d| d.name).as_deref(), Some("Fix the menu"));
+        }));
+    }
+
+    #[test]
+    fn keys_for_an_agents_screen() {
+        use super::screen_key;
+        use gpui_kit::{Keystroke, Modifiers};
+        use serde_json::json;
+
+        let on = |mac: bool, key: &str, text: Option<&str>, modifiers: Modifiers| screen_key(&Keystroke { modifiers, key: key.into(), key_char: text.map(Into::into) }, mac);
+        let press = |key: &str, text: Option<&str>, modifiers: Modifiers| on(true, key, text, modifiers);
+        let none = Modifiers::default();
+        assert_eq!(press("a", Some("A"), Modifiers { shift: true, ..none }), Some(json!({"kind": "text", "text": "A"})));
+        // Option makes characters on a Mac.
+        assert_eq!(press("l", Some("@"), Modifiers { alt: true, ..none }), Some(json!({"kind": "text", "text": "@"})));
+        assert_eq!(press("c", Some("c"), Modifiers { control: true, ..none }), Some(json!({"kind": "key", "key": "ctrl+c"})));
+        assert_eq!(press("tab", Some("\t"), Modifiers { shift: true, ..none }), Some(json!({"kind": "key", "key": "shift+tab"})));
+        assert_eq!(press("f5", None, none), Some(json!({"kind": "key", "key": "f5"})));
+        assert_eq!(press("q", None, Modifiers { platform: true, ..none }), None);
+        // AltGr on Windows and Linux.
+        assert_eq!(on(false, "q", Some("@"), Modifiers { control: true, alt: true, ..none }), Some(json!({"kind": "text", "text": "@"})));
     }
 
     #[test]

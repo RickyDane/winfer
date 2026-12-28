@@ -239,6 +239,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-c", terminal_view::Copy, Some("Terminal")),
         KeyBinding::new("cmd-v", terminal_view::Paste, Some("Terminal")),
+        KeyBinding::new("tab", crate::ui::android::StageTab, Some("DeviceStage")),
+        KeyBinding::new("shift-tab", crate::ui::android::StageBackTab, Some("DeviceStage")),
         KeyBinding::new("tab", terminal_view::SendTab, Some("Terminal")),
         KeyBinding::new("shift-tab", terminal_view::SendBackTab, Some("Terminal")),
     ]);

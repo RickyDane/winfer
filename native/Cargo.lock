@@ -12135,6 +12135,7 @@ dependencies = [
  "url",
  "winfer-backend",
  "winfer-connect",
+ "x11rb",
 ]
 
 [[package]]

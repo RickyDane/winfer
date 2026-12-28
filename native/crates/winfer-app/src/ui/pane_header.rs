@@ -1437,6 +1437,20 @@ impl Root {
             ]
         } else {
             let mut v: Vec<AnyElement> = Vec::new();
+            // Its agent, on another machine, has a private screen there now.
+            if !narrow
+                && let Some(r) = active_pane.and_then(|p| p.remote.clone())
+                && self.connect.mirrors.get(&r.peer).is_some_and(|m| m.panes.iter().any(|p| p.id == r.pane && p.screen))
+            {
+                v.push(
+                    button(format!("screen-{id}"), IconName::Monitor, "Watch and use this agent's screen".into())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.watch_screen(r.peer.clone(), r.pane.clone(), window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
             if !compact && caps.can_note && let Some(p) = active_pane {
                 let note_pane = p.id.clone();
                 let has_note = s.pane_notes.contains_key(&note_pane);

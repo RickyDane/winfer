@@ -521,6 +521,7 @@ impl Host {
             "head": pane.worktree.is_none().then(|| winfer_core::folders::head_branch(&pane.cwd)).flatten(),
             "parent": pane.parent_pane,
             "setup": s.pane_setups.get(&pane.id),
+            "screen": winfer_core::screens::runs(&pane.id),
         })
     }
 

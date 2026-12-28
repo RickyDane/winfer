@@ -38,6 +38,7 @@ pub mod reminders;
 pub mod request;
 pub mod review;
 pub mod scrcpy;
+pub mod screens;
 pub mod settle;
 pub mod setup;
 pub mod thread_share;

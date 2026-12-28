@@ -300,7 +300,7 @@ starting the browser), `newTab {url}` (tab id), `closeTab`, `navigate {tab, url}
 withData}`, `pasteImage {tab, data, mime}`. A desktop asks for `list` when a machine's link comes up; its tabs leave the
 panel when it goes down.
 
-### Devices (phones, emulators, iOS Simulators)
+### Devices (phones, emulators, iOS Simulators, agents' screens)
 
 Any paired machine (desktop or server) answers for its Android devices and emulators (adb) and, on a Mac, its iOS
 Simulators (`xcrun simctl`). A desktop's device panel picks the machine, then one of its devices
@@ -320,11 +320,12 @@ one's ack.
 | `device.end` | host | `streamId`, `error`: the stream stopped (the device went away, the video ended) |
 
 Ops: `list` (`{android: {adb, devices: [{serial, state, model, emulator, avd}], avds}, ios: {simctl, input, devices: [{udid,
-name, state, runtime, booted}]}}`; `input` is the simulator input tool there, `axe` or `idb`, or null), `host`
+name, state, runtime, booted}]}, screens?: [{id, name?, width, height, window?}]}`; `input` is the simulator input tool
+there, `axe` or `idb`, or null; `screens` are the agents' private screens, see below), `host`
 (`{form}`: what computer it is, for its icon: `laptop`, `desktop`, `imac`, `mac-studio`, `mac-mini` or `mac-pro`), `boot {platform,
 device}` (an AVD name, started without a window on a server, or a simulator udid), `shutdown {platform, device}` (an
 emulator's serial or a simulator udid; physical devices are refused), `attach {streamId, platform
-(`android`/`ios`), device (serial/udid), name}` (`{codec, live, input, inputTool?, width?, height?}`; `live`: touches
+(`android`/`ios`/`screen`), device (serial/udid/screen id), name}` (`{codec, live, input, inputTool?, width?, height?}`; `live`: touches
 follow the pointer, else a press becomes a tap or swipe when it lifts; `input` false: view only), `frameDone {streamId}`,
 `detach {streamId}`, and `input {streamId, kind, …}`, applied in order:
 
@@ -332,6 +333,12 @@ follow the pointer, else a press becomes a tap or swipe when it lifts; `input` f
   fractions of the screen (0..1), so the watcher needn't know its size or rotation
 - `key {key: enter|backspace|tab|escape|up|down|left|right}`, `text {text}`
 - `button {button: back|home|recents|power}` (a simulator has home and power only)
+
+An agent on a Linux server gets a private screen for apps with windows (`winferd screen`, `winfer-core/src/screens`): Xvfb
+and openbox, named after its pane. Its stream is a JPEG for each change, at most 25 a second. Input is a mouse and a
+keyboard: `move {x, y}` is the pointer without a button, `touch` takes `button` (`left`, `right` or `middle`), and `key`
+any key with its modifiers (`ctrl+shift+t`, `F5`, `PageDown`). `shutdown` ends the screen and what runs on it; a screen
+also ends with its pane, or once nobody used or watched it for 30 minutes while its agent isn't working.
 
 Simulators take input through AXe (`brew install cameroncooke/axe/axe`) or idb on the Mac they run on. A machine's
 streams end when the watcher's link goes down.

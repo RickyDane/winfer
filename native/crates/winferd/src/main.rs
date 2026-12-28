@@ -7,6 +7,8 @@ mod host;
 mod machine;
 mod phone;
 mod review;
+#[cfg(target_os = "linux")]
+mod screen;
 mod service;
 mod update;
 mod limits;
@@ -25,6 +27,7 @@ usage:
   winferd unpair <name>                                  forget a paired machine
   winferd mobile pair|list|revoke <name>                 pair a phone with this server (QR code), list or forget phones
   winferd deploy-key                                     this server's ssh key, for cloning private repositories
+  winferd screen run <command>|shot|click|type|...       a private screen for apps with windows (Linux; see winferd screen)
   winferd service install|uninstall                      run at login/boot (systemd user unit, launchd agent)
   winferd update [--check] [--channel stable|nebula] [--version <tag>]
                                                          update to the newest release (and restart the daemon);
@@ -56,6 +59,10 @@ fn main() {
         },
         Some("status") => std::process::exit(control::status()),
         Some("mobile") => std::process::exit(phone::cli(rest)),
+        #[cfg(target_os = "linux")]
+        Some("screen") => std::process::exit(screen::cli(rest)),
+        #[cfg(not(target_os = "linux"))]
+        Some("screen") => fail("winferd screen works on Linux only"),
         Some("deploy-key") => {
             let name = name(rest).unwrap_or_else(|| "server".into());
             match machine::deploy_key(&name) {
@@ -137,6 +144,8 @@ fn run(args: &[String]) {
     let host = host::Host::start();
     limits::start();
     winfer_core::browser_host::start(false, || host::Host::get().with_state(|s| s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect()));
+    #[cfg(target_os = "linux")]
+    screen::start();
     update::watch();
     if let Some(link) = flag(args, "--pair").or_else(|| std::env::var("WINFERD_PAIR").ok()).filter(|l| !l.trim().is_empty()) {
         control::request_pair(&link);

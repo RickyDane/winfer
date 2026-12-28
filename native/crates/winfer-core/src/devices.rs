@@ -185,10 +185,16 @@ fn headless() -> bool {
     crate::backend::profile().server || (cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none())
 }
 
-/// `{android: {adb, devices, avds}, ios: {simctl, input, devices}}`. Blocking.
+/// `{android: {adb, devices, avds}, ios: {simctl, input, devices}, screens}`. Blocking.
 pub fn list() -> Value {
     let android = tauri::async_runtime::block_on(android::android_status()).ok().and_then(|s| serde_json::to_value(s).ok()).unwrap_or_else(|| json!({"adb": false, "devices": [], "avds": []}));
-    json!({"android": android, "ios": ios_sim::status()})
+    #[allow(unused_mut)]
+    let mut out = json!({"android": android, "ios": ios_sim::status()});
+    #[cfg(target_os = "linux")]
+    {
+        out["screens"] = crate::screens::list();
+    }
+    out
 }
 
 /// Answers one `device.call` (without `t`) from `client`; frames of streams it attaches go to
@@ -210,6 +216,8 @@ pub fn call(client: &str, msg: &Value, out: Out, link: Link) -> Result<Value, St
             let device = s(msg, "device");
             match msg["platform"].as_str() {
                 Some("ios") => ios_sim::shutdown(&device),
+                #[cfg(target_os = "linux")]
+                Some("screen") => crate::screens::stop(&device).map(|_| ()),
                 _ => android::stop_emulator(&device),
             }
             .map(|_| Value::Null)
@@ -376,6 +384,12 @@ fn attach(client: &str, stream: &str, msg: &Value, out: Out, link: Link) -> Resu
         return Err("no streamId".into());
     }
     let device = s(msg, "device");
+    if msg["platform"] == "screen" {
+        #[cfg(target_os = "linux")]
+        return attach_screen(client, stream, &device, out, link);
+        #[cfg(not(target_os = "linux"))]
+        return Err("Only Linux machines have screens for agents.".into());
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let flow = Arc::new(Flow::new(window_for(link)));
     let size = Arc::new(Mutex::new((0, 0)));
@@ -440,6 +454,47 @@ fn attach(client: &str, stream: &str, msg: &Value, out: Out, link: Link) -> Resu
     let old = STREAMS.lock().insert(key(client, stream), Stream { client: client.to_string(), stop, flow, input, android: android_live, ios: ios_session });
     drop(old);
     Ok(value)
+}
+
+/// An agent's private screen (`screens`): a JPEG whenever its picture changes, input as it comes.
+#[cfg(target_os = "linux")]
+fn attach_screen(client: &str, stream: &str, device: &str, out: Out, link: Link) -> Result<Value, String> {
+    use crate::screens;
+    let gone = "This screen has ended.";
+    let screen = Arc::new(screens::find(device).ok_or(gone)?);
+    let (width, height) = screen.size();
+    let (stop, flow) = (Arc::new(AtomicBool::new(false)), Arc::new(Flow::new(1)));
+    let (input, rx) = mpsc::channel();
+    let shown = screen.clone();
+    std::thread::spawn(move || screens::apply_input(&shown, &rx));
+    let (stop2, flow2, stream2, peer, shown) = (stop.clone(), flow.clone(), stream.to_string(), client.to_string(), screen);
+    std::thread::spawn(move || {
+        // The last picture and its JPEG, so one that stays the same costs nothing; and when it was last
+        // noted that somebody watches and how the viewer is reached.
+        let last: std::cell::RefCell<Option<(screens::Pixels, Vec<u8>)>> = Default::default();
+        let noted = std::cell::Cell::new((Instant::now(), link));
+        shown.used();
+        shots(&stream2, &stop2, &flow2, &Mutex::new((width, height)), &out, "jpeg", Duration::from_millis(40), || {
+            if noted.get().0.elapsed() > Duration::from_secs(5) {
+                shown.used();
+                noted.set((Instant::now(), if link == Link::Local { link } else { peer_link(&peer) }));
+            }
+            // Its folder can be another screen's by now, which this stream's input wouldn't reach.
+            if !shown.alive() {
+                return Err(gone.into());
+            }
+            let picture = shown.picture().map_err(|_| gone.to_string())?;
+            let mut last = last.borrow_mut();
+            if last.as_ref().is_none_or(|(p, _)| *p != picture) {
+                let jpeg = picture.jpeg(if noted.get().1 == Link::Relay { 60 } else { 85 })?;
+                *last = Some((picture, jpeg));
+            }
+            Ok((last.as_ref().map(|(_, jpeg)| jpeg.clone()).unwrap_or_default(), (width, height)))
+        });
+    });
+    let old = STREAMS.lock().insert(key(client, stream), Stream { client: client.to_string(), stop, flow, input, android: None, ios: None });
+    drop(old);
+    Ok(json!({"codec": "jpeg", "width": width, "height": height, "live": true, "input": true}))
 }
 
 fn adb_screenshot(serial: &str) -> Result<(Vec<u8>, (u32, u32)), String> {
@@ -946,6 +1001,71 @@ mod tests {
         png.extend(2400u32.to_be_bytes());
         assert_eq!(png_size(&png), Some((1080, 2400)));
         assert_eq!(png_size(b"nope"), None);
+    }
+
+    /// A desktop watching and using an agent's screen; needs Xvfb, openbox and xterm:
+    /// `cargo test -p winfer-core --lib watches_an_agents_screen -- --ignored`.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn watches_an_agents_screen() {
+        use crate::screens;
+        let id = format!("test-{}", std::process::id());
+        let open = || screens::open(&id, Some((800, 600)), None).unwrap();
+        let (screen, new) = open();
+        assert!(new);
+        let file = std::env::temp_dir().join(&id);
+        let args = ["xterm", "-geometry", "80x24+0+0", "-e", "sh", "-c", &format!("read line; echo \"$line\" > {}; read more", file.display())].map(String::from);
+        assert!(screen.run(&args, Duration::from_secs(20)).unwrap().window.is_some());
+        assert!(screens::list().as_array().unwrap().iter().any(|s| s["id"] == id.as_str()));
+
+        let (tx, frames) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let out: Out = Arc::new(move |_, m| drop(tx.lock().send(m)));
+        let call = |v: Value| super::call("test", &v, out.clone(), Link::Local);
+        let info = call(json!({"op": "attach", "streamId": "s1", "platform": "screen", "device": id})).unwrap();
+        assert_eq!((&info["width"], &info["input"], &info["live"]), (&json!(800), &json!(true), &json!(true)));
+        let next = || match frames.recv_timeout(Duration::from_secs(5)) {
+            Ok(Msg::Frame { codec: "jpeg", data, .. }) => image::load_from_memory(&data).unwrap().into_rgb8(),
+            Ok(Msg::End(e)) => panic!("ended: {e}"),
+            _ => panic!("no picture"),
+        };
+        assert_eq!(next().dimensions(), (800, 600));
+        // Nothing more before the last one was drawn, then what the input changed.
+        for (kind, action) in [("touch", "down"), ("touch", "up"), ("move", "")] {
+            call(json!({"op": "input", "streamId": "s1", "kind": kind, "action": action, "x": 0.2, "y": 0.2})).unwrap();
+        }
+        call(json!({"op": "input", "streamId": "s1", "kind": "text", "text": "Hi, you!"})).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(frames.try_recv().is_err());
+        call(json!({"op": "frameDone", "streamId": "s1"})).unwrap();
+        next();
+        call(json!({"op": "input", "streamId": "s1", "kind": "key", "key": "enter"})).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Hi, you!\n");
+        let _ = std::fs::remove_file(&file);
+
+        // More characters the keyboard lacks than it has keys for, one call after another.
+        let far = "абвгдежзийклмнопрстуфхцчшщъыьэюяαβγδεζηθικλμνξοπρστυφχψω€→日本語";
+        let x = screen.connect().unwrap();
+        far.chars().for_each(|c| x.text(&c.to_string()).unwrap());
+        x.text(far).unwrap();
+
+        // Ending it tells the watcher, also when another one has its name right after.
+        call(json!({"op": "frameDone", "streamId": "s1"})).unwrap();
+        call(json!({"op": "shutdown", "platform": "screen", "device": id})).unwrap();
+        assert!(!screen.alive() && open().1);
+        let ended = std::iter::from_fn(|| {
+            let _ = call(json!({"op": "frameDone", "streamId": "s1"}));
+            frames.recv_timeout(Duration::from_secs(5)).ok()
+        }).any(|m| matches!(m, Msg::End(_)));
+        assert!(ended);
+        assert!(screens::stop(&id).unwrap());
+        assert!(!screens::stop(&id).unwrap());
+        assert!(screens::find(&id).is_none());
+        assert!(call(json!({"op": "attach", "streamId": "s2", "platform": "screen", "device": id})).is_err());
+        assert!(call(json!({"op": "attach", "streamId": "s2", "platform": "screen", "device": "../x"})).is_err());
+        call(json!({"op": "detach", "streamId": "s1"})).unwrap();
     }
 
     /// The app's path: attach a booted simulator, drive it with `input` calls, watch frames.
