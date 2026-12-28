@@ -99,6 +99,39 @@ fn offers_batch_edit(opts: &Opts) -> bool {
     opts.mcp.get("winfer").is_some_and(|s| s["env"][edits::CODE_EDIT_ENV].is_string())
 }
 
+/// Tools of Claude Code's that only cost context in winfer (about 1.6k tokens): its own session list
+/// (winfer's `list_panes`) and typed review findings, which `/code-review` otherwise writes as text.
+pub const HIDDEN_TOOLS: &str = "--disallowedTools=ListAgents,ReportFindings";
+
+/// Skills Claude Code ships or syncs from claude.ai that are for its other apps and services. The
+/// model isn't told about them (about 2.5k tokens); the user can still run each as `/name`.
+const QUIET_SKILLS: [&str; 11] = [
+    "anthropic-skills:android-widget-builder",
+    "anthropic-skills:built-in-browser",
+    "anthropic-skills:chrome-browser",
+    "anthropic-skills:computer-use",
+    "anthropic-skills:docs",
+    "anthropic-skills:import-memory",
+    "anthropic-skills:iphone-widget-builder",
+    "anthropic-skills:morning",
+    "claude-approvals",
+    "design-sync",
+    "eval-builder",
+];
+
+/// Settings that keep what agents in winfer don't need out of every session's context: the
+/// claude.ai Docs connector (its tools and instructions, about 1.8k tokens; the user's other
+/// connectors stay) and [`QUIET_SKILLS`], but for those the user's own `skillOverrides` name.
+pub fn lean_settings(config_dir: Option<&std::path::Path>) -> Value {
+    let user = config_dir
+        .and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or_default();
+    let quiet: serde_json::Map<String, Value> =
+        QUIET_SKILLS.iter().filter(|s| user["skillOverrides"].get(**s).is_none()).map(|s| (s.to_string(), json!("user-invocable-only"))).collect();
+    json!({ "deniedMcpServers": [{ "serverName": "claude.ai Claude Docs" }], "skillOverrides": quiet })
+}
+
 pub fn args(opts: &Opts) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
@@ -120,6 +153,8 @@ pub fn args(opts: &Opts) -> Vec<String> {
     .map(|s| s.to_string())
     .collect();
     args.push(permission_mode(opts.mode).into());
+    let config = crate::accounts::config_dir("claude", opts.account.as_deref());
+    args.extend(["--settings".into(), lean_settings(config.as_deref()).to_string(), HIDDEN_TOOLS.into()]);
     if !opts.model.is_empty() {
         args.extend(["--model".into(), opts.model.clone()]);
     }
@@ -455,6 +490,7 @@ fn auto_compact_window(compact_at: u8) -> u64 {
 /// definition) doesn't give one of their own.
 /// When Ultracode is on, `CLAUDE_CODE_WORKFLOWS=1` makes dynamic workflows available at startup
 /// (Pro plans default them off, which otherwise forces `ultracodeAvailable: false`).
+/// No claude.ai artifacts, unless the user's environment says otherwise.
 /// And the account's config dir. Last, the entrypoint label ([`crate::env::claude_entrypoint`]),
 /// so nothing before it overrides it.
 fn env(opts: &Opts) -> Vec<(String, String)> {
@@ -465,6 +501,10 @@ fn env(opts: &Opts) -> Vec<(String, String)> {
     }
     if opts.ultracode {
         env.push(("CLAUDE_CODE_WORKFLOWS".into(), "1".into()));
+    }
+    let (key, value) = crate::env::CLAUDE_NO_ARTIFACTS;
+    if crate::env::env_var(key).is_none() {
+        env.push((key.into(), value.into()));
     }
     env.extend(opts.account_env());
     let (key, value) = crate::env::claude_entrypoint();
@@ -2203,6 +2243,32 @@ mod tests {
     }
 
     #[test]
+    fn lean_settings_leave_the_users_own_skill_overrides_alone() {
+        let dir = std::env::temp_dir().join(format!("winfer-lean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = lean_settings(Some(&dir));
+        assert_eq!(settings["deniedMcpServers"], json!([{ "serverName": "claude.ai Claude Docs" }]));
+        assert_eq!(settings["skillOverrides"].as_object().unwrap().len(), QUIET_SKILLS.len());
+        std::fs::write(dir.join("settings.json"), r#"{"skillOverrides":{"design-sync":"on"}}"#).unwrap();
+        let settings = lean_settings(Some(&dir));
+        assert!(settings["skillOverrides"].get("design-sync").is_none());
+        assert_eq!(settings["skillOverrides"]["eval-builder"], "user-invocable-only");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let args = args(&super::sleep_tests::test_opts());
+        assert!(args.contains(&HIDDEN_TOOLS.to_string()));
+        assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1);
+    }
+
+    #[test]
+    fn artifacts_are_off_unless_the_user_set_them() {
+        let (key, value) = crate::env::CLAUDE_NO_ARTIFACTS;
+        let ours = env(&super::sleep_tests::test_opts()).into_iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        // This test may itself run where the variable is set (a winfer pane).
+        assert_eq!(ours.as_deref(), crate::env::env_var(key).is_none().then_some(value));
+    }
+
+    #[test]
     fn entrypoint_defaults_to_winfer_and_host_value_wins() {
         use crate::env::{CLAUDE_ENTRYPOINT, claude_entrypoint_from};
         assert_eq!(claude_entrypoint_from(None), (CLAUDE_ENTRYPOINT, "winfer".to_string()));
@@ -2312,7 +2378,7 @@ mod tests {
         // winfer's marks its core tools; the user's own servers are left as they are.
         assert_eq!(servers["winfer"]["env"], json!({ crate::mcp::ON_DEMAND_ENV: "1" }));
         assert!(servers["theirs"].get("env").is_none());
-        // Nothing trims its tools, prompt, settings or MCP servers.
+        // Only what `lean_settings` and `HIDDEN_TOOLS` name is trimmed, not its tools, prompt or MCP servers.
         for flag in ["--tools", "--system-prompt", "--setting-sources", "--strict-mcp-config", "--disable-slash-commands", "--add-dir"] {
             assert!(!cfg.iter().any(|a| a == flag), "{flag}");
         }

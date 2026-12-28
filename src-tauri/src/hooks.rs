@@ -246,7 +246,10 @@ fn claude_settings(exe: &str) -> Value {
         json!({ "type": "command", "command": argv[0], "args": argv[1..] })
     };
     let hook = |event: &str| json!([{ "hooks": [command(event)] }]);
-    json!({
+    // Claude Code takes one `--settings`, so what keeps its context small goes in here too.
+    let config = crate::accounts::config_dir("claude", None);
+    let mut settings = crate::harness::backend::claude::lean_settings(config.as_deref());
+    let ours = json!({
         "hooks": {
             "SessionStart": hook("SessionStart"),
             "UserPromptSubmit": hook("UserPromptSubmit"),
@@ -256,7 +259,11 @@ fn claude_settings(exe: &str) -> Value {
         },
         // Reports the plan's usage limits, then shows the user's own status line.
         "statusLine": crate::usage::claude_statusline_setting(exe),
-    })
+    });
+    if let (Some(all), Value::Object(ours)) = (settings.as_object_mut(), ours) {
+        all.extend(ours);
+    }
+    settings
 }
 
 /// Extra CLI arguments that wire a provider's hooks to the server.

@@ -402,18 +402,20 @@ fn plain_args(provider_id: &str) -> Vec<String> {
 /// limit. `winfer code` passes them on to the Claude Code it runs. Shell output keeps Claude
 /// Code's own limit (30k characters): over it, the agent gets only a ~2 KB preview and reads the
 /// rest with more calls.
-const OUTPUT_CAPS: [(&str, &str); 2] = [
+/// And no claude.ai artifacts ([`crate::env::CLAUDE_NO_ARTIFACTS`]).
+const TOKEN_SAVERS: [(&str, &str); 3] = [
+    crate::env::CLAUDE_NO_ARTIFACTS,
     ("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "12000"),
     ("MAX_MCP_OUTPUT_TOKENS", "15000"),
 ];
 
-/// The [`OUTPUT_CAPS`] a provider gets: those the user hasn't set themselves (compared without
+/// The [`TOKEN_SAVERS`] a provider gets: those the user hasn't set themselves (compared without
 /// case, as Windows does).
-fn output_caps(provider_id: &str, env: &HashMap<String, String>) -> Vec<(String, String)> {
+fn token_savers(provider_id: &str, env: &HashMap<String, String>) -> Vec<(String, String)> {
     if !matches!(provider_id, "claude" | "winfer") {
         return Vec::new();
     }
-    OUTPUT_CAPS
+    TOKEN_SAVERS
         .iter()
         .filter(|(key, _)| !env.keys().any(|k| k.eq_ignore_ascii_case(key)))
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -546,7 +548,7 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
                 login_env().get("OPENCODE_CONFIG_CONTENT").map(String::as_str),
             );
             if !req.plain {
-                agent_env.extend(output_caps(&provider.id, login_env()));
+                agent_env.extend(token_savers(&provider.id, login_env()));
             }
             // OpenCode 2 runs sessions in a shared background server that never sees this
             // process's environment (so our MCP servers and plugin); its own private server does.
@@ -582,6 +584,9 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
                 let mut mcp = mcp::agent_args(&provider.id, &servers);
                 if mcp::prefers_ask_user() && asks_through_winfer(req) && servers.iter().any(|s| s.name == "winfer") {
                     mcp.extend(ask_user_args(&provider.id));
+                }
+                if provider.id == "claude" {
+                    mcp.push(crate::harness::backend::claude::HIDDEN_TOOLS.into());
                 }
                 if provider.id == "codex" {
                     if let Some(e) = effort {
@@ -1270,16 +1275,16 @@ mod tests {
     }
 
     #[test]
-    fn output_caps_leave_the_users_own_alone() {
+    fn token_savers_leave_the_users_own_alone() {
         let none = HashMap::new();
-        assert_eq!(output_caps("claude", &none).len(), 2);
-        assert_eq!(output_caps("winfer", &none).len(), 2);
-        assert!(output_caps("codex", &none).is_empty());
+        assert_eq!(token_savers("claude", &none).len(), 3);
+        assert_eq!(token_savers("winfer", &none).len(), 3);
+        assert!(token_savers("codex", &none).is_empty());
         // Windows environment names ignore case.
         let own = HashMap::from([("Max_Mcp_Output_Tokens".to_string(), "50000".to_string())]);
-        let caps = output_caps("claude", &own);
-        assert_eq!(caps.len(), 1);
-        assert!(caps.iter().all(|(k, _)| k != "MAX_MCP_OUTPUT_TOKENS"));
+        let savers = token_savers("claude", &own);
+        assert_eq!(savers.len(), 2);
+        assert!(savers.iter().all(|(k, _)| k != "MAX_MCP_OUTPUT_TOKENS"));
     }
 
     #[test]

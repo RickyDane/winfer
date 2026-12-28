@@ -77,6 +77,11 @@ pub fn claude_entrypoint_from(host: Option<String>) -> (&'static str, String) {
     (CLAUDE_ENTRYPOINT, host.filter(|v| !v.is_empty()).unwrap_or_else(|| "winfer".into()))
 }
 
+/// Turns off Claude Code's claude.ai artifacts: their ~50 tools and instructions cost every session
+/// about 8k tokens of context, and agents in winfer show pages in its own panels. A user who wants
+/// them sets the variable to 0 themselves.
+pub const CLAUDE_NO_ARTIFACTS: (&str, &str) = ("CLAUDE_CODE_DISABLE_ARTIFACT", "1");
+
 /// Full path of a program on the login PATH. On Windows this also finds npm shims like
 /// `codex.cmd`, which `Command::new("codex")` would miss.
 pub fn find_command(command: &str) -> Option<PathBuf> {
