@@ -236,6 +236,11 @@ fn list<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> + use<'a
 
 impl Api {
     pub fn new(provider: Provider, key: String, tag: String) -> Self {
+        // Development aid: a stand-in for every provider's API, each under its id.
+        #[cfg(debug_assertions)]
+        if let Ok(base) = std::env::var("WINFER_NATIVE_CLOUD_API") {
+            return Self { provider, key, base: format!("{base}/{}", provider.id()), tag };
+        }
         Self { provider, key, base: provider.base().into(), tag }
     }
 

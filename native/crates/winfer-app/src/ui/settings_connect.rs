@@ -98,6 +98,9 @@ impl Root {
             let status = connect.status();
             self.linking_changed(connect, &status, cx);
             self.ask_link(status.link_ask, window, cx);
+            if connect.unread().is_none() {
+                self.drop_unpaired_servers(&status.peers, cx);
+            }
         }
         let s = self.state.read(cx);
         if s.settings_open && s.settings_page == "connect" {

@@ -39,6 +39,8 @@ pub(super) const TOOL: &str = "cloud_servers";
 const FRESH: Duration = Duration::from_secs(60);
 /// How often a paired machine that's a cloud server is looked for in the user's accounts.
 const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+/// And after the provider didn't answer.
+const CHECK_AGAIN: Duration = Duration::from_secs(60);
 
 /// What one provider's page shows.
 #[derive(Default)]
@@ -66,7 +68,7 @@ pub(super) struct CloudUi {
     last: Vec<(String, Result<String, String>)>,
     deleting: Vec<String>,
     waking: Vec<String>,
-    /// When each paired machine was last looked for in the user's accounts.
+    /// From when on each paired machine is looked for in the user's accounts again.
     checked: HashMap<String, Instant>,
     /// The cards' clocks are running.
     ticking: bool,
@@ -1075,17 +1077,23 @@ impl Root {
     /// A paired machine said it's a server at a provider: it shows on that one's page, if it's in the account.
     pub(super) fn link_cloud_server(&mut self, peer: &str, who: &Identity, cx: &mut Context<Self>) {
         let p = who.provider;
-        if self.cloud.is_demo() || !cloud::get().connected(p) || self.cloud.checked.get(peer).is_some_and(|t| t.elapsed() < CHECK_EVERY) {
+        if self.cloud.is_demo() || !cloud::get().connected(p) || self.cloud.checked.get(peer).is_some_and(|due| Instant::now() < *due) {
             return;
         }
-        self.cloud.checked.insert(peer.to_string(), Instant::now());
+        self.cloud.checked.insert(peer.to_string(), Instant::now() + CHECK_EVERY);
         let (peer, who) = (peer.to_string(), who.clone());
         cx.spawn(async move |this, cx| {
-            // One that fails is tried again with the next check.
-            let Ok(Ok(Some(name))) = crate::backend::background(move || cloud::get().link(&peer, &who)).await else { return };
-            let _ = this.update(cx, |this, cx| {
-                this.toast(format!("{name} is on your {} page now (Settings → Integrations)", p.name()), cx);
-                this.reload_clouds(cx);
+            let of = peer.clone();
+            let result = crate::backend::background(move || cloud::get().link(&of, &who)).await.unwrap_or(Ok(None));
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Some(name)) => {
+                    this.toast(format!("{name} is on your {} page now (Settings → Integrations)", p.name()), cx);
+                    this.reload_clouds(cx);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    this.cloud.checked.insert(peer, Instant::now() + CHECK_AGAIN);
+                }
             });
         })
         .detach();
@@ -1094,6 +1102,19 @@ impl Root {
     /// Its link is new: what it says next is looked up at once.
     pub(super) fn forget_cloud_check(&mut self, peer: &str) {
         self.cloud.checked.remove(peer);
+    }
+
+    /// Linked servers that were unpaired leave the pages at once, not with the next look at the provider.
+    pub(super) fn drop_unpaired_servers(&mut self, paired: &[winfer_connect::PeerView], cx: &mut Context<Self>) {
+        for p in Provider::ALL {
+            if let Some(Ok(all)) = &mut self.cloud.shop(p).servers {
+                let before = all.len();
+                all.retain(|s| s.linked.as_ref().is_none_or(|peer| paired.iter().any(|m| m.peer_id == *peer)));
+                if all.len() != before {
+                    cx.notify();
+                }
+            }
+        }
     }
 
     /// The account is new: the machines that are paired already may be in it.

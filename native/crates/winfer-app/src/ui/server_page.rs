@@ -385,6 +385,8 @@ impl Root {
         };
         let right = match (&s.how, &s.setup) {
             (How::Making, Some(setup)) => server_card::clock(setup.took(now_ms())),
+            // Nobody told what a linked one costs.
+            _ if s.price().is_empty() => String::new(),
             _ => server_card::a_month(s.price().trim_end_matches(".00")),
         };
         let (p, name) = (s.p, s.name.clone());
@@ -519,7 +521,7 @@ impl Root {
     }
 
     /// Development aid (`WINFER_NATIVE_LAYER=cloud:instabox:setup`; also `list`, `empty`, `failed`, `ready`,
-    /// `paused`): made-up servers on the provider's page.
+    /// `paused`, `linked`, `linked-off`): made-up servers on the provider's page.
     #[cfg(debug_assertions)]
     pub(in crate::ui) fn cloud_demo(&mut self, p: Provider, how: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.new_server_from_anywhere(p, window, cx);
@@ -536,10 +538,13 @@ impl Root {
         (shop.asked, shop.loading) = (Some(Instant::now()), false);
         shop.servers = Some(Ok(match how {
             "empty" => Vec::new(),
+            "linked" | "linked-off" => vec![Server { linked: Some("made-up".into()), price: String::new(), size: "cx22".into(), place: "fsn1".into(), ..server("agents", how == "linked", true) }],
             "ready" | "paused" => vec![server("agents", how == "ready", true)],
             _ => vec![server("agents", true, false), server("nightly", !free, true)],
         }));
-        if how != "empty" {
+        if how.starts_with("linked") {
+            self.cloud.shown = Some((p, "agents".into()));
+        } else if how != "empty" {
             let now = now_ms();
             let facts = Facts { place: place.into(), size: "4 cores · 8 GB · 160 GB disk".into(), price: if free { "$0.00".into() } else { price.split(' ').next().unwrap_or_default().into() }, taxed: false, os: Some("2.1-5".into()), pauses: free };
             let logins = vec!["Codex: Default".to_string(), "Claude: Personal".into(), "Claude: Work".into(), "Git: github.com as ann".into()];

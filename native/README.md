@@ -138,6 +138,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_CODE_DEMO=swarm` (`swarm-stalled`, `swarm-done`; `swarm-timeline`, `swarm-messages`, `swarm-post`, `swarm-worker` also open the swarm view on that tab or pick): an Antigravity `/swarm` run with its board, for the dock line and the timeline
 - `WINFER_NATIVE_DEMO_MODELS="backend=codex/gpt-6.1-sol,…"` (with a code or Home demo): the chat of the pane with that title switches to that model after its script, so thread logos differ
 - `WINFER_NATIVE_HOME_DEMO=1` with `WINFER_NATIVE_CODE_DEMO=home`: Home with a light, a forked, a remote and a merged task whose chats play scripts (use a throwaway `WINFER_NATIVE_IDENTIFIER`); `WINFER_NATIVE_HOME_TASK=2` (or `2/backend`) opens that task's chat; `WINFER_NATIVE_HOME_DEMO=archived` starts with the forked and merged tasks and a shell archived
+- `WINFER_NATIVE_CLOUD_API=http://127.0.0.1:8099`: asks this instead of the cloud providers, each under its id (`/hetzner/servers`)
 - `WINFER_VAULT_FILE=path`: keep the keychain values (paired phones, keys) in a file instead, so a test copy can't touch the real ones
 - `WINFER_NATIVE_LAYER=browser|palette|…`, `WINFER_NATIVE_MOBILE=1`, `WINFER_NATIVE_INSTALL_BROWSER=1`: open a layer, the phone view, or download Chromium at launch
 - `WINFER_NATIVE_URL=https://…`: loads this page in the browser panel (several, space-separated: one tab each, the first active)
