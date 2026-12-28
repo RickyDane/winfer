@@ -206,6 +206,12 @@ struct Shown {
     how: How,
 }
 
+/// Whether a setup, of the paired machine `of` or one this winfer made, is about the server of that name
+/// there is now: once a linked one is unpaired or gone, what was done to it says nothing anymore.
+fn is_about(of: Option<&str>, server: Option<&Server>, linked: Option<&str>) -> bool {
+    of == server.map_or(linked, |s| s.linked.as_deref())
+}
+
 impl Shown {
     fn words(&self) -> &'static str {
         match self.how {
@@ -296,7 +302,7 @@ impl Root {
 
     fn shown_server(&mut self, p: Provider, name: &str) -> Shown {
         let server = self.cloud.shop(p).servers.iter().flatten().flatten().find(|s| s.name == name).cloned();
-        let setup = server_card::read(|all| all.of_server(name).cloned()).filter(|s| server.as_ref().is_none_or(|v| v.linked == s.peer)).filter(|s| s.provider() == Some(p) && matches!(s.state, Stage::Running | Stage::Ready { .. } | Stage::Failed { .. }));
+        let setup = server_card::read(|all| all.of_server(name).cloned()).filter(|s| is_about(s.peer.as_deref(), server.as_ref(), cloud::get().linked_peer(name).as_deref())).filter(|s| s.provider() == Some(p) && matches!(s.state, Stage::Running | Stage::Ready { .. } | Stage::Failed { .. }));
         let how = match (&server, setup.as_ref().map(|s| &s.state)) {
             _ if self.cloud.making(name) => How::Making,
             _ if self.cloud.deleting.iter().any(|d| d == name) => How::Deleting,
@@ -566,5 +572,22 @@ impl Root {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Channel, Provider, Server, is_about};
+
+    #[test]
+    fn a_setup_goes_with_its_server() {
+        let server = |linked: Option<&str>| Server { provider: Provider::Hetzner, id: "1".into(), name: "a".into(), ip: None, running: true, size: String::new(), place: String::new(), price: String::new(), ready: true, channel: Channel::Nebula, linked: linked.map(str::to_string) };
+        // One of ours, also while the provider doesn't list it yet.
+        assert!(is_about(None, Some(&server(None)), None) && is_about(None, None, None));
+        // A linked one, until it's unpaired.
+        assert!(is_about(Some("p"), Some(&server(Some("p"))), Some("p")) && is_about(Some("p"), None, Some("p")));
+        assert!(!is_about(Some("p"), None, None));
+        // Another server has the name now.
+        assert!(!is_about(None, Some(&server(Some("p"))), Some("p")) && !is_about(Some("p"), Some(&server(None)), None));
     }
 }

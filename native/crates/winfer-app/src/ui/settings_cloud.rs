@@ -1013,11 +1013,13 @@ impl Root {
         server_card::save();
         self.cards_changed(cx);
         let chat = pane.clone().filter(|p| self.has_chat(p));
+        // One that worked before still does.
+        let (is, isnt) = if server_card::read(|s| s.get(id).is_some_and(|s| s.update)) { ("is up to date", "wasn't updated") } else { ("is ready", "isn't ready") };
         match &result {
             // The card says it, or the server's page.
             _ if chat.as_ref().is_some_and(|p| self.chat_on_screen(p, cx)) || self.server_on_screen(name, cx) => {}
             Ok(done) => {
-                let toast = Toast::new(ToastKind::Success, format!("The server {name} is ready")).keyed(toast_key(name));
+                let toast = Toast::new(ToastKind::Success, format!("The server {name} {is}")).keyed(toast_key(name));
                 let toast = match (&done.paired, &sent) {
                     (Err(e), _) => toast.detail(format!("Not paired yet: {e}")),
                     (_, Err(e)) => toast.detail(format!("{e} “Send again” sends them once more.")),
@@ -1029,7 +1031,7 @@ impl Root {
                 }, cx);
             }
             Err(e) => {
-                let toast = Toast::new(ToastKind::Error, format!("The server {name} isn't ready")).keyed(toast_key(name)).detail(e.clone());
+                let toast = Toast::new(ToastKind::Error, format!("The server {name} {isnt}")).keyed(toast_key(name)).detail(e.clone());
                 self.push_toast(match &chat {
                     Some(pane) => toast.action("Show chat", show_chat(pane)),
                     None => toast,
@@ -1040,7 +1042,7 @@ impl Root {
         if let Some(pane) = pane {
             let text = match &result {
                 Ok(text) => format!("[winfer] {text}"),
-                Err(e) => format!("[winfer] The server {name} isn't ready: {e}"),
+                Err(e) => format!("[winfer] The server {name} {isnt}: {e}"),
             };
             self.agent_told(pane, text, cx);
         }
