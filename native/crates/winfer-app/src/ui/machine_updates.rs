@@ -33,8 +33,13 @@ const DOCKER_PULL: &str = "docker pull ghcr.io/rickydane/winferd";
 const DOCKER_NOTE: &str = "It runs in Docker: pull the new image and recreate the container.";
 
 /// Where a machine's WinferOS comes from, if that was chosen when it was ordered: it stays there.
-fn os_channel(peer: &str) -> Option<Channel> {
-    winfer_core::cloud::get().os_channel(peer)
+/// One that another winfer ordered stays on the channel of the one it has.
+fn os_channel(peer: &str, report: Option<&Report>) -> Option<Channel> {
+    let cloud = winfer_core::cloud::get();
+    cloud.os_channel(peer).or_else(|| {
+        let has = report?.agents.iter().find(|a| a.id == os_update::ID)?.current.as_deref()?;
+        cloud.is_linked(peer).then(|| Channel::of_version(has))
+    })
 }
 
 #[derive(Default)]
@@ -144,9 +149,13 @@ impl Root {
 
     /// Asks the machines whose news is older than `max_age` (all of them again with `fresh`).
     fn ask_updates(&mut self, max_age: Duration, fresh: bool) {
+        self.ask_updates_of(None, max_age, fresh);
+    }
+
+    fn ask_updates_of(&mut self, only: Option<&str>, max_age: Duration, fresh: bool) {
         let channel = self.updates.channel().id();
         let Some(connect) = crate::connect::get() else { return };
-        for p in connect.status().peers.iter().filter(|p| p.link.via.is_some()) {
+        for p in connect.status().peers.iter().filter(|p| p.link.via.is_some() && only.is_none_or(|o| o == p.peer_id)) {
             if !self.tells_updates(&p.peer_id) {
                 continue;
             }
@@ -156,7 +165,8 @@ impl Root {
                 continue;
             }
             u.asked = Some(Instant::now());
-            self.connect_request(&p.peer_id, json!({"t": "updates.get", "fresh": fresh, "channel": channel, "osChannel": os_channel(&p.peer_id).map(|c| c.id())}), None);
+            let os = os_channel(&p.peer_id, u.report.as_ref());
+            self.connect_request(&p.peer_id, json!({"t": "updates.get", "fresh": fresh, "channel": channel, "osChannel": os.map(|c| c.id())}), None);
         }
     }
 
@@ -328,6 +338,93 @@ impl Root {
         }
     }
 
+    /// Brings a machine up to date for a cloud server's "Update", telling `step` what it's doing. What's
+    /// left for the user to do there by hand, if anything.
+    pub(super) async fn bring_up_to_date(this: &WeakEntity<Self>, peer: &str, name: &str, step: impl Fn(&mut Self, String, &mut Context<Self>), cx: &mut AsyncApp) -> Result<Option<String>, String> {
+        let stopped = |_| "winfer stopped before it was done.".to_string();
+        let up = || crate::connect::get().is_some_and(|c| c.is_up(peer));
+        let second = Duration::from_secs(1);
+        this.update(cx, |this, cx| step(this, "Waiting for the server".into(), cx)).map_err(stopped)?;
+        let began = Instant::now();
+        // (It says what it can once it's connected.)
+        while !up() || !this.update(cx, |this, _| this.connect.machines.peers.get(peer).is_some_and(|l| l.info.is_some())).map_err(stopped)? {
+            if began.elapsed() > Duration::from_secs(60) {
+                return Err(format!("{name} isn't connected right now."));
+            }
+            cx.background_executor().timer(second).await;
+        }
+        this.update(cx, |this, cx| step(this, "Updating: looking for new versions".into(), cx)).map_err(stopped)?;
+        // Twice if only the first answer said which channel its WinferOS is from.
+        for _ in 0..2 {
+            let asked = this.update(cx, |this, _| {
+                if !this.tells_updates(peer) {
+                    return None;
+                }
+                let u = this.connect.updates.peers.entry(peer.to_string()).or_default();
+                (u.asked, u.answered) = (None, None);
+                let channel = os_channel(peer, u.report.as_ref());
+                this.ask_updates_of(Some(peer), Duration::ZERO, true);
+                Some(channel)
+            }).map_err(stopped)?;
+            let Some(channel) = asked else { break };
+            let began = Instant::now();
+            while this.update(cx, |this, _| this.connect.updates.peers.get(peer).is_none_or(|u| u.answered.is_none())).map_err(stopped)? {
+                if began.elapsed() > ASK_AGAIN {
+                    return Err(format!("{name} didn't say what can be updated there."));
+                }
+                cx.background_executor().timer(second).await;
+            }
+            if this.update(cx, |this, _| os_channel(peer, this.connect.updates.peers.get(peer).and_then(|u| u.report.as_ref()))).map_err(stopped)? == channel {
+                break;
+            }
+        }
+        let (steps, by_hand) = this.update(cx, |this, cx| {
+            let Some(report) = this.updates_of(peer) else { return (Vec::new(), None) };
+            let steps = report.steps();
+            let by_hand = report.agents.iter().any(|a| a.id == os_update::ID && a.outdated && !a.updatable)
+                .then(|| os_update::by_hand(os_channel(peer, Some(&report)).unwrap_or(this.updates.channel()), &report.winfer.version));
+            this.connect.updates.peers.entry(peer.to_string()).or_default().plan.add(steps.clone());
+            this.run_updates(peer, cx);
+            (steps, by_hand)
+        }).map_err(stopped)?;
+        let (mut said, mut last_up) = (String::new(), Instant::now());
+        loop {
+            let busy = this.update(cx, |this, cx| {
+                let u = this.connect.updates.peers.get(peer)?;
+                if !u.plan.is_busy() {
+                    return None;
+                }
+                let what = match (u.plan.running(), &u.report) {
+                    _ if u.plan.is_restarting() => "Updating winfer: it restarts".to_string(),
+                    (Some(s), Some(r)) => format!("Updating {}", r.name_of(s)),
+                    _ => "Updating winfer".into(),
+                };
+                if what != said {
+                    said = what.clone();
+                    step(this, what, cx);
+                }
+                Some(())
+            }).map_err(stopped)?;
+            if busy.is_none() {
+                break;
+            }
+            if up() {
+                last_up = Instant::now();
+            } else if last_up.elapsed() > RESTART_WAIT {
+                return Err(format!("{name} went offline during the update."));
+            }
+            cx.background_executor().timer(second).await;
+        }
+        let failed = this.update(cx, |this, _| {
+            let u = this.connect.updates.peers.get(peer)?;
+            steps.iter().find_map(|s| match u.plan.standing(s) {
+                Standing::Failed(e) => Some(format!("{} couldn't be updated: {e}", u.report.as_ref().map_or_else(|| "winfer".to_string(), |r| r.name_of(s)))),
+                _ => None,
+            })
+        }).map_err(stopped)?;
+        failed.map_or(Ok(by_hand), Err)
+    }
+
     fn start_machine_updates(&mut self, plan: Vec<(MachineView, Vec<Step>)>, cx: &mut Context<Self>) {
         for (m, steps) in plan {
             self.connect.updates.peers.entry(m.peer.clone()).or_default().plan.add(steps);
@@ -354,7 +451,7 @@ impl Root {
         let Some(step) = u.plan.start_next() else { return };
         let (msg, wait) = match &step {
             Step::Agent(id) => {
-                let channel = os_channel(peer).filter(|_| id == os_update::ID).unwrap_or(self.updates.channel());
+                let channel = os_channel(peer, u.report.as_ref()).filter(|_| id == os_update::ID).unwrap_or(self.updates.channel());
                 (json!({"t": "provider.update", "provider": id, "channel": channel.id()}), AGENT_WAIT)
             }
             Step::Winfer => (json!({"t": "server.update", "channel": self.updates.channel().id()}), WINFER_WAIT),
@@ -579,7 +676,7 @@ impl Root {
         let step = Step::Agent(a.id.clone());
         let clickable = m.up() && a.outdated && a.updatable && matches!(standing, Standing::Idle | Standing::Failed(_));
         // Its agents can't become root there, so somebody has to do it: a click copies the command.
-        let by_hand = (a.id == os_update::ID && a.outdated && !a.updatable).then(|| self.updates_of(&m.peer).map(|r| os_update::by_hand(os_channel(&m.peer).unwrap_or(self.updates.channel()), &r.winfer.version))).flatten();
+        let by_hand = (a.id == os_update::ID && a.outdated && !a.updatable).then(|| self.updates_of(&m.peer).map(|r| os_update::by_hand(os_channel(&m.peer, Some(&r)).unwrap_or(self.updates.channel()), &r.winfer.version))).flatten();
         let (color, tip) = match &standing {
             Standing::Failed(e) => (c.danger, format!("Couldn't update {}: {e}", a.name)),
             Standing::Running => (c.accent, format!("Updating {}…", a.name)),

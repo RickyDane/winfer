@@ -187,7 +187,7 @@ pub(super) fn health(p: Provider) -> Health {
 }
 
 pub(super) fn tool() -> Value {
-    json!({"name": TOOL, "description": "Servers for agents at the user's Hetzner, Vultr or instabox account (Settings → Integrations connects it): WinferOS (at Vultr and instabox its own full image, at Hetzner put on Debian 13), paired with this winfer and signed in with the user's Claude, Codex and git logins, so agents can work there at once. They cost money from the order until they're deleted; those at instabox only while they run, or nothing on its free plan. list: the servers winfer made, with prices, and paired machines that are servers in the account. options: a provider's sizes, locations and prices. create: orders one, sets it up, pairs it and sends the logins; the user is shown the price and the logins and has to agree, there's a limit to how many there may be at each provider, it takes two to four minutes, several can be made at the same time, and you're told here when each is ready. set_up: finishes one whose setup failed, or updates one and sends the logins again (the user has to agree). delete: deletes one with everything on it (the user has to agree). wake: starts one at instabox that has paused, which its agents and spawn_remote_agent need first. status: how far the ones being made are. Only order one when the user wants a server, and offer to delete it when it's no longer needed.", "inputSchema": {"type": "object", "properties": {
+    json!({"name": TOOL, "description": "Servers for agents at the user's Hetzner, Vultr or instabox account (Settings → Integrations connects it): WinferOS (at Vultr and instabox its own full image, at Hetzner put on Debian 13), paired with this winfer and signed in with the user's Claude, Codex and git logins, so agents can work there at once. They cost money from the order until they're deleted; those at instabox only while they run, or nothing on its free plan. list: the servers winfer made, with prices, and paired machines that are servers in the account, which are updated (set_up), woken and deleted the same way. options: a provider's sizes, locations and prices. create: orders one, sets it up, pairs it and sends the logins; the user is shown the price and the logins and has to agree, there's a limit to how many there may be at each provider, it takes two to four minutes, several can be made at the same time, and you're told here when each is ready. set_up: finishes one whose setup failed, or updates one and sends the logins again (the user has to agree). delete: deletes one with everything on it (the user has to agree). wake: starts one at instabox that has paused, which its agents and spawn_remote_agent need first. status: how far the ones being made are. Only order one when the user wants a server, and offer to delete it when it's no longer needed.", "inputSchema": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["list", "options", "create", "set_up", "delete", "wake", "status"]},
         "provider": {"type": "string", "enum": ["hetzner", "vultr", "instabox"], "description": "Needed for options, create, set_up and delete, unless only one is connected"},
         "name": {"type": "string", "description": "For create, set_up, delete and wake: the server's name (letters, digits, dashes)"},
@@ -214,13 +214,12 @@ fn list_text(servers: &[Server], limits: &[(Provider, u32)]) -> String {
         let state = match (s.ready, s.running) {
             (false, _) => "setup not finished",
             (true, true) => "running",
-            (true, false) if s.linked.is_some() => "not running",
             (true, false) if s.provider == Provider::Instabox => "paused (action wake starts it)",
             (true, false) => "not running (still costs money)",
         };
         out.push_str(&format!("\n- {} at {}: {state}, {}, {}{}{}", s.name, s.provider.name(), address(s).unwrap_or("no address yet"), s.size, if s.provider == Provider::Instabox { String::new() } else { format!(" in {}", s.place) }, if s.price.is_empty() { String::new() } else { format!(", {}", s.price) }));
         if s.linked.is_some() {
-            out.push_str(", paired with this winfer but not made by it: set_up, delete and wake don't work on it");
+            out.push_str(", paired with this winfer but not made by it");
         }
     }
     out
@@ -252,8 +251,8 @@ fn options_text(p: Provider, o: &Offers) -> String {
 }
 
 /// What the agent that asked is told at the end.
-fn made_text(done: &Installed, sent: &Result<String, String>) -> String {
-    let mut out = done.summary();
+fn made_text(done: &Installed, linked: bool, sent: &Result<String, String>) -> String {
+    let mut out = if linked { format!("{} is up to date and paired with this winfer.", done.name) } else { done.summary() };
     if done.paired.is_err() {
         return out;
     }
@@ -453,6 +452,15 @@ impl Root {
     fn ask_server(&mut self, p: Provider, want: Want, by: By, window: &mut Window, cx: &mut Context<Self>) {
         let repos = self.git_repos(cx);
         let in_chat = matches!(by, By::Card(_) | By::Agent { chat: true, .. });
+        let linked = match &want {
+            Want::Again(name) => cloud::get().linked_peer(name),
+            Want::New { .. } => None,
+        };
+        let stops = linked.as_ref().map_or(0, |peer| {
+            let (working, waiting, _, _) = self.machine_sessions(peer);
+            working + waiting
+        });
+        let linked = linked.is_some();
         let began = Instant::now();
         cx.spawn_in(window, async move |this, cx| {
             while !in_chat {
@@ -471,7 +479,10 @@ impl Root {
                     Want::Again(name) => {
                         let server = cloud::get().servers(p)?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
                         if server.linked.is_some() {
-                            return Err(format!("{name} wasn't made by this winfer, so winfer doesn't set it up."));
+                            let stops = if stops > 0 { format!(" If winfer itself is updated it restarts, which stops agents at work there ({stops} now).") } else { String::new() };
+                            let about = format!("{name} gets the newest winfer, WinferOS and agents, through Winfer Connect; work there stays.{stops}");
+                            let facts = Facts { place: server.place, size: server.size, ..Facts::default() };
+                            return Ok((Job::SetUp { p, name, update: true }, about, facts, Logins::find(&repos)));
                         }
                         let about = format!("{name} gets the newest WinferOS; work there stays.");
                         (Job::SetUp { p, name, update: server.ready }, about, facts_of(&server))
@@ -514,7 +525,7 @@ impl Root {
             if gone.unwrap_or(true) {
                 return by.answer(false, LATE.into());
             }
-            let detail = format!("{about} winfer puts WinferOS on it and pairs it with this machine, which turns on Winfer Connect if it's off. Agents there can do anything on it.\n\n{}", logins.text());
+            let detail = if linked { format!("{about} Agents there can do anything on it.\n\n{}", logins.text()) } else { format!("{about} winfer puts WinferOS on it and pairs it with this machine, which turns on Winfer Connect if it's off. Agents there can do anything on it.\n\n{}", logins.text()) };
             let asked = cx.update(|window, cx| window.prompt(PromptLevel::Warning, &title, Some(&detail), &[PromptButton::Ok(ok.into()), PromptButton::Cancel("Cancel".into())], cx));
             let yes = match asked {
                 Ok(answer) => answer.await == Ok(0),
@@ -844,6 +855,10 @@ impl Root {
         server_card::save();
         self.server_step(&name, "Starting".into(), &id, toasts, cx);
         self.keep_time(cx);
+        if let Some(peer) = cloud::get().linked_peer(&name) {
+            self.update_linked(peer, name, logins, pane, id, toasts, cx);
+            return Ok(());
+        }
         let (tx, news) = async_channel::unbounded();
         crate::backend::background(move || {
             let mut step = |s: &str| {
@@ -881,19 +896,48 @@ impl Root {
         Ok(())
     }
 
+    /// The same for a server another winfer made: only that one can log in there, so it goes through
+    /// Winfer Connect.
+    #[allow(clippy::too_many_arguments)]
+    fn update_linked(&mut self, peer: String, name: String, logins: Logins, pane: Option<String>, id: String, toasts: bool, cx: &mut Context<Self>) {
+        server_card::change(|s| s.change(&id, |s| s.peer = Some(peer.clone())));
+        cx.spawn(async move |this, cx| {
+            let began = Instant::now();
+            let (of, card) = (name.clone(), id.clone());
+            let result = Self::bring_up_to_date(&this, &peer, &name, move |this, step, cx| this.server_step(&of, step, &card, toasts, cx), cx).await;
+            let mut sent = Ok(String::new());
+            if let Ok(by_hand) = &result {
+                let _ = this.update(cx, |this, cx| this.server_step(&name, "Sending your sign-ins".into(), &id, toasts, cx));
+                sent = if logins.names().is_empty() { Ok(String::new()) } else { Self::give_logins(&this, &name, logins, cx).await };
+                if let Some(command) = by_hand {
+                    let _ = this.update(cx, |this, cx| this.toast_err(format!("WinferOS on {name} needs you"), format!("Agents can't become root there. Run this on it: {command}"), cx));
+                    if let Ok(text) = &mut sent {
+                        text.push_str(&format!(" Its WinferOS is still the old one, as agents can't become root there: the user has to run `{command}` on it."));
+                    }
+                }
+            }
+            let result = result.map(|_| Installed { name: name.clone(), ssh: String::new(), seconds: began.elapsed().as_secs(), paired: Ok(()), signed_out: Vec::new() });
+            let _ = this.update(cx, |this, cx| this.server_made(&name, result, sent, pane, &id, cx));
+        })
+        .detach();
+    }
+
     /// Sends the logins the user agreed to; what came of it. A new machine may still be busy, so
     /// what fails is tried a second time.
     async fn give_logins(this: &WeakEntity<Self>, name: &str, logins: Logins, cx: &mut AsyncApp) -> Result<String, String> {
         let unreachable = || format!("{name} couldn't be reached to send your logins.");
         let read = crate::backend::background(|| winfer_core::connect::get().map_or(Ok(()), |c| c.read_again())).await.unwrap_or(Ok(()));
         read.map_err(|e| winfer_core::winfer_os::unread(&e))?;
+        // (A linked one may be called something else where it's paired.)
+        let linked = cloud::get().linked_peer(name);
+        let is_it = |id: &str, called: &str| linked.as_ref().map_or(called == name, |l| l == id);
         // Waiting only helps if it's paired.
-        if !winfer_core::connect::get().is_some_and(|c| c.peers().iter().any(|p| p.name == name)) {
+        if !winfer_core::connect::get().is_some_and(|c| c.peers().iter().any(|p| is_it(&p.peer_id, &p.name))) {
             return Err(format!("{name} isn't paired with this winfer. “Update” on its page under Integrations pairs it again."));
         }
         let mut peer = None;
         for _ in 0..90 {
-            peer = winfer_core::connect::get().and_then(|c| c.peers().into_iter().find(|p| p.name == name && c.is_up(&p.peer_id))).map(|p| p.peer_id);
+            peer = winfer_core::connect::get().and_then(|c| c.peers().into_iter().find(|p| is_it(&p.peer_id, &p.name) && c.is_up(&p.peer_id))).map(|p| p.peer_id);
             if peer.is_some() {
                 break;
             }
@@ -992,7 +1036,7 @@ impl Root {
                 }, cx);
             }
         }
-        let result = result.map(|done| made_text(&done, &sent));
+        let result = result.map(|done| made_text(&done, cloud::get().linked_peer(name).is_some(), &sent));
         if let Some(pane) = pane {
             let text = match &result {
                 Ok(text) => format!("[winfer] {text}"),
@@ -1008,7 +1052,11 @@ impl Root {
     fn ask_delete_server(&mut self, p: Provider, name: String, by: By, window: &mut Window, cx: &mut Context<Self>) {
         let title = by.title(&format!("Delete the server {name}?"), &format!("delete the server {name}"));
         let costs = if p == Provider::Instabox { "" } else { ", and it stops costing money" };
-        let detail = format!("{} deletes it with everything on it{costs}. Work there that wasn't pushed is lost. This can't be undone.", p.name());
+        let other = cloud::get().linked_peer(&name).map(|peer| {
+            let paired = crate::connect::peer_name(&peer).filter(|n| *n != name).map(|n| format!(" It's paired as {n}.")).unwrap_or_default();
+            format!(" This winfer didn't make it: other machines and people may be using it.{paired}")
+        }).unwrap_or_default();
+        let detail = format!("{} deletes it with everything on it{costs}. Work there that wasn't pushed is lost. This can't be undone.{other}", p.name());
         let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), &[PromptButton::Ok("Delete".into()), PromptButton::Cancel("Keep".into())], cx);
         let began = Instant::now();
         cx.spawn(async move |this, cx| {
@@ -1326,10 +1374,12 @@ pub(super) mod tests {
     #[test]
     fn the_agent_hears_whether_the_logins_arrived() {
         let done = |paired| Installed { name: "box".into(), ssh: String::new(), seconds: 21, paired, signed_out: vec![] };
-        let text = made_text(&done(Ok(())), &Ok("Signed in.".into()));
+        let text = made_text(&done(Ok(())), false, &Ok("Signed in.".into()));
         assert!(text.contains("paired with this winfer") && text.contains(" Signed in. new_remote_workspace"), "{text}");
-        assert!(made_text(&done(Ok(())), &Err("No answer.".into())).contains("Not everything arrived: No answer. Action set_up"));
-        assert!(!made_text(&done(Err("Off.".into())), &Ok(String::new())).contains("new_remote_workspace"));
+        assert!(made_text(&done(Ok(())), false, &Err("No answer.".into())).contains("Not everything arrived: No answer. Action set_up"));
+        // A linked one wasn't necessarily given WinferOS.
+        assert!(!made_text(&done(Ok(())), true, &Ok(String::new())).contains("WinferOS"));
+        assert!(!made_text(&done(Err("Off.".into())), false, &Ok(String::new())).contains("new_remote_workspace"));
     }
 
     #[test]

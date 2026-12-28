@@ -4,7 +4,7 @@
 //!
 //! They cost money and are on the internet, so: whoever calls [`Cloud::create`] and [`Cloud::delete`]
 //! has asked the user, the price that was shown is the most it may cost, there's a limit to how many
-//! there are at each provider, and winfer never touches a server it didn't make. Logging in takes winfer's own SSH key,
+//! there are at each provider, and winfer only touches servers it made and those the user paired with it ([`Cloud::link`]). Logging in takes winfer's own SSH key,
 //! and each server's host key is known before the first connection.
 
 pub mod api;
@@ -87,6 +87,9 @@ struct Linked {
     provider: Provider,
     id: String,
     peer: String,
+    /// As it's called here, whatever becomes of its name there: no other server here has it, as they're
+    /// woken, updated and deleted by name.
+    name: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,7 +106,7 @@ pub struct Server {
     pub ready: bool,
     /// The channel its WinferOS comes from.
     pub channel: Channel,
-    /// The paired machine it is, if this winfer didn't make it: then it's only shown.
+    /// The paired machine it is, if this winfer didn't make it: it's updated through Winfer Connect, as only its maker can log in there.
     pub linked: Option<String>,
 }
 
@@ -305,7 +308,17 @@ impl Cloud {
 
     /// Whether winfer ordered one of that name there and hasn't deleted it, as far as it wrote down.
     pub fn knows(&self, provider: &str, name: &str) -> bool {
-        self.config.lock().servers.iter().any(|k| k.provider == provider && k.name == name)
+        let config = self.config.lock();
+        config.servers.iter().any(|k| k.provider == provider && k.name == name) || config.linked.iter().any(|l| l.provider.id() == provider && l.name == name)
+    }
+
+    /// The paired machine that a linked server of that name is; None if this winfer made it.
+    pub fn linked_peer(&self, name: &str) -> Option<String> {
+        self.config.lock().linked.iter().find(|l| l.name == name).map(|l| l.peer.clone())
+    }
+
+    pub fn is_linked(&self, peer: &str) -> bool {
+        self.config.lock().linked.iter().any(|l| l.peer == peer)
     }
 
     /// The channel a paired machine's WinferOS was ordered from, if it's a server from here: it stays there.
@@ -343,15 +356,19 @@ impl Cloud {
             }
             return Ok(None);
         }
-        let link = Linked { provider: p, id: found.id, peer: peer.into() };
-        if self.config.lock().linked.contains(&link) {
+        if self.config.lock().linked.iter().any(|l| l.provider == p && l.id == found.id && l.peer == peer) {
             return Ok(None);
         }
+        // Not while an order takes a name.
+        let _ordering = self.ordering.lock();
         self.save(|c| {
-            c.linked.retain(|l| l.peer != peer && !(l.provider == p && l.id == link.id));
-            c.linked.push(link);
-        })?;
-        Ok(Some(found.name))
+            c.linked.retain(|l| l.peer != peer && !(l.provider == p && l.id == found.id));
+            // Another winfer may have used the same one.
+            let taken = c.servers.iter().map(|k| &k.name).chain(c.linked.iter().map(|l| &l.name)).any(|n| n.eq_ignore_ascii_case(&found.name));
+            let name = if taken || found.name.is_empty() { format!("{} ({})", found.name, found.id).trim().to_string() } else { found.name };
+            c.linked.push(Linked { provider: p, id: found.id, peer: peer.into(), name: name.clone() });
+            Some(name)
+        })
     }
 
     fn unlink(&self, which: impl Fn(&Linked) -> bool) -> Result<(), String> {
@@ -376,9 +393,7 @@ impl Cloud {
                 self.unlink(|x| *x == l)?;
                 continue;
             };
-            // Pages and agents know them by name, and another winfer may have used the same one.
-            let name = if all.iter().any(|s| s.name == f.name) { format!("{} ({})", f.name, f.id) } else { f.name };
-            all.push(Server { provider: p, id: f.id, name, ip: f.ip, running: f.running, size: f.size, place: f.place, price: String::new(), ready: true, channel: own_channel(), linked: Some(l.peer) });
+            all.push(Server { provider: p, id: f.id, name: l.name, ip: f.ip, running: f.running, size: f.size, place: f.place, price: String::new(), ready: true, channel: own_channel(), linked: Some(l.peer) });
         }
         Ok(all)
     }
@@ -780,7 +795,11 @@ impl Cloud {
             return Err(format!("Servers at {} don't pause.", p.name()));
         }
         let api = self.api(p)?;
-        let server = api.servers()?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
+        let linked = self.config.lock().linked.iter().find(|l| l.provider == p && l.name == name).cloned();
+        if let Some(l) = linked {
+            return Ok(api.wake(&l.id)?);
+        }
+        let server = api.servers()?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {}.", p.name()))?;
         Ok(api.wake(&server.id)?)
     }
 
@@ -817,6 +836,15 @@ impl Cloud {
     pub fn delete(&self, p: Provider, name: &str) -> Result<(), String> {
         let _working = self.work_on(name)?;
         let api = self.api(p)?;
+        let linked = self.config.lock().linked.iter().find(|l| l.provider == p && l.name == name).cloned();
+        if let Some(l) = linked {
+            // Its key and firewall are its maker's.
+            api.delete_linked(&l.id)?;
+            if let Some(connect) = crate::connect::get() {
+                connect.revoke(&l.peer);
+            }
+            return self.unlink(|x| x.provider == p && x.id == l.id);
+        }
         let server = api.servers()?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
         api.delete(&server.id)?;
         let peer = self.config.lock().servers.iter().find(|k| k.provider == p.id() && k.name == name).and_then(|k| k.peer.clone());
@@ -1337,11 +1365,15 @@ mod tests {
     }
 
     #[test]
-    fn a_paired_server_shows_at_its_provider_but_is_left_alone() {
+    fn a_paired_server_shows_at_its_provider_and_is_managed_from_here() {
         let other = |id: u32, name: &str| json!({"id": id, "name": name, "labels": {"winfer": "other"}, "status": "running", "server_type": {"name": "cx"}, "public_net": {"ipv4": {"ip": "5.6.7.8"}}});
         let gone = Arc::new(AtomicBool::new(false));
         let seen = gone.clone();
         let (base, asked) = server(move |method, path| match (method, path) {
+            ("DELETE", "servers/8") => {
+                seen.store(true, Ordering::SeqCst);
+                (204, Value::Null)
+            }
             ("GET", "servers/7") => (200, json!({"server": made("box")})),
             ("GET", "servers/8") if !seen.load(Ordering::SeqCst) => (200, json!({"server": other(8, "box")})),
             ("GET", p) if p.starts_with("servers/") => (404, json!({"error": {"message": "not found"}})),
@@ -1358,20 +1390,40 @@ mod tests {
         assert_eq!(c.link("p9", &who("9")), Ok(None));
         assert_eq!(c.link("p9", &Identity { provider: Provider::Vultr, ..who("8") }), Ok(None));
         // News only once.
-        assert_eq!((c.link("p8", &who("8")), c.link("p8", &who("8"))), (Ok(Some("box".into())), Ok(None)));
+        assert_eq!((c.link("p8", &who("8")), c.link("p8", &who("8"))), (Ok(Some("box (8)".into())), Ok(None)));
+        assert_eq!((c.linked_peer("box (8)").as_deref(), c.linked_peer("box"), c.knows("hetzner", "box (8)")), (Some("p8"), None, true));
         let all = c.servers(Provider::Hetzner).unwrap();
         assert_eq!(all.iter().map(|s| (s.name.as_str(), s.linked.as_deref())).collect::<Vec<_>>(), [("box", None), ("box (8)", Some("p8"))]);
-        // It takes no place, and can't be deleted from here.
+        // It takes no place.
         c.set_limit(Provider::Hetzner, 2).unwrap();
         assert!(c.quote(Provider::Hetzner, "new", None, None).is_ok());
-        assert!(c.delete(Provider::Hetzner, "box (8)").is_err());
-        assert!(!asked.lock().unwrap().iter().any(|(a, _)| a.starts_with("DELETE")));
-        // It goes when it's unpaired, or deleted elsewhere.
+        // It goes when it's unpaired, deleted elsewhere,
         c.retain_peers(&["mine".into()]);
         assert_eq!(c.servers(Provider::Hetzner).unwrap().len(), 1);
         c.link("p8", &who("8")).unwrap();
         gone.store(true, Ordering::SeqCst);
-        assert_eq!((c.servers(Provider::Hetzner).unwrap().len(), c.config.lock().linked.len()), (1, 0));
+        assert_eq!(c.servers(Provider::Hetzner).unwrap().len(), 1);
+        assert!(c.config.lock().linked.is_empty());
+        // or deleted from here: it alone, never the one with the same name at the provider.
+        gone.store(false, Ordering::SeqCst);
+        c.link("p8", &who("8")).unwrap();
+        c.delete(Provider::Hetzner, "box (8)").unwrap();
+        let deleted: Vec<String> = asked.lock().unwrap().iter().filter(|(a, _)| a.starts_with("DELETE")).map(|(a, _)| a.clone()).collect();
+        assert_eq!(deleted, ["DELETE servers/8"]);
+        assert!(c.config.lock().linked.is_empty() && c.config.lock().servers.len() == 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_linked_machine_is_woken_too() {
+        let machine = json!({"id": "m_1", "name": "dev", "state": "running", "runtime": {"ready": true}, "metadata": {"winfer": "other"}});
+        let (base, asked) = server(move |_, path| if path.starts_with("machines/") { (200, machine.clone()) } else { (200, json!({"machines": [machine.clone()]})) });
+        let (c, dir) = cloud(base);
+        c.connect(Provider::Instabox, "key").unwrap();
+        c.link("p", &Identity { provider: Provider::Instabox, id: None, host: "dev".into() }).unwrap();
+        c.wake(Provider::Instabox, "dev").unwrap();
+        assert_eq!(asked.lock().unwrap().last().unwrap().0, "GET machines/m_1");
+        assert!(c.wake(Provider::Instabox, "other").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -314,6 +314,7 @@ impl Draw<'_> {
         let month = a_month(&s.price);
         let (top, color, below) = match &s.state {
             State::Asking if s.again => (if s.update { "Update?" } else { "Set up again?" }.to_string(), c.fg, String::new()),
+            State::Running if s.price.is_empty() => (if s.update { "Updating" } else { "Setting up" }.to_string(), c.fg, String::new()),
             State::Asking | State::Running => (month, c.fg, if free(&s.price) { "" } else if s.taxed { "with tax" } else { "plus tax" }.to_string()),
             State::Ready { .. } => ("Ready".to_string(), c.success, String::new()),
             State::Failed { there: false, .. } if !s.again => ("Not ordered".to_string(), c.danger, String::new()),
@@ -371,6 +372,8 @@ impl Draw<'_> {
         let card = frame(c).child(self.head());
         let rail = || div().px(px(16.0)).child(rail(c, s, (self.env.width - 34.0).max(120.0), Some(self.env.now)));
         let costs = || div().child(match s.provider() {
+            // Another winfer ordered it.
+            _ if s.price.is_empty() => String::new(),
             _ if free(&s.price) => "Free on your plan. It pauses when idle.".to_string(),
             Some(Provider::Instabox) if s.pauses => format!("{}/month while it runs. It pauses when idle.", s.price),
             Some(Provider::Instabox) => format!("{}/month while it runs", s.price),
@@ -425,7 +428,7 @@ impl Draw<'_> {
                 card.child(rail().pt(SP_6)).child(self.foot(costs(), buttons)).when(trouble.is_none() && self.steps_open(), |d| d.child(self.steps()))
             }
             State::Failed { why, there } => {
-                let text = div().child(bold(why.clone())).child(if *there && free(&s.price) { "The server is there.".to_string() } else if *there { format!("The server is there and costs {}/month.", s.price) } else { "Nothing was ordered.".to_string() });
+                let text = div().child(bold(why.clone())).child(if *there && (free(&s.price) || s.price.is_empty()) { "The server is there.".to_string() } else if *there { format!("The server is there and costs {}/month.", s.price) } else { "Nothing was ordered.".to_string() });
                 let buttons = if *there {
                     vec![self.button("delete", "Delete server", Look::Danger, Delete(id())), self.button("again", "Set up again", Look::Primary, Again(id()))]
                 } else {

@@ -217,7 +217,7 @@ impl Shown {
     /// Where it is, and its cores, memory and disk, each after its icon.
     fn spec(&self, c: Colors) -> Div {
         let setup = self.setup.as_ref();
-        let size = self.server.as_ref().map(|s| s.size.clone()).filter(|s| s.contains(' ')).or(setup.map(|s| s.size.clone())).or(self.server.as_ref().map(|s| s.size.clone()));
+        let size = self.server.as_ref().map(|s| s.size.clone()).filter(|s| s.contains(' ')).or(setup.map(|s| s.size.clone()).filter(|s| !s.is_empty())).or(self.server.as_ref().map(|s| s.size.clone()));
         let place = self.server.as_ref().map(|s| s.place.clone()).or(setup.map(|s| s.place.clone())).filter(|_| self.p != Provider::Instabox);
         let size = size.unwrap_or_default();
         div().flex().flex_wrap().items_center().gap_x(SP_7)
@@ -286,7 +286,8 @@ impl Root {
     }
 
     pub(super) fn open_on_server(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let peer = winfer_core::connect::get().and_then(|c| c.peers().into_iter().find(|p| p.name == name && c.is_up(&p.peer_id)));
+        let linked = cloud::get().linked_peer(name);
+        let peer = winfer_core::connect::get().and_then(|c| c.peers().into_iter().find(|p| linked.as_ref().map_or(p.name == name, |l| p.peer_id == *l) && c.is_up(&p.peer_id)));
         match peer {
             Some(peer) => self.open_remote_folder(&peer.peer_id, FolderFor::Workspace, window, cx),
             None => self.toast_err("Can't open a workspace there", format!("{name} isn't connected right now."), cx),
@@ -295,7 +296,7 @@ impl Root {
 
     fn shown_server(&mut self, p: Provider, name: &str) -> Shown {
         let server = self.cloud.shop(p).servers.iter().flatten().flatten().find(|s| s.name == name).cloned();
-        let setup = server_card::read(|all| all.of_server(name).cloned()).filter(|_| server.as_ref().is_none_or(|s| s.linked.is_none())).filter(|s| s.provider() == Some(p) && matches!(s.state, Stage::Running | Stage::Ready { .. } | Stage::Failed { .. }));
+        let setup = server_card::read(|all| all.of_server(name).cloned()).filter(|s| server.as_ref().is_none_or(|v| v.linked == s.peer)).filter(|s| s.provider() == Some(p) && matches!(s.state, Stage::Running | Stage::Ready { .. } | Stage::Failed { .. }));
         let how = match (&server, setup.as_ref().map(|s| &s.state)) {
             _ if self.cloud.making(name) => How::Making,
             _ if self.cloud.deleting.iter().any(|d| d == name) => How::Deleting,
@@ -416,19 +417,8 @@ impl Root {
             let name = name.to_string();
             button(c, "server-delete", Some(IconName::Trash), "Delete server", Look::Danger, idle).when(idle, |d| d.on_click(cx.listener(move |this, _, window, cx| this.ask_delete_server(p, name.clone(), By::User, window, cx))))
         };
-        let linked = s.server.as_ref().and_then(|s| s.linked.clone());
+        let linked = s.server.as_ref().is_some_and(|s| s.linked.is_some());
         let act = match &s.how {
-            How::Ready if let Some(peer) = linked.clone() => {
-                let name = name.to_string();
-                Some(button(c, "server-open", Some(IconName::FolderOpen), "Open workspace", Look::Primary, true).on_click(cx.listener(move |this, _, window, cx| {
-                    if winfer_core::connect::get().is_some_and(|c| c.is_up(&peer)) {
-                        this.open_remote_folder(&peer, FolderFor::Workspace, window, cx);
-                    } else {
-                        this.toast_err("Can't open a workspace there", format!("{name} isn't connected right now."), cx);
-                    }
-                })))
-            }
-            _ if linked.is_some() => None,
             How::Ready => {
                 let name = name.to_string();
                 Some(button(c, "server-open", Some(IconName::FolderOpen), "Open workspace", Look::Primary, true).on_click(cx.listener(move |this, _, window, cx| this.open_on_server(&name, window, cx))))
@@ -447,10 +437,6 @@ impl Root {
                     .child(div().flex_shrink_0().flex().items_center().gap(px(5.0)).text_color(s.how.color(c)).child(s.how.icon(c, 14.0, "server-how".into())).child(s.words()))
                     .child(s.spec(c))))
             .children(act);
-        if linked.is_some() {
-            let text = format!("It's here because it's paired with this winfer and in your {0} account. This winfer didn't make it, so it's updated on its machine page and deleted at {0}. Unpaired, it leaves this list.", p.name());
-            return page.pt(px(34.0)).child(head).child(note(c, IconName::Link, text));
-        }
         let main = if s.ready() { self.server_settings(&s, again("server-again", "Update", Look::Plain, cx).into_any_element(), delete(cx).into_any_element(), c, cx) } else {
             let there = matches!(s.how, How::Failed(_, true));
             let note = match &s.how {
@@ -471,6 +457,7 @@ impl Root {
             Some(setup) if !s.ready() => div().child(large(c, server_card::clock(setup.took(now)), "")).child(small(IconName::CreditCard, match (&s.how, free) {
                 (How::Failed(_, false), _) => "until it stopped".into(),
                 (_, true) => server_card::bill_text(Some(p), true),
+                _ if price_text.is_empty() => format!("billed by {}", p.name()),
                 _ => server_card::a_month(price_text.trim_end_matches(".00")),
             })),
             // Older ones have no price written down.
@@ -487,6 +474,12 @@ impl Root {
         };
         let from = channel.map(|c| format!("{} channel, ", channel_name(c))).unwrap_or_default();
         let pauses = s.setup.as_ref().is_some_and(|s| s.pauses) || p == Provider::Instabox && free;
+        if linked {
+            // What another winfer put on it and what it costs, nobody told this one.
+            let text = format!("It's here because it's paired with this winfer and in your {} account. This winfer didn't make it. Unpaired, it leaves this list.", p.name());
+            let side = div().child(cost.mb(px(20.0))).child(note(c, IconName::Link, text));
+            return page.pt(px(34.0)).child(head).child(columns(c, self.settings_width(), main, side));
+        }
         let side = div().child(cost.mb(px(20.0))).child(gets(c, p, os, &from, s.setup.as_ref().map(|s| s.logins.as_slice()), pauses.then(|| server_card::pausing(free))));
         page.pt(px(34.0)).child(head).child(columns(c, self.settings_width(), main, side))
     }
@@ -504,7 +497,9 @@ impl Root {
             let resend = resend.map(|id| button(c, "server-logins", Some(IconName::Send), "Send again", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.send_logins_again(id.clone(), cx))));
             div().mb(px(20.0)).child(banner(c.warning, IconName::TriangleAlert, text).items_center().children(resend))
         });
-        let ssh = s.server.as_ref().and_then(|s| s.ip.as_deref()).map(|ip| cloud::get().ssh_command(ip)).or(s.setup.as_ref().and_then(|s| s.ssh.clone()));
+        let linked = s.server.as_ref().is_some_and(|s| s.linked.is_some());
+        // Only the winfer that made it can log in there.
+        let ssh = s.server.as_ref().filter(|_| !linked).and_then(|s| s.ip.as_deref()).map(|ip| cloud::get().ssh_command(ip)).or(s.setup.as_ref().and_then(|s| s.ssh.clone()));
         let ssh = ssh.map(|command| {
             let copied = command.clone();
             div().mb(px(22.0)).child(label(c, label_icon(c, IconName::SquareTerminal), "Connect in a terminal"))
@@ -516,7 +511,7 @@ impl Root {
                     }))))
         });
         div().children(trouble).children(ssh).child(rows(c)
-            .child(srow(c, "Update").icon(IconName::RefreshCw).desc("Brings the newest WinferOS and sends your sign-ins again. Work there stays.").control(again))
+            .child(srow(c, "Update").icon(IconName::RefreshCw).desc(if linked { "Brings the newest winfer, WinferOS and agents, and sends your sign-ins. Work there stays." } else { "Brings the newest WinferOS and sends your sign-ins again. Work there stays." }).control(again))
             .child(srow(c, "Delete").icon(IconName::Trash).desc("With everything on it. Work that wasn't pushed is lost.").control(delete)))
     }
 

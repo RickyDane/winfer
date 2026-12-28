@@ -67,6 +67,9 @@ pub struct Setup {
     pub asked: u64,
     pub ended: Option<u64>,
     pub ssh: Option<String>,
+    /// The paired machine it is, if this winfer didn't make it.
+    #[serde(default)]
+    pub peer: Option<String>,
 }
 
 /// Which part a step belongs to; None: whichever is at work.
@@ -75,7 +78,7 @@ fn part_of(step: &str) -> Option<usize> {
     match step {
         _ if starts(&["Starting", "Looking for", super::FETCHING, "Checking the price", "Preparing its SSH key", "Ordering"]) => Some(0),
         _ if starts(&["Waiting for the server"]) => Some(1),
-        _ if starts(&["Getting the installer", "Downloading WinferOS", "Updating WinferOS", "Putting WinferOS"]) => Some(2),
+        _ if starts(&["Getting the installer", "Downloading WinferOS", "Updating", "Putting WinferOS"]) => Some(2),
         _ if starts(&["Pairing"]) => Some(3),
         _ if starts(&["Sending your"]) => Some(4),
         _ => None,
@@ -164,7 +167,7 @@ impl Setups {
         let price = facts.price.strip_suffix(".00").unwrap_or(&facts.price).to_string();
         self.all.push(Setup {
             id: id.clone(), provider: p.id().into(), name: name.into(), place: facts.place, size: facts.size, price, taxed: facts.taxed, os: facts.os, pauses: facts.pauses, logins, again, update: false, chat,
-            state: State::Asking, step: String::new(), began: Vec::new(), asked: now, ended: None, ssh: None,
+            state: State::Asking, step: String::new(), began: Vec::new(), asked: now, ended: None, ssh: None, peer: None,
         });
         let old = self.all.len().saturating_sub(KEPT);
         self.all.drain(..old);

@@ -79,7 +79,8 @@ Plugins run in an embedded wry webview, as they are DOM and JS.
   a server's own agents reach paired machines the same way)
 - [x] WinferOS from a chat (`/os`), the command palette and `install_winfer_os`; servers for agents at Hetzner, Vultr and instabox
   (Settings → Integrations, `cloud_servers`), set up, paired and signed in, each on its WinferOS channel;
-  paired machines that are servers in a connected account show on its page by themselves
+  paired machines that are servers in a connected account show on its page by themselves and are
+  updated, woken and deleted there, whichever winfer made them
 - [x] Microsoft Teams (Settings → Integrations): messages that need the user, with drafts they send themselves
 - [x] iOS Simulators in the device mirror, on a Mac
 - [x] Android mirror: live H.264 (openh264) with screenshot fallback, tap, swipe, scroll, keys, emulator start

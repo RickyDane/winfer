@@ -517,7 +517,20 @@ impl Api {
         if !self.ours(if key.is_empty() { &there } else { &there[key] }) {
             return Err(Fail { status: 403, words: format!("That server at {} wasn't made by this winfer, so winfer leaves it alone.", self.provider.name()) });
         }
-        match self.call("DELETE", &path, None) {
+        self.remove(&path)
+    }
+
+    /// Deletes a server whoever made it: only for one the user linked by pairing it, and said yes to.
+    pub fn delete_linked(&self, id: &str) -> Result<(), Fail> {
+        self.remove(&format!("{}/{id}", match self.provider {
+            Provider::Hetzner => "servers",
+            Provider::Vultr => "instances",
+            Provider::Instabox => "machines",
+        }))
+    }
+
+    fn remove(&self, path: &str) -> Result<(), Fail> {
+        match self.call("DELETE", path, None) {
             Err(f) if f.status == 404 => Ok(()),
             other => other.map(drop),
         }
