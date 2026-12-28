@@ -16,6 +16,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+mod intro;
+pub use intro::{LinkAsk, Linkable, Linking};
+
 #[derive(Debug, Clone)]
 pub enum Event {
     /// Status changed (peers, links, pairing): re-read [`Connect::status`].
@@ -24,6 +27,8 @@ pub enum Event {
     PeerDown(String),
     /// This machine forgot a peer: unpaired here, or the peer revoked the pairing.
     Unpaired(String),
+    /// How linking machines through one another (`intro`) went, in words for the user.
+    Notice { ok: bool, text: String },
     Message { peer: String, msg: Value },
 }
 
@@ -75,6 +80,11 @@ pub struct Status {
     pub pairing: Option<PairStatus>,
     /// Unpaired instances on this network.
     pub nearby: Vec<NearbyView>,
+    /// Machines that paired ones know and this one can be linked with.
+    pub linkable: Vec<Linkable>,
+    pub linking: Option<Linking>,
+    /// A machine that wants to be linked with this one, until the user answers.
+    pub link_ask: Option<LinkAsk>,
     /// The LAN port, while listening.
     pub lan_port: Option<u16>,
     pub lan_error: Option<String>,
@@ -90,6 +100,17 @@ struct PairSession {
     relay_url: String,
     /// Asked by the other side over the LAN.
     incoming: bool,
+    /// Introduced by another machine: the only one it may turn out to be.
+    expects: Option<Expected>,
+}
+
+/// The machine an introduced pairing is with, as the introducer knows it.
+struct Expected {
+    id: String,
+    /// A server that says it's a desktop could introduce others.
+    kind: Kind,
+    /// The request it belongs to (`intro`).
+    request: String,
 }
 
 #[derive(Default)]
@@ -115,6 +136,9 @@ struct Inner {
     unread: Mutex<Option<String>>,
     links: Mutex<HashMap<String, Link>>,
     pairing: Mutex<Option<PairSession>>,
+    /// The pairing another machine introduced, beside the user's own.
+    introduced: Mutex<Option<PairSession>>,
+    intro: Mutex<intro::Intro>,
     pair_seq: Mutex<u64>,
     lan: Mutex<Lan>,
     /// Held while reading or writing the peers, so saves land in order.
@@ -135,7 +159,7 @@ impl Connect {
             config.enabled = true;
         }
         let unread = config.has_peers.then(|| "they weren't read yet".to_string());
-        Connect(Arc::new(Inner { rt, persist, kind, config: Mutex::new(config), peers: Mutex::default(), unread: Mutex::new(unread), links: Mutex::default(), pairing: Mutex::default(), pair_seq: Mutex::new(0), lan: Mutex::default(), saving: Mutex::default(), on }))
+        Connect(Arc::new(Inner { rt, persist, kind, config: Mutex::new(config), peers: Mutex::default(), unread: Mutex::new(unread), links: Mutex::default(), pairing: Mutex::default(), introduced: Mutex::default(), intro: Mutex::default(), pair_seq: Mutex::new(0), lan: Mutex::default(), saving: Mutex::default(), on }))
     }
 
     pub fn runtime(&self) -> tokio::runtime::Handle {
@@ -239,13 +263,16 @@ impl Connect {
         match ev {
             LinkEvent::Up { peer } => {
                 self.touch(&peer);
-                (self.0.on)(Event::PeerUp(peer));
+                (self.0.on)(Event::PeerUp(peer.clone()));
+                self.intro_up(&peer);
                 self.changed();
             }
             LinkEvent::Down { peer } => {
-                (self.0.on)(Event::PeerDown(peer));
+                (self.0.on)(Event::PeerDown(peer.clone()));
+                self.intro_down(&peer);
                 self.changed();
             }
+            LinkEvent::Message { peer, msg } if self.on_intro(&peer, &msg) => {}
             LinkEvent::Message { peer, msg } => (self.0.on)(Event::Message { peer, msg }),
             LinkEvent::Revoked { peer } => {
                 self.forget(&peer, false);
@@ -288,6 +315,7 @@ impl Connect {
     }
 
     pub fn status(&self) -> Status {
+        let (linkable, linking, link_ask) = (self.linkable(), self.linking(), self.link_ask());
         let config = self.0.config.lock().unwrap().clone();
         let links = self.0.links.lock().unwrap();
         let peers = self
@@ -319,6 +347,9 @@ impl Connect {
         };
         Status {
             nearby,
+            linkable,
+            linking,
+            link_ask,
             lan_port,
             lan_error,
             enabled: config.enabled,
@@ -375,6 +406,7 @@ impl Connect {
             self.start_lan();
         } else {
             self.0.links.lock().unwrap().clear();
+            self.intro_off();
             let mut lan = self.0.lan.lock().unwrap();
             if let Some(listener) = lan.listener.take() {
                 listener.abort();
@@ -452,6 +484,7 @@ impl Connect {
             p.name = name.trim().chars().take(64).collect();
         }
         self.save();
+        self.tell_machines();
         self.changed();
     }
 
@@ -480,6 +513,7 @@ impl Connect {
         });
         (self.0.on)(Event::Unpaired(peer_id.to_string()));
         (self.0.on)(Event::PeerDown(peer_id.to_string()));
+        self.intro_down(peer_id);
         self.changed();
     }
 
@@ -505,7 +539,7 @@ impl Connect {
         let (link, key) = PairLink::new(&me, &relay_url, now_ms());
         let url = link.to_url();
         let status = PairStatus::Waiting { side: "host", link: Some(url.clone()), expires_at: Some(link.x) };
-        self.start_link_pairing(Side::Host, me, key, &relay_url, status, auto_confirm, link.x);
+        self.start_link_pairing(Side::Host, me, key, &relay_url, status, auto_confirm, link.x, None);
         url
     }
 
@@ -527,24 +561,25 @@ impl Connect {
         }
         let key = link.key().ok_or("That isn't a winfer pair link.")?;
         let status = PairStatus::Waiting { side: "joiner", link: None, expires_at: Some(link.x) };
-        self.start_link_pairing(Side::Joiner, me, key, &link.u, status, auto_confirm, link.x);
+        self.start_link_pairing(Side::Joiner, me, key, &link.u, status, auto_confirm, link.x, None);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start_link_pairing(&self, side: Side, me: Me, key: [u8; 32], relay_url: &str, status: PairStatus, auto_confirm: bool, expires: u64) {
+    fn start_link_pairing(&self, side: Side, me: Me, key: [u8; 32], relay_url: &str, status: PairStatus, auto_confirm: bool, expires: u64, expects: Option<Expected>) {
         let keys = LinkKeys::derive(&key);
         let (tx, rx) = mpsc::unbounded_channel();
         let transport = transport::relay(self.0.rt.handle(), relay_url, &keys.room, &me.id, tx);
         let pairing = Pairing::new(side, me, Some(key));
-        self.run_pairing(pairing, transport, rx, status, auto_confirm, relay_url, Some(keys.room), expires, false);
+        self.run_pairing(pairing, transport, rx, status, auto_confirm, relay_url, Some(keys.room), expires, false, expects);
     }
 
     /// Runs a pairing session on a transport until it's done, failed, cancelled or expired.
     #[allow(clippy::too_many_arguments)]
-    fn run_pairing(&self, pairing: Pairing, transport: Transport, mut rx: mpsc::UnboundedReceiver<TEvent>, status: PairStatus, auto_confirm: bool, relay_url: &str, room: Option<RoomKeys>, expires: u64, incoming: bool) {
+    fn run_pairing(&self, pairing: Pairing, transport: Transport, mut rx: mpsc::UnboundedReceiver<TEvent>, status: PairStatus, auto_confirm: bool, relay_url: &str, room: Option<RoomKeys>, expires: u64, incoming: bool, expects: Option<Expected>) {
         let id = self.next_pair_id();
-        *self.0.pairing.lock().unwrap() = Some(PairSession { id, pairing, transport: Some(transport), status, auto_confirm, relay_url: relay_url.to_string(), incoming });
+        let slot = if expects.is_some() { &self.0.introduced } else { &self.0.pairing };
+        *slot.lock().unwrap() = Some(PairSession { id, pairing, transport: Some(transport), status, auto_confirm, relay_url: relay_url.to_string(), incoming, expects });
         self.changed();
         let this = self.clone();
         let relay_url = relay_url.to_string();
@@ -577,9 +612,15 @@ impl Connect {
         });
     }
 
+    /// Where the session `id` is, or was: the user's pairing or an introduced one.
+    fn slot_of(&self, id: u64) -> &Mutex<Option<PairSession>> {
+        let introduced = self.0.introduced.lock().unwrap().as_ref().is_some_and(|s| s.id == id);
+        if introduced { &self.0.introduced } else { &self.0.pairing }
+    }
+
     /// Returns false when the session is over.
     fn on_pair_event(&self, id: u64, ev: TEvent) -> bool {
-        let mut guard = self.0.pairing.lock().unwrap();
+        let mut guard = self.slot_of(id).lock().unwrap();
         let Some(session) = guard.as_mut().filter(|s| s.id == id) else { return false };
         let result: Result<crate::pairing::Out, PairError> = match ev {
             TEvent::Presence(2) => Ok(session.pairing.start()),
@@ -604,6 +645,17 @@ impl Connect {
                 return false;
             }
         };
+        if out.code.is_some()
+            && let Some(expected) = &session.expects
+            && session.pairing.peer().is_none_or(|(id, _, kind)| id != expected.id || kind != expected.kind)
+        {
+            let request = expected.request.clone();
+            let session = guard.take();
+            drop(guard);
+            self.end_session(session);
+            self.intro_over(&request, Err("Another machine answered.".into()));
+            return false;
+        }
         if out.code.is_some()
             && session.auto_confirm
             && let Ok(c) = session.pairing.confirm()
@@ -654,6 +706,12 @@ impl Connect {
 
     pub fn pair_cancel(&self) {
         let session = self.0.pairing.lock().unwrap().take();
+        self.end_session(session);
+        self.changed();
+    }
+
+    /// Drops a session, telling the other side.
+    fn end_session(&self, session: Option<PairSession>) {
         if let Some(session) = session
             && let Some(t) = session.transport
         {
@@ -664,7 +722,6 @@ impl Connect {
                 drop(t);
             });
         }
-        self.changed();
     }
 
     /// Clears a finished or failed pairing from the status.
@@ -678,6 +735,10 @@ impl Connect {
     }
 
     fn pair_fail(&self, id: u64, error: &str) {
+        let introduced = self.0.introduced.lock().unwrap().take_if(|s| s.id == id);
+        if let Some(expected) = introduced.and_then(|s| s.expects) {
+            return self.intro_over(&expected.request, Err(error.into()));
+        }
         if let Some(session) = self.0.pairing.lock().unwrap().as_mut().filter(|s| s.id == id) {
             session.status = PairStatus::Failed { error: error.into() };
             session.transport = None;
@@ -686,11 +747,15 @@ impl Connect {
     }
 
     fn pair_done(&self, id: u64, paired: Paired) {
-        let (transport, relay_url) = {
-            let mut guard = self.0.pairing.lock().unwrap();
+        let (transport, relay_url, introduced) = {
+            let mut guard = self.slot_of(id).lock().unwrap();
             let Some(session) = guard.as_mut().filter(|s| s.id == id) else { return };
             session.status = PairStatus::Done { peer_name: paired.name.clone() };
-            (session.transport.take(), session.relay_url.clone())
+            let done = (session.transport.take(), session.relay_url.clone(), session.expects.take());
+            if done.2.is_some() {
+                *guard = None;
+            }
+            done
         };
         // The last confirmation needs to reach the other side before the room closes.
         self.0.rt.spawn(async move {
@@ -698,7 +763,11 @@ impl Connect {
             drop(transport);
         });
         let own = self.0.config.lock().unwrap().relay_url();
-        self.add_peer(paired, (relay_url != own).then_some(relay_url));
+        self.add_peer(paired.clone(), (relay_url != own).then_some(relay_url));
+        match introduced {
+            Some(expected) => self.intro_over(&expected.request, Ok(paired)),
+            None => self.intro_paired(&paired.peer_id),
+        }
     }
 
     /// Stores a finished pairing and connects to it (also used by LAN pairing). `relay_url`: the
@@ -716,8 +785,10 @@ impl Connect {
         if self.0.config.lock().unwrap().enabled {
             self.connect(&peer);
         }
+        self.tell_machines();
         self.changed();
     }
+
     // ---- LAN ----
 
     /// Listens and starts mDNS (when enabled); safe to call again.
@@ -854,7 +925,7 @@ impl Connect {
                 let me = Persist::me(&config, self.0.kind);
                 let pairing = Pairing::new(Side::Host, me, None);
                 let status = PairStatus::Waiting { side: "host", link: None, expires_at: None };
-                self.run_pairing(pairing, inc.transport, inc.events, status, false, &config.relay_url(), None, now_ms() + 2 * 60 * 1000, true);
+                self.run_pairing(pairing, inc.transport, inc.events, status, false, &config.relay_url(), None, now_ms() + 2 * 60 * 1000, true, None);
             }
         }
     }
@@ -883,14 +954,14 @@ impl Connect {
         let status = PairStatus::Waiting { side: "joiner", link: None, expires_at: Some(now_ms() + 2 * 60 * 1000) };
         // Show "reaching…" at once; the session starts when the connection is up.
         let placeholder = self.next_pair_id();
-        *self.0.pairing.lock().unwrap() = Some(PairSession { id: placeholder, pairing: Pairing::new(Side::Joiner, me.clone(), None), transport: None, status: status.clone(), auto_confirm: false, relay_url: String::new(), incoming: false });
+        *self.0.pairing.lock().unwrap() = Some(PairSession { id: placeholder, pairing: Pairing::new(Side::Joiner, me.clone(), None), transport: None, status: status.clone(), auto_confirm: false, relay_url: String::new(), incoming: false, expects: None });
         self.changed();
         self.0.rt.spawn(async move {
             for addr in &target.addrs {
                 if let Ok((transport, events)) = lan::dial(&this.0.rt.handle().clone(), *addr, &me.id, Want::Pair).await {
                     if this.0.pairing.lock().unwrap().as_ref().is_some_and(|s| s.id == placeholder) {
                         let relay = this.0.config.lock().unwrap().relay_url();
-                        this.run_pairing(Pairing::new(Side::Joiner, me, None), transport, events, status, false, &relay, None, now_ms() + 2 * 60 * 1000, false);
+                        this.run_pairing(Pairing::new(Side::Joiner, me, None), transport, events, status, false, &relay, None, now_ms() + 2 * 60 * 1000, false, None);
                     }
                     return;
                 }

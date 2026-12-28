@@ -818,7 +818,7 @@ impl Root {
 
         let forward = tx.clone();
         backend::app().listen_any(move |event, payload| {
-            if matches!(event, "pty://exit" | "agent://status" | "notification://action" | "mobile://request" | "mobile://changed" | "connect://changed" | "connect://peer" | "connect://message" | "teams://changed" | "teams://message" | "teams://missed" | "mcp://call" | "bg://note" | "bg://task" | "usage://report") || event.starts_with("browser://") {
+            if matches!(event, "pty://exit" | "agent://status" | "notification://action" | "mobile://request" | "mobile://changed" | "connect://changed" | "connect://peer" | "connect://message" | "connect://notice" | "teams://changed" | "teams://message" | "teams://missed" | "mcp://call" | "bg://note" | "bg://task" | "usage://report") || event.starts_with("browser://") {
                 let _ = forward.try_send(SessionEvent::Backend(event.to_string(), payload.clone()));
             }
         });
@@ -1129,6 +1129,11 @@ impl Root {
                 "mobile://changed" => self.on_mobile_changed(cx),
                 "connect://changed" => self.on_connect_changed(window, cx),
                 "connect://peer" => self.on_connect_peer(&payload, cx),
+                "connect://notice" => {
+                    use commands::{Toast, ToastKind};
+                    let kind = if payload["ok"] == true { ToastKind::Success } else { ToastKind::Error };
+                    self.push_toast(Toast::new(kind, payload["text"].as_str().unwrap_or_default().to_string()), cx);
+                }
                 "connect://message" => self.on_connect_message(&payload, window, cx),
                 "teams://changed" => self.on_teams_changed(cx),
                 "teams://message" => self.on_teams_message(&payload, cx),

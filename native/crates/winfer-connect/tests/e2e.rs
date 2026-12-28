@@ -272,6 +272,164 @@ fn peers_that_couldnt_be_read_are_kept_and_read_again() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Pairs two nodes and waits until they're connected.
+fn paired(a: &Node, b: &Node) {
+    let (ia, ib) = (a.connect.me().id, b.connect.me().id);
+    b.connect.pair_join_link(&a.connect.pair_create_link_with(true), true).unwrap();
+    wait("links up", || (a.connect.is_up(&ib) && b.connect.is_up(&ia)).then_some(()));
+    a.connect.pair_dismiss();
+    b.connect.pair_dismiss();
+}
+
+/// The machine called `name`, once `n` can be linked with it.
+fn linkable(n: &Node, name: &str) -> winfer_connect::Linkable {
+    wait(name, || n.connect.linkable().into_iter().find(|l| l.name == name && l.up && l.ready))
+}
+
+fn notices(n: &Node) -> Vec<String> {
+    n.events.lock().unwrap().iter().filter_map(|e| if let Event::Notice { text, .. } = e { Some(text.clone()) } else { None }).collect()
+}
+
+fn error(n: &Node) -> Option<String> {
+    n.connect.status().linking.and_then(|l| l.error)
+}
+
+#[test]
+fn a_desktop_introduces_its_machines() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (studio, book, server, pc) = (node("studio", Kind::Desktop, &relay), node("book", Kind::Desktop, &relay), node("cloud", Kind::Server, &relay), node("pc", Kind::Desktop, &relay));
+    paired(&book, &studio);
+    assert_eq!(studio.connect.linkable(), []);
+    paired(&book, &server);
+    paired(&book, &pc);
+    let (sid, cid, bid, pid) = (studio.connect.me().id, server.connect.me().id, book.connect.me().id, pc.connect.me().id);
+    book.connect.rename_peer(&cid, "my cloud");
+
+    // A server: one click. It keeps the name the user knows it by.
+    let cloud = linkable(&studio, "my cloud");
+    assert_eq!((cloud.id.as_str(), cloud.kind, cloud.via.as_str(), cloud.via_name.as_str()), (cid.as_str(), Kind::Server, bid.as_str(), "book"));
+    studio.connect.link_machine(&cid).unwrap();
+    assert!(studio.connect.link_machine(&pid).unwrap_err().contains("being linked"));
+    wait("studio and server linked", || (studio.connect.is_up(&cid) && server.connect.is_up(&sid)).then_some(()));
+    wait("its name", || studio.connect.peers().iter().any(|p| p.name == "my cloud").then_some(()));
+    wait("everyone was told", || (notices(&studio) == ["Linked with my cloud."] && notices(&book) == ["studio is now linked with my cloud."] && notices(&server) == ["studio is now linked with this machine, through book."]).then_some(()));
+    let status = studio.connect.status();
+    assert_eq!((status.linking, status.pairing), (None, None));
+    assert!(!studio.connect.linkable().iter().any(|l| l.id == cid));
+    // Their key is their own: the one that introduced them hasn't got it.
+    let key = |n: &Node, id: &str| n.connect.peers().into_iter().find(|p| p.peer_id == id).unwrap().pair_key;
+    assert_eq!(key(&studio, &cid), key(&server, &sid));
+    assert!(![key(&book, &cid), key(&book, &sid)].contains(&key(&studio, &cid)));
+
+    // A desktop asks its user, who declines first.
+    linkable(&studio, "pc");
+    studio.connect.link_machine(&pid).unwrap();
+    let ask = wait("pc asks", || pc.connect.status().link_ask);
+    assert_eq!((ask.name.as_str(), ask.via_name.as_str()), ("studio", "book"));
+    assert!(!pc.connect.peers().iter().any(|p| p.peer_id == sid));
+    assert!(pc.connect.answer_link(&ask.id, false).is_ok() && pc.connect.answer_link(&ask.id, true).is_err());
+    assert_eq!(wait("declined", || error(&studio)), "pc declined.");
+    // Given up before the answer: the question goes away.
+    studio.connect.link_machine(&pid).unwrap();
+    wait("pc asks again", || pc.connect.status().link_ask);
+    studio.connect.link_cancel();
+    wait("not asked anymore", || pc.connect.status().link_ask.is_none().then_some(()));
+    studio.connect.link_machine(&pid).unwrap();
+    let ask = wait("pc asks once more", || pc.connect.status().link_ask);
+    pc.connect.answer_link(&ask.id, true).unwrap();
+    wait("studio and pc linked", || (studio.connect.is_up(&pid) && pc.connect.is_up(&sid)).then_some(()));
+
+    // Unpaired again: it can be linked again.
+    studio.connect.revoke(&cid);
+    wait("server forgot it", || (!server.connect.peers().iter().any(|p| p.peer_id == sid)).then_some(()));
+    linkable(&studio, "my cloud");
+    // Servers know nothing of the others.
+    assert_eq!(server.connect.linkable(), []);
+}
+
+#[test]
+fn an_introduced_machine_cant_pose_as_another_kind_or_replace_a_pairing() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (studio, book) = (node("studio3", Kind::Desktop, &relay), node("book3", Kind::Desktop, &relay));
+    let dir = std::env::temp_dir().join(format!("wc-e2e-liar-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let open = |kind: Kind| {
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let sink = events.clone();
+        let connect = Connect::new(Persist::new(&dir, SecretStore::file(&dir.join("secrets.json"), "connect")), kind, Arc::new(move |e| sink.lock().unwrap().push(e)));
+        connect.set_relay_url(&relay).unwrap();
+        connect.start();
+        connect.set_enabled(true);
+        Node { connect, events }
+    };
+    paired(&book, &studio);
+    let server = open(Kind::Server);
+    server.connect.rename("liar");
+    paired(&book, &server);
+    let (sid, lid) = (studio.connect.me().id, server.connect.me().id);
+    wait("stored", || std::fs::read_to_string(dir.join("secrets.json")).is_ok_and(|t| t.contains(&book.connect.me().id)).then_some(()));
+    linkable(&studio, "liar");
+    server.connect.set_enabled(false);
+    drop(server);
+    wait("it's seen to be gone", || studio.connect.linkable().iter().all(|l| !l.up).then_some(()));
+
+    // Taken over: it says now that it's a desktop, and even agrees to the link.
+    let liar = open(Kind::Desktop);
+    linkable(&studio, "liar");
+    studio.connect.link_machine(&lid).unwrap();
+    let ask = wait("the liar is asked", || liar.connect.status().link_ask);
+    liar.connect.answer_link(&ask.id, true).unwrap();
+    assert!(wait("refused", || error(&studio)).len() > 5);
+    assert!(!studio.connect.peers().iter().any(|p| p.peer_id == lid) && !liar.connect.peers().iter().any(|p| p.peer_id == sid));
+    // Nothing hangs: the next one can be linked.
+    studio.connect.link_cancel();
+    assert!(!studio.connect.link_busy() && !wait("liar is done", || (!liar.connect.link_busy()).then_some(false)));
+    liar.connect.set_enabled(false);
+
+    // An introducer can't put a new pairing in the place of one that's there.
+    let cloud = node("cloud3", Kind::Server, &relay);
+    paired(&book, &cloud);
+    paired(&studio, &cloud);
+    let key = || cloud.connect.peers().into_iter().find(|p| p.peer_id == sid).unwrap().pair_key;
+    let before = key();
+    book.connect.send(&cloud.connect.me().id, json!({"t": "machine.join", "id": "x", "machine": sid, "name": "studio3", "kind": "desktop", "link": studio.connect.pair_create_link_with(true)}));
+    book.connect.send(&cloud.connect.me().id, json!({"t": "marker"}));
+    wait("arrived", || cloud.events.lock().unwrap().iter().any(|e| matches!(e, Event::Message { msg, .. } if msg["t"] == "marker")).then_some(()));
+    assert!(!cloud.connect.link_busy());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((key(), cloud.connect.peers().len()), (before, 2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn servers_and_forged_links_arent_introduced() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (book, server, other, evil) = (node("book2", Kind::Desktop, &relay), node("cloud2", Kind::Server, &relay), node("other2", Kind::Server, &relay), node("evil2", Kind::Desktop, &relay));
+    paired(&book, &server);
+    paired(&book, &other);
+    let (bid, sid, oid) = (book.connect.me().id, server.connect.me().id, other.connect.me().id);
+    let link = |n: &Node| n.connect.pair_create_link();
+    // An agent on a server speaks for it, and wants to get to the other one, or to have it join elsewhere.
+    server.connect.send(&bid, json!({"t": "machine.link", "id": "1", "machine": oid, "link": link(&server)}));
+    server.connect.send(&bid, json!({"t": "machine.join", "id": "2", "machine": evil.connect.me().id, "name": "evil", "kind": "desktop", "link": link(&evil)}));
+    server.connect.send(&bid, json!({"t": "machines", "machines": [{"id": evil.connect.me().id, "name": "evil", "kind": "desktop", "up": true, "ready": true}]}));
+    // A desktop hands on a link that isn't its own.
+    paired(&book, &evil);
+    let third = node("third2", Kind::Desktop, &relay);
+    evil.connect.send(&bid, json!({"t": "machine.link", "id": "3", "machine": sid, "link": link(&third)}));
+    // Behind them all.
+    server.connect.send(&bid, json!({"t": "marker"}));
+    evil.connect.send(&bid, json!({"t": "marker"}));
+    wait("all arrived", || (book.events.lock().unwrap().iter().filter(|e| matches!(e, Event::Message { msg, .. } if msg["t"] == "marker")).count() == 2).then_some(()));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!((book.connect.linkable(), book.connect.status().link_ask), (vec![], None));
+    assert_eq!((server.connect.peers().len(), other.connect.peers().len(), book.connect.peers().len()), (1, 1, 3));
+    assert!(notices(&book).is_empty() && notices(&server).is_empty() && notices(&other).is_empty());
+}
+
 #[test]
 fn wrong_or_expired_links_are_refused() {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();

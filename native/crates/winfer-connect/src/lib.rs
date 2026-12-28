@@ -15,4 +15,4 @@ pub mod tls;
 pub mod transport;
 pub mod wire;
 
-pub use manager::{Connect, Event, PairStatus, PeerView, Status};
+pub use manager::{Connect, Event, LinkAsk, Linkable, Linking, PairStatus, PeerView, Status};

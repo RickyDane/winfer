@@ -10,7 +10,7 @@ use super::settings_system::{Look, button, result_banner};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use winfer_connect::pairing::Kind;
-use winfer_connect::{PairStatus, PeerView, Status};
+use winfer_connect::{LinkAsk, Linkable, PairStatus, PeerView, Status};
 
 #[derive(Default)]
 pub(super) struct ConnectPage {
@@ -26,6 +26,10 @@ pub(super) struct ConnectPage {
     server: Option<bool>,
     /// The machine shown on the right: a peer id, `ME` or `PAIR`; None picks one.
     pub selected: Option<String>,
+    /// "Link all": the machines (id, name) still to be linked, one after another.
+    link_queue: Vec<(String, String)>,
+    /// The question about linking last shown (its id).
+    asked: Option<String>,
 }
 
 /// The relay's installer and the published image (native/crates/winferd).
@@ -90,10 +94,99 @@ impl Root {
                 });
             }
         }
+        if let Some(connect) = crate::connect::get() {
+            let status = connect.status();
+            self.linking_changed(connect, &status, cx);
+            self.ask_link(status.link_ask, window, cx);
+        }
         let s = self.state.read(cx);
         if s.settings_open && s.settings_page == "connect" {
             cx.notify();
         }
+    }
+
+    /// Says why a link failed, and goes on with the next one of "Link all".
+    fn linking_changed(&mut self, connect: &winfer_connect::Connect, status: &Status, #[cfg_attr(not(debug_assertions), allow(unused_variables))] cx: &mut Context<Self>) {
+        if let Some(l) = &status.linking {
+            if let Some(e) = &l.error {
+                self.link_failed(&l.name, e, cx);
+                // Comes back here once it's cleared.
+                connect.link_cancel();
+            }
+            return;
+        }
+        // While another machine links with this one, the next `connect://changed` goes on.
+        while !self.connect_page.link_queue.is_empty() && !connect.link_busy() {
+            let (id, name) = self.connect_page.link_queue.remove(0);
+            if let Err(e) = connect.link_machine(&id) {
+                self.link_failed(&name, &e, cx);
+            }
+        }
+        // Development aid: open this page once there are machines to link, and link with all of them
+        // eight seconds later (`WINFER_NATIVE_CONNECT_LINK=1`).
+        #[cfg(debug_assertions)]
+        if std::env::var_os("WINFER_NATIVE_CONNECT_LINK").is_some() && self.connect_page.asked.is_none() && status.linkable.iter().any(|l| l.up && l.ready) {
+            self.connect_page.asked = Some(String::new());
+            self.update_state(cx, |s| (s.settings_open, s.settings_page) = (true, "connect".into()));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(8)).await;
+                let all = crate::connect::get().map(|c| c.linkable()).unwrap_or_default().into_iter().filter(|l| l.up && l.ready).collect();
+                let _ = this.update(cx, |this, cx| this.link_machines(all, cx));
+            })
+            .detach();
+        }
+    }
+
+    /// On the page, with what failed before; elsewhere in the app as a toast, too.
+    fn link_failed(&mut self, name: &str, why: &str, cx: &mut Context<Self>) {
+        let failed = format!("Couldn't link with {name}: {why}");
+        self.connect_page.result = Some(Err(match self.connect_page.result.take() {
+            Some(Err(before)) => format!("{before}\n{failed}"),
+            _ => failed,
+        }));
+        let s = self.state.read(cx);
+        if !(s.settings_open && s.settings_page == "connect") {
+            self.toast_err(format!("Couldn't link with {name}"), why, cx);
+        }
+    }
+
+    /// Another machine wants to be linked with this one, through one both are paired with.
+    fn ask_link(&mut self, ask: Option<LinkAsk>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ask) = ask.filter(|a| self.connect_page.asked.as_ref() != Some(&a.id)) else { return };
+        self.connect_page.asked = Some(ask.id.clone());
+        let title = format!("Link this machine with {}?", ask.name);
+        if !status::window_focused() {
+            let notification = serde_json::json!({ "paneId": "connect:pair", "title": format!("{} wants to link with this machine", ask.name), "body": format!("Asked through {}. Answer in winfer.", ask.via_name), "kind": "info" });
+            backend::background(move || {
+                if let Ok(n) = serde_json::from_value(notification) {
+                    let _ = winfer_backend::notify::notify_action(backend::app().clone(), n);
+                }
+            });
+        }
+        let detail = format!("{} asks for it through {}, which is paired with both. Linked machines have full control of each other: files, terminals and agents.", ask.name, ask.via_name);
+        let answer = window.prompt(PromptLevel::Info, &title, Some(&detail), &[PromptButton::Ok("Link".into()), PromptButton::Cancel("Don't link".into())], cx);
+        cx.spawn(async move |this, cx| {
+            let yes = answer.await == Ok(0);
+            let result = crate::connect::get().map_or(Ok(()), |c| c.answer_link(&ask.id, yes));
+            if yes && let Err(e) = result {
+                let _ = this.update(cx, |this, cx| this.toast_err(format!("Couldn't link with {}", ask.name), e, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Links with `machines`, one after another: those that don't have to be asked first.
+    fn link_machines(&mut self, mut machines: Vec<Linkable>, cx: &mut Context<Self>) {
+        let Some(connect) = crate::connect::get() else { return };
+        machines.sort_by_key(|l| l.kind != Kind::Server);
+        self.connect_page.result = None;
+        self.connect_page.link_queue = machines.iter().skip(1).map(|l| (l.id.clone(), l.name.clone())).collect();
+        if let Some(first) = machines.first()
+            && let Err(e) = connect.link_machine(&first.id)
+        {
+            self.link_failed(&first.name, &e, cx);
+        }
+        cx.notify();
     }
 
     /// A click on a Connect notification; false when it isn't one.
@@ -297,9 +390,11 @@ impl Root {
             col = col.child(div().px(SP_4).py(SP_3).text_size(T_XS).text_color(c.subtle).child(if status.unread.is_some() { "Not read yet." } else { "None yet." }));
         }
         let busy = status.pairing.as_ref().is_some_and(|p| !matches!(p, PairStatus::Done { .. } | PairStatus::Failed { .. }));
-        if !status.nearby.is_empty() {
+        // Those another machine can introduce are in its list, without a code to compare.
+        let nearby: Vec<_> = status.nearby.iter().filter(|n| !status.linkable.iter().any(|l| l.id == n.id && l.up && l.ready)).collect();
+        if !nearby.is_empty() {
             col = col.child(group("ON THIS NETWORK".into()));
-            for n in status.nearby.iter() {
+            for n in nearby {
                 let id = n.id.clone();
                 let icon = mx::machine_icon(None, &n.name, n.kind == Kind::Server);
                 col = col.child(div().flex().items_center().gap(SP_5).px(SP_4).py(px(7.0))
@@ -319,6 +414,7 @@ impl Root {
                     }))));
             }
         }
+        col = col.children(self.linkable_list(status, c, cx));
         let on = sel == PAIR;
         col.child(div().id("connect-pair-item").mt(SP_5).flex().items_center().gap(SP_4).h(px(36.0)).px(SP_5).rounded(R_MD).border_1().border_dashed().cursor_pointer()
             .border_color(if on { alpha(c.accent, 0.6) } else { c.border_strong }).text_size(T_SM).text_color(if on { c.fg } else { c.muted })
@@ -329,6 +425,66 @@ impl Root {
                 this.connect_page.selected = Some(PAIR.into());
                 cx.notify();
             })))
+    }
+
+    /// The machines that paired ones know and this one doesn't, each to be linked with a click.
+    fn linkable_list(&self, status: &Status, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
+        let linking = status.linking.as_ref().filter(|l| l.error.is_none());
+        let mut all = status.linkable.clone();
+        // The machine between them went away: it may still work, and can be cancelled.
+        if let Some(l) = linking.filter(|l| !all.iter().any(|a| a.id == l.id)) {
+            all.push(Linkable { id: l.id.clone(), name: l.name.clone(), kind: l.kind, via: String::new(), via_name: "The other machine".into(), up: true, ready: true });
+        }
+        if all.is_empty() {
+            return None;
+        }
+        let ready: Vec<Linkable> = status.linkable.iter().filter(|l| l.up && l.ready).cloned().collect();
+        let link_all = (ready.len() > 1 && linking.is_none()).then(|| {
+            div().id("connect-link-all").flex_shrink_0().cursor_pointer().text_size(T_XS).text_color(c.muted).hover(move |d| d.text_color(c.fg)).child("Link all")
+                .on_click(cx.listener(move |this, _, _, cx| this.link_machines(ready.clone(), cx)))
+        });
+        let mut list = div().flex().flex_col()
+            .child(div().flex().items_center().justify_between().px(SP_4).pt(px(14.0)).pb(SP_3)
+                .child(div().text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("ON YOUR OTHER MACHINES"))
+                .children(link_all));
+        for l in &all {
+            let now = linking.is_some_and(|n| n.id == l.id);
+            let (sub, tip) = match (now, l.up, l.ready) {
+                (true, ..) if l.kind == Kind::Desktop => ("Waiting for an answer there".to_string(), format!("{} asks whether to link with this machine.", l.name)),
+                (true, ..) => ("Linking…".into(), format!("{} introduces the two machines.", l.via_name)),
+                (_, false, _) => (format!("Offline · via {}", l.via_name), format!("{} can be linked once it's online.", l.name)),
+                (_, _, false) => ("Needs a newer winfer".into(), format!("Update winfer on {} to link it. Until then, pair it with a link.", l.name)),
+                _ => (format!("Via {}", l.via_name), format!("Connected to {}, which introduces the two machines.", l.via_name)),
+            };
+            let icon = mx::machine_icon(None, &l.name, l.kind == Kind::Server);
+            let can = l.up && l.ready && linking.is_none();
+            let (id, machine) = (SharedString::from(format!("connect-link-{}", l.id)), l.clone());
+            let action = if now {
+                button(c, id, None, "Cancel", Look::Plain, true).on_click(cx.listener(|this, _, _, cx| {
+                    this.connect_page.link_queue.clear();
+                    if let Some(connect) = crate::connect::get() {
+                        connect.link_cancel();
+                    }
+                    cx.notify();
+                }))
+            } else {
+                button(c, id, None, "Link", Look::Plain, can).on_click(cx.listener(move |this, _, _, cx| {
+                    if can {
+                        this.link_machines(vec![machine.clone()], cx);
+                    }
+                }))
+            };
+            list = list.child(div().id(SharedString::from(format!("connect-linkable-{}", l.id))).flex().items_center().gap(SP_5).px(SP_4).py(px(7.0))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .child(mx::device_tile(c, icon, None, 32.0).border_dashed())
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
+                    .child(div().truncate().text_size(T_SM).text_color(c.fg).child(l.name.clone()))
+                    .child(div().flex().items_center().gap(SP_2).min_w_0().text_size(T_XS).text_color(c.subtle)
+                        .when(now, |d| d.child(super::updates_ui::spinning_icon(IconName::LoaderCircle, 11.0, Some(c.warning), "connect-link-spin")))
+                        .child(div().truncate().child(sub))))
+                .child(action.h(H_BTN_SM)));
+        }
+        Some(list)
     }
 
     /// A paired machine: what it is, how it's doing, its sessions, its link and its settings.

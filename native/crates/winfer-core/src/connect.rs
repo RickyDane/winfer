@@ -76,6 +76,12 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
                 unsubscribe(&peer);
                 app.emit("connect://peer", json!({"peer": peer, "up": false}))
             }
+            Event::Notice { ok, text } => {
+                if server {
+                    eprintln!("{text}");
+                }
+                app.emit("connect://notice", json!({"ok": ok, "text": text}))
+            }
             Event::Message { peer, msg } if crate::connect_devices::intercept(&peer, &msg) => Ok(()),
             Event::Message { peer, msg } if crate::connect_files::intercept(&peer, &msg) => Ok(()),
             Event::Message { peer, msg } if msg["t"] == "browser.call" => {
@@ -99,10 +105,20 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
                     eprintln!("[connect] join: {e}");
                 }
             }
-            // Development aid: make a pair link and leave it in a file for another instance.
+            // Development aid: make a pair link and leave it in a file for another instance, and the
+            // next one once that has paired.
             #[cfg(debug_assertions)]
             if let Ok(path) = std::env::var("WINFER_NATIVE_CONNECT_LINK_FILE") {
-                let _ = std::fs::write(path, connect.pair_create_link());
+                let c = connect.clone();
+                let _ = std::fs::write(&path, c.pair_create_link());
+                std::thread::spawn(move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        if matches!(c.status().pairing, Some(winfer_connect::PairStatus::Done { .. })) {
+                            let _ = std::fs::write(&path, c.pair_create_link());
+                        }
+                    }
+                });
             }
             // Development aid: confirm every pairing code by itself.
             #[cfg(debug_assertions)]

@@ -85,6 +85,26 @@ either px {reason}                                    cancel
 - **LAN pairing:** the joiner dials the host's LAN port and opens with `lan {want: "pair"}`; the host shows an incoming
   request. Only when discoverable and not already pairing (else `px`). 2 min limit.
 
+### Linking through another machine
+
+Two machines paired with the same desktop pair without a code: that desktop (M) passes a one-time pair link on
+(`winfer-connect/src/manager/intro.rs`). These messages go through the channels both have with M.
+
+| message | from → to | |
+|---|---|---|
+| `machines` | all | `machines [{id, name, kind, up, ready}]`: the others the sender is paired with. Only a desktop lists any, and only to desktops; a server's is empty and says that it knows introductions, which `ready` passes on |
+| `machines.get` | all | on every link up: send `machines` again |
+| `machine.link` | S → M | `id`, `machine` (V), `link`: S's own pair link (5 min) |
+| `machine.join` | M → V | `id`, `machine` (S), `name`, `kind`, `link`: a server joins by itself, a desktop asks its user |
+| `machine.linked` | V → M → S | `id`, `ok`, `error?` |
+| `machine.unlink` | S → M → V | `id`: S doesn't wait anymore |
+
+The pairing is the one over a link above, confirmed by both sides themselves; each also checks that the other claims the
+instance id and the kind M named, so a server can't come out as a desktop. M is trusted: it learns no `pairKey` by passing
+the link on, but as it has the link's key, a hostile M could pair in the other's place (it controls both already). V
+doesn't replace a pairing it has. M refuses requests from servers (agents have a shell
+there) and links that aren't the requester's own; V joins only for a desktop it's paired with.
+
 ## Relay (`relay/`)
 
 `GET /r/<room>?role=peer&inst=<instanceId>&auth=<token>` (WebSocket). Peer rooms hold two instances; a reconnecting
