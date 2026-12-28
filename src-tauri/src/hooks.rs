@@ -45,6 +45,8 @@ struct StatusEvent {
     /// The agent's session id, when the event names it (Claude Code's and OpenCode's
     /// `session_id`, Codex's `thread-id`); winfer resumes it after a restart.
     session: Option<String>,
+    /// Why Claude Code's session began (`SessionStart`): startup, resume, clear, compact or fork.
+    source: Option<String>,
     /// The agent's final reply of the turn, on "done" events that carry it.
     reply: Option<String>,
 }
@@ -447,6 +449,7 @@ fn serve(
                             status,
                             message,
                             session,
+                            source: field("source").filter(|_| event == "SessionStart"),
                             reply,
                         });
                     }

@@ -23,6 +23,9 @@ pub struct AgentRequest {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<RequestOption>>,
+    /// The server it wants to order or set up (`cloud::setup::Setup`): a yes has to name it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<serde_json::Value>,
 }
 
 // Permission prompts across CLIs: Claude ("Do you want to proceed? ❯ 1. Yes"), Codex
@@ -133,7 +136,7 @@ pub fn describe_request(screen: &str, hook_message: Option<&str>) -> AgentReques
     let options = picker.map(|(options, _)| {
         options.into_iter().map(|o| RequestOption { n: o.n, label: chars(&o.label, 120), detail: o.detail.map(|d| chars(&d, 160)) }).collect()
     });
-    AgentRequest { kind, text, options }
+    AgentRequest { kind, text, options, order: None }
 }
 
 #[cfg(test)]

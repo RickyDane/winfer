@@ -14,6 +14,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use winfer_core::cloud::api::Provider;
@@ -34,6 +35,42 @@ thread_local! {
     static SETUPS: RefCell<Option<Setups>> = const { RefCell::new(None) };
     /// Bumped with every change, so that rows showing one are measured again.
     static REVISION: Cell<u64> = const { Cell::new(0) };
+    /// What chats on paired machines ask now, by machine and pane there: the machine that runs the
+    /// chat orders, but the user may be at this one.
+    static ELSEWHERE: RefCell<HashMap<(String, String), Setup>> = RefCell::new(HashMap::new());
+}
+
+/// `pane` on `peer` asks about `setup` now (None: about nothing). True if that's new.
+pub(super) fn asks_there(peer: &str, pane: &str, setup: Option<&Setup>) -> bool {
+    let key = (peer.to_string(), pane.to_string());
+    ELSEWHERE.with(|e| {
+        let mut e = e.borrow_mut();
+        if e.get(&key) == setup {
+            return false;
+        }
+        match setup {
+            Some(s) => e.insert(key, s.clone()),
+            None => e.remove(&key),
+        };
+        true
+    })
+}
+
+/// `peer`'s panes are these now: what closed ones asked is gone.
+pub(super) fn panes_there(peer: &str, panes: &[&str]) {
+    ELSEWHERE.with(|e| e.borrow_mut().retain(|(p, pane), _| p != peer || panes.contains(&pane.as_str())));
+}
+
+/// The machine and the pane there that ask about the setup `id`.
+pub(super) fn asked_by(id: &str) -> Option<(String, String)> {
+    ELSEWHERE.with(|e| e.borrow().iter().find(|(_, s)| s.id == id).map(|(at, _)| at.clone()))
+}
+
+/// The card of what `pane` on `peer` asks, for its chat shown here.
+pub(crate) fn there(env: &Env, peer: &str, pane: &str) -> Option<AnyElement> {
+    let setup = ELSEWHERE.with(|e| e.borrow().get(&(peer.to_string(), pane.to_string())).cloned())?;
+    let key = format!("there-{}", setup.id);
+    Some(row(env, &key, vec![setup]))
 }
 
 fn file() -> PathBuf {
@@ -503,6 +540,24 @@ mod tests {
         assert_eq!(login_of("Git: github.com.evil.org as ann").0, "git");
         // What it doesn't know is shown as it is.
         assert_eq!(login_of("Other: x"), ("", "Other: x"));
+    }
+
+    #[test]
+    fn an_order_asked_elsewhere_is_found_until_its_answered() {
+        use super::{Provider, Setups, asked_by, asks_there, panes_there};
+        let mut all = Setups::default();
+        let id = all.add(Provider::Vultr, "box", Default::default(), vec![], false, Some("p1".into()), 1);
+        // As the other machine sends it.
+        let sent = serde_json::json!({"id": "p1", "status": "needs-input", "request": {"kind": "approval", "text": "Order?", "order": all.get(&id)}});
+        let pane = super::super::connect_ui::RemotePane::parse(&sent).unwrap();
+        assert!(asks_there("mac", "p1", pane.order.as_ref()) && !asks_there("mac", "p1", pane.order.as_ref()));
+        assert_eq!(asked_by(&id), Some(("mac".into(), "p1".into())));
+        panes_there("other", &[]);
+        assert!(asked_by(&id).is_some());
+        assert!(asks_there("mac", "p1", None) && asked_by(&id).is_none());
+        asks_there("mac", "p1", pane.order.as_ref());
+        panes_there("mac", &["p2"]);
+        assert!(asked_by(&id).is_none(), "its pane closed");
     }
 
     #[test]

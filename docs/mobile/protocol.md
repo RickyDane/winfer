@@ -55,7 +55,7 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 | `thread.get` | `paneId`, `limit?` (default 200) | `thread` |
 | `send` | `paneId`, `text`, `files?` (`{key, name}[]`: files sent with `upload` first; the machine adds them to the text as `@"path"` mentions; one that didn't arrive fails the message) | `ack` |
 | `upload` | `paneId` or `workspaceId` (routes it; ignored), `key` (32 hex chars, one per file), `name` (only its last component is kept, cleaned), `offset`, `size` (≤ 100 MiB), `data` (standard base64, ≤ 384 KiB decoded so a frame stays under 1 MiB), `last` | `ack` + `received`. Chunks go in order; offset 0 starts the file over. Saved to `<user cache>/winfer/uploads/<key>/<name>` (only this user may read it) (removed after 3 days). Machines from before this answer `unknown request upload` (or "That agent is gone.") |
-| `approve` / `decline` / `interrupt` | `paneId` | `ack` |
+| `approve` / `decline` / `interrupt` | `paneId`, `order?` (the id of `request.order`, a server the chat wants to order: `approve` is refused without it) | `ack` |
 | `choose` | `paneId`, `option` (an option's `n`), `text?` (answer for a "Type something" row) | `ack` |
 | `config.get` | `paneId` | `config` (`models: {id, name, detail?, efforts[]}[]`; empty unless the pane is a winfer code chat) |
 | `models.get` | `provider` (an id from `providers`) | `models` (`provider`, `models: {id, name, detail?, efforts[]}[]`, `defaultModel?`, `defaultEffort?`, `defaultEfforts?`) |

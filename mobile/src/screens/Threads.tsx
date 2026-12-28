@@ -31,7 +31,7 @@ export function ThreadRow({ it, client, q = "", acts = true, dim }: { it: Thread
   const req = (t: "approve" | "decline" | "interrupt" | "pane.archive") => {
     if (!pane) return;
     haptic(t === "approve" ? [10, 30, 10] : 8);
-    void client.request(t === "pane.archive" ? { t, paneId: pane.id } : { t, paneId: pane.id }).catch(() => {});
+    void client.request(t === "approve" || t === "decline" ? { t, paneId: pane.id, order: pane.request?.order?.id } : { t, paneId: pane.id }).catch(() => {});
   };
   const left: Act =
     it.ask === "approval"

@@ -114,7 +114,11 @@ A peer is a mobile device `connect:<peerId>` to the host's mobile bridge, so eve
 [docs/mobile/protocol.md](../mobile/protocol.md) works: `panes.get`, `thread.get`, `send`, `approve`, `decline`,
 `interrupt`, `choose`, `config.get`, `models.get`, `pane.set`, `pane.new`, `pane.archive`, `pane.close`, `usage.get`, with the same
 replies. A peer that sent `panes.get` gets the `panes`/`status` pushes the phones get. Panes that are themselves
-other machines' (remote tiles) are left out. `connect.presence {active: true}` tells the other side the user is at this
+other machines' (remote tiles) are left out. A chat that waits for the user to agree to a server
+(`cloud_servers`) has a `request` of kind `approval` with `order`, the setup as its card shows it;
+`approve`/`decline {paneId, order: <its id>}` answers it, and an `approve` without the id is refused. A thread's
+`order` in `threads` is the same for its orchestrator, which isn't in the pane list. Only a phone or a desktop can approve one, not a server and
+not an agent's `pane_action`. `connect.presence {active: true}` tells the other side the user is at this
 machine (sent at most every 20 s while active), so it holds back its notifications for 2 min.
 
 ### Threads

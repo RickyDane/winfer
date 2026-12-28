@@ -389,6 +389,8 @@ fn reply_wait(call: &Call) -> Duration {
             APPROVE_WAIT + Duration::from_secs(secs.clamp(1.0, 1800.0) as u64)
         }
         "fill_secret_in_browser" => APPROVE_WAIT,
+        // The user is asked first, like with `ask_user`.
+        "cloud_servers" if matches!(call.args["action"].as_str(), Some("create" | "set_up" | "delete")) => ASK_WAIT,
         _ => Duration::from_secs(300),
     }
 }
@@ -955,6 +957,8 @@ mod browser_gate_tests {
         assert_eq!(wait("run_with_secrets", json!({})), approve + 120);
         assert_eq!(wait("run_with_secrets", json!({ "timeout_sec": 99999 })), approve + 1800);
         assert_eq!(wait("list_panes", json!({})), 300);
+        assert_eq!(wait("cloud_servers", json!({ "action": "create" })), ASK_WAIT.as_secs());
+        assert_eq!(wait("cloud_servers", json!({ "action": "list" })), 300);
         // Agents' own limits on a tool call are set to a little over an `ask_user`'s.
         assert!(approve + 1800 < ASK_WAIT.as_secs());
     }

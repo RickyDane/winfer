@@ -306,7 +306,7 @@ pub fn request(state: &CodeState, answered: usize) -> Option<AgentRequest> {
         let detail = a.detail.trim();
         let head = format!("Allow {}?\n{}", if a.tool.is_empty() { "this" } else { &a.tool }, a.title);
         let text = if detail.is_empty() || detail == a.title { head } else { format!("{head}\n\n{}", detail.chars().take(600).collect::<String>()) };
-        return Some(AgentRequest { kind: "approval", text, options: None });
+        return Some(AgentRequest { kind: "approval", text, options: None, order: None });
     }
     let total = a.questions.len();
     let q = &a.questions[answered.min(total - 1)];
@@ -320,7 +320,7 @@ pub fn request(state: &CodeState, answered: usize) -> Option<AgentRequest> {
     let multi = if q.multi { "\n(Several apply? Type them, comma-separated.)" } else { "" };
     let mut options: Vec<RequestOption> = q.options.iter().enumerate().map(|(i, o)| RequestOption { n: i + 1, label: o.label.clone(), detail: (!o.description.is_empty()).then(|| o.description.clone()) }).collect();
     options.push(RequestOption { n: options.len() + 1, label: "Type something".into(), detail: None });
-    Some(AgentRequest { kind: "question", text: format!("{head}{}{multi}", q.question), options: Some(options) })
+    Some(AgentRequest { kind: "question", text: format!("{head}{}{multi}", q.question), options: Some(options), order: None })
 }
 
 /// The answer a phone's pick stands for: option `n` of the current question, or typed text on the

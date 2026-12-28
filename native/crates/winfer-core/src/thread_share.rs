@@ -45,6 +45,9 @@ pub struct SharedThread {
     pub workspace_id: String,
     /// When it last changed, in seconds since the epoch (0: not known).
     pub updated: u64,
+    /// The server its orchestrator (`main`, which isn't in the pane list) wants to order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<crate::cloud::setup::Setup>,
 }
 
 impl SharedThread {

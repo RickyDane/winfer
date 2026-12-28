@@ -838,6 +838,8 @@ impl Root {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let tick = this.update_in(cx, |this, window, cx| {
                     this.tick_connect(window, cx);
+                    #[cfg(debug_assertions)]
+                    this.dev_order(window, cx);
                     this.tick_voice(cx);
                 });
                 if tick.is_err() {
@@ -875,6 +877,7 @@ impl Root {
                     this.tick_proactive(cx);
                     this.tick_spoken(cx);
                     this.expire_questions(cx);
+                    this.expire_orders(cx);
                     this.tick_phone_panel(cx);
                 }).is_err() {
                     break;
@@ -1083,6 +1086,9 @@ impl Root {
             SessionEvent::Setup { pane_id, setup } => self.on_setup_event(pane_id, setup, cx),
             SessionEvent::SetupClearedWorktree { pane_id, cwd } => self.on_setup_cleared_worktree(pane_id, cwd, cx),
             SessionEvent::Spawned { pane_id, busy, task } => {
+                if busy {
+                    winfer_core::status::starts_with_prompt(&pane_id);
+                }
                 let status = if busy { AgentStatus::Working } else { AgentStatus::Idle };
                 if self.state.read(cx).pane(&pane_id).is_some_and(|p| p.status == AgentStatus::Idle) {
                     self.state.update(cx, |s, cx| {

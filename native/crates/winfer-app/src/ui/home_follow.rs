@@ -209,7 +209,7 @@ impl Follows {
     /// One tick: what to tell the conductor and the threads. `machine` names a peer.
     pub fn tick(&mut self, mirrors: &HashMap<String, Mirror>, tasks: &[HomeTask], machine: impl Fn(&str) -> String) -> Tick {
         self.asked.retain(|_, (_, at)| at.elapsed() < PATIENCE);
-        let panes = &mut self.panes;
+        let (panes, held, fetching) = (&mut self.panes, &mut self.held, &mut self.fetching);
         let mut started = Vec::new();
         self.starting.retain(|(s, at)| {
             let Some(mirror) = mirrors.get(&s.peer).filter(|m| m.loaded) else { return at.elapsed() < PATIENCE };
@@ -232,6 +232,13 @@ impl Follows {
             };
             if parent.is_none() && tasks.iter().any(orchestrates) {
                 return false;
+            }
+            // It works again: news of it that still waits for its thread to be free is out of date.
+            if pane.status == AgentStatus::Working
+                && let Some(queue) = parent.as_ref().and_then(|p| held.get_mut(p))
+            {
+                queue.retain(|t| !(t.peer == *peer && t.pane == *id));
+                fetching.remove(&(peer.clone(), id.clone()));
             }
             let Some(what) = watch.tick(pane.status) else { return true };
             let name = machine(peer);
@@ -392,7 +399,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn pane(id: &str, provider: &str, status: AgentStatus) -> RemotePane {
-        RemotePane { id: id.into(), title: "web".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: provider.into(), status, message: None, request_kind: None, request_text: None, reply: None, branch: None, worktree_path: None, local_only: false, head: None, parent: None, setup: None, model: None, background: Vec::new(), orchestrator: false, screen: false }
+        RemotePane { id: id.into(), title: "web".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: provider.into(), status, message: None, request_kind: None, request_text: None, reply: None, branch: None, worktree_path: None, local_only: false, head: None, parent: None, setup: None, model: None, background: Vec::new(), orchestrator: false, screen: false, order: None }
     }
 
     fn mirrors(panes: Vec<RemotePane>) -> HashMap<String, Mirror> {
@@ -422,6 +429,21 @@ mod tests {
         let mut done = pane("p2", "winfer", AgentStatus::Done);
         done.reply = Some("Updated the app".into());
         assert_eq!(ticks(&mut f, &mirrors(vec![done]), &[]), ["[winfer] mac:1 (WinferCode) finished: Updated the app."]);
+    }
+
+    #[test]
+    fn news_that_waits_goes_when_the_pane_works_again() {
+        let mut f = Follows::default();
+        f.spawning("c", "peer", "claude", None, Some("chat-1"));
+        f.answered("c", true, "Started claude as mac:1");
+        told(&mut f, &mirrors(vec![pane("p1", "claude", AgentStatus::Working)]));
+        for news in told(&mut f, &mirrors(vec![pane("p1", "claude", AgentStatus::Done)])) {
+            f.hold("chat-1", news);
+        }
+        assert_eq!(f.waiting(), ["chat-1"]);
+        assert!(told(&mut f, &mirrors(vec![pane("p1", "claude", AgentStatus::Working)])).is_empty());
+        assert!(f.waiting().is_empty(), "it isn't finished after all");
+        assert_eq!(told(&mut f, &mirrors(vec![pane("p1", "claude", AgentStatus::Done)])).len(), 1, "the real end is told");
     }
 
     #[test]

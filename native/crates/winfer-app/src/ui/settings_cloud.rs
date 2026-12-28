@@ -15,6 +15,7 @@ use super::settings_integrations::Health;
 use super::settings_kit::{banner, field, loading, note, orow, page_col, rows, sect, srow};
 use super::settings_system::{Look, button};
 use super::*;
+use crate::code::state::{CodeState, Item};
 use crate::theme::{SP_1, SP_2, SP_3, SP_4, SP_6, T_SM};
 use crate::voice::{HomePane, home_pane};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -67,7 +68,7 @@ pub(super) struct CloudUi {
     /// A dialog asks the user about one; the next one waits for that.
     asking: bool,
     /// The cards that ask the user, by setup: any number at once.
-    asks: HashMap<String, async_channel::Sender<bool>>,
+    asks: HashMap<String, Ask>,
     /// The "New server" page, and how many were opened.
     new: Option<new_server::NewServer>,
     opened: u64,
@@ -76,6 +77,28 @@ pub(super) struct CloudUi {
     /// Made-up servers are shown, for screenshots.
     #[cfg(debug_assertions)]
     demo: bool,
+}
+
+/// A question on a card, which waits for the user.
+struct Ask {
+    tx: async_channel::Sender<Said>,
+    /// The chat that shows it.
+    pane: Option<String>,
+    /// Whose question it is: an agent's call may stop waiting for the answer.
+    by: By,
+    /// For the user's phones: the question, then what it costs and which logins it's about.
+    text: String,
+    at: Instant,
+}
+
+const LATE: &str = "The user didn't answer in time. Nothing was ordered or changed.";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Said {
+    Yes,
+    No,
+    /// Nobody answered in time, or nobody waits for the answer anymore.
+    Late,
 }
 
 impl CloudUi {
@@ -248,8 +271,30 @@ enum By {
     User,
     /// The user, on the card of that setup.
     Card(String),
-    /// `chat`: its pane shows a chat, which gets a card.
-    Agent { call: String, who: String, pane: String, chat: bool },
+    /// `chat`: its pane shows a chat, which gets a card. `asker`: what waits for the answer there.
+    Agent { call: String, who: String, pane: String, chat: bool, asker: Option<Asker> },
+}
+
+/// What made a call in a chat: once it's over, nobody hears the answer anymore.
+#[derive(Clone, Debug, PartialEq)]
+struct Asker {
+    turn: Option<u64>,
+    /// The subagents that ran then, when it may have been one of them: those outlive the turn.
+    agents: Vec<String>,
+}
+
+impl Asker {
+    fn of(st: &CodeState) -> Self {
+        let turn = st.turn_started.filter(|_| st.busy);
+        // The chat itself, when its own call is open.
+        let own = st.items.iter().rev().any(|i| matches!(i, Item::Tool { name, ok: None, started, .. } if name.ends_with(TOOL) && turn.is_some_and(|t| *started >= t)));
+        let agents = if own { Vec::new() } else { st.tasks.iter().filter(|t| t.is_subagent() && t.active()).map(|t| t.ev.id.clone()).collect() };
+        Self { turn, agents }
+    }
+
+    fn waits(&self, st: &CodeState) -> bool {
+        (st.busy && self.turn.is_some() && st.turn_started == self.turn) || st.tasks.iter().any(|t| t.active() && self.agents.contains(&t.ev.id))
+    }
 }
 
 impl By {
@@ -342,7 +387,8 @@ impl Root {
         if action == "status" {
             return ToolOutcome::Done(Ok(self.cloud.status()));
         }
-        let by = By::Agent { call: call.to_string(), who: who.to_string(), pane: pane.to_string(), chat: self.has_chat(pane) };
+        let asker = self.chat(pane).map(|m| Asker::of(&m.read(cx).state));
+        let by = By::Agent { call: call.to_string(), who: who.to_string(), pane: pane.to_string(), chat: self.has_chat(pane), asker };
         if action == "list" {
             crate::backend::background(move || match cloud::get().all_servers() {
                 Ok(s) => {
@@ -396,6 +442,7 @@ impl Root {
     fn ask_server(&mut self, p: Provider, want: Want, by: By, window: &mut Window, cx: &mut Context<Self>) {
         let repos = self.git_repos(cx);
         let in_chat = matches!(by, By::Card(_) | By::Agent { chat: true, .. });
+        let began = Instant::now();
         cx.spawn_in(window, async move |this, cx| {
             while !in_chat {
                 match this.update(cx, |this, _| std::mem::replace(&mut this.cloud.asking, true)) {
@@ -442,6 +489,17 @@ impl Root {
                 Job::SetUp { name, update: true, .. } => (by.title(&format!("Update {name}?"), &format!("update {name}")), "Update"),
                 Job::SetUp { name, .. } => (by.title(&format!("Set {name} up again?"), &format!("set {name} up again")), "Set up"),
             };
+            // It may have waited long for another dialog.
+            let gone = this.update(cx, |this, cx| {
+                let gone = !this.still_asks(&by, began, cx);
+                if gone {
+                    this.cloud.asking = false;
+                }
+                gone
+            });
+            if gone.unwrap_or(true) {
+                return by.answer(false, LATE.into());
+            }
             let detail = format!("{about} winfer puts WinferOS on it and pairs it with this machine, which turns on Winfer Connect if it's off. Agents there can do anything on it.\n\n{}", logins.text());
             let asked = cx.update(|window, cx| window.prompt(PromptLevel::Warning, &title, Some(&detail), &[PromptButton::Ok(ok.into()), PromptButton::Cancel("Cancel".into())], cx));
             let yes = match asked {
@@ -453,6 +511,10 @@ impl Root {
                 cx.notify();
                 if !yes {
                     return by.answer(false, "The user didn't agree. Nothing was ordered or changed.".into());
+                }
+                if !this.still_asks(&by, began, cx) {
+                    this.toast("Nothing was ordered or changed: the agent no longer waits for that answer.", cx);
+                    return by.answer(false, LATE.into());
                 }
                 let pane = match &by {
                     By::User | By::Card(_) => None,
@@ -480,7 +542,13 @@ impl Root {
     #[allow(clippy::too_many_arguments)]
     async fn ask_in_chat(this: &WeakEntity<Self>, p: Provider, job: Job, about: String, facts: Facts, logins: Logins, by: By, cx: &mut AsyncWindowContext) {
         let names = logins.names();
+        let began = Instant::now();
         let asked = this.update(cx, |this, cx| {
+            // Stopped while the price was looked up.
+            if !this.still_asks(&by, began, cx) {
+                by.answer(false, LATE.into());
+                return None;
+            }
             let (id, agreed) = match &by {
                 By::Card(id) => {
                     // The user has seen this card; only sign-ins it didn't name need another look.
@@ -499,9 +567,21 @@ impl Root {
             server_card::change(|s| s.change(&id, |s| s.update = job.updates()));
             let (tx, answer) = async_channel::bounded(1);
             if agreed {
-                let _ = tx.try_send(true);
+                let _ = tx.try_send(Said::Yes);
             } else {
-                this.cloud.asks.insert(id.clone(), tx);
+                let question = match &job {
+                    Job::Create(_) => format!("Order the server {}?", job.name()),
+                    _ if job.updates() => format!("Update the server {}?", job.name()),
+                    _ => format!("Set the server {} up again?", job.name()),
+                };
+                let pane = server_card::read(|s| s.get(&id).and_then(|s| s.chat.clone()));
+                let agent = matches!(by, By::Agent { .. });
+                this.cloud.asks.insert(id.clone(), Ask { tx, pane: pane.clone(), by: by.clone(), text: format!("{question}\n\n{about}\n\n{}", logins.text()), at: began });
+                // The user may be at another machine or their phone, which show what a chat waits on.
+                if let Some(pane) = pane.filter(|_| agent) {
+                    status::report(&this.state, &pane, AgentStatus::NeedsInput, Some(question), cx);
+                }
+                this.mobile_home_status(cx);
                 if let By::Agent { who, pane, .. } = &by
                     && !this.chat_on_screen(pane, cx)
                 {
@@ -513,12 +593,19 @@ impl Root {
             Some((id, answer))
         });
         let Ok(Some((id, answer))) = asked else { return };
-        let yes = answer.recv().await.unwrap_or(false);
+        let said = answer.recv().await.unwrap_or(Said::No);
         let _ = this.update(cx, |this, cx| {
+            let said = if said == Said::Yes && !this.still_asks(&by, began, cx) { Said::Late } else { said };
+            if let By::Agent { pane, .. } = &by
+                && this.state.read(cx).pane(pane).is_some_and(|p| p.status == AgentStatus::NeedsInput)
+            {
+                status::report(&this.state, pane, AgentStatus::Working, None, cx);
+            }
+            this.mobile_home_status(cx);
             let marked = |text: String| format!("{text}{}", mark(&id));
-            if !yes {
+            if said != Said::Yes {
                 server_card::change(|s| s.change(&id, |s| s.state = Stage::Declined));
-                by.answer(false, marked("The user didn't agree. Nothing was ordered or changed.".into()));
+                by.answer(false, marked(if said == Said::Late { LATE.into() } else { "The user didn't agree. Nothing was ordered or changed.".into() }));
             } else {
                 let pane = server_card::read(|s| s.get(&id).and_then(|s| s.chat.clone()));
                 match this.make_server(job, logins, pane, id.clone(), cx) {
@@ -551,8 +638,83 @@ impl Root {
         s.view() == View::Workspace && s.pane(pane).is_some_and(|p| p.workspace_id == s.active_workspace_id)
     }
 
+    /// The question a chat's card waits on, for the user's other machines and phones: the setup's id
+    /// and the text. The oldest, when there are several.
+    pub(super) fn order_ask(&self, pane: &str) -> Option<(String, String)> {
+        self.cloud.asks.iter().filter(|(_, a)| a.pane.as_deref() == Some(pane)).min_by_key(|(_, a)| a.at).map(|(id, a)| (id.clone(), a.text.clone()))
+    }
+
+    /// The chats with such a question.
+    pub(super) fn order_panes(&self) -> Vec<String> {
+        let mut panes: Vec<String> = self.cloud.asks.values().filter_map(|a| a.pane.clone()).collect();
+        panes.sort();
+        panes.dedup();
+        panes
+    }
+
+    /// The user's answer, from the card or from another device. False: the question is gone.
+    pub(super) fn answer_order(&mut self, id: &str, yes: bool) -> bool {
+        let said = if yes { Said::Yes } else { Said::No };
+        self.cloud.asks.remove(id).is_some_and(|a| a.tx.try_send(said).is_ok())
+    }
+
+    /// Development aids for an order that's answered on another machine: the first chat asks for a
+    /// made-up server (`WINFER_NATIVE_CLOUD_ASK=1`), and the other machine clicks yes or no on its
+    /// card after ten seconds (`WINFER_NATIVE_CLOUD_ANSWER=yes`). Nothing is ordered.
+    #[cfg(debug_assertions)]
+    pub(super) fn dev_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        thread_local! {
+            static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        if std::env::var_os("WINFER_NATIVE_CLOUD_ASK").is_some()
+            && SEEN.get() == 0
+            && let Some(pane) = self.code_models.keys().next().cloned()
+        {
+            SEEN.set(1);
+            let facts = Facts { place: "Frankfurt".into(), size: "4 cores · 8 GB · 160 GB disk".into(), price: "$40.00".into(), os: Some("2.2-6".into()), ..Default::default() };
+            let logins = vec!["Claude: Default".to_string(), "Git: github.com as ann".into()];
+            let id = server_card::change(|s| s.add(Provider::Vultr, "made-up", facts, logins, false, Some(pane.clone()), now_ms()));
+            let (tx, answer) = async_channel::bounded(1);
+            let text = "Order the server made-up?\n\n4 cores · 8 GB in Frankfurt, $40.00 a month.".to_string();
+            self.cloud.asks.insert(id, Ask { tx, pane: Some(pane.clone()), by: By::User, text, at: Instant::now() });
+            status::report(&self.state, &pane, AgentStatus::NeedsInput, Some("Order the server made-up?".into()), cx);
+            self.cards_changed(cx);
+            eprintln!("[cloud] {pane} asks");
+            cx.spawn(async move |_, _| eprintln!("[cloud] answered: {:?}", answer.recv().await)).detach();
+        }
+        if let Ok(yes) = std::env::var("WINFER_NATIVE_CLOUD_ANSWER")
+            && let Some(id) = self.connect.mirrors.values().flat_map(|m| &m.panes).find_map(|p| p.order.as_ref()).map(|s| s.id.clone())
+        {
+            SEEN.set(SEEN.get() + 1);
+            if SEEN.get() == 10 {
+                eprintln!("[cloud] clicking {yes}");
+                self.server_card_clicked(ServerCardEvent::Answer(id, yes == "yes"), window, cx);
+            }
+        }
+    }
+
+    /// Whether whoever asked since `began` still waits for the answer: a later yes would order (or
+    /// delete) a server nobody expects. Of an agent in a terminal, only its pane is known.
+    fn still_asks(&self, by: &By, began: Instant, cx: &App) -> bool {
+        let By::Agent { pane, asker, .. } = by else { return true };
+        let there = self.state.read(cx).pane(pane).is_some() || self.home_model(pane).is_some();
+        let waits = asker.as_ref().is_none_or(|a| self.chat(pane).is_some_and(|m| a.waits(&m.read(cx).state)));
+        there && waits && began.elapsed() < super::agent_api::ASK_TIMEOUT
+    }
+
+    /// Takes back the questions nobody answered in time and those of agents that no longer wait.
+    pub(super) fn expire_orders(&mut self, cx: &App) {
+        let over = |a: &Ask| a.at.elapsed() >= super::agent_api::ASK_TIMEOUT || !self.still_asks(&a.by, a.at, cx);
+        let late: Vec<String> = self.cloud.asks.iter().filter(|(_, a)| over(a)).map(|(id, _)| id.clone()).collect();
+        for id in late {
+            if let Some(a) = self.cloud.asks.remove(&id) {
+                let _ = a.tx.try_send(Said::Late);
+            }
+        }
+    }
+
     /// Draws the chats again, whose cards show the setups.
-    fn cards_changed(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cards_changed(&mut self, cx: &mut Context<Self>) {
         for v in self.code_views.values().chain(self.home.views.values()).chain(self.thread_ui.tile_code_views.values()) {
             v.update(cx, |_, cx| cx.notify());
         }
@@ -564,8 +726,13 @@ impl Root {
         let find = |id: &str| server_card::read(|s| s.get(id).cloned());
         match event {
             ServerCardEvent::Answer(id, yes) => {
-                if let Some(ask) = self.cloud.asks.remove(&id) {
-                    let _ = ask.try_send(yes);
+                if !self.answer_order(&id, yes)
+                    && let Some((peer, pane)) = server_card::asked_by(&id)
+                {
+                    // It's asked on another machine, which orders it.
+                    let name = crate::connect::peer_name(&peer).unwrap_or_else(|| "the other machine".into());
+                    let msg = json!({"t": if yes { "approve" } else { "decline" }, "paneId": pane, "order": id});
+                    self.connect_request(&peer, msg, Some(format!("Couldn't answer on {name}")));
                 }
             }
             ServerCardEvent::Again(id) => {
@@ -829,9 +996,14 @@ impl Root {
         let costs = if p == Provider::Instabox { "" } else { ", and it stops costing money" };
         let detail = format!("{} deletes it with everything on it{costs}. Work there that wasn't pushed is lost. This can't be undone.", p.name());
         let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), &[PromptButton::Ok("Delete".into()), PromptButton::Cancel("Keep".into())], cx);
+        let began = Instant::now();
         cx.spawn(async move |this, cx| {
             if answer.await != Ok(0) {
                 return by.answer(false, "The user didn't agree. The server is still there.".into());
+            }
+            if !this.update(cx, |this, cx| this.still_asks(&by, began, cx)).unwrap_or(false) {
+                let _ = this.update(cx, |this, cx| this.toast(format!("{name} wasn't deleted: the agent no longer waits for that answer."), cx));
+                return by.answer(false, "The user didn't answer in time. The server is still there.".into());
             }
             let _ = this.update(cx, |this, cx| {
                 this.cloud.deleting.push(name.clone());
@@ -1031,9 +1203,29 @@ impl Root {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{Installed, Login, Logins, Offers, Pauses, Provider, Server, list_text, made_text, options_text, provider};
+    use super::{Asker, CodeState, Installed, Login, Logins, Offers, Pauses, Provider, Server, list_text, made_text, options_text, provider};
     use serde_json::json;
     use winfer_core::cloud::api::{Place, Price, Size};
+
+    #[test]
+    fn a_call_waits_as_long_as_what_made_it() {
+        let apply = |s: &mut CodeState, v: serde_json::Value| s.apply(serde_json::from_value(v).unwrap());
+        let mut s = CodeState::default();
+        (s.busy, s.turn_started) = (true, Some(1));
+        apply(&mut s, json!({ "type": "task", "id": "a", "agent": "Explore", "status": "running" }));
+        let some = Asker::of(&s);
+        apply(&mut s, json!({ "type": "tool_start", "id": "t", "name": "mcp__winfer__cloud_servers", "title": "", "input": {} }));
+        let own = Asker::of(&s);
+        assert!(some.waits(&s) && own.waits(&s));
+        // The turn is over; the subagent, which may have asked, works on.
+        s.busy = false;
+        assert!(some.waits(&s) && !own.waits(&s));
+        // Stopped and sent something else: another turn.
+        (s.busy, s.turn_started) = (true, Some(2));
+        assert!(some.waits(&s) && !own.waits(&s));
+        apply(&mut s, json!({ "type": "task", "id": "a", "status": "done" }));
+        assert!(!some.waits(&s));
+    }
 
     pub(in crate::ui) fn offers() -> Offers {
         let price = |place: &str, monthly: f64| Price { place: place.into(), monthly, hourly: monthly / 730.0 };

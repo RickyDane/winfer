@@ -9,7 +9,7 @@ use winfer_backend::mcp;
 use crate::voice::HomePane;
 
 /// How long an `ask_user` question waits (the backend's own limit is an hour).
-const ASK_TIMEOUT: Duration = Duration::from_secs(59 * 60);
+pub(super) const ASK_TIMEOUT: Duration = Duration::from_secs(59 * 60);
 
 #[derive(Clone, Debug)]
 pub struct AskOption {

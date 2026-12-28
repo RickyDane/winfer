@@ -56,6 +56,8 @@ pub struct RemotePane {
     pub orchestrator: bool,
     /// It has a private screen there now, which the device panel can show.
     pub screen: bool,
+    /// The server its chat wants to order or set up, while that waits for the user.
+    pub order: Option<winfer_core::cloud::setup::Setup>,
 }
 
 impl Mirror {
@@ -72,7 +74,7 @@ impl Mirror {
 }
 
 impl RemotePane {
-    fn parse(v: &Value) -> Option<RemotePane> {
+    pub(super) fn parse(v: &Value) -> Option<RemotePane> {
         Some(RemotePane {
             id: v["id"].as_str()?.to_string(),
             title: v["title"].as_str().unwrap_or("Agent").to_string(),
@@ -96,6 +98,7 @@ impl RemotePane {
             background: v["background"].as_array().cloned().unwrap_or_default(),
             orchestrator: false,
             screen: v["screen"] == true,
+            order: serde_json::from_value(v["request"]["order"].clone()).ok(),
         })
     }
 }
@@ -511,6 +514,9 @@ impl Root {
 
     /// A remote pane's status, shown on the tiles that show it here.
     pub(super) fn sync_remote_tiles(&mut self, peer: &str, pane: &RemotePane, cx: &mut Context<Self>) {
+        if super::server_card::asks_there(peer, &pane.id, pane.order.as_ref()) {
+            self.cards_changed(cx);
+        }
         let mut locals = crate::connect_term::locals_of(peer, &pane.id);
         for p in self.state.read(cx).all_panes() {
             if p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane.id) && !locals.contains(&p.id) {
@@ -865,6 +871,7 @@ impl Root {
                 super::thread_sync::add_orchestrators(&mut mirror);
                 let panes_snapshot = mirror.panes.clone();
                 let version = mirror.server.as_ref().map(|s| s.version.clone());
+                super::server_card::panes_there(&peer, &panes_snapshot.iter().map(|p| p.id.as_str()).collect::<Vec<_>>());
                 self.connect.mirrors.insert(peer.clone(), mirror);
                 if let Some(v) = version {
                     self.machine_runs(&peer, &v, cx);
@@ -1134,7 +1141,8 @@ impl Root {
             self.push_toast(super::commands::Toast::from_text(&title).opens(open), cx);
             return;
         }
-        let kind = if pane.status == AgentStatus::NeedsInput && pane.request_kind.as_deref() == Some("approval") { "approval" } else if pane.status == AgentStatus::NeedsInput { "question" } else { "info" };
+        // A server is ordered on its card, not from a notification that may be old.
+        let kind = if pane.order.is_some() { "info" } else if pane.status == AgentStatus::NeedsInput && pane.request_kind.as_deref() == Some("approval") { "approval" } else if pane.status == AgentStatus::NeedsInput { "question" } else { "info" };
         let notification = json!({ "paneId": format!("connect:{key}"), "title": title, "body": body, "kind": kind });
         backend::background(move || {
             if let Ok(n) = serde_json::from_value(notification) {
@@ -2136,6 +2144,9 @@ impl Root {
             return;
         }
         if tool == "pane_action" {
+            if a["action"] == "approve" && self.order_waits(a["pane"].as_str().unwrap_or_default(), cx).is_some() {
+                return answer(false, "Not approved: it wants to order or set up a server, which only the user can agree to.".into());
+            }
             let (kind, restore) = match a["action"].as_str().unwrap_or_default() {
                 "approve" => ("approve", None),
                 "decline" => ("decline", None),
@@ -2255,7 +2266,7 @@ impl Root {
         #[cfg(debug_assertions)]
         if let Ok(what) = std::env::var("WINFER_NATIVE_CONNECT_SPAWN")
             && self.connect.dev_spawn.is_none()
-            && let Some(server) = crate::connect::get().and_then(|c| c.status().peers.into_iter().find(|p| p.kind == Kind::Server && p.link.via.is_some()))
+            && let Some(server) = crate::connect::get().and_then(|c| c.status().peers.into_iter().find(|p| (p.kind == Kind::Server || std::env::var_os("WINFER_NATIVE_CLOUD_ANSWER").is_some()) && p.link.via.is_some()))
             && self.connect.mirrors.get(&server.peer_id).is_some_and(|m| m.loaded && !m.providers.is_empty())
         {
             let path = what.split('|').next().unwrap_or("~").to_string();

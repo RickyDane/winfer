@@ -439,7 +439,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
     haptic(kind === "interrupt" ? [6, 30, 6] : 8);
     stick.current = true;
     try {
-      await client.request({ t: kind, paneId });
+      await client.request(kind === "interrupt" ? { t: kind, paneId } : { t: kind, paneId, order: req?.order?.id });
     } catch (e) {
       setErr((e as Error).message);
     } finally {

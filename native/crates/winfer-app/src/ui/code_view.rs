@@ -4704,6 +4704,11 @@ impl Render for CodeView {
         } else {
             shown.iter().map(|a| self.render_approval(a, c, mono.clone(), cx)).collect()
         };
+        // A server this chat wants to order on its own machine: the user can say so from here.
+        let there = self.app.read(cx).pane(&pane_id).and_then(|p| p.remote.clone()).filter(|_| shown_sub.is_none());
+        let approval_cards: Vec<AnyElement> = approval_cards.into_iter()
+            .chain(there.and_then(|r| super::root::server_card::there(&env, &r.peer, &r.pane)).map(|card| dock_inset(card, false).into_any_element()))
+            .collect();
         let more_approvals = approvals.len().saturating_sub(1);
         let status = self.render_status(c, cx);
         let composer = shown_sub.is_none().then(|| self.render_composer(c, cx));

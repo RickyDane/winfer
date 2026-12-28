@@ -483,6 +483,67 @@ pub fn claude_record(id: &str) -> Option<PathBuf> {
     dir(id).map(|d| d.join(".claude.json"))
 }
 
+/// Records in Claude Code's state for the account `id` that the user trusts the project in `folder`,
+/// so that it doesn't ask before an agent's first start there. Never for the home folder, which would
+/// go for everything cloned into it later: there it asks. Left alone when it's recorded already or
+/// the file can't be read.
+pub fn trust_project(id: &str, folder: &Path) -> Result<(), String> {
+    let (Some(record), Some(home)) = (claude_record(id), dirs::home_dir()) else { return Ok(()) };
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // Claude Code may save its state in between: then again, with that.
+    for _ in 0..5 {
+        if record_trust(&record, folder, &home)? {
+            return Ok(());
+        }
+    }
+    Err(format!("{} keeps changing", record.display()))
+}
+
+/// False: `record` changed meanwhile, and stays as it is.
+fn record_trust(record: &Path, folder: &Path, home: &Path) -> Result<bool, String> {
+    // The file itself, where it's a link into someone's dotfiles.
+    let record = &std::fs::canonicalize(record).unwrap_or_else(|_| record.to_path_buf());
+    let stamp = || std::fs::metadata(record).ok().map(|m| (m.modified().ok(), m.len()));
+    let before = stamp();
+    let mut state: Value = match std::fs::read_to_string(record) {
+        Ok(t) => serde_json::from_str(t.trim_start_matches('\u{feff}')).map_err(|e| format!("{}: {e}", record.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(format!("{}: {e}", record.display())),
+    };
+    let folder = std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if home.starts_with(&folder) {
+        return Ok(true);
+    }
+    // Claude Code asks about the repository, wherever in it the agent starts.
+    let project = folder.ancestors().take_while(|d| !home.starts_with(d)).find(|d| d.join(".git").exists()).unwrap_or(&folder).to_string_lossy().into_owned();
+    if state["projects"][&project]["hasTrustDialogAccepted"] == true {
+        return Ok(true);
+    }
+    let odd = || format!("{} isn't as expected", record.display());
+    let projects = state.as_object_mut().ok_or_else(odd)?.entry("projects").or_insert_with(|| serde_json::json!({}));
+    let entry = projects.as_object_mut().ok_or_else(odd)?.entry(project).or_insert_with(|| serde_json::json!({}));
+    entry.as_object_mut().ok_or_else(odd)?.insert("hasTrustDialogAccepted".into(), true.into());
+    // Never half written: Claude Code may read it now.
+    let tmp = record.with_extension(format!("json.winfer-{}", std::process::id()));
+    let text = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let written = open.open(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, &text)).and_then(|()| {
+        if stamp() != before {
+            return std::fs::remove_file(&tmp).map(|()| false);
+        }
+        std::fs::rename(&tmp, record).map(|()| true)
+    });
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", record.display())
+    })
+}
+
 /// Whether Claude Code has a sign-in in `dir`: its credentials file (Linux, Windows, and macOS
 /// without a Keychain), or on macOS, where the Keychain can't be read without a prompt, the
 /// account record it writes on sign-in. `token` is a sign-in through the environment.
@@ -983,6 +1044,51 @@ mod tests {
         file.signed_out.insert("claude:default".into(), written - 1_000);
         assert!(!marked_out(&file, "claude:default", &files, written));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_project_is_trusted_once_and_the_rest_stays() {
+        let dir = std::env::temp_dir().join(format!("winfer-trust-{}", std::process::id()));
+        let sub = dir.join("repo/crates/a");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(dir.join("repo/.git")).unwrap();
+        let record = dir.join(".claude.json");
+        let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        let repo = std::fs::canonicalize(dir.join("repo")).unwrap().to_string_lossy().into_owned();
+        let was = serde_json::json!({ "userID": "u", "projects": { repo.as_str(): { "history": [1] }, "/other": {} } });
+        std::fs::write(&record, was.to_string()).unwrap();
+        let trust = |folder: &Path| record_trust(&record, folder, &dir.join("home"));
+        assert_eq!(trust(&sub), Ok(true));
+        let mut now = was;
+        now["projects"][&repo]["hasTrustDialogAccepted"] = true.into();
+        assert_eq!(read(), now);
+        std::fs::remove_file(&record).unwrap();
+        assert_eq!(trust(&sub), Ok(true));
+        assert_eq!(read()["projects"][&repo]["hasTrustDialogAccepted"], true);
+        // Something it can't read isn't replaced.
+        std::fs::write(&record, "{ half").unwrap();
+        assert!(trust(&sub).is_err());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "{ half");
+        // Home is never trusted, also when it's a repository of its own: only the folder in it is.
+        let notes = dir.join("home/notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(dir.join("home/.git")).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        assert_eq!((trust(&dir.join("home")), trust(&dir)), (Ok(true), Ok(true)));
+        assert_eq!(read(), serde_json::json!({}));
+        assert_eq!(trust(&notes), Ok(true));
+        let notes = std::fs::canonicalize(&notes).unwrap().to_string_lossy().into_owned();
+        assert_eq!(read()["projects"].as_object().unwrap().keys().collect::<Vec<_>>(), [&notes]);
+        // A linked record stays a link.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&record, &link).unwrap();
+            assert_eq!(record_trust(&link, &sub, &dir.join("home")), Ok(true));
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(read()["projects"][&repo]["hasTrustDialogAccepted"], true);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

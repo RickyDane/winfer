@@ -66,6 +66,25 @@ fn questions_form(p: &agent_api::PendingQuestions) -> Value {
     crate::code::mobile::form_json(&p.call, p.answers.len(), rest.collect())
 }
 
+/// A server's order as the phones show it, and the question alone. Other desktops draw its card.
+fn order_request(id: &str, text: String) -> (AgentRequest, String) {
+    let question = text.lines().next().unwrap_or_default().to_string();
+    let order = super::server_card::read(|s| s.get(id).map(|s| json!(s))).unwrap_or_else(|| json!({ "id": id }));
+    (AgentRequest { kind: "approval", text, options: None, order: Some(order) }, question)
+}
+
+/// None: a machine that isn't paired (anymore).
+fn peer_kind(peer: &str) -> Option<winfer_connect::pairing::Kind> {
+    crate::connect::get()?.peers().into_iter().find(|p| p.peer_id == peer).map(|p| p.kind)
+}
+
+/// Whether a yes to an order can be the user's: from a phone (no `peer`) or a desktop, where they
+/// clicked. Agents work on servers, and what an agent asked another machine for (`pane_action`) has
+/// an id that says so.
+fn may_order(request: &str, peer: Option<Option<winfer_connect::pairing::Kind>>) -> bool {
+    !request.starts_with("tool-") && matches!(peer, None | Some(Some(winfer_connect::pairing::Kind::Desktop)))
+}
+
 /// A question one of Home's orchestrators (the conductor's or a task's) waits on.
 #[derive(Clone, Debug, PartialEq)]
 struct HomeAsk {
@@ -226,7 +245,7 @@ pub fn question_request(p: &agent_api::PendingQuestions) -> AgentRequest {
     let multi = if q.multi { "\n(Several apply? Type them, comma-separated.)" } else { "" };
     let mut options: Vec<RequestOption> = q.options.iter().enumerate().map(|(i, o)| RequestOption { n: i + 1, label: o.label.clone(), detail: o.description.clone() }).collect();
     options.push(RequestOption { n: options.len() + 1, label: "Type something".into(), detail: None });
-    AgentRequest { kind: "question", text: format!("{head}{}{multi}", q.question), options: Some(options) }
+    AgentRequest { kind: "question", text: format!("{head}{}{multi}", q.question), options: Some(options), order: None }
 }
 
 /// The desktop's theme, so the phone wears the same colors.
@@ -316,7 +335,8 @@ impl Root {
             Some(HomeAsk { pane, id, chat: true })
         });
         let tools = self.questions.iter().filter(|q| is_orchestrator(&q.pane_id)).map(|q| HomeAsk { pane: q.pane_id.clone(), id: q.call.clone(), chat: false });
-        chats.chain(tools).collect()
+        let orders = self.order_panes().into_iter().filter(|p| is_orchestrator(p)).filter_map(|pane| self.order_ask(&pane).map(|(id, _)| HomeAsk { pane, id, chat: false }));
+        chats.chain(tools).chain(orders).collect()
     }
 
     /// The question the phones' Home thread shows, and answers.
@@ -333,6 +353,8 @@ impl Root {
             let questions = &state.approvals.first()?.questions;
             let question = questions.get(answered.min(questions.len().saturating_sub(1)))?.question.clone();
             (crate::code::mobile::request(state, answered)?, question)
+        } else if let Some((_, text)) = self.order_ask(&ask.pane).filter(|(id, _)| *id == ask.id) {
+            order_request(&ask.id, text)
         } else {
             let asked = self.questions.iter().find(|q| q.call == ask.id)?;
             (question_request(asked), asked.questions.get(asked.answers.len())?.question.clone())
@@ -369,7 +391,7 @@ impl Root {
         let Some(model) = self.chat(id) else { return };
         // Another machine's chat: that machine says how it's doing (and a replay ends old turns).
         let Some(current) = self.state.read(cx).pane(id).filter(|p| p.remote.is_none()).map(|p| p.status) else { return };
-        let asking = self.questions.iter().any(|q| q.pane_id == id);
+        let asking = self.questions.iter().any(|q| q.pane_id == id) || self.order_ask(id).is_some();
         let st = &model.read(cx).state;
         if !turn_end_finishes(current, asking || !st.approvals.is_empty(), st.busy) {
             return;
@@ -404,8 +426,8 @@ impl Root {
             let st = &m.read(cx).state;
             (!st.approvals.is_empty(), st.busy)
         });
-        // A turn waiting on `ask_user` is busy, but it asks: keep its Needs input.
-        let asking = asking || self.questions.iter().any(|q| q.pane_id == id);
+        // A turn waiting on `ask_user` or on an order is busy, but it asks: keep its Needs input.
+        let asking = asking || self.questions.iter().any(|q| q.pane_id == id) || (busy && self.order_ask(id).is_some());
         // The pane's status dot follows the session: asking, working a turn, or idle again (a finished
         // pane keeps its Done until something new happens).
         let want = if asking { AgentStatus::NeedsInput } else if busy { AgentStatus::Working } else { AgentStatus::Idle };
@@ -478,6 +500,12 @@ impl Root {
         self.questions.iter().find(|q| q.pane_id == id)
     }
 
+    /// The question about a server that `pane`'s chat waits on, unless it asks something else first.
+    pub(super) fn order_waits(&self, pane: &str, cx: &App) -> Option<(String, String)> {
+        let chat = self.chat(pane).is_some_and(|m| !m.read(cx).state.approvals.is_empty());
+        self.order_ask(pane).filter(|_| !chat && self.pane_questions(pane).is_none() && self.approval_for(pane).is_none())
+    }
+
     fn snapshot_pane(&self, pane: &Pane, cx: &App) -> Value {
         let s = self.state.read(cx);
         let mut status = status_text(pane.status).to_string();
@@ -501,8 +529,13 @@ impl Root {
         } else if let Some((_, title, text)) = self.approval_for(&pane.id) {
             status = "needs-input".into();
             message = Some(title.clone());
-            request = Some(AgentRequest { kind: "approval", text: format!("{title}\n\n{text}"), options: None });
+            request = Some(AgentRequest { kind: "approval", text: format!("{title}\n\n{text}"), options: None, order: None });
             reply = None;
+        }
+        if let Some((id, text)) = self.order_waits(&pane.id, cx) {
+            let (r, question) = order_request(&id, text);
+            status = "needs-input".into();
+            (message, request, reply) = (Some(question), Some(r), None);
         }
         let chat = self.chat(&pane.id);
         let config = chat.as_ref().map(|m| chat_config(&m.read(cx).state));
@@ -606,6 +639,13 @@ impl Root {
             message = asked.questions.get(asked.answers.len()).map(|q| q.question.clone());
             request = Some(question_request(asked));
             reply = None;
+        }
+        if request.is_none()
+            && let Some((id, text)) = self.order_ask(&pane_id)
+        {
+            let (r, question) = order_request(&id, text);
+            status = "needs-input";
+            (message, request, reply) = (Some(question), Some(r), None);
         }
         let background = self.mobile_bg_items(&pane_id, cx);
         Some(json!({
@@ -814,7 +854,7 @@ impl Root {
             self.mobile.last_sent.remove(&id);
         }
         // Plugin approvals and agents' questions change what a pane shows on the phone.
-        let asking: Vec<String> = self.plugin_approval_panes();
+        let asking: Vec<String> = self.plugin_approval_panes().into_iter().chain(self.order_panes()).collect();
         let questioned: Vec<String> = self.questions.iter().map(|q| q.pane_id.clone()).collect();
         if asking != self.mobile.asking {
             let all: Vec<String> = asking.iter().chain(&self.mobile.asking).cloned().collect();
@@ -841,7 +881,7 @@ impl Root {
         self.mobile_home_status(cx);
         // Silent updates (a new title, a moved pane).
         for (id, status) in panes {
-            if status == AgentStatus::NeedsInput && !self.mobile.requests.contains_key(&id) && self.approval_for(&id).is_none() && self.pane_questions(&id).is_none() {
+            if status == AgentStatus::NeedsInput && !self.mobile.requests.contains_key(&id) && self.approval_for(&id).is_none() && self.pane_questions(&id).is_none() && self.order_ask(&id).is_none() {
                 continue;
             }
             let Some(pane) = self.state.read(cx).pane(&id).cloned() else { continue };
@@ -1176,6 +1216,28 @@ impl Root {
                 // Interrupt stops Home itself; a yes or no goes to whoever asked.
                 let at = if kind == "interrupt" { pane.id.clone() } else { asker };
                 let chat_waits = self.chat(&at).is_some_and(|m| !m.read(cx).state.approvals.is_empty());
+                // A server the chat wants to order: before the chat's own, which a yes would interrupt.
+                let order = match req["order"].as_str() {
+                    _ if kind == "interrupt" => None,
+                    // The one that device showed, which may be answered already.
+                    Some(id) => Some(id.to_string()),
+                    // A yes from a notification, or tapped twice, may be meant for something else.
+                    None if kind == "approve" && self.order_waits(&at, cx).is_some() => {
+                        return reply(json!({ "t": "ack", "ok": false, "error": "It wants to order or set up a server. Open the chat to agree to that (with an up-to-date winfer)." }));
+                    }
+                    None => self.order_waits(&at, cx).map(|(id, _)| id),
+                };
+                if let Some(id) = order {
+                    let peer = crate::connect::peer_of(&device).map(|peer| peer_kind(peer));
+                    if kind == "approve" && !may_order(req["id"].as_str().unwrap_or_default(), peer) {
+                        return reply(json!({ "t": "ack", "ok": false, "error": "Only the user can agree to that." }));
+                    }
+                    if self.order_ask(&at).is_none_or(|(open, _)| open != id) || !self.answer_order(&id, kind == "approve") {
+                        return reply(json!({ "t": "ack", "ok": false, "error": "That question is no longer open." }));
+                    }
+                    log(self, format!("{} a server {via}", if kind == "approve" { "Agreed to" } else { "Declined" }), cx);
+                    return reply(ok);
+                }
                 if kind == "decline" && !chat_waits && self.front_question(&at) {
                     self.dismiss_question(window, cx);
                     log(self, "Dismissed the agent's questions from your phone".into(), cx);
@@ -1656,6 +1718,18 @@ mod tests {
         assert_eq!(default_model("winfer", &saved, Some("agy/gemini-4-neon")).as_deref(), Some("claude/sonnet"));
         assert_eq!(default_model("winfer", &Default::default(), Some("agy/gemini-4-neon")).as_deref(), Some("agy/gemini-4-neon"));
         assert_eq!(default_model("codex", &Default::default(), Some("agy/gemini-4-neon")), None);
+    }
+
+    #[test]
+    fn only_the_user_agrees_to_an_order() {
+        use winfer_connect::pairing::Kind;
+        assert!(super::may_order("7", None), "a phone");
+        assert!(super::may_order("c7", Some(Some(Kind::Desktop))), "a click on another machine");
+        assert!(!super::may_order("tool-c7", Some(Some(Kind::Desktop))), "an agent there");
+        assert!(!super::may_order("c7", Some(Some(Kind::Server))) && !super::may_order("c7", Some(None)));
+        let (request, question) = super::order_request("s1", "Order the server box?\n\n$40 a month".into());
+        assert_eq!((request.kind, question.as_str()), ("approval", "Order the server box?"));
+        assert_eq!(json!(request)["order"]["id"], "s1", "what a yes has to name");
     }
 
     #[test]

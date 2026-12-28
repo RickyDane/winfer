@@ -214,6 +214,9 @@ impl Host {
                 self.save();
             }
             Event::Spawned { pane_id, busy, task } => {
+                if busy {
+                    status::starts_with_prompt(&pane_id);
+                }
                 let mut s = self.state.lock();
                 if s.pane(&pane_id).is_some_and(|p| p.status == AgentStatus::Idle) {
                     s.set_pane_status(&pane_id, if busy { AgentStatus::Working } else { AgentStatus::Idle }, false);
@@ -1201,6 +1204,7 @@ impl Host {
             // Not started since the daemon started (or ended): start it, and the text goes in once
             // it's up (a chat takes it as its first message; a terminal agent once it has drawn).
             self.touch_thread_of(&pane.id);
+            status::starts_with_prompt(&pane.id);
             if pane.provider == "winfer" {
                 self.first_messages.lock().insert(pane.id.clone(), FirstChatMessage { text: text.to_string(), attachments: Vec::new() });
                 self.start_pane(&pane.id);
@@ -1243,6 +1247,7 @@ impl Host {
         let running = SESSIONS.get(&pane.id).is_some_and(|s| s.spawned.load(Ordering::Relaxed) && !s.exited.load(Ordering::Relaxed));
         if !running {
             self.touch_thread_of(&pane.id);
+            status::starts_with_prompt(&pane.id);
             self.first_messages.lock().insert(pane.id.clone(), FirstChatMessage { text: text.to_string(), attachments });
             self.start_pane(&pane.id);
         } else if SESSIONS.get(&pane.id).is_some_and(|s| s.is_code()) {
@@ -1330,10 +1335,25 @@ impl Host {
             });
         }
         session.resize(120, 32);
+        if pane.provider == "claude" {
+            self.trust_workspace(&pane);
+        }
         if pane.provider != "shell" && pane.resume && self.is_settled(id) {
             session.keep_down();
         }
         terminal::spawn(session, pane, settings, self.events.clone());
+    }
+
+    /// Claude Code asks before its first start in a project whether to trust it, and waits. The user
+    /// chose the project when it was opened here, and nobody sits at a server to answer.
+    fn trust_workspace(&self, pane: &Pane) {
+        use winfer_backend::accounts;
+        let root = self.with_state(|s| s.workspaces.iter().find(|w| w.id == pane.workspace_id).filter(|w| w.is_user_workspace()).map(|w| w.root_dir.clone()));
+        let account = pane.account_id.clone().unwrap_or_else(|| accounts::default_id("claude"));
+        let Some(root) = root else { return };
+        if let Err(e) = accounts::trust_project(&account, &crate::machine::expand(&root)) {
+            eprintln!("trusting {root} for Claude Code: {e}");
+        }
     }
 
     // ---- terminals ----

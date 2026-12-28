@@ -15,6 +15,8 @@ export interface PaneRequest {
   options?: RequestOption[];
   /** Feature `form`: the whole form from `offset` on, answered at once with `answer`. */
   form?: Form;
+  /** The server a chat wants to order or set up: `approve` has to name it. */
+  order?: { id: string };
 }
 
 /** A form of questions (feature `form`): the phone steps through them and sends every answer at once. */
@@ -405,7 +407,9 @@ export type PhoneMsg =
   // A chunk of a file to attach (upload.ts); `send` or `pane.new` then names it in `files`. The
   // pane or project only says which machine it goes to.
   | ({ t: "upload"; key: string; name: string; offset: number; size: number; data: string; last: boolean } & ({ paneId: string } | { workspaceId: string }))
-  | { t: "approve" | "decline" | "interrupt"; paneId: string }
+  /** `order`: the id of the `request.order` that was on screen. */
+  | { t: "approve" | "decline"; paneId: string; order?: string }
+  | { t: "interrupt"; paneId: string }
   | { t: "choose"; paneId: string; option: number; text?: string }
   | { t: "config.get"; paneId: string }
   | { t: "models.get"; provider: string }

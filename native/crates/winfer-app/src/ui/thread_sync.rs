@@ -172,6 +172,7 @@ pub fn add_orchestrators(mirror: &mut Mirror) {
             status: parse_status(status),
             model: t.model.clone(),
             orchestrator: true,
+            order: t.order.clone(),
             ..Default::default()
         });
     }
@@ -223,13 +224,22 @@ pub fn plan_copies(peer: &str, threads: &[SharedThread], tasks: &[HomeTask], pan
 }
 
 impl Root {
+    /// [`shared_threads`], with the servers their orchestrators want to order.
+    fn threads_to_share(&self, list: &ThreadList, cx: &App) -> Vec<SharedThread> {
+        let mut threads = shared_threads(list, self.state.read(cx), &self.home.tasks);
+        for t in &mut threads {
+            t.order = t.main.as_deref().filter(|m| home_pane(m).is_some()).and_then(|m| self.order_waits(m, cx)).and_then(|(id, _)| super::server_card::read(|s| s.get(&id).cloned()));
+        }
+        threads
+    }
+
     /// Tells the paired machines this one's threads, when they changed.
     pub(super) fn share_threads(&mut self, list: &ThreadList, cx: &mut Context<Self>) {
         self.connect.share_checked = Some(Instant::now());
         if !self.home.loaded || crate::connect::subscribers().is_empty() {
             return;
         }
-        let threads = shared_threads(list, self.state.read(cx), &self.home.tasks);
+        let threads = self.threads_to_share(list, cx);
         if self.connect.shared.as_ref() == Some(&threads) {
             return;
         }
@@ -284,7 +294,7 @@ impl Root {
         if !self.home.loaded {
             return Value::Null;
         }
-        json!(shared_threads(&self.threads(cx), self.state.read(cx), &self.home.tasks))
+        json!(self.threads_to_share(&self.threads(cx), cx))
     }
 
     /// A machine's `threads`.
@@ -760,6 +770,14 @@ mod tests {
         add_orchestrators(&mut m);
         assert_eq!(m.panes.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), [task_pane("t-fork")]);
         assert!(m.ordered().is_empty(), "never numbered");
+        // The server it wants to order gets its card here too.
+        let mut setups = winfer_core::cloud::setup::Setups::default();
+        let id = setups.add(winfer_core::cloud::api::Provider::Vultr, "box", Default::default(), Vec::new(), false, None, 1);
+        m.threads.as_mut().unwrap().iter_mut().find(|t| t.key == "task:t-fork").unwrap().order = setups.get(&id).cloned();
+        let sent = serde_json::json!(m.threads);
+        m.threads = SharedThread::parse_all(&sent);
+        add_orchestrators(&mut m);
+        assert_eq!(m.panes[0].order.as_ref(), setups.get(&id));
     }
 
     #[test]

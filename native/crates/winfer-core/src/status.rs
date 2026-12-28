@@ -9,7 +9,7 @@ use crate::backend;
 use crate::model::{AgentStatus, AppState};
 use crate::terminal::{SESSIONS, is_standby};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use winfer_backend::notify;
@@ -18,6 +18,14 @@ const IDLE_AFTER: Duration = Duration::from_millis(4000);
 
 /// Hook agents marked "working" only because the user pressed Enter, and when.
 static GUESSED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+
+/// Agents that are starting with a prompt: their session's begin isn't a wait for one.
+static PROMPTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// `id`'s process starts and gets a prompt right away.
+pub fn starts_with_prompt(id: &str) {
+    PROMPTED.lock().unwrap().insert(id.to_string());
+}
 
 /// Access to the app state: read it, or change it (and repaint what shows it).
 pub trait Cell {
@@ -149,11 +157,24 @@ pub fn output(state: &mut impl Cell, id: &str) {
     }
 }
 
+/// Whether an agent whose session begins goes on working: it was started with a prompt, or compacted
+/// its session in the middle of a turn (not on `/compact`, whose Enter was only guessed to start one).
+/// Else it waits for a prompt, whatever it did before.
+fn begins_working(payload: &Value, prompted: bool, guessed: bool) -> bool {
+    matches!(payload["event"].as_str(), Some("SessionStart" | "session_start"))
+        && match payload["source"].as_str() {
+            Some("clear") => false,
+            Some("compact") => !guessed,
+            _ => prompted,
+        }
+}
+
 /// An `agent://status` event from an agent's hooks.
 pub fn hook(state: &mut impl Cell, payload: &Value) -> bool {
     // Parting words of an agent that was put on standby: it didn't just finish or fail.
     let Some(id) = payload["paneId"].as_str().filter(|id| !is_standby(id)) else { return false };
-    GUESSED.lock().unwrap().remove(id);
+    let guessed = GUESSED.lock().unwrap().remove(id).is_some();
+    let prompted = PROMPTED.lock().unwrap().remove(id);
     if let Some(session) = payload["session"].as_str() {
         let (id, session) = (id.to_string(), session.to_string());
         state.set(&mut |s| {
@@ -161,6 +182,10 @@ pub fn hook(state: &mut impl Cell, payload: &Value) -> bool {
         });
     }
     let Some(status) = payload["status"].as_str().and_then(AgentStatus::parse) else { return false };
+    let working = state.get().pane(id).is_some_and(|p| p.status == AgentStatus::Working);
+    if status == AgentStatus::Idle && working && begins_working(payload, prompted, guessed) {
+        return false;
+    }
     if status == AgentStatus::Done {
         let reply = payload["reply"].as_str().filter(|r| !r.is_empty()).map(str::to_string);
         state.set(&mut |s| {
@@ -199,4 +224,42 @@ pub fn tick(state: &mut impl Cell) -> Vec<String> {
         }
     }
     finished
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AddPane;
+
+    #[test]
+    fn a_session_that_begins_doesnt_end_the_work_it_was_started_with() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let id = s.add_pane("claude", AddPane::default());
+        let status = |s: &AppState| s.pane(&id).unwrap().status;
+        let began = |s: &mut AppState, source: &str| {
+            hook(s, &json!({ "paneId": id, "event": "SessionStart", "status": "idle", "session": "abc", "source": source }));
+            status(s)
+        };
+        s.set_pane_status(&id, AgentStatus::Working, false);
+        starts_with_prompt(&id);
+        assert_eq!(began(&mut s, "startup"), AgentStatus::Working, "started with a prompt");
+        assert_eq!(s.pane(&id).unwrap().session_id.as_deref(), Some("abc"));
+        assert_eq!(began(&mut s, "compact"), AgentStatus::Working, "in the middle of a turn");
+        // Stopped with Esc, which no hook tells, then cleared or restarted: nothing runs.
+        assert_eq!(began(&mut s, "clear"), AgentStatus::Idle);
+        s.set_pane_status(&id, AgentStatus::Working, false);
+        assert_eq!(began(&mut s, "resume"), AgentStatus::Idle);
+        // A message to an agent that had ended starts it again, and is typed once it's up.
+        starts_with_prompt(&id);
+        submitted(&mut s, &id, "go on");
+        assert_eq!(began(&mut s, "resume"), AgentStatus::Working);
+        // `/compact`, typed by the user: only its Enter says that it works.
+        s.set_pane_status(&id, AgentStatus::Working, false);
+        GUESSED.lock().unwrap().insert(id.clone(), Instant::now());
+        assert_eq!(began(&mut s, "compact"), AgentStatus::Idle);
+        s.set_pane_status(&id, AgentStatus::Working, false);
+        hook(&mut s, &json!({ "paneId": id, "event": "Stop", "status": "done" }));
+        assert_eq!(status(&s), AgentStatus::Done);
+    }
 }
