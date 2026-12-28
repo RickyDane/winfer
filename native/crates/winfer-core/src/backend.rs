@@ -152,8 +152,11 @@ pub fn start() -> Result<(), String> {
         diagnostics::error("import", &format!("import failed: {e}"));
     }
     plugins::init(&data_dir);
-    app.manage(store::Store::open(&data_dir.join("winfer.db")).map_err(|e| e.to_string())?);
-    app.manage(usage_history::UsageHistory::open(&data_dir.join("usage.db")).map_err(|e| e.to_string())?);
+    // Windows lets go of a quitting copy's files one by one: an update's restart can have its
+    // instance lock before its databases, and ended with "disk I/O error" on opening them.
+    let limit = std::time::Duration::from_secs(if cfg!(windows) { 15 } else { 0 });
+    app.manage(store::open_when_free(limit, || store::Store::open(&data_dir.join("winfer.db"))).map_err(|e| e.to_string())?);
+    app.manage(store::open_when_free(limit, || usage_history::UsageHistory::open(&data_dir.join("usage.db"))).map_err(|e| e.to_string())?);
     usage_history::start(&app);
     hooks::start(app.clone(), &data_dir).map_err(|e| e.to_string())?;
     mobile::start(app.clone(), &data_dir);

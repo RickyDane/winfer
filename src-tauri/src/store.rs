@@ -436,10 +436,46 @@ pub fn history_delete(store: State<'_, Store>, id: String) -> Result<(), String>
     store.delete_merge(&id).map_err(|e| e.to_string())
 }
 
+/// Opens a database with `open`, again and again for at most `limit` while another process that is
+/// ending still holds its files. The connection that works is the one returned: closing it to open
+/// another has SQLite delete its -wal and -shm files, which can be held just as well.
+pub fn open_when_free<T>(limit: std::time::Duration, open: impl Fn() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, PermissionDenied, SystemIoFailure};
+    let until = std::time::Instant::now() + limit;
+    loop {
+        match open() {
+            Err(e) if std::time::Instant::now() < until && matches!(e.sqlite_error_code(), Some(CannotOpen | DatabaseBusy | DatabaseLocked | PermissionDenied | SystemIoFailure)) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn opening_waits_for_files_an_ending_process_still_holds() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let fails = |code: i32| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        let long = Duration::from_secs(20);
+        let tries = Cell::new(0);
+        let held_twice = || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 3 { Err(fails(rusqlite::ffi::SQLITE_IOERR)) } else { Ok(tries.get()) }
+        };
+        assert_eq!(super::open_when_free(long, held_twice).unwrap(), 3);
+        // Without time to wait, and for a broken file, it's told at once.
+        let count = Cell::new(0);
+        let broken = |code: i32| { count.set(count.get() + 1); Err::<(), _>(fails(code)) };
+        assert!(super::open_when_free(Duration::ZERO, || broken(rusqlite::ffi::SQLITE_IOERR)).is_err());
+        assert!(super::open_when_free(long, || broken(rusqlite::ffi::SQLITE_NOTADB)).is_err());
+        assert_eq!(count.get(), 2);
+    }
 
     #[test]
     fn save_then_load_round_trips() {
