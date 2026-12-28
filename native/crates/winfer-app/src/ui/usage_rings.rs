@@ -5,7 +5,7 @@ use super::settings_kit::{Sect, rows, sect, srow};
 use super::usage::at_text;
 use super::*;
 use crate::model::AppState;
-use crate::theme::{ICON_SM, SP_5, alpha};
+use crate::theme::{SP_5, alpha};
 use serde_json::Value;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use winfer_core::usage::{Snapshot, UsageWindow, left_now};
@@ -257,29 +257,24 @@ pub(super) fn mark_size(prefs: RingPrefs, reading: Reading) -> f32 {
 }
 
 impl Root {
-    /// Appearance → Usage ring: the style (each with a sample), the size and the direction.
+    /// Appearance → Usage ring: the style (with a sample of the picked one), the size and the
+    /// direction.
     pub(super) fn usage_ring_section(&mut self, c: Colors, cx: &mut Context<Self>) -> Sect {
         let prefs = RingPrefs::read(self.state.read(cx));
         let mut list = rows(c);
-        for (style, id, label, about) in RingStyle::ALL {
-            let selected = style == prefs.style;
-            let sample_prefs = RingPrefs { style, ..prefs };
-            let mut samples = div().flex().items_center().gap(px(11.0));
-            // Plenty left, a low 5-hour limit, a low week.
-            for (five, week) in [(72.0, 55.0), (18.0, 70.0), (60.0, 8.0)] {
-                let both = (Some(Limit { left: five, resets_at: None }), Some(Limit { left: week, resets_at: None }));
-                let reading = Reading::new(f64::min(five, week), both, style);
-                let mark = crate::ui::code_pickers::mark(c, "claude", mark_size(sample_prefs, reading), 1.0);
-                samples = samples.child(usage_ring(mark, c.claude, reading, sample_prefs, c));
-            }
-            let check = div().w(ICON_SM).flex_shrink_0().when(selected, |d| d.child(Icon::new(IconName::Check).size(ICON_SM).text_color(c.accent)));
-            let reset = if selected { self.reset_button("usageRing.style", c, cx) } else { None };
-            list = list.child(
-                div().id(SharedString::from(format!("usage-ring-{id}"))).cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_rest(GROUP, "style", Value::from(id), cx)))
-                    .child(srow(c, label).desc(about).reset(reset).control(div().flex().items_center().gap(SP_5).child(samples).child(check))),
-            );
+        let (_, _, current, about) = RingStyle::ALL.into_iter().find(|s| s.0 == prefs.style).unwrap_or(RingStyle::ALL[0]);
+        let options = RingStyle::ALL.iter().map(|(_, id, label, _)| (id.to_string(), label.to_string())).collect();
+        let select = self.select_button("usage-ring-style", current.into(), options, c, cx, |this, id, cx| this.set_rest(GROUP, "style", Value::from(id), cx));
+        let mut samples = div().flex().items_center().gap(px(11.0));
+        // Plenty left, a low 5-hour limit, a low week.
+        for (five, week) in [(72.0, 55.0), (18.0, 70.0), (60.0, 8.0)] {
+            let both = (Some(Limit { left: five, resets_at: None }), Some(Limit { left: week, resets_at: None }));
+            let reading = Reading::new(f64::min(five, week), both, prefs.style);
+            let mark = crate::ui::code_pickers::mark(c, "claude", mark_size(prefs, reading), 1.0);
+            samples = samples.child(usage_ring(mark, c.claude, reading, prefs, c));
         }
+        let style_control = div().flex().items_center().gap(SP_5).child(samples).child(select);
+        list = list.child(srow(c, "Ring style").desc(about).reset(self.reset_button("usageRing.style", c, cx)).control(style_control));
         let size = self.seg_control("usage-ring-size", SIZES.to_vec(), prefs.size, c, cx, |this, size, cx| this.set_rest(GROUP, "size", Value::from(size), cx));
         let fill = self.seg_control("usage-ring-fill", vec![(false, "Left"), (true, "Used")], prefs.used, c, cx, |this, used, cx| this.set_rest(GROUP, "used", Value::from(used), cx));
         list = list

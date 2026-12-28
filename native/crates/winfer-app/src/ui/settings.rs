@@ -1015,28 +1015,21 @@ impl Root {
             ))
     }
 
-    /// Appearance → Icons: each set with a sample of its glyphs; a click picks it.
+    /// Appearance → Icons: the set in a dropdown, with a sample of its glyphs.
     fn icon_set_section(&mut self, c: Colors, cx: &mut Context<Self>) -> Sect {
         const SAMPLE: [&str; 8] = ["house", "square-terminal", "bot", "folder-open", "git-branch", "search", "settings", "trash"];
         let picked = crate::icons::index_of(&self.state.read(cx).icon_set);
-        let mut list = rows(c);
-        for (i, set) in crate::icons::SETS.iter().enumerate() {
-            let selected = i == picked;
-            // Drawn straight from the set's own paths, whichever set is in use.
-            let mut sample = div().flex().items_center().gap(px(11.0));
-            for name in SAMPLE {
-                let path = crate::icons::path_in(set.id, &format!("icons/{name}.svg"));
-                sample = sample.child(svg().path(path).size(px(16.0)).flex_shrink_0().text_color(if selected { c.fg } else { c.muted }));
-            }
-            let check = div().w(ICON_SM).flex_shrink_0().when(selected, |d| d.child(Icon::new(IconName::Check).size(ICON_SM).text_color(c.accent)));
-            let reset = if selected { self.reset_button("iconSet", c, cx) } else { None };
-            list = list.child(
-                div().id(SharedString::from(format!("icon-set-{}", set.id))).cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| s.icon_set = set.id.into())))
-                    .child(srow(c, set.name).desc(set.about).reset(reset).control(div().flex().items_center().gap(SP_5).child(sample).child(check))),
-            );
+        let set = &crate::icons::SETS[picked];
+        let options = crate::icons::SETS.iter().map(|s| (s.id.to_string(), s.name.to_string())).collect();
+        let select = self.select_button("icon-set", set.name.into(), options, c, cx, |this, id, cx| this.update_state(cx, |s| s.icon_set = id.into()));
+        let mut sample = div().flex().items_center().gap(px(11.0));
+        for name in SAMPLE {
+            let path = crate::icons::path_in(set.id, &format!("icons/{name}.svg"));
+            sample = sample.child(svg().path(path).size(px(16.0)).flex_shrink_0().text_color(c.fg));
         }
-        sect(c, "Icons").hint("The icons across the app. Brand logos stay as they are.").child(list)
+        let control = div().flex().items_center().gap(SP_5).child(sample).child(select);
+        let row = srow(c, "Icon set").desc(set.about).reset(self.reset_button("iconSet", c, cx)).control(control);
+        sect(c, "Icons").hint("The icons across the app. Brand logos stay as they are.").child(rows(c).child(row))
     }
 
     /// Appearance → Accent: the presets and a custom colour, and whether other themes keep theirs.
