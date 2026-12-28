@@ -135,6 +135,8 @@ pub fn shutdown(rest: impl FnOnce() + Send + 'static) {
     if !winfer_cef::is_running() {
         return rest();
     }
+    #[cfg(windows)]
+    winfer_cef::ending();
     let rest = std::thread::spawn(rest);
     let until = std::time::Instant::now() + Duration::from_secs(10);
     winfer_cef::run_until(|| rest.is_finished() || std::time::Instant::now() > until);

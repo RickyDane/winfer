@@ -1220,8 +1220,17 @@ impl Host {
                     // Once: an agent that didn't come up (not installed, signed out) isn't
                     // started again and again.
                     let up = SESSIONS.get(&pane.id).is_some_and(|s| s.spawned.load(Ordering::Relaxed) && !s.exited.load(Ordering::Relaxed));
-                    if up && let Some(host) = HOST.get() {
-                        host.type_into(&pane, &text);
+                    if up && let (Some(host), Some(session)) = (HOST.get(), SESSIONS.get(&pane.id)) {
+                        type_text(&session, &text);
+                        // Enter only once the text is in its input: an agent still loading a long
+                        // chat reads both at once, as a paste, and the message is never sent.
+                        let shown = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while std::time::Instant::now() < shown && !shows(&session.read_text(60), &text) {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        session.send("\r");
+                        status::submitted(&mut *host.state.lock(), &pane.id, &text);
                     }
                 });
             }
@@ -1231,11 +1240,7 @@ impl Host {
         if pane.provider == "winfer" && SESSIONS.get(&pane.id).is_some_and(|s| s.is_code()) {
             send_chat_text(&pane.id, text);
         } else if let Some(session) = SESSIONS.get(&pane.id) {
-            if text.contains('\n') {
-                session.send(&format!("\x1b[200~{}\x1b[201~", text.replace("\r\n", "\r").replace('\n', "\r")));
-            } else {
-                session.send(text);
-            }
+            type_text(&session, text);
             session.send("\r");
         } else {
             return;
@@ -2062,12 +2067,39 @@ fn server_tools() -> Vec<Value> {
     ]
 }
 
+/// Types `text` into an agent's input, without sending it.
+fn type_text(session: &winfer_core::terminal::Session, text: &str) {
+    if text.contains('\n') {
+        session.send(&format!("\x1b[200~{}\x1b[201~", text.replace("\r\n", "\r").replace('\n', "\r")));
+    } else {
+        session.send(text);
+    }
+}
+
+/// Whether an agent's `screen` has the start of the `text` typed into it, or stands for it as a paste.
+fn shows(screen: &str, text: &str) -> bool {
+    let start: String = text.split_whitespace().next().unwrap_or_default().chars().take(24).collect();
+    let input = screen.rfind(['❯', '›', '>']).map_or(screen, |i| &screen[i..]);
+    input.contains(&start) || input.contains("[Pasted")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Action, AddPane, AppState, FirstChatMessage, PaneFacts, chat_send_cmd, is_task_title, parse_new_pane_add, spawn_workspace, standby, standby_facts, thread_key_of};
     use serde_json::json;
     use winfer_core::code::protocol::Cmd;
     use winfer_core::code::state::Attachment;
+
+    #[test]
+    fn enter_waits_for_the_text_in_the_input() {
+        use super::shows;
+        // What was asked before is still on the screen; the input below is empty.
+        assert!(!shows("❯ fix the test\n● Done.\n────\n❯\n────\n  auto mode on", "fix it again"));
+        assert!(!shows("", "fix it"));
+        assert!(shows("● Done.\n────\n❯ fix it again\n────", "fix it again"));
+        assert!(shows("❯ [Pasted text #1 +4 lines]", "several\nlines"));
+        assert!(shows("an agent without a prompt mark: hello", "hello there"));
+    }
 
     #[test]
     fn a_remote_spawn_uses_a_workspace_there_without_making_one() {

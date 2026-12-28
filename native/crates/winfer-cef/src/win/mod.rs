@@ -12,7 +12,7 @@ pub use engine::{
 };
 pub(crate) use engine::{Download, DownloadState, PERMISSIONS, guid};
 pub use layer::{Frame as ViewFrame, Layer};
-pub use pump::{is_running, on_main, run_until};
+pub use pump::{ending, is_running, on_main, run_until};
 
 /// Development aid, as on macOS; nothing to drive here yet.
 #[cfg(debug_assertions)]

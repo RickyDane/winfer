@@ -18,6 +18,10 @@ static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static POSTED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The app is quitting: see [`ending`].
+static ENDING: AtomicBool = AtomicBool::new(false);
+/// The app was asked to quit while a loop here stood in for its own.
+static QUIT: AtomicBool = AtomicBool::new(false);
 
 const WM_JOBS: u32 = WM_APP + 0x3c1;
 
@@ -105,11 +109,27 @@ pub fn run_jobs() {
 }
 
 /// Keeps WebView2 and [`on_main`] going until `done`, for work elsewhere that needs them while
-/// the main thread waits for it. Main thread.
+/// the main thread waits for it. Gives up when the app is to quit, which its own loop has to hear
+/// of. Main thread.
 pub fn run_until(done: impl Fn() -> bool) {
-    while !done() {
+    while !done() && (ENDING.load(Ordering::SeqCst) || !QUIT.load(Ordering::SeqCst)) {
         turn();
     }
+}
+
+/// From now on [`turn`] leaves out the app's own tasks. GPUI runs its quit handlers while the app is
+/// borrowed: a task of its own that a loop in one of them runs (a timer's, say) borrows it again and
+/// panics inside the window procedure, which ends the process with the shutdown half done.
+pub fn ending() {
+    ENDING.store(true, Ordering::SeqCst);
+}
+
+/// Whether `hwnd` is the hidden window GPUI gets its main thread's tasks through.
+fn runs_app_tasks(hwnd: HWND) -> bool {
+    let mut name = [0u16; 64];
+    // SAFETY: the buffer is ours; a window that is gone has no name.
+    let len = unsafe { GetClassNameW(hwnd, &mut name) } as usize;
+    String::from_utf16_lossy(&name[..len]).ends_with("::PlatformWindow")
 }
 
 /// One turn of a loop that stands in for the app's own.
@@ -118,6 +138,16 @@ pub fn turn() {
     // SAFETY: the thread's own queue.
     unsafe {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let ending = ENDING.load(Ordering::SeqCst);
+            if msg.message == WM_QUIT && !ending {
+                // The app's own loop ends with it: taken here, the app would run on without a window.
+                QUIT.store(true, Ordering::SeqCst);
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            if ending && runs_app_tasks(msg.hwnd) {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
