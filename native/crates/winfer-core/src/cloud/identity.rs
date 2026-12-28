@@ -12,10 +12,14 @@ const AGAIN_AFTER: Duration = Duration::from_secs(5 * 60);
 #[derive(Clone, Debug, PartialEq)]
 pub struct Identity {
     pub provider: Provider,
-    /// As the provider's API has it. instabox doesn't tell its machines.
+    /// As the provider's API has it. At instabox there may be none, then `host` has to do.
     pub id: Option<String>,
+    /// Its name there, as far as its host name says.
     pub host: String,
 }
+
+/// Where instabox writes a machine's id, for everybody there to read. (Seen on its machines, not in its docs.)
+const INSTABOX_ID: &str = "/etc/instabox/identity";
 
 /// It comes from another machine and goes into addresses that are asked with the user's key.
 fn is_id(p: Provider, id: &str) -> bool {
@@ -42,6 +46,14 @@ impl Identity {
         Some(Self { provider, id, host: v["host"].as_str().unwrap_or_default().to_string() })
     }
 
+    /// From what the provider told the machine, and its host name. None if there's nothing to go by.
+    fn from_said(provider: Provider, said: Option<&str>, host: &str) -> Option<Self> {
+        let id = said.map(str::trim).filter(|id| is_id(provider, id)).map(str::to_string);
+        // instabox calls a machine's host after it: "instabox-box".
+        let host = if provider == Provider::Instabox { host.strip_prefix("instabox-").unwrap_or(host) } else { host };
+        (id.is_some() || provider == Provider::Instabox).then(|| Self { provider, id, host: host.to_string() })
+    }
+
     /// This machine's. Blocks for up to two seconds, at a provider that doesn't answer.
     pub fn own() -> Option<Self> {
         static OWN: Mutex<Option<(Instant, Option<Identity>)>> = Mutex::new(None);
@@ -52,9 +64,11 @@ impl Identity {
         {
             return known.clone();
         }
-        let id = address(provider).map(|url| ask(url).filter(|id| is_id(provider, id)));
-        // Without the id a provider would have told, there's nothing to go by.
-        let found = (!matches!(id, Some(None))).then(|| Identity { provider, id: id.flatten(), host: sysinfo::System::host_name().unwrap_or_default() });
+        let said = match address(provider) {
+            Some(url) => ask(url),
+            None => std::fs::read_to_string(INSTABOX_ID).ok(),
+        };
+        let found = Self::from_said(provider, said.as_deref(), &sysinfo::System::host_name().unwrap_or_default());
         *own = Some((Instant::now(), found.clone()));
         found
     }
@@ -113,6 +127,17 @@ mod tests {
         }
         assert_eq!(Identity::parse(&json!({ "provider": "hetzner" })), None);
         assert_eq!(Identity::parse(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_machine_knows_itself_by_what_its_provider_told_it() {
+        let said = |p, said, host| Identity::from_said(p, said, host).map(|i| (i.id, i.host));
+        assert_eq!(said(Provider::Hetzner, Some("4711\n"), "box"), Some((Some("4711".into()), "box".into())));
+        assert_eq!(said(Provider::Hetzner, None, "box"), None);
+        assert_eq!(said(Provider::Vultr, Some("<html>"), "box"), None);
+        // As they are on a real one.
+        assert_eq!(said(Provider::Instabox, Some("m_a1b2c3d4e5f6g7h8i9j0k1l2m3\n"), "instabox-box"), Some((Some("m_a1b2c3d4e5f6g7h8i9j0k1l2m3".into()), "box".into())));
+        assert_eq!(said(Provider::Instabox, None, "instabox-box"), Some((None, "box".into())));
     }
 
     #[test]
