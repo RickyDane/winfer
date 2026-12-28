@@ -610,7 +610,14 @@ impl Root {
     }
 
     pub(super) fn select_button(&self, key: &str, current: String, options: Vec<(String, String)>, c: Colors, cx: &mut Context<Self>, on_pick: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static) -> AnyElement {
-        self.select_button_inner(key, current, options, Some(200.0), 200.0, false, None, c, cx, on_pick)
+        self.select_button_inner(key, current, options, Some(200.0), 200.0, false, None, None, c, cx, on_pick)
+    }
+
+    /// [`Self::select_button`] with a picture of each choice (by its value), in the list and on
+    /// the button.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_button_art(&self, key: &str, current: String, options: Vec<(String, String)>, width: f32, art: &dyn Fn(&str) -> AnyElement, c: Colors, cx: &mut Context<Self>, on_pick: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static) -> AnyElement {
+        self.select_button_inner(key, current, options, Some(width), width, false, None, Some(art), c, cx, on_pick)
     }
 
     /// Closes the menu of that select; false if it isn't open.
@@ -619,7 +626,7 @@ impl Root {
     }
 
     pub(super) fn select_button_flex(&self, key: &str, current: String, options: Vec<(String, String)>, menu_w: f32, changed: bool, c: Colors, cx: &mut Context<Self>, on_pick: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static) -> AnyElement {
-        self.select_button_inner(key, current, options, None, menu_w, changed, None, c, cx, on_pick)
+        self.select_button_inner(key, current, options, None, menu_w, changed, None, None, c, cx, on_pick)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -632,6 +639,7 @@ impl Root {
         menu_w: f32,
         changed: bool,
         recommended: Option<&str>,
+        art: Option<&dyn Fn(&str) -> AnyElement>,
         c: Colors,
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static,
@@ -643,7 +651,7 @@ impl Root {
             .id(SharedString::from(format!("select-{key}")))
             .when_some(trigger_w, |d, w| d.w(px(w)))
             .when(trigger_w.is_none(), |d| d.w_full())
-            .h(H_BTN)
+            .h(if art.is_some() { px(36.0) } else { H_BTN })
             .flex()
             .items_center()
             .gap(SP_4)
@@ -665,11 +673,12 @@ impl Root {
             }))
             .when(changed, |d| d.child(div().size(px(5.0)).flex_shrink_0().rounded_full().bg(c.accent)))
             .child(div().flex_1().min_w_0().truncate().child(current.clone()))
+            .children(art.and_then(|art| options.iter().find(|(_, label)| *label == current).map(|(value, _)| art(value))))
             .child(Icon::new(IconName::ChevronDown).size(ICON_XS).flex_shrink_0().text_color(c.subtle));
         let mut list = div()
             .id(SharedString::from(format!("select-list-{key}")))
             .w(px(menu_w))
-            .max_h(px(300.0))
+            .max_h(px(if art.is_some() { 360.0 } else { 300.0 }))
             .overflow_y_scroll()
             .rounded(px(10.0))
             .bg(c.float)
@@ -693,7 +702,8 @@ impl Root {
                         .items_center()
                         .gap_1p5()
                         .rounded(px(5.0))
-                        .h(px(28.0))
+                        .h(px(if art.is_some() { 36.0 } else { 28.0 }))
+                        .flex_shrink_0()
                         .px(SP_4)
                         .text_size(T_SM)
                         .cursor_pointer()
@@ -708,7 +718,10 @@ impl Root {
                         }))
                         .child(div().flex_1().min_w_0().truncate().child(label))
                         .when(is_rec, |d| d.child(crate::ui::code_pickers::recommended_badge(c, true)))
-                        .when(selected, |d| d.child(Icon::new(IconName::Check).size(ICON_XS).flex_shrink_0().text_color(c.accent))),
+                        .children(art.map(|art| art(&value)))
+                        .when(selected, |d| d.child(Icon::new(IconName::Check).size(ICON_XS).flex_shrink_0().text_color(c.accent)))
+                        // Keeps the pictures in one column.
+                        .when(!selected && art.is_some(), |d| d.child(div().w(ICON_XS).flex_shrink_0())),
                 );
             }
         }
@@ -1015,20 +1028,23 @@ impl Root {
             ))
     }
 
-    /// Appearance → Icons: the set in a dropdown, with a sample of its glyphs.
+    /// Appearance → Icons: the set in a dropdown, each with a sample of its glyphs.
     fn icon_set_section(&mut self, c: Colors, cx: &mut Context<Self>) -> Sect {
         const SAMPLE: [&str; 8] = ["house", "square-terminal", "bot", "folder-open", "git-branch", "search", "settings", "trash"];
         let picked = crate::icons::index_of(&self.state.read(cx).icon_set);
         let set = &crate::icons::SETS[picked];
         let options = crate::icons::SETS.iter().map(|s| (s.id.to_string(), s.name.to_string())).collect();
-        let select = self.select_button("icon-set", set.name.into(), options, c, cx, |this, id, cx| this.update_state(cx, |s| s.icon_set = id.into()));
-        let mut sample = div().flex().items_center().gap(px(11.0));
-        for name in SAMPLE {
-            let path = crate::icons::path_in(set.id, &format!("icons/{name}.svg"));
-            sample = sample.child(svg().path(path).size(px(16.0)).flex_shrink_0().text_color(c.fg));
-        }
-        let control = div().flex().items_center().gap(SP_5).child(sample).child(select);
-        let row = srow(c, "Icon set").desc(set.about).reset(self.reset_button("iconSet", c, cx)).control(control);
+        // Drawn straight from each set's own paths, whichever set is in use.
+        let sample = |id: &str| {
+            let mut sample = div().flex().flex_shrink_0().items_center().gap(px(9.0));
+            for name in SAMPLE {
+                let path = crate::icons::path_in(id, &format!("icons/{name}.svg"));
+                sample = sample.child(svg().path(path).size(px(16.0)).flex_shrink_0().text_color(c.fg));
+            }
+            sample.into_any_element()
+        };
+        let select = self.select_button_art("icon-set", set.name.into(), options, 380.0, &sample, c, cx, |this, id, cx| this.update_state(cx, |s| s.icon_set = id.into()));
+        let row = srow(c, "Icon set").desc(set.about).reset(self.reset_button("iconSet", c, cx)).control(select);
         sect(c, "Icons").hint("The icons across the app. Brand logos stay as they are.").child(rows(c).child(row))
     }
 
