@@ -80,7 +80,7 @@ Tick what works; note anything that doesn't (what you did, what you expected, wh
 
 ## 5. Browser
 - [ ] Address bar: `github.com` loads; clicking, scrolling and typing in the page work; back/forward/reload.
-- [ ] The browser's ⋯ menu: bookmarks, console (errors are counted on the ⋯ button), mobile view, zoom, invalid certificates, its own window. It shows over the page; Escape and a click beside it close it. In mobile view a phone icon in the toolbar goes back.
+- [ ] The browser's ⋯ menu: bookmarks, console (errors are counted on the ⋯ button), mobile view, invalid certificates. It shows over the page; Escape and a click beside it close it. In mobile view a phone icon in the toolbar goes back.
 - [ ] Run a dev server in a terminal (e.g. `npm run dev`): a `localhost:5173` chip appears in the pane header; clicking it opens the preview.
 - [ ] Crosshair (⌘⇧C): hover highlights elements; click → element details are pasted into the agent's prompt (not sent).
 - [ ] Console icon shows a red count when the page logs errors; "Send errors to agent" pastes them.

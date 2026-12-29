@@ -6,7 +6,7 @@ use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{BrowserPanel, ToggleWindow};
+use super::BrowserPanel;
 use crate::theme::{Colors, R_MD, R_SM, SP_2, SP_4, T_SM, T_XS};
 
 const WIDTH: f32 = 230.0;
@@ -59,23 +59,9 @@ impl BrowserPanel {
             .child(line())
             .child(row("more-device", IconName::Smartphone, "Mobile view", checked(mobile), c, cx, move |this, cx| this.set_device(!mobile, cx)))
             .when(sized, |d| d.child(row("more-fit", IconName::Proportions, if mobile { "Back to the phone size" } else { "Fit the page to the panel" }, End::None, c, cx, |this, cx| this.fit_page(cx))))
-            .when(!mobile && self.zoom_origin().is_some(), |d| {
-                d.child(
-                    div().flex().items_center().h(px(30.0)).pl(SP_4).pr(SP_2).flex_shrink_0()
-                        .child(div().w(px(22.0)).flex_shrink_0().text_color(c.muted).child(Icon::new(IconName::Search).size(px(13.0))))
-                        .child(div().flex_1().child("Zoom"))
-                        .child(self.render_zoom(c, cx)),
-                )
-            })
-            .child(line())
             // While they're off, a line above the page says so and turns them back on.
             .when(!certs_off, |d| {
-                d.child(row("more-certs", IconName::Lock, "Allow invalid certificates…", End::None, c, cx, |this, _| this.cert_prompt = true))
-            })
-            .child(if self.undocked {
-                row("more-window", IconName::PanelRight, "Dock into the side panel", End::None, c, cx, |_, cx| cx.emit(ToggleWindow))
-            } else {
-                row("more-window", IconName::AppWindow, "Open in its own window", End::None, c, cx, |_, cx| cx.emit(ToggleWindow))
+                d.child(line()).child(row("more-certs", IconName::Lock, "Allow invalid certificates…", End::None, c, cx, |this, _| this.cert_prompt = true))
             });
         Some(over_page(menu, viewport, cx))
     }

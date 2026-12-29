@@ -83,6 +83,10 @@ pub struct ConsoleEntry {
     pub source: Option<String>,
 }
 
+/// Panel widths (px) below which the zoom control drops its percentage, and below which it goes.
+const ZOOM_LABEL_MIN: f32 = 440.0;
+const ZOOM_HIDE_BELOW: f32 = 340.0;
+
 /// A page edge being dragged to size the page.
 #[derive(Clone, Copy)]
 struct SizeDrag {
@@ -3679,7 +3683,7 @@ impl BrowserPanel {
     }
 
     /// Back, forward, reload; one rounded address field (connection, URL, bookmark star); the
-    /// picker, and the "⋯" menu (`more_menu.rs`) with the console's error count.
+    /// picker, undocking, zoom, and the "⋯" menu (`more_menu.rs`) with the console's error count.
     fn render_toolbar(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = move |id: &'static str, icon: IconName, on: bool| {
             div().id(id).relative().size(H_BTN).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
@@ -3688,6 +3692,7 @@ impl BrowserPanel {
         };
         let tip = |text: &'static str| move |window: &mut Window, cx: &mut App| Tooltip::new(text).build(window, cx);
         let mobile = self.is_mobile();
+        let zoomable = !mobile && self.zoom_origin().is_some() && f32::from(self.panel_bounds.size.width) >= ZOOM_HIDE_BELOW;
         let errors = self.console_errors();
         let active_tab = self.active().map(|(_, t)| t);
         let loading = active_tab.is_some_and(|t| t.loading);
@@ -3784,6 +3789,10 @@ impl BrowserPanel {
             .child(button("pick", IconName::MousePointer2, self.picking).tooltip(tip("Pick an element and send it to the agent")).on_click(cx.listener(|this, _, _, cx| this.toggle_pick(cx))))
             // While it's on, a way back that doesn't need the menu.
             .when(mobile, |d| d.child(button("device", IconName::Smartphone, true).tooltip(tip("Desktop view")).on_click(cx.listener(|this, _, _, cx| this.set_device(false, cx)))))
+            .child(button("undock", if self.undocked { IconName::PanelRight } else { IconName::AppWindow }, false)
+                .tooltip(tip(if self.undocked { "Dock the browser back into the side panel" } else { "Undock the browser into its own window" }))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleWindow))))
+            .when(zoomable, |d| d.child(self.render_zoom(c, cx)))
             .child(button("more", IconName::Ellipsis, self.more_open).when(!self.more_open, |d| d.tooltip(tip("More"))).on_click(cx.listener(|this, _, _, cx| this.toggle_more_menu(cx)))
                 .child({
                     let place = self.more_button.clone();
@@ -3798,7 +3807,9 @@ impl BrowserPanel {
         self.active().and_then(|(_, t)| self.console.get(&t.id)).map_or(0, |l| l.iter().filter(|e| e.level == "error").count())
     }
 
-    /// "− 100% +" in the "⋯" menu: icon buttons and the percentage, which resets on click.
+    /// "− 100% +": icon buttons and the percentage, which resets on click. Narrow panels keep just
+    /// the two buttons (the address needs the room), very narrow ones drop the whole control
+    /// (⌘+ ⌘− ⌘0 still work).
     fn render_zoom(&self, c: Colors, cx: &mut Context<Self>) -> Div {
         let zoom = self.zoom(cx);
         let tip = |text: &'static str| move |window: &mut Window, cx: &mut App| Tooltip::new(text).build(window, cx);
@@ -3815,14 +3826,14 @@ impl BrowserPanel {
         };
         div().flex().items_center().flex_shrink_0()
             .child(step("zoom-out", IconName::Minus, zoom::ZoomAction::Out, "Zoom out (⌘−)", cx))
-            .child(
+            .when(f32::from(self.panel_bounds.size.width) >= ZOOM_LABEL_MIN, |d| d.child(
                 div().id("zoom").h(H_BTN_SM).min_w(px(38.0)).px(SP_2).flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
                     .text_size(T_XS).text_color(if zoom == 1.0 { c.muted } else { c.accent })
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
                     .tooltip(tip("Reset zoom (⌘0)"))
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_page(zoom::ZoomAction::Reset, cx)))
                     .child(format!("{}%", zoom::percent(zoom))),
-            )
+            ))
             .child(step("zoom-in", IconName::Plus, zoom::ZoomAction::In, "Zoom in (⌘+)", cx))
     }
 
