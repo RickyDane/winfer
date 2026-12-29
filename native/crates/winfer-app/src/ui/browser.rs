@@ -143,6 +143,14 @@ fn order_tabs(tabs: &mut [Tab], pinned: &[String], listed: &[String]) {
     tabs.sort_by_key(|t| (place(pinned, &t.id), place(listed, &t.id)));
 }
 
+/// The strip from left to right, as (workspace, its name, tab): every group's pinned tabs first, in
+/// the order they were pinned, then the other tabs group by group.
+fn strip_order(groups: Vec<(String, String, Vec<Tab>)>, pinned: &[String]) -> Vec<(String, String, Tab)> {
+    let mut tabs: Vec<_> = groups.into_iter().flat_map(|(id, name, tabs)| tabs.into_iter().map(move |t| (id.clone(), name.clone(), t))).collect();
+    tabs.sort_by_key(|(.., t)| pinned.iter().position(|i| *i == t.id).unwrap_or(usize::MAX));
+    tabs
+}
+
 fn tab_label(tab: &Tab) -> String {
     if !tab.title.is_empty() && tab.title != tab.url {
         return tab.title.clone();
@@ -3543,135 +3551,127 @@ impl BrowserPanel {
                 }
             }
         }
-        // This machine's workspaces are named when several show; another machine's tabs carry its
-        // badge instead.
-        let label_local = groups.iter().filter(|(id, ..)| !ops::is_remote(id)).count() > 1;
+        // A pinned tab is away from its workspace's others: its tooltip names it when several show.
+        let several_local = groups.iter().filter(|(id, ..)| !ops::is_remote(id)).count() > 1;
         let shown_workspace = self.workspace.clone();
         let active_bg = c.raised; // same surface as the toolbar below, so the tab joins it
-        for (group_index, (workspace, workspace_name, tabs)) in groups.into_iter().enumerate() {
+        // The workspace of the last unpinned tab, to set the groups apart; the pinned tabs are set apart
+        // from all of them.
+        let mut previous_group: Option<String> = None;
+        let mut after_pinned = false;
+        let line = move || div().mx(SP_2).mb(px(9.0)).h(px(14.0)).w(px(1.0)).flex_shrink_0().bg(c.border_strong);
+        for (workspace, workspace_name, tab) in strip_order(groups, &self.pins.ids()) {
             // The machine's name for its icon (the workspace's could say something else).
             let machine = remote_peer(&workspace).map(|peer| (crate::connect::peer_name(peer).unwrap_or_else(|| workspace_name.clone()), is_server(peer)));
-            if group_index > 0 {
-                previous_active = None;
-                strip = strip.child(if machine.is_some() {
-                    div().w(SP_6).flex_shrink_0()
-                } else {
-                    div().mx(SP_2).mb(px(9.0)).h(px(14.0)).w(px(1.0)).flex_shrink_0().bg(c.border_strong)
-                });
-            }
-            if label_local && machine.is_none() && !workspace_name.is_empty() {
-                strip = strip.child(
-                    div()
-                        .max_w(px(96.0))
-                        .flex_shrink_0()
-                        .truncate()
-                        .px_0p5()
-                        .mb(px(7.0))
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c.subtle)
-                        .child(workspace_name.clone()),
-                );
-            }
-            let active = self.active_tab.get(&workspace).cloned();
-            for tab in tabs {
-                let is_active = shown_workspace.as_deref() == Some(workspace.as_str()) && active.as_ref() == Some(&tab.id);
-                let agent = self.agents.using(&tab.id);
-                let icon: AnyElement = if tab.loading {
-                    div()
-                        .size(px(14.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(div().size(px(8.0)).rounded_full().bg(c.accent))
-                        .into_any_element()
-                } else if let Some(image) = self.favicon(&tab, dark) {
-                    img(image).size(px(14.0)).flex_shrink_0().rounded(px(3.0)).into_any_element()
-                } else {
-                    Icon::new(IconName::Globe).size(px(13.0)).text_color(c.subtle).into_any_element()
-                };
-                let separator = !is_active && previous_active == Some(false);
-                previous_active = Some(is_active);
-                let (select, close, middle) = (tab.id.clone(), tab.id.clone(), tab.id.clone());
-                let (select_ws, close_ws, middle_ws) = (workspace.clone(), workspace.clone(), workspace.clone());
-                let group = SharedString::from(format!("tab-group-{}-{}", workspace, tab.id));
-                let icon = match &machine {
-                    // The machine's icon on the page's corner, cut out of the tab's surface.
-                    Some((name, server)) => div()
-                        .relative()
-                        .flex_shrink_0()
-                        .child(icon)
-                        .child(
-                            div().absolute().right(px(-6.0)).bottom(px(-5.0)).p(px(1.0)).rounded(px(3.0))
-                                .bg(if is_active { active_bg } else { c.app })
-                                .when(!is_active, |d| d.group_hover(group.clone(), move |d| d.bg(c.hover)))
-                                .child(crate::ui::root::machines::machine_icon(None, name, *server).size(px(9.0)).text_color(c.fg)),
-                        )
-                        .into_any_element(),
-                    None => icon,
-                };
-                let pinned = self.pins.contains(&tab.id);
-                // What a tab doesn't say itself: whose it is, and a pinned one's title.
-                let tab_tip = match (pinned, machine.is_some()) {
-                    (true, true) => Some(format!("{} · {workspace_name}", tab_label(&tab))),
-                    (true, false) => Some(tab_label(&tab)),
-                    (false, true) => Some(workspace_name.clone()),
-                    (false, false) => None,
+            let pinned = self.pins.contains(&tab.id);
+            if !pinned {
+                if after_pinned {
+                    previous_active = None;
+                    strip = strip.child(line());
+                } else if previous_group.as_ref().is_some_and(|g| *g != workspace) {
+                    previous_active = None;
+                    strip = strip.child(if machine.is_some() { div().w(SP_6).flex_shrink_0() } else { line() });
                 }
-                .map(SharedString::from);
-                let (menu, menu_ws) = (tab.id.clone(), workspace.clone());
-                strip = strip.child(
-                    div().id(SharedString::from(format!("tab-{}-{}", workspace, tab.id))).group(group.clone()).relative().flex().items_center()
-                        .map(|d| if pinned { d.w(px(38.0)).flex_shrink_0().justify_center() } else { d.gap(SP_4).min_w_0().flex_basis(px(200.0)).max_w(px(200.0)).flex_shrink(1.0).pl(SP_6).pr(SP_4) })
-                        .h(px(32.0)).rounded_tl(R_MD).rounded_tr(R_MD).text_size(T_SM).cursor_pointer()
-                        .when(is_active, |d| d.bg(active_bg).text_color(c.fg))
-                        .when(!is_active, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                        .when(separator, |d| d.child(div().absolute().left_0().top(px(9.0)).bottom(px(9.0)).w(px(1.0)).bg(c.border_strong)))
-                        .when(is_active, |d| d.child(tab_foot(active_bg, true)).child(tab_foot(active_bg, false)))
-                        // Not over the tab's menu.
-                        .when_some(tab_tip.filter(|_| self.tab_menu.is_none()), |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-                        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                            // The menu's.
-                            if e.is_right_click() {
-                                return;
-                            }
-                            this.workspace = Some(select_ws.clone());
-                            this.active_tab.insert(select_ws.clone(), select.clone());
-                            cx.notify();
-                        }))
-                        // Middle click closes, like any browser; not a pinned one, by accident.
-                        .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if !pinned {
-                                this.close_tab(middle_ws.clone(), middle.clone());
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.open_tab_menu(menu_ws.clone(), menu.clone(), e.position, cx);
-                        }))
-                        .child(icon)
-                        // An agent at work in a pinned tab: a dot, for want of room.
-                        .when(pinned && agent, |d| d.child(div().absolute().top(px(5.0)).right(px(6.0)).size(px(6.0)).rounded_full().bg(c.accent)))
-                        .when(!pinned, |d| d.child(div().flex_1().min_w_0().truncate().child(tab_label(&tab))))
-                        .when(agent && !pinned, |d| d.child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(Hsla { a: 0.16, ..c.accent })
-                            .child(Icon::new(IconName::Bot).size(px(10.0)).text_color(c.accent))))
-                        .when(!pinned, |d| d.child(
-                            div().id(SharedString::from(format!("tab-close-{}-{}", workspace, tab.id))).size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded_sm().cursor_pointer()
-                                .when(!is_active, |d| d.invisible().group_hover(group.clone(), |d| d.visible()))
-                                .hover(move |d| d.bg(c.active))
-                                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                                    if e.is_right_click() {
-                                        return;
-                                    }
-                                    cx.stop_propagation();
-                                    this.close_tab(close_ws.clone(), close.clone());
-                                }))
-                                .child(Icon::new(IconName::X).size(px(11.0)).text_color(c.subtle)),
-                        )),
-                );
+                previous_group = Some(workspace.clone());
             }
+            after_pinned = pinned;
+            let active = self.active_tab.get(&workspace).cloned();
+            let is_active = shown_workspace.as_deref() == Some(workspace.as_str()) && active.as_ref() == Some(&tab.id);
+            let agent = self.agents.using(&tab.id);
+            let icon: AnyElement = if tab.loading {
+                div()
+                    .size(px(14.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(8.0)).rounded_full().bg(c.accent))
+                    .into_any_element()
+            } else if let Some(image) = self.favicon(&tab, dark) {
+                img(image).size(px(14.0)).flex_shrink_0().rounded(px(3.0)).into_any_element()
+            } else {
+                Icon::new(IconName::Globe).size(px(13.0)).text_color(c.subtle).into_any_element()
+            };
+            let separator = !is_active && previous_active == Some(false);
+            previous_active = Some(is_active);
+            let (select, close, middle) = (tab.id.clone(), tab.id.clone(), tab.id.clone());
+            let (select_ws, close_ws, middle_ws) = (workspace.clone(), workspace.clone(), workspace.clone());
+            let group = SharedString::from(format!("tab-group-{}-{}", workspace, tab.id));
+            let icon = match &machine {
+                // The machine's icon on the page's corner, cut out of the tab's surface.
+                Some((name, server)) => div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(icon)
+                    .child(
+                        div().absolute().right(px(-6.0)).bottom(px(-5.0)).p(px(1.0)).rounded(px(3.0))
+                            .bg(if is_active { active_bg } else { c.app })
+                            .when(!is_active, |d| d.group_hover(group.clone(), move |d| d.bg(c.hover)))
+                            .child(crate::ui::root::machines::machine_icon(None, name, *server).size(px(9.0)).text_color(c.fg)),
+                    )
+                    .into_any_element(),
+                None => icon,
+            };
+            // What a tab doesn't say itself: whose it is, and a pinned one's title.
+            let tab_tip = match (pinned, machine.is_some()) {
+                (true, true) => Some(format!("{} · {workspace_name}", tab_label(&tab))),
+                (true, false) if several_local && !workspace_name.is_empty() => Some(format!("{} · {workspace_name}", tab_label(&tab))),
+                (true, false) => Some(tab_label(&tab)),
+                (false, true) => Some(workspace_name.clone()),
+                (false, false) => None,
+            }
+            .map(SharedString::from);
+            let (menu, menu_ws) = (tab.id.clone(), workspace.clone());
+            strip = strip.child(
+                div().id(SharedString::from(format!("tab-{}-{}", workspace, tab.id))).group(group.clone()).relative().flex().items_center()
+                    .map(|d| if pinned { d.w(px(38.0)).flex_shrink_0().justify_center() } else { d.gap(SP_4).min_w_0().flex_basis(px(200.0)).max_w(px(200.0)).flex_shrink(1.0).pl(SP_6).pr(SP_4) })
+                    .h(px(32.0)).rounded_tl(R_MD).rounded_tr(R_MD).text_size(T_SM).cursor_pointer()
+                    .when(is_active, |d| d.bg(active_bg).text_color(c.fg))
+                    .when(!is_active, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                    .when(separator, |d| d.child(div().absolute().left_0().top(px(9.0)).bottom(px(9.0)).w(px(1.0)).bg(c.border_strong)))
+                    .when(is_active, |d| d.child(tab_foot(active_bg, true)).child(tab_foot(active_bg, false)))
+                    // Not over the tab's menu.
+                    .when_some(tab_tip.filter(|_| self.tab_menu.is_none()), |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                        // The menu's.
+                        if e.is_right_click() {
+                            return;
+                        }
+                        this.workspace = Some(select_ws.clone());
+                        this.active_tab.insert(select_ws.clone(), select.clone());
+                        cx.notify();
+                    }))
+                    // Middle click closes, like any browser; not a pinned one, by accident.
+                    .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if !pinned {
+                            this.close_tab(middle_ws.clone(), middle.clone());
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_tab_menu(menu_ws.clone(), menu.clone(), e.position, cx);
+                    }))
+                    .child(icon)
+                    // An agent at work in a pinned tab: a dot, for want of room.
+                    .when(pinned && agent, |d| d.child(div().absolute().top(px(5.0)).right(px(6.0)).size(px(6.0)).rounded_full().bg(c.accent)))
+                    .when(!pinned, |d| d.child(div().flex_1().min_w_0().truncate().child(tab_label(&tab))))
+                    .when(agent && !pinned, |d| d.child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(Hsla { a: 0.16, ..c.accent })
+                        .child(Icon::new(IconName::Bot).size(px(10.0)).text_color(c.accent))))
+                    .when(!pinned, |d| d.child(
+                        div().id(SharedString::from(format!("tab-close-{}-{}", workspace, tab.id))).size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded_sm().cursor_pointer()
+                            .when(!is_active, |d| d.invisible().group_hover(group.clone(), |d| d.visible()))
+                            .hover(move |d| d.bg(c.active))
+                            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                                if e.is_right_click() {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.close_tab(close_ws.clone(), close.clone());
+                            }))
+                            .child(Icon::new(IconName::X).size(px(11.0)).text_color(c.subtle)),
+                    )),
+            );
         }
         strip.child(
             div().id("new-tab").size(H_BTN).ml(SP_2).mb(SP_2).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer().text_color(c.muted)
@@ -4684,6 +4684,15 @@ mod tests {
         assert_eq!(order(&tabs), ids(&["d", "b", "a", "c"]));
         super::order_tabs(&mut tabs, &ids(&["b"]), &listed);
         assert_eq!(order(&tabs), ids(&["b", "a", "c", "d"]));
+    }
+
+    #[test]
+    fn every_groups_pinned_tabs_lead_the_strip() {
+        let tab = |id: &str| Tab { id: id.into(), ..Default::default() };
+        let group = |ws: &str, ids: &[&str]| (ws.to_string(), ws.to_string(), ids.iter().map(|id| tab(id)).collect::<Vec<_>>());
+        let strip = super::strip_order(vec![group("one", &["a", "b"]), group("two", &["c", "d"])], &["c".to_string(), "b".to_string()]);
+        let order: Vec<_> = strip.iter().map(|(ws, _, t)| format!("{ws}:{}", t.id)).collect();
+        assert_eq!(order, ["two:c", "one:b", "one:a", "two:d"]);
     }
 
     #[test]
