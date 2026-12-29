@@ -16,14 +16,16 @@ use super::*;
 use crate::listen::Mode;
 use crate::local_voice::voices::State as Download;
 use crate::theme::{ICON_SM, ICON_XS, R_LG, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XS, alpha};
+use crate::ui::code_sheets::shimmer_text;
 use crate::ui::code_view::{md_style, spinner, tip};
+use crate::ui::model_skeleton::summary_skeleton;
 use crate::ui::kit::{self, Look, Size};
 use crate::voice::CONDUCTOR;
 use crate::wake::{Utterance, speech_model};
 use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
 use gpui_kit::component::text::TextView;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, hash_map::Entry};
 use std::time::Instant;
 use winfer_backend::llm;
 use winfer_core::reminders::{local_offset, now_ms};
@@ -73,8 +75,9 @@ pub(super) struct TranscriptsUi {
     title: Option<Entity<InputState>>,
     /// The transcript the title field holds the name of.
     title_of: Option<String>,
-    /// Being summarized, and why the last try failed.
-    making: HashSet<String>,
+    /// Being summarized (with the part of a long one being read, and how many there are), and why
+    /// the last try failed.
+    making: HashMap<String, Option<(usize, usize)>>,
     failed: HashMap<String, String>,
     scroll: ScrollHandle,
     /// Saving failed and the user was told.
@@ -85,7 +88,7 @@ pub(super) struct TranscriptsUi {
     naming: Option<groups::Naming>,
     tasks: tasks::TaskModels,
     /// What the phones were last told about.
-    told: Option<(u64, Option<String>, bool, usize, usize)>,
+    told: Option<(u64, Option<String>, bool, usize, usize, usize)>,
 }
 
 impl TranscriptsUi {
@@ -172,7 +175,8 @@ fn follow_up_prompt(action: &str, title: &str, file: &str) -> String {
 }
 
 /// One answer from the user's writing model. Long transcripts are first turned into notes, part by part.
-async fn write_summary(provider: String, model: String, style: Style, text: String) -> Result<String, String> {
+/// `reading` hears which part is being read, and `None` once the summary itself is being written.
+async fn write_summary(provider: String, model: String, style: Style, text: String, reading: async_channel::Sender<Option<(usize, usize)>>) -> Result<String, String> {
     let ask = |(system, user): (String, String)| {
         let req = serde_json::from_value(json!({ "provider": provider, "model": model, "system": system, "user": user })).map_err(|e| e.to_string());
         async move { llm::llm_compose(req?).await }
@@ -183,8 +187,10 @@ async fn write_summary(provider: String, model: String, style: Style, text: Stri
     }
     let mut notes = Vec::new();
     for (i, part) in parts.iter().enumerate() {
+        let _ = reading.try_send(Some((i + 1, parts.len())));
         notes.push(ask(part_prompt(i + 1, parts.len(), part)).await?);
     }
+    let _ = reading.try_send(None);
     ask(summary_prompt(style, &notes.join("\n\n"))).await
 }
 
@@ -389,12 +395,27 @@ impl Root {
             self.transcripts.failed.insert(id.to_string(), "There's no model to write it. Sign in with ChatGPT, or install Claude Code or Codex, and check that Settings → AI doesn't have the writer switched off.".into());
             return;
         };
-        if !self.transcripts.making.insert(id.to_string()) {
-            return;
+        match self.transcripts.making.entry(id.to_string()) {
+            Entry::Occupied(_) => return,
+            Entry::Vacant(e) => e.insert(None),
+        };
+        if self.transcripts.open.as_deref() == Some(id) {
+            self.transcripts.tab = Tab::Summary;
         }
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
-            let answer = tauri::async_runtime::spawn(write_summary(provider, model, style, text)).await.map_err(|e| e.to_string()).and_then(|r| r);
+            let (reading, parts) = async_channel::unbounded();
+            let answer = tauri::async_runtime::spawn(write_summary(provider, model, style, text, reading));
+            // Ends when the writer is done and drops its sender.
+            while let Ok(part) = parts.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(p) = this.transcripts.making.get_mut(&id) {
+                        *p = part;
+                        cx.notify();
+                    }
+                });
+            }
+            let answer = answer.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 this.transcripts.making.remove(&id);
                 match answer {
@@ -505,7 +526,7 @@ impl Root {
     fn tell_phones_of_transcripts(&mut self) {
         let ui = &self.transcripts;
         let Some(store) = &ui.store else { return };
-        let now = (store.rev(), ui.recording.as_ref().map(|r| r.id.clone()), ui.stopping(), ui.making.len(), ui.failed.len());
+        let now = (store.rev(), ui.recording.as_ref().map(|r| r.id.clone()), ui.stopping(), ui.making.len(), ui.making.values().flatten().map(|p| p.0).sum(), ui.failed.len());
         if ui.told.as_ref() == Some(&now) {
             return;
         }
@@ -516,7 +537,7 @@ impl Root {
     fn phone_transcript(&self, t: &Transcript) -> Value {
         json!({
             "tid": t.id, "name": t.name(), "started": t.started, "durationMs": t.duration_ms(now_ms()),
-            "live": self.transcripts.records(&t.id), "making": self.transcripts.making.contains(&t.id), "summarized": t.summary.is_some(),
+            "live": self.transcripts.records(&t.id), "making": self.transcripts.making.contains_key(&t.id), "part": self.transcripts.making.get(&t.id).copied().flatten(), "summarized": t.summary.is_some(),
         })
     }
 
@@ -865,7 +886,8 @@ impl Root {
         let t = self.transcripts.store().get(id)?.clone();
         let title = self.transcript_title(id, &t.name(), window, cx);
         let live = self.transcripts.records(id);
-        let busy = self.transcripts.making.contains(id);
+        let busy = self.transcripts.making.contains_key(id);
+        let part = self.transcripts.making.get(id).copied().flatten();
         let failed = self.transcripts.failed.get(id).cloned();
         let held = self.transcribing_held().filter(|_| live);
         let has_text = !t.segments.is_empty();
@@ -873,7 +895,11 @@ impl Root {
 
         let styles: Vec<MenuItem> = Style::ALL.into_iter().map(|style| {
             let id = id.to_string();
-            MenuItem::run(style.label(), move |this: &mut Root, _: &mut Window, cx: &mut Context<Root>| this.summarize_transcript(&id, style, cx))
+            MenuItem::run(style.label(), move |this: &mut Root, _: &mut Window, cx: &mut Context<Root>| {
+                this.transcripts.tab = Tab::Summary;
+                this.transcripts.scroll.set_offset(point(px(0.0), px(0.0)));
+                this.summarize_transcript(&id, style, cx)
+            })
         }).collect();
         let label = if busy { "Summarizing…" } else if t.summary.is_some() { "Summarize again" } else { "Summarize" };
         let summarize = kit::labeled(c, "transcript-summarize", Some(IconName::Sparkles), label, if t.summary.is_some() || live { Look::Line } else { Look::Primary }, Size::Md, has_text && !busy)
@@ -941,17 +967,31 @@ impl Root {
             body = body.child(div().flex_shrink_0().px(SP_5).py(SP_4).rounded(R_SM).bg(alpha(c.danger, 0.1)).text_size(T_SM).text_color(c.danger).child(format!("Couldn't summarize it. {why}")));
         }
         body = match (tab, &t.summary) {
+            (Tab::Summary, _) if busy => {
+                let status = part.map_or_else(|| "Writing the summary…".to_string(), |(n, of)| format!("Reading part {n} of {of}…"));
+                body.child(
+                    div().flex_shrink_0().flex().items_center().gap(SP_3)
+                        .child(Icon::new(IconName::Sparkles).size(ICON_SM).text_color(c.accent))
+                        .child(shimmer_text(status, format!("summary-status-{id}"), c.muted, c.fg, T_SM)),
+                )
+                .child(summary_skeleton(c))
+            }
             (Tab::Summary, Some(s)) => {
                 // The id carries the text: a new summary isn't drawn from the old one's parse.
                 let key = format!("transcript-md-{id}-{}-{}", s.style.label(), s.text.len());
                 let actions = t.actions();
-                body.child(TextView::markdown(SharedString::from(key), SharedString::from(s.text.clone())).style(md_style(c)).selectable(true))
+                let fade = SharedString::from(format!("fade-{key}"));
+                body.child(
+                    div().flex_shrink_0()
+                        .child(TextView::markdown(SharedString::from(key), SharedString::from(s.text.clone())).style(md_style(c)).selectable(true))
+                        .with_animation(fade, Animation::new(std::time::Duration::from_millis(240)).with_easing(ease_out_quint()), |d, t| d.opacity(t)),
+                )
                     .when(!actions.is_empty(), |d| {
                         d.child(div().pt(SP_6).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child("Hand off to an agent"))
                             .child(self.transcript_tasks(id, actions, c, cx))
                     })
             }
-            (Tab::Summary, None) => body.child(div().py(px(40.0)).text_center().text_size(T_SM).text_color(c.subtle).child(if busy { "Summarizing…" } else { "No summary yet. It's written by your writing model (Settings → AI), which gets the transcript's text." })),
+            (Tab::Summary, None) => body.child(div().py(px(40.0)).text_center().text_size(T_SM).text_color(c.subtle).child("No summary yet. It's written by your writing model (Settings → AI), which gets the transcript's text.")),
             (Tab::Text, _) => {
                 let paragraphs = t.paragraphs();
                 let total = paragraphs.len();

@@ -190,7 +190,7 @@ impl Root {
         let Row { id, name, sub, .. } = row;
         let on = open == Some(id.as_str());
         let live = self.transcripts.records(&id);
-        let busy = self.transcripts.making.contains(&id);
+        let busy = self.transcripts.making.contains_key(&id);
         let (pick, menu) = (id.clone(), id.clone());
         let dragged = DraggedTranscript { id: id.clone(), name: name.clone(), c };
         div().id(SharedString::from(format!("transcript-{id}"))).flex_shrink_0().flex().flex_col().px(SP_4).py(SP_3).rounded(R_SM).cursor_pointer()

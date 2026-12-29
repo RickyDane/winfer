@@ -281,6 +281,23 @@ function PhoneRecording({ machine }: { machine: { id: string; name: string } }) 
   );
 }
 
+/** The shape of a summary while it's being written: line widths in %, "h" a heading, "li" a bullet. */
+const LINES = [[96], [89], [54], [30, "h"], [72, "li"], [84, "li"], [61, "li"], [38, "h"], [68, "li"], [77, "li"]] as const;
+
+const Writing = ({ part }: { part?: [number, number] | null }) => (
+  <div className="writing" role="status">
+    <p>
+      <I n="spark" />
+      {part ? `Reading part ${part[0]} of ${part[1]}…` : "Writing the summary…"}
+    </p>
+    {LINES.map(([width, kind], row) => (
+      <div key={row} className={kind} style={{ "--row": row } as React.CSSProperties} aria-hidden>
+        <i style={{ width: `${width}%` }} />
+      </div>
+    ))}
+  </div>
+);
+
 const Said = ({ s }: { s: TranscriptSegment }) => (
   <p>
     <time>{clock(s.at)}</time>
@@ -356,7 +373,7 @@ function Transcript({ client, machine, id }: { client: DesktopClient; machine: {
         {err ? <Empty i="alert" t="Couldn't open it" p={err} /> : online && <div className="load"><span className="spin" /> Loading…</div>}
       </>
     );
-  const shown = tab ?? (data.summary ? "summary" : "text");
+  const shown = tab ?? (data.summary || data.making ? "summary" : "text");
   const some = data.paragraphs.length > 0;
   return (
     <>
@@ -380,8 +397,10 @@ function Transcript({ client, machine, id }: { client: DesktopClient; machine: {
           ) : (
             <Empty i="msgText" t="Nothing yet" p="What's said shows up here." />
           )
+        ) : data.making ? (
+          <Writing part={data.part} />
         ) : data.summary ? (
-          <>
+          <div className="arrived">
             {data.actions.length > 0 && (
               <>
                 <Sec t="To do" n={data.actions.length} />
@@ -395,10 +414,6 @@ function Transcript({ client, machine, id }: { client: DesktopClient; machine: {
             <div className="summary">
               <Markdown text={data.summary.text.replace(/^(\s*[-*] )\[ \] /gm, "$1☐ ")} />
             </div>
-          </>
-        ) : data.making ? (
-          <div className="load">
-            <span className="spin" /> Writing the summary…
           </div>
         ) : (
           <Empty i="spark" t={data.failed ? "No summary" : "No summary yet"} p={data.failed ?? `${machine.name} sends the text to your writing model when you ask for one.`} />

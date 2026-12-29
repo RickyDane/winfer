@@ -774,7 +774,8 @@ impl CodeView {
 }
 
 /// Text whose colour sweeps left to right as a soft gradient highlight (muted → bright → muted), so a pending state reads as live.
-fn shimmer_text(text: &'static str, id: String, base: Hsla, peak: Hsla, size: Pixels) -> impl IntoElement {
+pub(super) fn shimmer_text(text: impl Into<SharedString>, id: String, base: Hsla, peak: Hsla, size: Pixels) -> impl IntoElement {
+    let text: SharedString = text.into();
     let n = text.chars().count().max(2);
     div().flex().flex_row().text_size(size).whitespace_nowrap().with_animation(SharedString::from(id), Animation::new(std::time::Duration::from_millis(1800)).repeat().with_max_fps(30.0), move |d, t| {
         // Head travels past both ends so the band fully enters and leaves.
@@ -784,7 +785,8 @@ fn shimmer_text(text: &'static str, id: String, base: Hsla, peak: Hsla, size: Pi
             let k = (1.0 - (x - head).abs() / 0.35).max(0.0);
             let k = k * k * (3.0 - 2.0 * k);
             let col = Hsla { h: base.h + (peak.h - base.h) * k, s: base.s + (peak.s - base.s) * k, l: base.l + (peak.l - base.l) * k, a: base.a + (peak.a - base.a) * k };
-            div().text_color(col).child(ch.to_string())
+            // A plain space on its own measures as nothing.
+            div().text_color(col).child(if ch == ' ' { '\u{a0}' } else { ch }.to_string())
         }))
     })
 }
