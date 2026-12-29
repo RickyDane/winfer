@@ -1,6 +1,8 @@
 // Screens and their hash paths: pure, so tests run without a DOM.
 export type Route =
   | { name: "threads" }
+  // A computer's Home orchestrator; `id`: that one's pane, else the one picked last.
+  | { name: "home"; id?: string }
   | { name: "start"; workspaceId: string | null }
   | { name: "overview" }
   | { name: "settings"; page: "main" | "notifications" | "machines" }
@@ -24,9 +26,11 @@ export type Route =
 
 const dec = decodeURIComponent;
 
-/** `#/…` → a screen. Old links (`#/home`, `#/new`, `#/panel`) land on their new places. */
+/** `#/…` → a screen. Old links (`#/new`, `#/panel`) land on their new places. */
 export function parseRoute(hash: string): Route {
   const h = hash.replace(/^#/, "");
+  const home = h.match(/^\/home(?:\/(.+))?$/);
+  if (home) return { name: "home", id: home[1] ? dec(home[1]) : undefined };
   const changes = h.match(/^\/changes\/([^/]+)(?:\/(.+))?$/);
   if (changes) return { name: "changes", paneId: dec(changes[1]), path: changes[2] ? dec(changes[2]) : undefined };
   const pane = h.match(/^\/pane\/(.+)$/);
@@ -63,13 +67,13 @@ export function parseRoute(hash: string): Route {
   return { name: "threads" };
 }
 
-/** The four bottom tabs, in order; each screen belongs to one (the tab bar shows on the tabs themselves). */
-export type Tab = "start" | "threads" | "overview" | "settings";
-export const TABS: Tab[] = ["start", "threads", "overview", "settings"];
-export const TAB_PATH: Record<Tab, string> = { start: "/start", threads: "/", overview: "/overview", settings: "/settings" };
+/** The five bottom tabs, in order; each screen belongs to one (the tab bar shows on the tabs themselves). */
+export type Tab = "start" | "home" | "threads" | "overview" | "settings";
+export const TABS: Tab[] = ["start", "home", "threads", "overview", "settings"];
+export const TAB_PATH: Record<Tab, string> = { start: "/start", home: "/home", threads: "/", overview: "/overview", settings: "/settings" };
 /** The tab a route shows its bar for (only top-level screens), else null. */
 export function tabOf(r: Route): Tab | null {
-  if (r.name === "threads" || r.name === "overview") return r.name;
+  if (r.name === "home" || r.name === "threads" || r.name === "overview") return r.name;
   if (r.name === "start") return "start";
   if (r.name === "settings" && r.page === "main") return "settings";
   return null;
@@ -78,7 +82,7 @@ export function tabOf(r: Route): Tab | null {
 // One hash listener for the app; screen changes run inside a view transition so the old screen
 // slides out: deeper screens push in from the right, tabs cross-fade.
 export const DEPTH: Record<Route["name"], number> = {
-  threads: 0, start: 0, overview: 0, settings: 0, pair: 0,
+  threads: 0, home: 0, start: 0, overview: 0, settings: 0, pair: 0,
   pane: 1, task: 1, project: 1, usage: 1, transcripts: 1, machine: 2, connected: 1, cloud: 1,
   browser: 2, android: 2, terminal: 2, files: 2, changes: 2,
 };

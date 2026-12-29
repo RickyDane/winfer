@@ -418,6 +418,9 @@ impl Host {
         let (mut trees, mut closed) = (Vec::new(), Vec::new());
         {
             let mut s = self.state.lock();
+            // A phone lists agents another agent started by themselves: settling one settles their thread.
+            let whole = key.strip_prefix("pane:").filter(|_| kind == "thread.settle").and_then(|p| thread_key_of(&s, p));
+            let key = whole.as_deref().unwrap_or(key);
             let thread = thread_share::pane_threads(&s).into_iter().find(|t| t.key == key).ok_or("That thread is gone.")?;
             let panes: Vec<String> = thread.main.into_iter().chain(thread.panes).collect();
             match kind {
@@ -508,11 +511,13 @@ impl Host {
         if s.starting.contains_key(&pane.id) && pane.status == AgentStatus::Idle {
             status_text = "idle".into();
         }
+        // As on the desktop: a thread that works or asks is live again.
+        let settled = !matches!(pane.status, AgentStatus::Working | AgentStatus::NeedsInput) && thread_key_of(s, &pane.id).is_some_and(|key| s.thread_marks.settled(&key).is_some());
         let reply = if pane.status == AgentStatus::Done { s.replies.get(&pane.id).map(|t| cut(t, MAX_REPLY)) } else { None };
         json!({
             "id": pane.id, "title": s.pane_label(pane),
             "workspace": s.workspaces.iter().find(|w| w.id == pane.workspace_id).map_or("", |w| w.name.as_str()),
-            "workspaceId": pane.workspace_id, "archived": pane.archived, "cwd": pane.cwd,
+            "workspaceId": pane.workspace_id, "archived": pane.archived, "settled": settled, "cwd": pane.cwd,
             "provider": if pane.provider == "shell" { None } else { Some(pane.provider.clone()) },
             "status": status_text, "message": message, "request": request, "reply": reply,
             "config": crate::chats::config(&pane.id).map(|(c, _)| c),
@@ -2134,7 +2139,11 @@ mod tests {
         assert_eq!(thread_key_of(&s, &shell), None);
         let up = |id: &str| PaneFacts { id: id.into(), running: true, resumable: true, ..Default::default() };
         assert!(standby_facts(&s, |p| up(&p.id)).is_empty(), "nothing is settled: {other}");
+        assert_eq!(super::Host::pane_json(&s, s.pane(&main).unwrap())["settled"], false);
         s.thread_marks.settle(&key, 1, false);
+        for id in [&main, &sub] {
+            assert_eq!(super::Host::pane_json(&s, s.pane(id).unwrap())["settled"], true);
+        }
         let threads = standby_facts(&s, |p| up(&p.id));
         assert_eq!(threads.len(), 1);
         assert_eq!(standby::decide(threads[0].1, &threads[0].2), Action::StandBy(vec![main.clone(), sub.clone()]));

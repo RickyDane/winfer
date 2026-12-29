@@ -182,7 +182,7 @@ pub fn cli(args: &[String]) -> i32 {
 pub fn name_bridge() {
     mobile::set_headless();
     // The phone protocol's extensions this server answers (docs/mobile/protocol.md, "Features").
-    mobile::set_features(&["start.files", "pictures", "machines"]);
+    mobile::set_features(&["start.files", "pictures", "machines", "settle"]);
     if let Some(connect) = winfer_core::connect::get() {
         mobile::set_name(&connect.status().name);
     }

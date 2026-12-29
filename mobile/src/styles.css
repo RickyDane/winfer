@@ -67,7 +67,7 @@ code {font:12.5px var(--mono);padding:1px 4px;border-radius:4px;background:var(-
 .sub {padding:0 18px 6px;color:var(--subtle);font-size:13px}
 
 /* bottom nav */
-.nav {flex:none;display:grid;grid-template-columns:repeat(4,1fr);padding:4px 8px calc(var(--sab) - 4px);border-top:1px solid var(--line);background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(20px);position:relative;z-index:20}
+.nav {flex:none;display:grid;grid-template-columns:repeat(5,1fr);padding:4px 8px calc(var(--sab) - 4px);border-top:1px solid var(--line);background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(20px);position:relative;z-index:20}
 .nav button {height:50px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;color:var(--subtle);font-size:10.5px;font-weight:500;position:relative}
 .nav button .ico {width:23px;height:23px}
 .nav button.on {color:var(--fg)}
@@ -78,6 +78,12 @@ code {font:12.5px var(--mono);padding:1px 4px;border-radius:4px;background:var(-
 .sec .n {margin-left:auto;font-weight:500;font-variant-numeric:tabular-nums;display:flex;align-items:center;gap:3px}
 .sec.need {color:var(--warn)}
 .sec .ico {width:12px;height:12px}
+.sec.fold {width:100%;height:44px;padding-top:12px;text-align:left}
+.sec.fold:active {opacity:.6}
+.sec.fold>.ico {width:14px;height:14px;color:var(--faint)}
+.homes {flex:none;display:flex;gap:6px;padding:2px 14px 8px;overflow-x:auto;scrollbar-width:none}
+.homes::-webkit-scrollbar {display:none}
+.homes .chip.on {background:var(--active);color:var(--fg)}
 .row {display:flex;align-items:center;gap:14px;min-height:52px;padding:8px 18px;position:relative;cursor:pointer}
 .row:active {background:var(--press)}
 .row+.row::before {content:"";position:absolute;top:0;left:50px;right:0;border-top:1px solid var(--line)}
@@ -305,24 +311,37 @@ html.light .sheet {box-shadow:0 -1px 0 var(--line),0 -10px 40px rgba(20,20,40,.1
 .ultra.on .ico {color:#b4a9ff}
 html.light .ultra.on .ico {color:var(--accent)}
 
-/* usage */
-.uprov {padding:4px 0 6px}
-.uph {display:flex;align-items:center;gap:8px;padding:12px 18px 4px;font-size:14px}
-.uph b {font-weight:600}.uph small {color:var(--subtle);font-size:12px}
-.acct {display:flex;gap:12px;padding:10px 18px;align-items:flex-start;cursor:pointer;position:relative}
-.acct.on {background:var(--hover)}
-.acct .anum {margin-top:1px}
-.acct.on .anum {background:var(--fg);color:var(--bg)}
-.acct .ab {flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
-.lim {display:grid;grid-template-columns:38px 1fr 66px 40px;align-items:center;gap:10px;font-size:12.5px}
-.lim .lb {color:var(--subtle)}
-.lim .lv {color:var(--fg);font-variant-numeric:tabular-nums;text-align:right}
-.lim .lr {color:var(--subtle);text-align:right;font-variant-numeric:tabular-nums}
-.ubar {height:5px;border-radius:3px;background:var(--active);overflow:hidden}
-.ubar i {display:block;height:100%;border-radius:3px;background:var(--muted)}
-.lim.low .ubar i {background:var(--warn)}.lim.low .lv {color:var(--warn)}
-.lim.bad .lv {color:var(--bad)}
-.amail {font-size:11.5px;color:var(--subtle);opacity:.8}
+/* usage & limits sheet */
+.uagent {padding:10px 14px 8px}
+.uah {display:flex;align-items:center;gap:8px;min-height:30px;padding:0 4px 6px}
+.uah b {font-size:15px;font-weight:600;flex:none}
+.uah .cur {display:inline-flex;align-items:center;gap:6px;margin-left:auto;font-size:13px;color:var(--muted);min-width:0}
+.uagent .old {font-size:12px;color:var(--subtle);white-space:nowrap}
+.uah b+.old {margin-left:auto}
+.ucard {border-radius:14px;background:var(--hover);box-shadow:inset 0 0 0 1px var(--line);padding:2px 14px}
+.ucard .none {padding:14px 0;color:var(--subtle);font-size:13px}
+.ulim {--lv:var(--ok);padding:12px 0}
+.ulim+.ulim {border-top:1px solid var(--line)}
+.ulim.low {--lv:var(--warn)}.ulim.bad {--lv:var(--bad)}
+.ulim .top {display:flex;align-items:baseline;justify-content:space-between}
+.ulim .nm {font-size:14px;font-weight:500}
+.ulim .val {font-size:13px;color:var(--muted)}
+.ulim .val b {font-size:19px;font-weight:600;color:var(--fg);font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.ulim.low .val b,.ulim.bad .val b {color:var(--lv)}
+.ulim.bad .val b {font-size:15px}
+.ulim .mtr {height:8px;margin:7px 0;border-radius:4px;background:var(--active);overflow:hidden}
+.ulim .mtr i {display:block;height:100%;border-radius:4px;background:var(--lv);transition:width .4s var(--ease)}
+.ulim .rst {font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.ulim .rst span {color:var(--subtle)}
+.ulim .early {display:flex;align-items:center;gap:5px;margin-top:4px;font-size:12.5px;color:var(--warn)}
+.uot {padding:12px 4px 2px;font-size:12px;font-weight:600;color:var(--subtle)}
+.uoth {padding:8px 4px}
+.uoth+.uoth {border-top:1px solid var(--line)}
+.uoth .who {display:flex;align-items:baseline;gap:8px;font-size:14px}
+.uoth .lims {display:flex;flex-wrap:wrap;gap:2px 16px;margin-top:2px;font-size:12.5px;color:var(--subtle);font-variant-numeric:tabular-nums}
+.uoth .lims b {font-weight:500;color:var(--muted)}
+.uoth .lims .low b {color:var(--warn)}.uoth .lims .bad b {color:var(--bad)}
+.ufoot {margin-top:8px;border-top:1px solid var(--line)}
 
 /* banner (in-app notification) */
 .banner {position:absolute;left:8px;right:8px;top:calc(var(--sat) - 4px);z-index:50;border-radius:18px;background:var(--float);backdrop-filter:blur(30px);box-shadow:inset 0 0 0 1px var(--line-2),0 12px 36px rgba(0,0,0,.4);padding:11px 12px 11px 14px;display:flex;align-items:center;gap:12px;animation:drop .35s cubic-bezier(.2,.8,.2,1)}
@@ -482,6 +501,9 @@ input,textarea,[contenteditable],pre,code,.sel {-webkit-user-select:text;user-se
 .nav {padding-bottom:max(calc(var(--sab) - 4px),6px)}
 .cwrap {padding-bottom:max(calc(var(--sab) + 2px),10px)}
 .cwrap.nav-above {padding-bottom:8px}
+/* what's docked on a tab (Start, Home) stays clear of the Threads button rising out of the bar */
+.view.over-nav .cwrap {padding-bottom:26px}
+.view.over-nav>.scroll:last-child {padding-bottom:14px}
 .foot {padding-bottom:max(calc(var(--sab) + 10px),16px)}
 .tline {margin-bottom:max(calc(var(--sab) + 2px),10px)}
 .dbtn {padding-bottom:max(calc(var(--sab) + 4px),10px)}
@@ -494,9 +516,16 @@ input,textarea,[contenteditable],pre,code,.sel {-webkit-user-select:text;user-se
 .banner.leaving {transform:translateY(-140%);opacity:0;transition:transform .3s var(--ease),opacity .3s}
 .ib:disabled,.chip:disabled {opacity:.4}
 .nav button {font:inherit;font-size:10.5px;font-weight:500}
+/* Threads, the main tab: a round button that rises out of the bar, filled while it's open */
+.nav .main {color:var(--fg);font-weight:600}
+.nav .main .pill {width:50px;height:50px;margin:-25px 0 -2px;border-radius:50%;display:grid;place-items:center;background:color-mix(in srgb,var(--accent) 18%,var(--bg));color:var(--accent);box-shadow:0 0 0 4px var(--bg),0 4px 14px rgba(0,0,0,.22);transition:background .15s,color .15s,transform .12s}
+.nav .main .pill .ico {width:25px;height:25px}
+.nav .main.on .pill {background:var(--accent);color:var(--on-accent)}
+.nav .main:active .pill {transform:scale(.94)}
+.nav .main .nb {top:-18px;left:calc(50% + 12px)}
 .nb.dotonly {min-width:8px;width:8px;height:8px;padding:0;top:7px;background:var(--accent)}
 .row {width:100%;text-align:left;font:inherit;color:inherit}
-button.row,button.fr,button.mr,button.qo,button.acct {background:none;border:0;cursor:pointer}
+button.row,button.fr,button.mr,button.qo {background:none;border:0;cursor:pointer}
 .ttl b,.lt h1 {color:var(--fg)}
 .lt {padding-top:10px}
 .v.on {color:var(--fg)}
@@ -562,7 +591,6 @@ html[data-nav="tab"]::view-transition-old(root),html[data-nav="tab"]::view-trans
 .att button {display:grid;place-items:center;width:20px;height:20px;color:var(--subtle)}
 .viz-wrap {min-width:0}
 .jump {bottom:10px}
-.done-row .l {color:var(--muted)}
 .tr .fg {width:100%;text-align:left}
 .tr .bk button:disabled {opacity:.5}
 .ufail button {padding:0}

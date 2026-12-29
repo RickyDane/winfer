@@ -207,6 +207,12 @@ export class MultiClient implements DesktopClient {
       const { member, id } = this.split(o.workspaceId, "workspace");
       return { member, msg: { ...msg, workspaceId: id } as PhoneMsg };
     }
+    if (msg.t === "thread.settle") {
+      // `pane:<id>` or `task:<id>`: the id inside names the machine.
+      const at = msg.key.indexOf(":") + 1;
+      const { member, id } = this.split(msg.key.slice(at), "pane");
+      return { member, msg: { ...msg, key: msg.key.slice(0, at) + id } };
+    }
     const target = this.members.find((m) => m.id === via);
     if (target) return { member: target, msg };
     if (msg.t === "panel.frameDone") return { member: (msg.feed && this.frameFrom.get(msg.feed)) || this.lastFrameFrom || this.primary, msg };

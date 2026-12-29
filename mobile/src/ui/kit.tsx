@@ -44,6 +44,15 @@ export const Sec = ({ t, n, need, r }: { t: ReactNode; n?: ReactNode; need?: boo
   </div>
 );
 
+/** A section header that opens and closes what's below it. */
+export const FoldSec = ({ t, n, need, open, onToggle }: { t: ReactNode; n?: ReactNode; need?: boolean; open: boolean; onToggle: () => void }) => (
+  <button className={`sec fold${need ? " need" : ""}`} aria-expanded={open} onClick={() => (haptic(5), onToggle())}>
+    {t}
+    <span className="n">{n}</span>
+    <I n={open ? "chev" : "right"} />
+  </button>
+);
+
 /** A list row (`.row`): icon, label + detail, value, a control or a chevron when it leads somewhere. */
 export function Row({
   i, icon, l, d, v, c, onClick, chev, cls, disabled, label,
@@ -112,31 +121,44 @@ export const Empty = ({ i, mark, t, p, children }: { i?: IconId; mark?: ReactNod
 
 const NAV: { tab: Tab; label: string; i: IconId }[] = [
   { tab: "start", label: "Start", i: "plus" },
+  { tab: "home", label: "Home", i: "home" },
   { tab: "threads", label: "Threads", i: "msg" },
   { tab: "overview", label: "Overview", i: "grid" },
   { tab: "settings", label: "Settings", i: "gear" },
 ];
 
-/** Bottom tabs: Start · Threads · Overview · Settings; Threads carries the needs-you count. */
+/** Bottom tabs: Start · Home · Threads · Overview · Settings; Threads, in the middle, stands out. Home and Threads carry how many of theirs need you. */
 export function Nav({ client, active }: { client: DesktopClient; active: Tab }) {
   const state = useClient(client);
-  const need = threadItems(state.panes).filter((it) => it.section === "need").length;
+  const asking = threadItems(state.panes).filter((it) => it.section === "need");
+  const homes = asking.filter((it) => it.home).length;
+  const need: Partial<Record<Tab, number>> = { home: homes, threads: asking.length - homes };
   return (
     <nav className="nav" aria-label="Main">
       {NAV.map((n) => (
         <button
           key={n.tab}
-          className={n.tab === active ? "on" : ""}
+          className={`${n.tab === "threads" ? "main" : ""}${n.tab === active ? " on" : ""}`}
           aria-current={n.tab === active ? "page" : undefined}
           onClick={() => {
-            if (n.tab === active) return document.querySelector(".view .scroll")?.scrollTo({ top: 0, behavior: "smooth" });
+            if (n.tab === active) {
+              const el = document.querySelector(".view .scroll");
+              // A chat's start is its latest message.
+              return el?.scrollTo({ top: el.hasAttribute("data-bottom") ? el.scrollHeight : 0, behavior: "smooth" });
+            }
             haptic(6);
             go(TAB_PATH[n.tab]);
           }}
         >
-          <I n={n.i} px={23} />
+          {n.tab === "threads" ? (
+            <span className="pill">
+              <I n={n.i} />
+            </span>
+          ) : (
+            <I n={n.i} px={23} />
+          )}
           {n.label}
-          {n.tab === "threads" && need > 0 && <span className="nb">{need}</span>}
+          {!!need[n.tab] && <span className="nb">{need[n.tab]}</span>}
         </button>
       ))}
     </nav>

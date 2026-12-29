@@ -6,6 +6,7 @@ import { Icon, ProviderMark, providerInfo } from "./common";
 import { I } from "../ui/icons";
 import { Hdr } from "../ui/kit";
 import { usePullToRefresh } from "../ui/pull";
+import { span as dur } from "../ui/usage";
 
 const STALE_MS = 600_000;
 const RANGES: { id: UsageRange; label: string; title: string }[] = [
@@ -24,14 +25,6 @@ const level = (left: number) =>
 
 const toneOf = (w: UsageWindow): "danger" | "warn" | undefined =>
   w.left <= 10 ? "danger" : w.runsOutAt || w.left < 25 ? "warn" : undefined;
-
-function dur(ms: number): string {
-  const m = Math.max(1, Math.round(ms / 60_000));
-  const [d, h, mm] = [Math.floor(m / 1440), Math.floor((m % 1440) / 60), m % 60];
-  if (d) return h ? `${d}d ${h}h` : `${d}d`;
-  if (h) return mm ? `${h}h ${mm}m` : `${h}h`;
-  return `${mm}m`;
-}
 
 const clock = (ms: number) => new Date(ms).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
 

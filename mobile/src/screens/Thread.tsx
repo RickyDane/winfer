@@ -289,6 +289,9 @@ export function SubThreads({ subs }: { subs: SubThread[] }) {
 
 type SheetName = "thread" | "bg" | "model" | "mode" | "attach";
 
+/** Unsent text by pane, while the app is open: switching tabs or Homes keeps it. */
+const drafts = new Map<string, string>();
+
 export interface ThreadProps {
   client: DesktopClient;
   paneId: string;
@@ -301,16 +304,19 @@ export interface ThreadProps {
   subs?: SubThread[];
   /** Explicit back destination. */
   backTo?: string;
+  /** On a tab of its own (Home): no way back; `right` ends the header, `below` follows it. */
+  tab?: { right?: ReactNode; below?: ReactNode };
   /** A task's orchestrator: "Stop orchestrator" instead of closing. */
   isTaskOrchestrator?: boolean;
 }
 
-export function Thread({ client, paneId, paneOverride, title, sub, subs = [], backTo, isTaskOrchestrator = false }: ThreadProps) {
+export function Thread({ client, paneId, paneOverride, title, sub, subs = [], backTo, tab: onTab, isTaskOrchestrator = false }: ThreadProps) {
   const state = useClient(client);
   const pane = paneOverride ?? state.panes.find((p) => p.id === paneId) ?? findTaskOrchestratorPane(state.panes, paneId) ?? undefined;
   const thread = state.threads[paneId];
   const link = forMachine(state, pane?.machine);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => drafts.get(paneId) ?? "");
+  useEffect(() => void (draft ? drafts.set(paneId, draft) : drafts.delete(paneId)), [paneId, draft]);
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [unseen, setUnseen] = useState(false);
@@ -553,7 +559,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
     haptic([10, 30, 10]);
     closeAll();
     void client.request({ t: "pane.close", paneId: pane.id }).catch(() => {});
-    if (!isTaskOrchestrator) back();
+    if (!isTaskOrchestrator && !onTab) back();
   };
 
   // Model + effort sheet: a winfer code chat's models, by backend.
@@ -1005,7 +1011,7 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
   return (
     <>
       <Hdr
-        onBack={back}
+        onBack={onTab ? undefined : back}
         t={title ?? pane?.title ?? "Thread"}
         s={subtitle}
         r={
@@ -1019,10 +1025,12 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
               <button className="ib" aria-label="More" onClick={() => (haptic(5), setConfirm(false), openSheet("thread"))}>
                 <I n="more" />
               </button>
+              {onTab?.right}
             </>
           )
         }
       />
+      {onTab?.below}
       <div
         className="scroll"
         data-bottom

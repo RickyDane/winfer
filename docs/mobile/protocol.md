@@ -116,7 +116,7 @@ interface Pane {
     options?: { n: number; label: string; detail?: string }[];
   } | null;
   reply: string | null; // last assistant reply when done
-  config?: { model: string; label: string; effort: string; efforts: string[]; mode?: string; yolo?: boolean; cwd?: string | null; branch?: string | null } | null; // winfer code chats only
+  config?: { model: string; label: string; effort: string; efforts: string[]; mode?: string; yolo?: boolean; cwd?: string | null; branch?: string | null } | null; // winfer code chats only, Home's too (null until it runs: `thread.get` starts it)
   cwd?: string | null; worktreePath?: string | null; // relative file links in its text start from its worktree, else its folder
 }
 interface Message {
@@ -156,6 +156,7 @@ behaves as before; an older phone ignores the new fields and never sends the new
 | `changes` | `changes.get {paneId}` → `changes {paneId, branch, base, files: {path, kind: "M"\|"A"\|"D", add, del, binary?}[], add, del}` (merge-base with the base branch to the working tree, untracked files included; read off the UI thread); `changes.diff {paneId, path}` → `diff {paneId, path, diff, cut?}` (that file's unified diff, at most 256 KB) |
 | `usage.accounts` | `usage.autoSwitch` (move an agent to its next account at a limit) and `accounts[].active` (the account new sessions use); `usage.set {autoSwitch: bool}` → `ack` |
 | `machines` | `machines.get` → `machines {on, items: {id, name, server, online, via: "lan"\|"direct"\|"relay"\|null, rttMs, lastSeen, system?, version?, update?, cpu? (%), memory? ([used, total] bytes), disk?, threads?, working?, waiting?}[]}`: the machines paired with this one through WinferConnect (`on`: it's switched on), which the phone asks for every 10 s while it shows them. Servers (winferd) list it too, without the fields after `lastSeen`. Not answered to paired machines |
+| `settle` | `thread.settle {key, settled}` → `ack`: settles a thread, or brings it back (`false`). `key` is `pane:<id>` or `task:<id>`. One that works or asks stays live. Servers (winferd) list it too; there an agent another one started settles that one's whole thread |
 | `cloud` | `cloud.call`: the cloud servers of Settings → Integrations (Hetzner, Vultr, instabox), see "Cloud servers" |
 | `push.prefs` | `welcome.pushCategories` (`needs`: approvals and questions, `ready`: finished, `error`), `welcome.pushPrefs` (this phone's, unset kinds on); `push.prefs {prefs: {needs?, ready?, error?}}` → `ack` with `value` (all of them). The push sender skips a phone for kinds it turned off. Handled by the relay side, so servers (winferd) list it too |
 

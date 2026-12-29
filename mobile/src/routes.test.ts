@@ -2,15 +2,16 @@ import { describe, expect, it } from "vitest";
 import { depthOf, parseRoute, stepTrail, tabOf } from "./routes";
 
 describe("parseRoute", () => {
-  it("maps the four tabs", () => {
+  it("maps the five tabs", () => {
     expect(parseRoute("#/")).toEqual({ name: "threads" });
     expect(parseRoute("")).toEqual({ name: "threads" });
     expect(parseRoute("#/start")).toEqual({ name: "start", workspaceId: null });
+    expect(parseRoute("#/home")).toEqual({ name: "home", id: undefined });
+    expect(parseRoute("#/home/m~home-orch")).toEqual({ name: "home", id: "m~home-orch" });
     expect(parseRoute("#/overview")).toEqual({ name: "overview" });
     expect(parseRoute("#/settings")).toEqual({ name: "settings", page: "main" });
   });
   it("keeps old links working", () => {
-    expect(parseRoute("#/home")).toEqual({ name: "threads" });
     expect(parseRoute("#/new")).toEqual({ name: "start", workspaceId: null });
     expect(parseRoute("#/new/ws%201")).toEqual({ name: "start", workspaceId: "ws 1" });
     expect(parseRoute("#/panel")).toEqual({ name: "overview" });
@@ -47,6 +48,7 @@ describe("tabOf", () => {
   it("shows the tab bar only on tab roots", () => {
     expect(tabOf(parseRoute("#/"))).toBe("threads");
     expect(tabOf(parseRoute("#/start"))).toBe("start");
+    expect(tabOf(parseRoute("#/home"))).toBe("home");
     expect(tabOf(parseRoute("#/settings"))).toBe("settings");
     expect(tabOf(parseRoute("#/settings/notifications"))).toBeNull();
     expect(tabOf(parseRoute("#/pane/x"))).toBeNull();

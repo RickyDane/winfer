@@ -34,7 +34,7 @@ export interface FormQuestion {
 }
 
 /** Protocol extensions a machine answers (`welcome.features`); see "Features" in docs/mobile/protocol.md. */
-export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "start.files" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs" | "transcripts" | "pictures" | "machines" | "cloud";
+export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "start.files" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs" | "transcripts" | "pictures" | "machines" | "cloud" | "settle";
 
 /** Feature `machines`: a machine paired with the computer (or server) through WinferConnect. A server leaves out what follows `lastSeen`. */
 export interface ConnectedMachine {
@@ -569,6 +569,8 @@ export type PhoneMsg =
   | { t: "push.prefs"; prefs: Record<string, boolean> }
   | ({ t: "transcripts.call"; op: "list" | "get" | "start" | "stop" | "summarize" | "rename" | "delete" | "thread" | "add" } & Record<string, unknown>)
   | { t: "pane.archive"; paneId: string; restore?: boolean }
+  // Feature `settle`: a thread by its key, `pane:<id>` or `task:<id>`.
+  | { t: "thread.settle"; key: string; settled: boolean }
   | { t: "pane.close"; paneId: string }
   | { t: "bg.stop"; paneId: string; taskId: string }
   | { t: "push.subscribe"; subscription: PushSubscriptionJSON }

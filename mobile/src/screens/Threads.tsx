@@ -1,11 +1,14 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DesktopClient } from "../client";
 import { ago, go, haptic, useClient, useTick } from "../hooks";
-import { ConnStrip, Empty, LT, Row, Sec, Seg, Sheet } from "../ui/kit";
+import { has } from "../features";
+import { ConnStrip, Empty, FoldSec, LT, Row, Sec, Seg, Sheet } from "../ui/kit";
 import { I, PMark, Spin } from "../ui/icons";
-import { markRead, togglePin, useMarks } from "../ui/marks";
-import { groupThreads, matchesItem, projectsOf, threadItems, type GroupBy, type ThreadItem } from "../ui/threadList";
+import { togglePin, useMarks } from "../ui/marks";
+import { sectionOpen, toggleSection, useSections } from "../ui/sections";
+import { canArchive, canSettle, groupThreads, matchesItem, projectsOf, threadItems, type GroupBy, type ThreadItem } from "../ui/threadList";
 import { usePullToRefresh } from "../ui/pull";
+import { UsageButton } from "../ui/UsageSheet";
 import { PrChip } from "../ui/ExtraBits";
 
 /** Highlights `q`'s words in `text` (`.hlq`). */
@@ -17,36 +20,47 @@ export function Hl({ text, q }: { text: string; q: string }) {
 }
 
 /** The status mark before a row's line: a spinner while working, a dot when it needs you. */
-const StatusMark = ({ it }: { it: ThreadItem }) => (it.section === "work" ? <Spin /> : it.section === "need" ? <span className="dot warn" /> : null);
+export const StatusMark = ({ it }: { it: ThreadItem }) => (it.section === "work" ? <Spin /> : it.section === "need" ? <span className="dot warn" /> : null);
 
-type Act = { cls: string; icon: "check" | "archive" | "stop" | "pin"; label: string; run: () => void };
+type Act = { cls: string; icon: "check" | "archive" | "stop" | "pin" | "reload"; label: string; run: () => void };
 
-/** One thread row (desktop sidebar anatomy) with swipe actions behind it: left reveals Allow/Read, right Pin/Archive or Archive/Stop. */
+/** One thread row (desktop sidebar anatomy) with swipe actions behind it: left reveals Allow, Settle or Bring back, right Pin/Archive, Archive/Stop or Restore. */
 export function ThreadRow({ it, client, q = "", acts = true, dim }: { it: ThreadItem; client: DesktopClient; q?: string; acts?: boolean; dim?: boolean }) {
   const fg = useRef<HTMLDivElement>(null);
   const drag = useRef<{ x: number; y: number; base: number; dx: number; on: boolean } | null>(null);
   const [x, setX] = useState(0);
   const swiped = useRef(false);
   const pane = it.pane;
-  const req = (t: "approve" | "decline" | "interrupt" | "pane.archive") => {
+  const req = (t: "approve" | "decline" | "interrupt") => {
     if (!pane) return;
     haptic(t === "approve" ? [10, 30, 10] : 8);
-    void client.request(t === "approve" || t === "decline" ? { t, paneId: pane.id, order: pane.request?.order?.id } : { t, paneId: pane.id }).catch(() => {});
+    void client.request(t === "interrupt" ? { t, paneId: pane.id } : { t, paneId: pane.id, order: pane.request?.order?.id }).catch(() => {});
   };
-  const left: Act =
-    it.ask === "approval"
-      ? { cls: "ap", icon: "check", label: "Allow", run: () => req("approve") }
-      : { cls: "rd", icon: "check", label: "Read", run: () => markRead(it.key, it.updatedAt) };
-  const right: Act[] =
-    it.section === "work"
-      ? [
-          { cls: "ar", icon: "archive", label: "Archive", run: () => req("pane.archive") },
-          { cls: "st", icon: "stop", label: "Stop", run: () => req("interrupt") },
-        ]
-      : [
-          { cls: "ar", icon: "pin", label: it.pinned ? "Unpin" : "Pin", run: () => togglePin(it.key) },
-          { cls: "dn", icon: "archive", label: "Archive", run: () => req("pane.archive") },
-        ];
+  const settle = (settled: boolean) => {
+    haptic(8);
+    void client.request({ t: "thread.settle", key: it.key, settled }).catch(() => {});
+  };
+  const archive = (restore: boolean) => {
+    haptic(8);
+    for (const paneId of it.agents) void client.request({ t: "pane.archive", paneId, restore }).catch(() => {});
+  };
+  const left: Act[] =
+    it.section === "archived"
+      ? []
+      : it.ask === "approval"
+        ? [{ cls: "ap", icon: "check", label: "Allow", run: () => req("approve") }]
+        : canSettle(it) && has(client.getState(), "settle", null, it.machineId)
+          ? [it.section === "settled" ? { cls: "rd", icon: "reload", label: "Bring back", run: () => settle(false) } : { cls: "rd", icon: "check", label: "Settle", run: () => settle(true) }]
+          : [];
+  const right: Act[] = [];
+  if (it.section === "archived") right.push({ cls: "ar", icon: "archive", label: "Restore", run: () => archive(true) });
+  else {
+    if (it.section !== "work") right.push({ cls: "ar", icon: "pin", label: it.pinned ? "Unpin" : "Pin", run: () => togglePin(it.key) });
+    if (canArchive(it)) right.push({ cls: "dn", icon: "archive", label: "Archive", run: () => archive(false) });
+    if (it.section === "work" && pane) right.push({ cls: "st", icon: "stop", label: "Stop", run: () => req("interrupt") });
+  }
+  /** How far it opens to each side: 76 px an action (`.bk button`). */
+  const room = { left: left.length * 76, right: right.length * 76 };
   const set = (v: number) => {
     setX(v);
     if (fg.current) fg.current.style.transform = v ? `translateX(${v}px)` : "";
@@ -59,14 +73,16 @@ export function ThreadRow({ it, client, q = "", acts = true, dim }: { it: Thread
     <div className={`tr${dim ? " dim" : ""}`}>
       <div className="bk" aria-hidden={x === 0}>
         <div className="L">
-          <button className={left.cls} tabIndex={x > 0 ? 0 : -1} onClick={() => tap(left)}>
-            <I n={left.icon} />
-            {left.label}
-          </button>
+          {left.map((a) => (
+            <button key={a.label} className={a.cls} tabIndex={x > 0 ? 0 : -1} onClick={() => tap(a)}>
+              <I n={a.icon} />
+              {a.label}
+            </button>
+          ))}
         </div>
         <div className="R">
           {right.map((a) => (
-            <button key={a.label} className={a.cls} tabIndex={x < 0 ? 0 : -1} disabled={!pane && a.label !== "Pin" && a.label !== "Unpin"} onClick={() => tap(a)}>
+            <button key={a.label} className={a.cls} tabIndex={x < 0 ? 0 : -1} onClick={() => tap(a)}>
               <I n={a.icon} />
               {a.label}
             </button>
@@ -95,7 +111,7 @@ export function ThreadRow({ it, client, q = "", acts = true, dim }: { it: Thread
             } else return;
           }
           d.dx = dx;
-          const v = Math.max(-170, Math.min(100, d.base + dx));
+          const v = Math.max(room.right && -room.right - 18, Math.min(room.left && room.left + 24, d.base + dx));
           if (fg.current) fg.current.style.transform = `translateX(${v}px)`;
         }}
         onPointerUp={() => {
@@ -106,7 +122,7 @@ export function ThreadRow({ it, client, q = "", acts = true, dim }: { it: Thread
           swiped.current = true;
           setTimeout(() => (swiped.current = false), 50);
           const v = d.base + d.dx;
-          const snap = v < -70 ? -152 : v > 50 ? 76 : 0;
+          const snap = room.right && v < -50 ? -room.right : room.left && v > 50 ? room.left : 0;
           if (snap) haptic(6);
           set(snap);
         }}
@@ -188,14 +204,14 @@ export function Threads({ client }: { client: DesktopClient }) {
   const [filter, setFilter] = useState(false);
   const [project, setProject] = useState<string | null>(null);
   const [by, setBy] = useState<GroupBy>("status");
-  const [showDone, setShowDone] = useState(false);
+  const sections = useSections();
   const scroller = useRef<HTMLDivElement>(null);
   const ptr = useRef<HTMLDivElement>(null);
   const refresh = useCallback(() => client.request({ t: "panes.get" }).catch(() => client.reconnect()), [client]);
   usePullToRefresh(scroller, ptr, refresh);
 
-  const items = useMemo(() => threadItems(state.panes, marks.read, marks.pinned), [state.panes, marks]);
-  const { groups, done } = groupThreads(items, by, project);
+  const items = useMemo(() => threadItems(state.panes, marks.pinned).filter((it) => !it.home), [state.panes, marks]);
+  const groups = groupThreads(items, by, project);
   const offline = state.socket !== "open";
   const connected = state.socket === "open" && state.desktopOnline !== null;
 
@@ -211,6 +227,7 @@ export function Threads({ client }: { client: DesktopClient }) {
             <I n="filter" />
             {(project || by !== "status") && <span className="bdg" style={{ background: "var(--accent)" }} />}
           </button>
+          <UsageButton client={client} />
         </>
       }
     />
@@ -232,19 +249,16 @@ export function Threads({ client }: { client: DesktopClient }) {
   else
     body = (
       <div className="scroll" ref={scroller}>
-        {groups.map((g) => (
-          <div key={g.key}>
-            <Sec t={g.label} n={g.items.length} need={g.need} />
-            <ThreadRows items={g.items} client={client} dim={offline || (by === "status" && g.key === "settled")} />
-          </div>
-        ))}
-        {!groups.length && project && <div className="note" style={{ paddingTop: 16 }}>Nothing open in {project}.</div>}
-        {done.length > 0 && (
-          <>
-            <Row i="archive" l={<span style={{ color: "var(--muted)" }}>Done</span>} v={done.length} chev={false} c={<I n={showDone ? "chev" : "right"} className="chv" />} onClick={() => setShowDone(!showDone)} cls="done-row" />
-            {showDone && <ThreadRows items={done} client={client} dim={offline} />}
-          </>
-        )}
+        {!groups.some((g) => !g.quiet) && <div className="note" style={{ paddingTop: 16 }}>{project ? `Nothing open in ${project}.` : "No open threads."}</div>}
+        {groups.map((g) => {
+          const open = sectionOpen(g.key, sections);
+          return (
+            <div key={g.key}>
+              <FoldSec t={g.label} n={g.items.length} need={g.need} open={open} onToggle={() => toggleSection(g.key)} />
+              {open && <ThreadRows items={g.items} client={client} dim={offline || g.quiet} />}
+            </div>
+          );
+        })}
         {offline && <div className="note" style={{ textAlign: "center", paddingTop: 12 }}>Showing what you saw last</div>}
         <div style={{ height: 12 }} />
       </div>

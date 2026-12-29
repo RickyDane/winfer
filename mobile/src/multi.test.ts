@@ -61,6 +61,13 @@ describe("MultiClient", () => {
     expect(shown()?.request).toBeNull();
   });
 
+  it("sends a thread's key to its machine as that machine knows it", async () => {
+    const { b, multi } = setup();
+    await multi.request({ t: "thread.settle", key: "pane:B~p2", settled: true });
+    expect(b.request).toHaveBeenLastCalledWith({ t: "thread.settle", key: "pane:p2", settled: true });
+    await multi.request({ t: "thread.settle", key: "task:B~task-1", settled: false });
+    expect(b.request).toHaveBeenLastCalledWith({ t: "thread.settle", key: "task:task-1", settled: false });
+  });
   it("keeps each desktop's Home tasks apart and qualifies fork orchestrator ids", async () => {
     const { a, b, multi } = setup();
     const home = (goal: string, orch: string): Pane => ({

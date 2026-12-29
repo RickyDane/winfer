@@ -20,15 +20,18 @@ export function fetchUsage(client: DesktopClient, force = false): Promise<UsageP
   return inflight;
 }
 
-export function useUsage(client: DesktopClient): { providers: UsageProvider[] | null; refresh: () => void; autoSwitch: boolean | undefined; setAutoSwitch: (on: boolean) => Promise<void> } {
+export function useUsage(client: DesktopClient): { providers: UsageProvider[] | null; refresh: () => void; loading: boolean; failed: boolean; autoSwitch: boolean | undefined; setAutoSwitch: (on: boolean) => Promise<void> } {
   const [providers, setProviders] = useState<UsageProvider[] | null>(cache?.providers ?? null);
   const [autoSwitch, setAuto] = useState<boolean | undefined>(cache?.autoSwitch);
   const [n, setN] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     let live = true;
+    setLoading(true);
     fetchUsage(client, n > 0).then(
-      (p) => live && (setProviders(p), setAuto(cache?.autoSwitch)),
-      () => live && setProviders((x) => x ?? []),
+      (p) => live && (setProviders(p), setAuto(cache?.autoSwitch), setFailed(false), setLoading(false)),
+      () => live && (setProviders((x) => x ?? []), setFailed(true), setLoading(false)),
     );
     return () => void (live = false);
   }, [client, n]);
@@ -45,7 +48,7 @@ export function useUsage(client: DesktopClient): { providers: UsageProvider[] | 
       throw e;
     }
   };
-  return { providers, refresh: () => setN((x) => x + 1), autoSwitch, setAutoSwitch };
+  return { providers, refresh: () => setN((x) => x + 1), loading, failed, autoSwitch, setAutoSwitch };
 }
 
 /** The account in use: the one the desktop names (feature `usage.accounts`), else the first. */
@@ -69,6 +72,15 @@ export const usageFor = (providers: UsageProvider[] | null, agent: string | null
 
 /** A limit's tone by what's left: "bad" when used up, "low" under 40%. */
 export const limitTone = (left: number): "bad" | "low" | null => (left <= 0.5 ? "bad" : left < 40 ? "low" : null);
+
+/** A stretch of time, short: "2h 24m", "3d 4h". */
+export function span(ms: number): string {
+  const m = Math.max(1, Math.round(ms / 60_000));
+  const [d, h, mm] = [Math.floor(m / 1440), Math.floor((m % 1440) / 60), m % 60];
+  if (d) return h ? `${d}d ${h}h` : `${d}d`;
+  if (h) return mm ? `${h}h ${mm}m` : `${h}h`;
+  return `${mm}m`;
+}
 
 /** When a limit resets, short: "11:40" today or tomorrow morning, "Mon" this week, else "12 Dec". */
 export function resetLabel(at: number | null, now = Date.now()): string {

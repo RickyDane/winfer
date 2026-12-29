@@ -140,7 +140,7 @@ const MODES_DESKTOP = [
 ];
 
 /** Every protocol extension (`?mock=1&legacy=1`: none, as an older desktop). */
-const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "start.files", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts", "pictures", "machines", "cloud"];
+const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "start.files", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts", "pictures", "machines", "cloud", "settle"];
 const legacy = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("legacy");
 
 /** The demo thread's changed files and a diff per file. */
@@ -189,6 +189,7 @@ const PANES: Pane[] = [
     model: "claude/opus",
     home: true,
     tasks: TASKS,
+    config: { model: "claude/opus", label: "Opus 5.5", effort: "high", efforts: LEVELS, mode: "Autopilot", modeId: "yolo", modes: MODES_DESKTOP, yolo: true, ultracode: false, ultracodeOk: true, cwd: "/Users/me/.winfer/home" },
   },
   {
     id: "p-auth",
@@ -348,6 +349,32 @@ const PANES: Pane[] = [
     updatedAt: now - 60 * min,
     request: null,
     reply: null,
+  },
+  {
+    id: "p-settled",
+    workspaceId: "w-api",
+    title: "claude · rate limits",
+    workspace: "api",
+    provider: "claude",
+    status: "done",
+    message: null,
+    updatedAt: now - 30 * 60 * min,
+    request: null,
+    reply: "The limiter counts per token now.",
+    settled: true,
+  },
+  {
+    id: "p-archived",
+    workspaceId: "w-winfer",
+    title: "codex · old importer",
+    workspace: "winfer",
+    provider: "codex",
+    status: "idle",
+    message: null,
+    updatedAt: now - 72 * 60 * min,
+    request: null,
+    reply: null,
+    archived: true,
   },
 ];
 
@@ -789,6 +816,17 @@ export class MockClient extends BaseClient {
         const pane = this.panes.find((p) => p.id === msg.paneId);
         const bg = pane?.background ?? this.findOrchTask(msg.paneId)?.task.orchestratorState?.background;
         this.update(msg.paneId, { background: bg?.filter((t) => t.id !== msg.taskId) });
+        return { t: "ack", id, ok: true };
+      }
+      case "thread.settle": {
+        const bare = msg.key.replace(/^(task|pane):/, "");
+        const home = this.panes.find((p) => p.tasks?.some((t) => t.id === bare));
+        const task = msg.key.startsWith("task:") ? home?.tasks?.find((t) => t.id === bare) : undefined;
+        if (!task) this.update(bare, { settled: msg.settled });
+        else {
+          task.settled = msg.settled;
+          this.apply({ t: "status", pane: structuredClone(home!), silent: true });
+        }
         return { t: "ack", id, ok: true };
       }
       case "pane.archive":

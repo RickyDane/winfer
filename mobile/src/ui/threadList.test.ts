@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { HomeTask, Pane } from "../protocol";
-import { groupThreads, inProject, matchesItem, parseApproval, parseQuestion, threadItems } from "./threadList";
+import { canArchive, canSettle, groupThreads, homesOf, inProject, matchesItem, parseApproval, parseQuestion, projectsOf, threadItems } from "./threadList";
 
 const pane = (id: string, status: Pane["status"], o: Partial<Pane> = {}): Pane => ({ id, title: id, workspace: "winfer", provider: "claude", status, message: null, updatedAt: 10, request: null, reply: null, ...o });
 const task = (id: string, stage: HomeTask["stage"], panes: string[], o: Partial<HomeTask> = {}): HomeTask => ({
@@ -34,8 +34,8 @@ describe("threadItems", () => {
     expect(by.run).toMatchObject({ section: "work", line: "Editing a.rs" });
     expect(by.fin).toMatchObject({ section: "ready", line: "All done" });
     expect(by.err).toMatchObject({ section: "ready", bad: true, line: "Stopped · exit 1" });
-    expect(by.old.section).toBe("done");
-    expect(by.arch.section).toBe("done");
+    expect(by.old.section).toBe("ready");
+    expect(by.arch.section).toBe("archived");
   });
   it("folds a task's agents into one task row", () => {
     const home = pane("home", "idle", { home: true, title: "Home", tasks: [task("t1", "running", ["a1", "a2"], { name: "Fix login" })] });
@@ -53,9 +53,9 @@ describe("threadItems", () => {
     const home = pane("home", "idle", { home: true, tasks: [task("t1", "running", ["a"]), task("t2", "running", ["b"]), task("t3", "planning", [])] });
     const items = threadItems([home, pane("a", "idle"), pane("b", "done", { reply: "ok" })]);
     const by = (id: string) => items.find((i) => i.key === `task:${id}`)!;
-    expect(by("t1")).toMatchObject({ section: "done", line: "No activity yet" });
-    expect(by("t2").section).toBe("ready");
-    expect(by("t3")).toMatchObject({ section: "done", line: "No activity yet" });
+    expect(by("t1")).toMatchObject({ section: "ready", line: "No activity yet" });
+    expect(by("t2")).toMatchObject({ section: "ready", line: "Running" });
+    expect(by("t3")).toMatchObject({ section: "ready", line: "No activity yet" });
   });
   it("counts a task with a background process as working", () => {
     const home = pane("home", "idle", { home: true, tasks: [task("t1", "running", ["a"])] });
@@ -71,12 +71,35 @@ describe("threadItems", () => {
     expect(sec("pane:s")).toBe("settled");
     expect(sec("pane:i")).toBe("settled");
     expect(sec("pane:q")).toBe("need");
-    const { groups } = groupThreads(items);
-    expect(groups.map((g) => g.label)).toEqual(["Needs you", "Working", "Settled"]);
+    expect(groupThreads(items).map((g) => g.label)).toEqual(["Needs you", "Working", "Settled"]);
   });
-  it("moves read Ready threads to Done until something new happens", () => {
-    expect(threadItems([pane("r", "done", { updatedAt: 10 })], { "pane:r": 10 })[0].section).toBe("done");
-    expect(threadItems([pane("r", "done", { updatedAt: 11 })], { "pane:r": 10 })[0].section).toBe("ready");
+  it("settles closed tasks and archives those whose agents all are, but no open fork", () => {
+    const home = pane("home", "idle", { home: true, tasks: [
+      task("merged", "merged", []), task("cancelled", "cancelled", []), task("failed", "failed", []),
+      task("arch", "running", ["x"]), task("half", "running", ["x", "y"]), task("fork", "running", ["x"], { mode: "fork", orchestrator: "home-task-fork" }),
+      task("busy", "ready", ["w"], { settled: true }), task("asks", "cancelled", ["q"]),
+    ] });
+    const items = threadItems([home, pane("x", "done", { archived: true, request: { kind: "question", text: "?" } }), pane("y", "done"), pane("w", "working"), pane("q", "needs-input", { request: { kind: "approval", text: "Bash(ls)" } })]);
+    const at = (id: string) => items.find((i) => i.key === `task:${id}`)!;
+    expect(["merged", "cancelled", "failed", "arch", "half", "fork", "busy", "asks"].map((id) => at(id).section)).toEqual(["settled", "settled", "ready", "archived", "ready", "ready", "work", "need"]);
+    expect(at("half").agents).toEqual(["x", "y"]);
+    expect([canSettle(at("merged")), canSettle(at("half"))]).toEqual([false, true]);
+    expect([canArchive(at("arch")), canArchive(at("fork"))]).toEqual([true, false]);
+  });
+  it("has nothing to settle in a shell", () => {
+    const [sh, agent] = threadItems([pane("sh", "idle", { provider: null }), pane("a", "idle")]);
+    expect([canSettle(sh), canSettle(agent)]).toEqual([false, true]);
+  });
+  it("keeps each computer's Home out of the threads", () => {
+    const items = threadItems([
+      pane("A~home", "idle", { home: true, machine: "A", machineName: "mac" }),
+      pane("B~home", "needs-input", { home: true, machine: "B", machineName: "studio", request: { kind: "question", text: "Which?" } }),
+      pane("p", "done"),
+    ]);
+    expect(homesOf(items).map((h) => [h.machine, h.section])).toEqual([["mac", "home"], ["studio", "need"]]);
+    expect(groupThreads(items).flatMap((g) => g.items.map((i) => i.title))).toEqual(["p"]);
+    expect(projectsOf(items)).toEqual(["winfer"]);
+    expect([canSettle(items[0]), canArchive(items[0])]).toEqual([false, false]);
   });
 });
 
@@ -85,17 +108,18 @@ describe("groupThreads", () => {
     pane("a", "working", { updatedAt: 1 }),
     pane("b", "working", { updatedAt: 3, workspace: "api" }),
     pane("c", "needs-input", { request: { kind: "approval", text: "x" } }),
-    pane("d", "idle"),
-  ], {}, new Set(["pane:a"]));
-  it("groups by status, pinned first, Done apart", () => {
+    pane("d", "idle", { archived: true }),
+    pane("e", "idle", { settled: true }),
+  ], new Set(["pane:a"]));
+  it("groups by status, pinned first, Settled and Archived last", () => {
     const g = groupThreads(items);
-    expect(g.groups.map((x) => x.key)).toEqual(["need", "work"]);
-    expect(g.groups[1].items.map((i) => i.title)).toEqual(["a", "b"]);
-    expect(g.done.map((i) => i.title)).toEqual(["d"]);
+    expect(g.map((x) => x.key)).toEqual(["need", "work", "settled", "archived"]);
+    expect(g[1].items.map((i) => i.title)).toEqual(["a", "b"]);
+    expect(g[3].items.map((i) => i.title)).toEqual(["d"]);
   });
   it("groups by project and filters to one", () => {
-    expect(groupThreads(items, "project").groups.map((x) => x.label)).toEqual(["winfer", "api"]);
-    expect(groupThreads(items, "status", "api").groups.flatMap((x) => x.items.map((i) => i.title))).toEqual(["b"]);
+    expect(groupThreads(items, "project").map((x) => x.key)).toEqual(["project:winfer", "project:api", "settled", "archived"]);
+    expect(groupThreads(items, "status", "api").flatMap((x) => x.items.map((i) => i.title))).toEqual(["b"]);
   });
   it("matches search words anywhere in the row", () => {
     expect(matchesItem(items[0], "win A")).toBe(true);

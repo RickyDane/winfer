@@ -1165,6 +1165,11 @@ impl Root {
         self.orch(pane_id).map(|o| o.model.clone())
     }
 
+    /// Whether `pane_id` is Home's "Local only" conductor: it never runs on a cloud model.
+    pub(super) fn orch_is_local(&self, pane_id: &str) -> bool {
+        self.orch(pane_id).is_some_and(|o| o.local)
+    }
+
     /// Starts a hidden winfer code session for an orchestrator.
     #[allow(clippy::too_many_arguments)]
     fn start_orch(&mut self, pane_id: &str, cwd: String, workspace_id: String, model: Option<String>, role: &str, resume: Option<String>, cx: &mut Context<Self>) -> Result<Entity<CodeModel>, String> {

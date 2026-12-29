@@ -12,7 +12,7 @@ import { ConnStrip, Empty, Hdr, LT, Row, Sec } from "../ui/kit";
 import { useMarks } from "../ui/marks";
 import { inProject, threadItems, type ThreadItem } from "../ui/threadList";
 import { openTool } from "../ui/tools";
-import { UsageSheet } from "../ui/UsageSheet";
+import { UsageButton, UsageSheet } from "../ui/UsageSheet";
 import { shortWindow, useUsage, windowName } from "../ui/usage";
 import { linkState } from "./common";
 import { call, usePoll } from "./panelKit";
@@ -73,8 +73,8 @@ export function Overview({ client }: { client: DesktopClient }) {
   const usage = useUsage(client).providers;
   const [bgOpen, setBgOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
-  const items = useMemo(() => threadItems(all.panes, marks.read, marks.pinned), [all.panes, marks]);
-  const count = (s: ThreadItem["section"]) => items.filter((t) => t.section === s).length;
+  const items = useMemo(() => threadItems(all.panes, marks.pinned), [all.panes, marks]);
+  const count = (s: ThreadItem["section"]) => items.filter((t) => t.section === s && !t.home).length;
   const several = all.machines.length > 1;
   const server = all.welcome?.server ?? activeIsServer();
 
@@ -91,11 +91,7 @@ export function Overview({ client }: { client: DesktopClient }) {
     <>
       <LT
         t="Overview"
-        r={
-          <button className="ib" aria-label="Usage" onClick={() => setUsageOpen(true)}>
-            <I n="chart" />
-          </button>
-        }
+        r={<UsageButton client={client} />}
       />
       <ConnStrip client={client} />
       <div className="scroll">
@@ -244,7 +240,7 @@ export function Project({ client, workspaceId }: { client: DesktopClient; worksp
     [ws?.id, online, server],
   );
 
-  const items = useMemo(() => (ws ? threadItems(all.panes, marks.read, marks.pinned).filter((t) => inProject(t, ws)) : []), [all.panes, marks, ws]);
+  const items = useMemo(() => (ws ? threadItems(all.panes, marks.pinned).filter((t) => inProject(t, ws)) : []), [all.panes, marks, ws]);
   // Feature `pr`: the project's threads' pull requests, open ones first.
   const prs = useMemo(() => {
     const seen = new Set<number>();

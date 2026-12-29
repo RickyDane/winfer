@@ -665,7 +665,16 @@ impl Root {
         if !s.providers.iter().any(|p| p.id == "winfer" && p.installed) {
             return None;
         }
-        let asked = self.home_ask(cx).and_then(|a| self.home_request(&a, cx));
+        let ask = self.home_ask(cx);
+        let asked = ask.as_ref().and_then(|a| self.home_request(a, cx));
+        // Its own question's whole form (feature `form`); a task's says whose it is, one question at a time.
+        let form = ask.filter(|a| a.pane == CONDUCTOR && asked.as_ref().is_some_and(|(r, _)| r.kind == "question")).and_then(|a| {
+            if a.chat {
+                crate::code::mobile::chat_form(&self.home_model(CONDUCTOR)?.read(cx).state, self.chat_answered(CONDUCTOR, cx))
+            } else {
+                self.questions.iter().find(|q| q.call == a.id).map(questions_form)
+            }
+        });
         let (status, reply) = match self.home_model(CONDUCTOR) {
             Some(m) => {
                 let st = &m.read(cx).state;
@@ -680,10 +689,19 @@ impl Root {
             Some((request, question)) => ("needs-input", Some(question), Some(request), None),
             None => (status, message, None, reply),
         };
+        let mut request = serde_json::to_value(&request).unwrap_or(Value::Null);
+        if let (Some(form), Some(r)) = (form, request.as_object_mut()) {
+            r.insert("form".into(), form);
+        }
+        // Its model, mode, plan and numbers, as any chat's (none until it runs: reading its thread starts it).
+        let chat = self.home_model(CONDUCTOR);
+        let config = chat.as_ref().map(|m| chat_config(&m.read(cx).state));
+        let plan = chat.as_ref().and_then(|m| crate::code::mobile::plan_json(&m.read(cx).state.todos));
+        let stats = chat.as_ref().and_then(|m| self.chat_stats_throttled(CONDUCTOR, &m.read(cx).state));
         let mut snap = json!({
             "id": CONDUCTOR, "title": "Home", "workspace": "All workspaces", "workspaceId": "", "archived": false, "cwd": "",
             "provider": "winfer", "model": self.home_model(CONDUCTOR).and_then(|m| m.read(cx).state.running_model()), "status": status, "message": message, "updatedAt": self.home.touched_ms, "request": request, "reply": reply,
-            "config": null, "background": [], "home": true,
+            "config": config, "background": self.mobile_bg_items(CONDUCTOR, cx), "plan": plan, "stats": stats, "home": true,
         });
         // Not before the saved ones are read: an empty list would say there are none.
         if self.home.loaded {
@@ -982,8 +1000,12 @@ impl Root {
                 if kind == "pane.archive" {
                     return reply(json!({ "t": "ack", "ok": false, "error": "Home can't be archived." }));
                 }
+                let started = self.home_model(CONDUCTOR).is_none();
                 if let Err(e) = self.conductor(cx) {
                     return reply(json!({ "t": if kind == "thread.get" { "error" } else { "ack" }, "ok": false, "error": e }));
+                }
+                if started {
+                    self.mobile_home_status(cx);
                 }
                 Some(orchestrator_pane_stub(CONDUCTOR, None))
             }
@@ -1040,7 +1062,12 @@ impl Root {
                 let Some(model) = self.chat(&pane.id) else {
                     return reply(json!({ "t": "config", "paneId": pane.id, "models": [] }));
                 };
-                reply(json!({ "t": "config", "paneId": pane.id, "models": chat_models(&model.read(cx).state) }));
+                let mut models = chat_models(&model.read(cx).state);
+                if self.orch_is_local(&pane.id) {
+                    let apis = winfer_backend::harness::config::Config::load().enabled_local_apis();
+                    models.retain(|m| crate::local_tier::conductor_may_use(m["id"].as_str().unwrap_or_default(), &apis));
+                }
+                reply(json!({ "t": "config", "paneId": pane.id, "models": models }));
             }
             "pane.set" => {
                 let Some(model) = self.chat(&pane.id) else {
@@ -1053,6 +1080,9 @@ impl Root {
                 let spec = wanted_model.map_or(st.0.clone(), str::to_string);
                 if wanted_model.is_some() && !st.1.iter().any(|m| m.spec == spec) {
                     return reply(json!({ "t": "ack", "ok": false, "error": "That model isn't available." }));
+                }
+                if wanted_model.is_some() && self.orch_is_local(&pane.id) && !crate::local_tier::conductor_may_use(&spec, &winfer_backend::harness::config::Config::load().enabled_local_apis()) {
+                    return reply(json!({ "t": "ack", "ok": false, "error": "“Local only” is on: Home stays on a model on your own machines." }));
                 }
                 if wanted_ultra == Some(true) && !crate::code::names::supports_ultracode(&spec) {
                     return reply(json!({ "t": "ack", "ok": false, "error": "Ultracode works with Claude Code, Codex and Antigravity models." }));

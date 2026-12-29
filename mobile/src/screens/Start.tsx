@@ -102,7 +102,7 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
 
   // Recent threads to pick up again: working or waiting on you, newest first.
   const recent = useMemo(
-    () => threadItems(all.panes, marks.read, marks.pinned).filter((t) => t.section === "need" || t.section === "work").sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 3),
+    () => threadItems(all.panes, marks.pinned).filter((t) => t.section === "need" || t.section === "work").sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 3),
     [all.panes, marks],
   );
 
@@ -154,7 +154,7 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
           <I n="chev" s="xs" className="cx" />
         </button>
         <span className="sp" />
-        <button className="ib" aria-label="Usage" onClick={() => open("usage")}>
+        <button className="ib" aria-label="Usage & limits" onClick={() => open("usage")}>
           <I n="chart" />
         </button>
       </div>

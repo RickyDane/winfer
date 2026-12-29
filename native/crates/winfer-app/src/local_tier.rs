@@ -83,6 +83,11 @@ pub fn conductor_model_for_apis(chosen: &str, apis: &[LocalLlm]) -> Result<Strin
     Ok(format!("local/{chosen}"))
 }
 
+/// Whether the "Local only" conductor may switch to `spec`: a model on the user's own servers.
+pub fn conductor_may_use(spec: &str, apis: &[LocalLlm]) -> bool {
+    conductor_model_for_apis(spec, apis).is_ok_and(|m| m == spec)
+}
+
 pub fn conductor_model_now(chosen: &str) -> Result<String, String> {
     conductor_model_for_apis(chosen, &Config::load().enabled_local_apis())
 }
@@ -220,7 +225,10 @@ mod tests {
         assert!(conductor_model_for_apis("", &[cloud.clone()]).is_err());
         assert_eq!(conductor_model_for_apis("", &[cloud.clone(), lan.clone()]).unwrap(), "local/@studio/");
         assert!(conductor_model_for_apis("local/@openrouter/qwen", &[cloud.clone(), lan.clone()]).is_err());
-        assert_eq!(conductor_model_for_apis("local/@studio/qwen", &[cloud, lan]).unwrap(), "local/@studio/qwen");
+        let apis = [cloud, lan];
+        assert_eq!(conductor_model_for_apis("local/@studio/qwen", &apis).unwrap(), "local/@studio/qwen");
+        let may = ["local/@studio/qwen", "local/@openrouter/qwen", "claude/opus"].map(|m| conductor_may_use(m, &apis));
+        assert_eq!(may, [true, false, false]);
     }
 
     #[test]

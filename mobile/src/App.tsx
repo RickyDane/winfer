@@ -9,6 +9,8 @@ import { Threads } from "./screens/Threads";
 import { Start } from "./screens/Start";
 import { Island } from "./screens/Island";
 import { Nav } from "./ui/kit";
+import { usePickedHome } from "./ui/sections";
+import { Home } from "./screens/Home";
 import { Pair, Revoked } from "./screens/Pair";
 import { REVOKED } from "./ui/conn";
 import { Settings } from "./screens/Settings";
@@ -29,14 +31,18 @@ const Term = lazy(() => import("./screens/Term").then((m) => ({ default: m.Term 
 setOnlyMachine(onlyMachine);
 
 const MOCK = new URLSearchParams(location.search).has("mock");
-/** `?mock=2`: two fake machines, to try the combined view. */
+/** `?mock=2`: a fake desktop and server, to try the combined view; `?mock=3` adds a second desktop (with its own Home). */
 const MOCK_MACHINES = Number(new URLSearchParams(location.search).get("mock")) || 1;
 
 /** Every paired machine at once: one relay connection each, merged into one view. */
 function makeClient(): DesktopClient | null {
   if (MOCK) {
     if (MOCK_MACHINES < 2) return new MockClient();
-    const members = Array.from({ length: MOCK_MACHINES }, (_, i) => ({ id: `mock${i}`, name: i ? `Mock server ${i}` : "Mock desktop", client: new MockClient(i ? `Mock server ${i}` : "Mock desktop", i > 0) }));
+    const members = Array.from({ length: MOCK_MACHINES }, (_, i) => {
+      const server = i > 0 && i !== 2;
+      const name = server ? `Mock server ${i}` : i ? "Mock laptop" : "Mock desktop";
+      return { id: `mock${i}`, name, client: new MockClient(name, server) };
+    });
     members.forEach((m, i) => (m.client.themed = i === 0));
     return new MultiClient(members, "mock0");
   }
@@ -117,7 +123,13 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
   const route = useRoute();
   const state = useClient(client); // a notification's bare pane id resolves once its machine lists it
   const paneId = route.name === "pane" ? (client.canonicalId?.(route.id) ?? route.id) : null;
+  // A notification, banner or copied link to a Home chat opens it on its tab.
+  const homeId = route.name === "home" ? route.id : state.panes.find((p) => p.id === paneId)?.home ? paneId! : undefined;
+  const onHome = route.name === "home" || !!homeId;
+  const pickedHome = usePickedHome();
+  const homes = state.panes.filter((p) => p.home);
   const openPaneId =
+    (onHome ? (homes.find((p) => p.id === homeId || (!homeId && `pane:${p.id}` === pickedHome)) ?? homes[0])?.id : null) ??
     paneId ??
     (route.name === "task"
       ? (() => {
@@ -146,6 +158,8 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
       <Usage client={client} />
     ) : route.name === "transcripts" ? (
       <Transcripts client={client} machine={route.machine} id={route.id} />
+    ) : onHome ? (
+      <Home client={client} id={homeId} />
     ) : route.name === "overview" ? (
       <Overview client={client} />
     ) : route.name === "project" ? (
@@ -174,7 +188,7 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
   return (
     <div className="app">
       {rec.active && route.name !== "transcripts" && <RecordingStrip rec={rec} />}
-      <div className="view">{screen}</div>
+      <div className={`view${tab && !revoked ? " over-nav" : ""}`}>{screen}</div>
       {tab && !revoked && <Nav client={client} active={tab} />}
       <Island client={client} openPaneId={openPaneId} />
     </div>

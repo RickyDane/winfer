@@ -1,21 +1,27 @@
 import type { HomeTask, Pane, PaneRequest, PullRequest } from "../protocol";
 import { paneMark } from "./mark";
-import { STAGE_LABEL, taskAgents, taskOrchestratorPane, taskTitle } from "../screens/tasks";
+import { STAGE_LABEL, taskAgents, taskOpen, taskOrchestratorPane, taskTitle } from "../screens/tasks";
 
-/** The Threads list's sections, as the mockup names them. */
-export type Section = "need" | "work" | "ready" | "settled" | "done";
-export const SECTION_LABEL: Record<Section, string> = { need: "Needs you", work: "Working", ready: "Ready", settled: "Settled", done: "Done" };
+/** Where a thread sits, as in the desktop's sidebar. "home": a Home orchestrator that neither works nor asks. */
+export type Section = "need" | "work" | "ready" | "settled" | "archived" | "home";
+export const SECTION_LABEL: Record<Section, string> = { need: "Needs you", work: "Working", ready: "Ready", settled: "Settled", archived: "Archived", home: "Home" };
 export type GroupBy = "status" | "project" | "machine";
 
 /** One row of the Threads list: an agent pane, or one of Home's tasks (its agents become its sub-threads). */
 export interface ThreadItem {
   key: string;
   kind: "pane" | "task";
+  /** A computer's Home orchestrator: it has a tab of its own, not a row among the threads. */
+  home?: boolean;
   /** The pane the row's actions go to (a task's orchestrator or first agent). */
   pane: Pane | null;
+  /** Its agents' pane ids (a fork's orchestrator isn't one): what archiving it archives. */
+  agents: string[];
   task?: HomeTask;
   ws: string;
   machine?: string;
+  /** That machine's id (with several paired). */
+  machineId?: string;
   title: string;
   provider: string | null;
   /** The logo it shows (`threadMark`). */
@@ -73,43 +79,54 @@ function paneLine(p: Pane): Pick<ThreadItem, "line" | "code" | "step" | "ask" | 
   if (p.status === "error") return { line: `Stopped${p.message ? ` · ${clean(p.message)}` : " with an error"}`, bad: true };
   if (p.status === "working") return { line: clean(p.message) || "Working" };
   if (p.status === "done") return { line: clean(p.reply ?? p.message) || "Finished" };
-  return { line: clean(p.message) || "Idle" };
+  return { line: clean(p.message) || (p.status === "needs-input" ? "Needs your input" : "Idle") };
 }
 
+const asks = (p: Pane) => !!p.request || p.status === "needs-input";
+
 function paneSection(p: Pane): Section {
-  if (p.archived) return "done";
-  if (p.request || p.status === "needs-input") return "need";
+  if (p.archived) return "archived";
+  if (asks(p)) return "need";
   if (p.status === "working") return "work";
-  if (p.settled) return "settled";
-  if (p.status === "done" || p.status === "error") return "ready";
-  return "done";
+  if (p.home) return "home";
+  return p.settled ? "settled" : "ready";
 }
 
 /** Whether a pane is doing something: working, or with a subagent or background shell still running. */
 const busy = (p: Pane) => p.status === "working" || !!p.background?.length;
 
+/** Under way by its stage, whether or not an agent runs right now. */
+const live = (t: HomeTask) => t.stage === "planning" || t.stage === "running" || t.stage === "checking";
+
+/** An open fork's orchestrator can't be archived, so its thread can't be either. */
+const openFork = (t: HomeTask) => t.mode === "fork" && taskOpen(t);
+
 /**
  * Where a task sits. Its stage says it is under way, but a thread that nothing works on yet (just
- * started, no activity) is not "Working": it only counts once an agent really runs.
+ * started, no activity) is not "Working": it only counts once an agent really runs. Archived: all its
+ * agents are. Merged and cancelled ones are settled, unless something of theirs still asks.
  */
-function taskSection(t: HomeTask, lead: Pane | null, members: Pane[]): Section {
-  if (lead?.request || t.stage === "needs-you") return "need";
-  const live = t.stage === "planning" || t.stage === "running" || t.stage === "checking";
-  if (live && (members.some(busy) || (t.mode === "remote" && !members.length))) return "work";
-  if (t.settled && (live || t.stage === "ready")) return "settled";
-  if (live) return members.some((p) => p.status === "done" || p.status === "error") ? "ready" : "done";
-  if (t.stage === "ready") return "ready";
-  return "done";
+function taskSection(t: HomeTask, orch: Pane | null, agents: Pane[]): Section {
+  if (agents.length && agents.every((p) => p.archived) && !openFork(t)) return "archived";
+  const members = [orch, ...agents].filter((p): p is Pane => !!p && !p.archived);
+  if (t.stage === "needs-you" || members.some(asks)) return "need";
+  if (!taskOpen(t)) return "settled";
+  if (members.some(busy) || (live(t) && t.mode === "remote" && !agents.length)) return "work";
+  return t.settled ? "settled" : "ready";
 }
 
-/** Read marks: `key → updatedAt` when it was read. Newer activity makes it unread again. */
-export type ReadMarks = Record<string, number>;
+/** Whether the user can settle the thread, or bring it back: not a shell, Home, a closed task or one another machine runs. */
+export const canSettle = (it: ThreadItem): boolean =>
+  (it.section === "ready" || it.section === "settled") && !it.home && (it.task ? taskOpen(it.task) && it.task.mode !== "remote" : !!it.provider);
+
+/** Whether the thread can go to the archive or come back from it. */
+export const canArchive = (it: ThreadItem): boolean => it.agents.length > 0 && !it.home && !(it.task && openFork(it.task));
 
 /**
  * Every thread as a row: agent panes and Home's tasks, a task's own agents folded into it (they open as
- * its sub-threads). Ready threads you've read move to Done.
+ * its sub-threads). The Home orchestrators are rows too (`home`).
  */
-export function threadItems(panes: Pane[], read: ReadMarks = {}, pinned: ReadonlySet<string> = new Set()): ThreadItem[] {
+export function threadItems(panes: Pane[], pinned: ReadonlySet<string> = new Set()): ThreadItem[] {
   const inTask = new Set<string>();
   const items: ThreadItem[] = [];
   for (const home of panes) {
@@ -119,20 +136,22 @@ export function threadItems(panes: Pane[], read: ReadMarks = {}, pinned: Readonl
       agents.forEach((a) => inTask.add(a.id));
       const orch = taskOrchestratorPane(t, home);
       // The thread that asks something speaks for the task; else its orchestrator or first agent.
-      const asking = [orch, ...agents].find((p) => p?.request) ?? null;
-      const lead = asking ?? orch ?? agents[0] ?? null;
+      const asking = [orch, ...agents].find((p) => p && !p.archived && asks(p)) ?? null;
+      const lead = asking ?? orch ?? agents.find((a) => !a.archived) ?? agents[0] ?? null;
       const leadLine = lead ? paneLine(lead) : null;
-      const section = taskSection(t, lead, [orch, ...agents].filter((p): p is Pane => !!p));
+      const section = taskSection(t, orch, agents);
       // Nothing has happened in it yet: say so, not the stage ("Running").
-      const fresh = section === "done" && (t.stage === "planning" || t.stage === "running" || t.stage === "checking");
+      const fresh = section === "ready" && live(t) && ![orch, ...agents].some((p) => p?.status === "done" || p?.status === "error");
       const failed = t.stage === "failed" || t.stage === "cancelled";
       items.push({
         key: `task:${t.id}`,
         kind: "task",
         pane: lead,
+        agents: agents.map((a) => a.id),
         task: t,
         ws: t.workspace,
         machine: home.machineName,
+        machineId: home.machine,
         title: taskTitle(t),
         provider: lead?.provider ?? "winfer",
         mark: lead ? paneMark(lead) : "winfer",
@@ -150,24 +169,24 @@ export function threadItems(panes: Pane[], read: ReadMarks = {}, pinned: Readonl
     items.push({
       key: `pane:${p.id}`,
       kind: "pane",
+      home: !!p.home,
       pane: p,
+      agents: [p.id],
       ws: p.home ? "Home" : p.workspace,
       machine: p.machineName,
+      machineId: p.machine,
       title: p.title,
       provider: p.provider,
       mark: paneMark(p),
       updatedAt: p.updatedAt,
       section: paneSection(p),
       ...paneLine(p),
-      path: `/pane/${encodeURIComponent(p.id)}`,
+      path: `/${p.home ? "home" : "pane"}/${encodeURIComponent(p.id)}`,
       subs: 0,
       pr: p.pr ?? null,
     });
   }
-  for (const it of items) {
-    if (it.section === "ready" && read[it.key] !== undefined && read[it.key] >= it.updatedAt) it.section = "done";
-    if (pinned.has(it.key)) it.pinned = true;
-  }
+  for (const it of items) if (pinned.has(it.key)) it.pinned = true;
   return items;
 }
 
@@ -179,39 +198,45 @@ export function matchesItem(it: ThreadItem, query: string): boolean {
 }
 
 export interface Group {
+  /** Also what its open or closed state is kept under (`ui/sections.ts`). */
   key: string;
   label: string;
   need?: boolean;
+  /** Settled and archived threads. */
+  quiet?: boolean;
   items: ThreadItem[];
 }
 
-const ORDER: Section[] = ["need", "work", "ready", "settled"];
+const LIVE: Section[] = ["need", "work", "ready"];
+const QUIET: Section[] = ["settled", "archived"];
 const byRecent = (a: ThreadItem, b: ThreadItem) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt - a.updatedAt;
 
 /**
- * The list's sections: by status (Needs you · Working · Ready · Settled) or by project or machine; Done stays
- * apart (a row at the bottom). `project`: only that project's threads.
+ * The list's sections: live threads by status (Needs you · Working · Ready) or by project or machine, then
+ * Settled and Archived in every grouping, as on the desktop. `project`: only that project's threads.
+ * The Home orchestrators aren't in it (see `homesOf`).
  */
-export function groupThreads(items: ThreadItem[], by: GroupBy = "status", project: string | null = null): { groups: Group[]; done: ThreadItem[] } {
-  const shown = project ? items.filter((it) => it.ws === project) : items;
-  const done = shown.filter((it) => it.section === "done").sort(byRecent);
-  const open = shown.filter((it) => it.section !== "done");
-  if (by === "status")
-    return {
-      groups: ORDER.map((s) => ({ key: s, label: SECTION_LABEL[s], need: s === "need", items: open.filter((it) => it.section === s).sort(byRecent) })).filter((g) => g.items.length),
-      done,
-    };
+export function groupThreads(items: ThreadItem[], by: GroupBy = "status", project: string | null = null): Group[] {
+  const shown = items.filter((it) => !it.home && (!project || it.ws === project));
+  const section = (s: Section): Group => ({ key: s, label: SECTION_LABEL[s], need: s === "need", quiet: QUIET.includes(s), items: shown.filter((it) => it.section === s).sort(byRecent) });
+  const quiet = QUIET.map(section).filter((g) => g.items.length);
+  if (by === "status") return [...LIVE.map(section).filter((g) => g.items.length), ...quiet];
+  const open = shown.filter((it) => LIVE.includes(it.section));
   const keyOf = (it: ThreadItem) => (by === "project" ? it.ws : (it.machine ?? "This computer"));
-  const keys = [...new Set(open.map(keyOf))];
-  const rank = (it: ThreadItem) => ORDER.indexOf(it.section);
-  return {
-    groups: keys.map((k) => ({ key: k, label: k, items: open.filter((it) => keyOf(it) === k).sort((a, b) => rank(a) - rank(b) || byRecent(a, b)) })),
-    done,
-  };
+  const rank = (it: ThreadItem) => LIVE.indexOf(it.section);
+  const named = [...new Set(open.map(keyOf))].map((k) => ({
+    key: `${by}:${k}`,
+    label: k,
+    items: open.filter((it) => keyOf(it) === k).sort((a, b) => rank(a) - rank(b) || byRecent(a, b)),
+  }));
+  return [...named, ...quiet];
 }
 
+/** The Home orchestrators, one per computer (servers have none). */
+export const homesOf = (items: ThreadItem[]) => items.filter((it) => it.home);
+
 /** Projects as the filter lists them: every workspace a thread is in, in first-seen order. */
-export const projectsOf = (items: ThreadItem[]) => [...new Set(items.map((it) => it.ws))];
+export const projectsOf = (items: ThreadItem[]) => [...new Set(items.filter((it) => !it.home).map((it) => it.ws))];
 
 /** The thread belongs to project `w` (by id, or by name and machine for older desktops). */
 export const inProject = (it: ThreadItem, w: { id: string; name: string; machine?: string }) =>
