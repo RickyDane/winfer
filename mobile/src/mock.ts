@@ -414,7 +414,7 @@ const THREADS: Record<string, Message[]> = {
     { ...m("u3", "tool", "native/src/theme.rs", 4.6, "Edit"), state: "done", ended: now - 4.5 * min },
     { ...m("u4", "tool", "native/src/ui/sidebar.rs", 4.4, "Edit"), state: "done", ended: now - 4.2 * min },
     { ...m("u5", "tool", "cargo test -p winfer-app", 4.1, "Bash"), state: "done", ended: now - 3.2 * min },
-    m("u6", "assistant", "Tokens are in and tests pass. Now the pane headers and settings.", 3),
+    m("u6", "assistant", "Tokens are in and tests pass; the numbers are in the [report](docs/Q4 report.pdf) (`docs/broken.pdf` was a bad export). Now the pane headers and settings.", 3),
     { ...m("u7", "tool", "native/src/ui/pane_header.rs", 0.3, "Edit"), state: "running" },
   ],
   "p-auth": [

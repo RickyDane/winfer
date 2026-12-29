@@ -1,9 +1,9 @@
 // The desktop's Files panel on the phone: the files open in its viewer and the workspace's folders;
-// a file shows rendered (markdown), as numbered lines or as an image, and can be edited, commented
+// a file shows rendered (markdown), as numbered lines as an image or as a PDF, and can be edited, commented
 // on (`<!-- @user: … -->`, as on the desktop) and shown on the desktop.
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DesktopClient } from "../client";
-import { DownloadCancelled, fetchFile, progressOf, saveBlob } from "../download";
+import { DownloadCancelled, fetchFile, progressOf, saveBlob, type DownloadSource } from "../download";
 import { goBack, haptic, useClient } from "../hooks";
 import { forMachine } from "../multi";
 import type { DownloadChunk, DownloadStat, FileData, FileEntry, FilesOp } from "../protocol";
@@ -13,9 +13,12 @@ import { Row, Sec, Sheet } from "../ui/kit";
 import { Composer } from "../ui/Composer";
 import { SORTS, type SortKey, baseName as base, crumbs, entryMeta, fileIcon, formatSize as size, joinPath, parentOf as parent, relativeTo, samePath, visibleEntries } from "./filesKit";
 import { Markdown } from "./Markdown";
+import { FileLinks, fileRoute, isPdf, type OpenFiles } from "../ui/fileLinks";
 import { Pictures } from "../ui/Picture";
 import { besideFile, type LoadPicture } from "../ui/pictures";
 import { BarButton, Notice, PanelBar, call } from "./panelKit";
+// pdf.js is big: only loaded when a PDF opens.
+const PdfView = lazy(() => import("./PdfView").then((m) => ({ default: m.PdfView })));
 
 type Listing = { root: string; dir: string; entries: FileEntry[]; remote?: boolean };
 /** The desktop viewer's open files: all of them, grouped by project (this workspace's first). */
@@ -137,7 +140,10 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
   const [view, setView] = useState<"open" | "browse">("open");
   const [docs, setDocs] = useState<Docs | null>(null);
   const [listing, setListing] = useState<Listing | null>(null);
-  const [path, setPath] = useState<string | null>(opened ?? null);
+  // The open file, on top of those whose links led to it.
+  const [trail, setTrail] = useState<string[]>(opened ? [opened] : []);
+  const path = trail.at(-1) ?? null;
+  const setPath = (p: string) => setTrail([p]);
   const [err, setErr] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<SortKey>(() => pref("winfer.files.sort", "name", ["name", "modified", "size"] as const));
@@ -179,12 +185,12 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
   const hiddenCount = useMemo(() => listing?.entries.filter((e) => e.name.startsWith(".")).length ?? 0, [listing]);
 
   if (path)
-    return <FileView client={client} workspaceId={workspaceId} path={path} root={docs?.root ?? listing?.root ?? ""} dl={dl} onBack={() => (opened ? goBack("/overview") : (setPath(null), void loadDocs()))} />;
+    return <FileView key={`${trail.length} ${path}`} client={client} workspaceId={workspaceId} path={path} root={docs?.root ?? listing?.root ?? ""} dl={dl} onOpen={(p) => setTrail((t) => [...t, p])} onBack={() => (trail.length > 1 ? setTrail((t) => t.slice(0, -1)) : opened ? goBack("/overview") : (setTrail([]), void loadDocs()))} />;
 
   const root = listing?.root ?? docs?.root ?? "";
   const atRoot = !listing || samePath(listing.dir, listing.root);
   const back = () => listing && void list(parent(listing.dir));
-  const trail = listing ? crumbs(listing.dir, listing.root, ws?.name ?? "") : [];
+  const folders = listing ? crumbs(listing.dir, listing.root, ws?.name ?? "") : [];
 
   const fr = (key: string, icon: IconName, name: string, meta: ReactNode, open: () => void, extra?: ReactNode, dim?: boolean) => (
     <div key={key} className="fr" style={dim ? { opacity: 0.6 } : undefined}>
@@ -240,10 +246,10 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
         ) : (
           <>
             <div className="fcrumbs" ref={crumbBar} role="navigation" aria-label="Folder path">
-              {trail.map((c, i) => (
+              {folders.map((c, i) => (
                 <span key={c.path}>
                   {i > 0 && <I n="right" s="xs" />}
-                  <button className={i === trail.length - 1 ? "on" : undefined} disabled={i === trail.length - 1} onClick={() => void list(c.path)}>
+                  <button className={i === folders.length - 1 ? "on" : undefined} disabled={i === folders.length - 1} onClick={() => void list(c.path)}>
                     {c.label}
                   </button>
                 </span>
@@ -312,7 +318,7 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
   );
 }
 
-function FileView({ client, workspaceId, path, root, dl, onBack }: { client: DesktopClient; workspaceId: string; path: string; root: string; dl: Downloads; onBack: () => void }) {
+function FileView({ client, workspaceId, path, root, dl, onOpen, onBack }: { client: DesktopClient; workspaceId: string; path: string; root: string; dl: Downloads; onOpen: (path: string) => void; onBack: () => void }) {
   const [file, setFile] = useState<FileData | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [source, setSource] = useState(false);
@@ -333,8 +339,17 @@ function FileView({ client, workspaceId, path, root, dl, onBack }: { client: Des
     },
     [client, workspaceId, path],
   );
-  const load = () =>
-    op<FileData>("read")
+  const pdf = isPdf(path);
+  const chunks = useMemo<DownloadSource>(() => {
+    const ask = <T,>(o: FilesOp, extra: Record<string, unknown> = {}) => call<T>(client, { t: "files.call", op: o, workspaceId, path, ...extra });
+    return { stat: () => ask("download_stat"), chunk: (offset, len) => ask("download_chunk", { offset, len }) };
+  }, [client, workspaceId, path]);
+  const opener = useRef(onOpen);
+  opener.current = onOpen;
+  const links = useMemo<OpenFiles>(() => ({ beside: path, route: (p) => fileRoute(workspaceId, p), open: (p) => opener.current(p) }), [workspaceId, path]);
+  const load = async () =>
+    // A PDF comes in chunks (`PdfView`): it's too big for one answer.
+    pdf ? undefined : op<FileData>("read")
       .then((f) => {
         setFile(f);
         setErr(null);
@@ -406,7 +421,9 @@ function FileView({ client, workspaceId, path, root, dl, onBack }: { client: Des
       return (
         <div className="file-md">
           <Pictures value={picture}>
-            <Markdown text={showComments(file.text)} />
+            <FileLinks value={links}>
+              <Markdown text={showComments(file.text)} />
+            </FileLinks>
           </Pictures>
         </div>
       );
@@ -438,7 +455,7 @@ function FileView({ client, workspaceId, path, root, dl, onBack }: { client: Des
           </>
         )}
       </PanelBar>
-      {err && file && (
+      {err && (file || pdf) && (
         <div className="err-line top">
           {err}{" "}
           <button className="btn sm ghost" onClick={() => { setErr(null); setDraft(null); void load(); }}>
@@ -447,7 +464,13 @@ function FileView({ client, workspaceId, path, root, dl, onBack }: { client: Des
         </div>
       )}
       {note && <p className="panel-toast">{note}</p>}
-      <div className="scroll file-scroll">{body()}</div>
+      {pdf ? (
+        <Suspense fallback={<Notice icon="file" title="Loading…" />}>
+          <PdfView source={chunks} onDownload={() => dl.start(path)} />
+        </Suspense>
+      ) : (
+        <div className="scroll file-scroll">{body()}</div>
+      )}
       <DownloadBar dl={dl} />
       {commenting && (
         <Composer

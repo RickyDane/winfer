@@ -4,6 +4,7 @@ import { ago, firstMessages, go, goBack, haptic, useClient, useTick } from "../h
 import type { BgItem, Changes, Message, ModelOption, Pane } from "../protocol";
 import { forMachine } from "../multi";
 import { activeIsServer } from "../pairing";
+import { FileLinks, fileRoute, type OpenFiles } from "../ui/fileLinks";
 import { Picture, Pictures } from "../ui/Picture";
 import { pictureLoader, userPictures } from "../ui/pictures";
 import { AttachList, AttachSheet, useAttachments } from "../ui/Attach";
@@ -27,7 +28,7 @@ import { hasPanel, paneWorkspace } from "./Overview";
 import { findTaskOrchestratorPane } from "./tasks";
 import { VizReport } from "./Viz";
 import { MediaRow } from "./Media";
-import { has } from "../features";
+import { has, welcomeFor } from "../features";
 import { FormTakeover } from "../ui/FormTakeover";
 import { PlanBlock, PrChip } from "../ui/ExtraBits";
 import { formAnswer, prLook, statsLine } from "../ui/extras";
@@ -320,6 +321,11 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
   const attach = useAttachments(setErr);
   const canPictures = has(state, "pictures", pane);
   const pictures = useMemo(() => (canPictures ? pictureLoader(client, paneId) : null), [client, paneId, canPictures]);
+  // Files the text links to open in the phone's viewer; Home's chat has no workspace, any of its machine's will do.
+  const folder = pane?.worktreePath || pane?.cwd || pane?.config?.cwd || null;
+  // Servers (winferd) don't answer `files.call`.
+  const filesIn = welcomeFor(state, pane)?.server ? undefined : pane?.workspaceId || state.workspaces.find((w) => w.machine === pane?.machine)?.id;
+  const links = useMemo<OpenFiles | null>(() => (filesIn ? { beside: folder && `${folder}/_`, route: (path) => fileRoute(filesIn, path) } : null), [filesIn, folder]);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const stick = useRef(true);
@@ -1027,7 +1033,9 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
           if (stick.current) setUnseen(false);
         }}
       >
-        <Pictures value={pictures}>{body}</Pictures>
+        <Pictures value={pictures}>
+          <FileLinks value={links}>{body}</FileLinks>
+        </Pictures>
       </div>
       <div style={{ position: "relative", flex: "none" }}>
         {unseen && (

@@ -7,11 +7,32 @@ type Emit = (msg: DesktopMsg) => void;
 
 const b64 = (text: string) => btoa(unescape(encodeURIComponent(text)));
 
+/** A small PDF: `pages` numbered pages, the last one landscape. */
+function mockPdf(pages: number): string {
+  const objects = ["<< /Type /Catalog /Pages 2 0 R >>", `<< /Type /Pages /Count ${pages} /Kids [${Array.from({ length: pages }, (_, i) => `${4 + i * 2} 0 R`).join(" ")}] >>`, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  for (let i = 1; i <= pages; i++) {
+    const [w, h] = i === pages ? [842, 595] : [595, 842];
+    const lines = Array.from({ length: 24 }, (_, n) => `BT /F1 12 Tf 60 ${h - 150 - n * 18} Td (Line ${n + 1} of page ${i}) Tj ET`).join("\n");
+    const stream = `0.49 0.55 1 rg 0 ${h - 90} ${w} 90 re f 1 g BT /F1 30 Tf 60 ${h - 56} Td (Report, page ${i}) Tj ET 0.2 g\n${lines}`;
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + (i - 1) * 2} 0 R >>`, `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
+  }
+  let out = "%PDF-1.4\n";
+  const at = objects.map((o, i) => {
+    const start = out.length;
+    out += `${i + 1} 0 obj\n${o}\nendobj\n`;
+    return start;
+  });
+  const xref = out.length;
+  return `${out}xref\n0 ${at.length + 1}\n0000000000 65535 f \n${at.map((n) => `${String(n).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size ${at.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+}
+
 const FILES: Record<string, string> = {
-  "/Users/me/code/winfer/README.md": "# winfer\n\nA workspace of terminal panes with coding agents.\n\n<!-- @user: mention the phone panel here -->\n\n## Build\n\n```sh\npnpm build\n```\n",
+  "/Users/me/code/winfer/README.md": "# winfer\n\nA workspace of terminal panes with coding agents. See the [report](docs/Q4%20report.pdf).\n\n<!-- @user: mention the phone panel here -->\n\n## Build\n\n```sh\npnpm build\n```\n",
   "/Users/me/code/winfer/src/main.ts": 'import { start } from "./app";\n\nstart({ port: 5173 });\n',
   "/Users/me/code/winfer/package.json": '{\n  "name": "winfer",\n  "private": true\n}\n',
   "/Users/me/code/winfer/.env.example": "PORT=5173\n",
+  "/Users/me/code/winfer/docs/Q4 report.pdf": mockPdf(5),
+  "/Users/me/code/winfer/docs/broken.pdf": "not a PDF",
   // Bigger than a download chunk, so the phone shows progress.
   "/Users/me/code/winfer/dist/bundle.js": "console.log('winfer');\n".repeat(30_000),
   "/Users/me/.claude/plans/mobile-panel.md": "# Plan\n\nShow every open file on the phone.\n",
@@ -244,7 +265,7 @@ export class MockPanel {
             const text = this.files[path];
             if (text === undefined) return { error: "That file isn't in a workspace." };
             const name = path.split("/").pop()!;
-            return { value: { name, size: new TextEncoder().encode(text).length, mime: name.endsWith(".md") ? "text/markdown" : name.endsWith(".json") ? "application/json" : "text/plain", modified: MODIFIED } };
+            return { value: { name, size: new TextEncoder().encode(text).length, mime: name.endsWith(".pdf") ? "application/pdf" : name.endsWith(".md") ? "text/markdown" : name.endsWith(".json") ? "application/json" : "text/plain", modified: MODIFIED } };
           }
           case "download_chunk": {
             const text = this.files[path];
