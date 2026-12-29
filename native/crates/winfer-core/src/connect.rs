@@ -21,6 +21,9 @@ pub fn get() -> Option<&'static Connect> {
 
 pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
     let server = crate::backend::profile().server;
+    if !server {
+        crate::vault_sync::start(app.clone());
+    }
     // Servers usually have no keychain (no Secret Service): a 0600 file in the data dir.
     let store = if server && std::env::var_os("WINFER_VAULT_FILE").is_none() {
         SecretStore::file(&data_dir.join("secrets.json"), "connect")
@@ -32,6 +35,7 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
             // Never a pushed sign-in in a log.
             match &event {
                 Event::Message { peer, msg } if msg.get("parts").is_some() || msg.get("logins").is_some() => eprintln!("[connect] Message from {peer}: {} (sign-in not shown)", msg["t"]),
+                Event::Message { peer, msg } if crate::vault_sync::is_message(msg) => eprintln!("[connect] Message from {peer}: {} (secrets not shown)", msg["t"]),
                 _ => eprintln!("[connect] {event:?}"),
             }
         }
@@ -56,6 +60,7 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
                 crate::devices::link_changed(&peer);
                 if !server {
                     crate::connect_browser::peer_up(&app, &peer);
+                    crate::vault_sync::peer_up(&peer);
                 }
                 app.emit("connect://peer", json!({"peer": peer, "up": true}))
             }
@@ -78,6 +83,7 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
                 crate::browser_host::drop_client(&peer);
                 if !server {
                     crate::connect_browser::peer_down(&app, &peer);
+                    crate::vault_sync::peer_down(&peer);
                 }
                 unsubscribe(&peer);
                 app.emit("connect://peer", json!({"peer": peer, "up": false}))
@@ -94,6 +100,7 @@ pub fn start(app: tauri::AppHandle, data_dir: &std::path::Path) {
                 crate::browser_host::on_request(&peer, &msg);
                 Ok(())
             }
+            Event::Message { peer, msg } if !server && crate::vault_sync::intercept(&peer, &msg) => Ok(()),
             Event::Message { peer, msg } if !server && crate::connect_browser::intercept(&app, &peer, &msg) => Ok(()),
             Event::Message { peer, msg } => app.emit("connect://message", json!({"peer": peer, "msg": msg})),
         };
@@ -228,7 +235,7 @@ mod tests {
 
     #[test]
     fn a_phone_hears_no_more_than_it_shows() {
-        let mut p = winfer_connect::PeerView { peer_id: "p".into(), name: "box".into(), kind: Kind::Server, created_at: 1, last_seen: Some(2), notify: true, memory: true, link: Default::default() };
+        let mut p = winfer_connect::PeerView { peer_id: "p".into(), name: "box".into(), kind: Kind::Server, created_at: 1, last_seen: Some(2), notify: true, memory: true, vaults: Vec::new(), link: Default::default() };
         p.link.rtt_ms = Some(9);
         assert_eq!(phone_row(&p), json!({"id": "p", "name": "box", "server": true, "online": false, "via": null, "rttMs": null, "lastSeen": 2}));
         p.link.via = Some("lan");

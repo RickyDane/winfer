@@ -92,6 +92,10 @@ pub struct Peer {
     /// Sync Jarvis's memory with it (desktops only, see [`crate::caps::syncs_memory`]).
     #[serde(default = "yes")]
     pub memory: bool,
+    /// The plugins whose vault (their secrets) syncs with it. Desktops only; nothing until the
+    /// user switches it on, on both machines.
+    #[serde(default)]
+    pub vaults: Vec<String>,
     /// Where it last answered on the LAN (`ip:port`).
     #[serde(default)]
     pub last_addr: Option<String>,
@@ -102,7 +106,7 @@ pub struct Peer {
 
 impl Peer {
     pub fn from_paired(p: &Paired, now: u64) -> Peer {
-        Peer { peer_id: p.peer_id.clone(), name: p.name.clone(), kind: p.kind, pair_key: b64(&p.pair_key), created_at: now, last_seen: Some(now), notify: true, memory: true, last_addr: None, relay_url: None }
+        Peer { peer_id: p.peer_id.clone(), name: p.name.clone(), kind: p.kind, pair_key: b64(&p.pair_key), created_at: now, last_seen: Some(now), notify: true, memory: true, vaults: Vec::new(), last_addr: None, relay_url: None }
     }
 
     pub fn keys(&self) -> Option<PairKeys> {

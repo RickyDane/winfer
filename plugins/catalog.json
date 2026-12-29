@@ -242,8 +242,8 @@
     {
       "id": "secrets",
       "name": "Secrets",
-      "version": "1.1.2",
-      "description": "Keep API keys, environment variables and logins in your keychain. Agents use them by name without ever seeing the values.",
+      "version": "1.2.0",
+      "description": "Keep API keys, environment variables and logins in your keychain. Agents use them by name without ever seeing the values, and they can sync between your paired computers.",
       "author": "winfer",
       "tags": [
         "security",
@@ -254,11 +254,11 @@
       "files": [
         {
           "path": "index.js",
-          "sha256": "c1da67263f7c7b5514306a4f5ceb7d82fd4906efeb0155b9e75effd6d7ea2f02"
+          "sha256": "4c40b9a452d06510df09bf85de4f01bf43c2320af2d403f9d994198208ce000a"
         },
         {
           "path": "plugin.json",
-          "sha256": "2c719ea8752ec817add1606e133a91cb153e148628f3085cf0abdbc110c942ee"
+          "sha256": "71f10f2f774436842620479d2d344eb851a7da959bda24c0ec3cc256c6394fff"
         }
       ]
     },

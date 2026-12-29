@@ -653,6 +653,16 @@ impl Root {
         if !m.server {
             prefs = prefs.child(srow(c, "Sync Jarvis's memory").desc("What Jarvis remembers stays the same on both machines.").control(self.toggle(SharedString::from(format!("connect-memory-{peer}")), memory, c, cx, move |this, cx| this.memory_switch(&memory_id, !memory, cx))));
         }
+        // Neither do secrets; the Secrets page says more.
+        if !m.server && winfer_backend::plugins::is_enabled("secrets") {
+            let (secrets, secrets_id) = (m.secrets, peer.clone());
+            prefs = prefs.child(srow(c, "Sync secrets").desc("The Secrets plugin's keys and logins stay the same on both. Switch it on there, too.").control(self.toggle(SharedString::from(format!("connect-secrets-{peer}")), secrets, c, cx, move |this, cx| {
+                if let Err(e) = winfer_core::vault_sync::set("secrets", &secrets_id, !secrets) {
+                    this.toast(e, cx);
+                }
+                cx.notify();
+            })));
+        }
         prefs = prefs.child(srow(c, "Unpair").desc("Neither machine reaches the other's sessions anymore. Pair again to reconnect.").control(button(c, SharedString::from(format!("connect-unpair-{peer}")), Some(IconName::Unlink), "Unpair…", Look::Danger, true).on_click(cx.listener(move |this, _, window, cx| {
             let target = target.clone();
             this.confirm(&format!("Unpair {name}"), format!("{name} and this machine will no longer reach each other's sessions. Pair again to reconnect."), "Unpair", window, cx, move |this, cx| {

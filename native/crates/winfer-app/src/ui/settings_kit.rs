@@ -661,6 +661,7 @@ fn row_icon(label: &str) -> Option<IconName> {
         // Connect, Mobile
         "Notifications" => I::Bell,
         "Sync Jarvis's memory" => I::Brain,
+        "Sync secrets" => I::KeyRound,
         "Unpair" => I::Unlink,
         "Connect" => I::Network,
         "Discoverable on this network" => I::Radar,
