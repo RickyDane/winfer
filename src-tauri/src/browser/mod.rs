@@ -16,7 +16,7 @@ pub mod context;
 mod cookies;
 pub mod cursor;
 pub mod dialogs;
-mod downloads;
+pub mod downloads;
 pub mod embedded;
 pub mod find;
 pub mod upload;
