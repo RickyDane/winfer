@@ -151,7 +151,7 @@ a server whose id isn't `server` anymore.
 
 | op | fields | value |
 |---|---|---|
-| `get` | `refresh?` (a provider to ask again now), `provider?` and `name?` (the server whose page is open) | `CloudData`: every provider with its servers. `looked`: the server that was named, also if its order failed and there is none (`null`: nothing is known of it). The phone asks every 10 s, and every 2 s while something is under way |
+| `get` | `refresh?` (a provider to ask again now), `provider?` and `name?` (the server whose page is open) | `CloudData`: every provider with its servers. `id`, `linked`: its WinferConnect id and its peers'; the phone lists computers linked that way as one, each server (by `server`) once. `looked`: the server that was named, also if its order failed and there is none (`null`: nothing is known of it). The phone asks every 10 s, and every 2 s while something is under way |
 | `connect` | `provider`, `key` or `secret` (the name of one of `secrets`) | once the key was tried |
 | `disconnect` | `provider` | refused while there are servers winfer made |
 | `limit` | `provider`, `n` | how many servers there may be now |

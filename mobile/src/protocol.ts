@@ -148,6 +148,9 @@ export interface CloudProvider {
 /** `cloud.call` `get`. `on`: WinferConnect is on there. */
 export interface CloudData {
   on: boolean;
+  /** Its WinferConnect id and those of the machines it's paired with: the phone lists linked computers as one. */
+  id?: string;
+  linked?: string[];
   providers: CloudProvider[];
   /** The server named in the request, also if it was never made: an order that failed. Null: there's none. */
   looked?: CloudServer | null;

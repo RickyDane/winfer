@@ -512,7 +512,7 @@ export class MockClient extends BaseClient {
   private n = 100;
   private panel = new MockPanel((msg) => this.apply(msg));
   private said = new MockTranscripts((msg) => this.apply(msg));
-  private cloud = new MockCloud();
+  private cloud: MockCloud;
   private pushPrefs: Record<string, boolean> = { needs: true, ready: true, error: true };
   private autoSwitch = true;
 
@@ -525,6 +525,7 @@ export class MockClient extends BaseClient {
     super();
     this.name = name;
     this.server = server;
+    this.cloud = new MockCloud(name);
     this.panes = (server ? [...PANES.filter((p) => !p.home), REMOTE_PANE] : PANES).map((p) => structuredClone(p));
     // An older desktop: none of the protocol extensions' fields.
     if (legacy())

@@ -213,7 +213,10 @@ impl Root {
 
     /// Everything the phone's pages show, but for what can be ordered.
     fn phone_clouds(&mut self) -> Value {
-        let on = winfer_core::connect::get().is_some_and(|c| c.status().enabled);
+        let status = winfer_core::connect::get().map(|c| c.status());
+        let on = status.as_ref().is_some_and(|s| s.enabled);
+        // Which computers the phone lists as one.
+        let (id, linked) = status.map(|s| (s.instance_id, s.peers.into_iter().map(|p| p.peer_id).collect::<Vec<_>>())).unzip();
         let providers: Vec<Value> = Provider::ALL.into_iter().map(|p| {
             let connected = cloud::get().connected(p) || self.cloud.is_demo();
             let names = if connected { self.listed(p) } else { Vec::new() };
@@ -227,7 +230,7 @@ impl Root {
                 "asked": shop.servers.is_some(), "error": error, "image": shop.image, "hint": list_hint(p), "usually": usually(p), "servers": servers,
             })
         }).collect();
-        json!({ "on": on, "providers": providers })
+        json!({ "on": on, "id": id, "linked": linked, "providers": providers })
     }
 
     /// As [`Self::order_new_server`]: the provider is asked once more, and it's only ordered if it costs no

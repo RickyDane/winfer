@@ -11,7 +11,7 @@ import { go, haptic, replaceRoute, useClient, useTick, type Route } from "../hoo
 import { qualify } from "../multi";
 import { activeId, addPairing, loadPairings, parsePairPayload, setActive } from "../pairing";
 import type { CloudData, CloudOffers, CloudOp, CloudProvider, CloudServer, CloudStep } from "../protocol";
-import { busy, clock, few, isGitUrl, joinPath, money, monthly, moving, sizeAt, sizesAt, specOf, summary } from "../ui/cloud";
+import { busy, clock, few, isGitUrl, joinPath, linkedGroups, mergedProvider, mergedServers, money, monthly, moving, sizeAt, sizesAt, specOf, summary } from "../ui/cloud";
 import { I, Spin } from "../ui/icons";
 import { Empty, Hdr, Row, Sec, Seg, Sheet, Toggle } from "../ui/kit";
 import { usePoll } from "./panelKit";
@@ -42,31 +42,47 @@ const why = (e: unknown) => (e as Error).message;
 /** What a computer said last, so that going from page to page doesn't start empty. */
 const known = new Map<string, { data: CloudData; at: number }>();
 
-/** Asked every 10 s, and every 2 s while something is under way. */
-function useCloud(client: DesktopClient, host: Host | undefined, look?: { provider: string; name: string }) {
-  const id = host?.id;
+/** Each computer's servers, asked every 10 s, and every 2 s while something is under way. `look`: the server whose page is open. */
+function useClouds(client: DesktopClient, hosts: Host[], look?: { host: string; provider: string; name: string }) {
   const [, redraw] = useState(0);
-  const [err, setErr] = useState<string | null>(null);
-  const got = id ? known.get(id) : undefined;
-  const [provider, name] = [look?.provider, look?.name];
+  const [errs, setErrs] = useState<Record<string, string | null>>({});
+  const up = JSON.stringify(hosts.filter((h) => h.up).map((h) => h.id));
+  const [at, provider, name] = [look?.host, look?.provider, look?.name];
   const load = useCallback(
-    async (refresh?: string) => {
-      if (!id || !host?.up) return;
+    async (id: string, refresh?: string) => {
+      if (!(JSON.parse(up) as string[]).includes(id)) return;
+      let err: string | null = null;
       try {
-        known.set(id, { data: await call<CloudData>(client, id, "get", { ...(refresh && { refresh }), ...(name && { provider, name }) }), at: Date.now() });
-        setErr(null);
+        known.set(id, { data: await call<CloudData>(client, id, "get", { ...(refresh && { refresh }), ...(id === at && { provider, name }) }), at: Date.now() });
       } catch (e) {
-        setErr(why(e));
+        err = why(e);
       }
+      setErrs((all) => ({ ...all, [id]: err }));
       redraw((n) => n + 1);
     },
-    [client, id, host?.up, provider, name],
+    [client, up, at, provider, name],
   );
-  const fast = !!got?.data.providers.some(moving);
-  usePoll(() => void load(), fast ? 2_000 : 10_000, [load, fast]);
-  return { data: got?.data ?? null, at: got?.at ?? 0, err, load };
+  const fast = hosts.some((h) => known.get(h.id)?.data.providers.some(moving));
+  usePoll(() => hosts.forEach((h) => void load(h.id)), fast ? 2_000 : 10_000, [load, fast]);
+  return (id: string) => ({ data: known.get(id)?.data ?? null, at: known.get(id)?.at ?? 0, err: errs[id] ?? null, load: (refresh?: string) => load(id, refresh) });
 }
-type Cloud = ReturnType<typeof useCloud>;
+type Cloud = ReturnType<ReturnType<typeof useClouds>>;
+
+/** A provider as one computer has it. */
+interface Member {
+  host: Host;
+  p: CloudProvider;
+  cloud: Cloud;
+}
+const membersOf = (hosts: Host[], clouds: (id: string) => Cloud, provider: string): Member[] =>
+  hosts.flatMap((host) => {
+    const cloud = clouds(host.id);
+    const p = cloud.data?.providers.find((x) => x.id === provider);
+    return p ? [{ host, p, cloud }] : [];
+  });
+/** The one a provider's row leads to, and a new server is ordered from. */
+const leadOf = (all: Member[]) => all.find((m) => m.p.connected && m.host.up) ?? all.find((m) => m.p.connected) ?? all.find((m) => m.host.up) ?? all[0];
+const namesOf = (hosts: Host[]) => hosts.map((h) => h.name).join(" & ");
 
 const path = (host: string, provider?: string, below?: string) => `/settings/integrations${provider ? `/${encodeURIComponent(host)}/${provider}${below ? `/${below}` : ""}` : ""}`;
 const serverPath = (host: string, provider: string, name: string) => path(host, provider, `server/${encodeURIComponent(name)}`);
@@ -92,52 +108,61 @@ export function Integrations({ client, route, onChanged }: { client: DesktopClie
     return (
       <>
         <Hdr back="/settings" t="Cloud servers" />
-        {all.length ? (
-          <div className="scroll">
-            {all.map((h) => (
-              <HostSection key={h.id} client={client} host={h} several={all.length > 1} />
-            ))}
-            <div className="note">Your computer orders servers and sets them up with WinferOS, paired and signed in. It has to be on for that.</div>
-          </div>
-        ) : (
-          <Empty i="wifioff" t="Not reachable" p="Your computer has to be online, with an up-to-date winfer." />
-        )}
+        {all.length ? <Providers client={client} hosts={all} /> : <Empty i="wifioff" t="Not reachable" p="Your computer has to be online, with an up-to-date winfer." />}
       </>
     );
-  const host = all.find((h) => h.id === route.machine);
-  return <ProviderScreen key={`${route.machine}/${route.provider}`} client={client} host={host} route={route} onChanged={onChanged} />;
+  return <ProviderScreen key={`${route.machine}/${route.provider}`} client={client} hosts={all} route={route} onChanged={onChanged} />;
 }
 
-function HostSection({ client, host, several }: { client: DesktopClient; host: Host; several: boolean }) {
-  const { data, err } = useCloud(client, host);
+/** Every provider once for computers that are linked with each other. */
+function Providers({ client, hosts }: { client: DesktopClient; hosts: Host[] }) {
+  const clouds = useClouds(client, hosts);
+  const groups = linkedGroups(hosts, (h) => clouds(h.id).data);
   return (
-    <>
-      {several && <Sec t={host.name} />}
-      <div className="rows">
-        {data?.providers.map((p) => (
-          <Row key={p.id} icon={<Logo id={p.id} />} l={p.name} d={summary(p)} onClick={() => go(path(host.id, p.id))} />
-        ))}
-        {!data && <Row i="cloud" l={!host.up ? "Offline" : err ? "Couldn't ask your computer" : "Asking your computer…"} d={host.up ? err : null} />}
-      </div>
-    </>
+    <div className="scroll">
+      {groups.map((group) => {
+        const ids = [...new Set(group.flatMap((h) => clouds(h.id).data?.providers.map((p) => p.id) ?? []))];
+        const [first] = group;
+        const err = clouds(first.id).err;
+        return (
+          <div key={first.id}>
+            {groups.length > 1 && <Sec t={namesOf(group)} />}
+            <div className="rows">
+              {ids.map((id) => {
+                const members = membersOf(group, clouds, id);
+                const p = mergedProvider(members);
+                return <Row key={id} icon={<Logo id={id} />} l={p.name} d={summary(p)} onClick={() => go(path(leadOf(members).host.id, id))} />;
+              })}
+              {!ids.length && <Row i="cloud" l={!first.up ? "Offline" : err ? "Couldn't ask your computer" : "Asking your computer…"} d={first.up ? err : null} />}
+            </div>
+          </div>
+        );
+      })}
+      <div className="note">Your computer orders servers and sets them up with WinferOS, paired and signed in. It has to be on for that.</div>
+    </div>
   );
 }
 
-function ProviderScreen({ client, host, route, onChanged }: { client: DesktopClient; host: Host | undefined; route: Route & { name: "cloud" }; onChanged: () => void }) {
-  const cloud = useCloud(client, host, route.server ? { provider: route.provider!, name: route.server } : undefined);
-  const p = cloud.data?.providers.find((x) => x.id === route.provider);
-  if (!host || !p)
+function ProviderScreen({ client, hosts, route, onChanged }: { client: DesktopClient; hosts: Host[]; route: Route & { name: "cloud" }; onChanged: () => void }) {
+  const clouds = useClouds(client, hosts, route.server ? { host: route.machine!, provider: route.provider!, name: route.server } : undefined);
+  const host = hosts.find((h) => h.id === route.machine);
+  const group = (host && linkedGroups(hosts, (h) => clouds(h.id).data).find((g) => g.includes(host))) || [];
+  const members = membersOf(group, clouds, route.provider!);
+  const own = members.find((m) => m.host === host);
+  if (!own)
     return (
       <>
         <Hdr back={path("")} t="Cloud servers" />
-        <Empty i="cloud" t={host?.up ? (cloud.err ? "That didn't work" : "Asking your computer…") : "Not reachable"} p={host?.up ? cloud.err : "Your computer has to be online for this."} />
+        <Empty i="cloud" t={host?.up ? (clouds(host.id).err ? "That didn't work" : "Asking your computer…") : "Not reachable"} p={host?.up ? clouds(host.id).err : "Your computer has to be online for this."} />
       </>
     );
-  const props = { client, host, p, cloud };
-  if (!p.connected) return <Connect key="key" {...props} />;
-  if (route.page === "new") return <NewServer {...props} />;
+  const props = { client, ...own };
+  const connected = members.some((m) => m.p.connected);
+  // (A linked computer may have the account that this one lacks.)
+  if (!own.p.connected && (route.page || route.server || !connected)) return <Connect key="key" {...props} back={connected ? path(own.host.id, own.p.id) : path("")} />;
+  if (route.page === "new") return <NewServer {...props} from={members.filter((m) => m.p.connected && m.host.up).map((m) => m.host)} />;
   if (route.server) return <ServerPage key={route.server} {...props} name={route.server} onChanged={onChanged} />;
-  return <Shop {...props} />;
+  return <Shop client={client} members={members} />;
 }
 interface Props {
   client: DesktopClient;
@@ -175,7 +200,7 @@ function useDo() {
 
 // ---- the account ----
 
-function Connect({ client, host, p, cloud }: Props) {
+function Connect({ client, host, p, cloud, back }: Props & { back: string }) {
   const [key, setKey] = useState("");
   const { doing, err, run } = useDo();
   const connecting = !!doing || p.connecting;
@@ -185,11 +210,12 @@ function Connect({ client, host, p, cloud }: Props) {
       haptic([8, 40, 8]);
       setKey("");
       await cloud.load();
+      if (location.hash.endsWith("/connect")) replaceRoute(path(host.id, p.id));
     });
   const ready = host.up && !connecting && !!key.trim();
   return (
     <>
-      <Hdr back={path("")} t={p.name} s="Not connected" />
+      <Hdr back={back} t={p.name} s={`Not connected on ${host.name}`} />
       <div className="scroll">
         <Away host={host} />
         <Sec t="API key" />
@@ -229,11 +255,66 @@ function StateIcon({ s }: { s: CloudServer }) {
   return <I n={n} style={{ color }} />;
 }
 
-function Shop({ client, host, p, cloud }: Props) {
+/** A provider's servers and accounts, of one computer or of several linked ones. */
+function Shop({ client, members }: { client: DesktopClient; members: Member[] }) {
+  const lead = leadOf(members);
+  const several = members.length > 1;
+  const on = members.filter((m) => m.p.connected);
+  const servers = mergedServers(on);
+  const making = servers.some((x) => x.s.is === "making");
+  useTick(making ? 1000 : 0);
+  const loading = on.some((m) => m.p.loading);
+  const asking = !servers.length && on.some((m) => !m.p.asked);
+  const { p } = lead;
+  return (
+    <>
+      <Hdr
+        back={path("")}
+        t={p.name}
+        s={namesOf(members.map((m) => m.host))}
+        r={
+          <button className="ib fg" aria-label="Refresh" disabled={!on.some((m) => m.host.up) || loading} onClick={() => (haptic(5), on.forEach((m) => void m.cloud.load(p.id)))}>
+            {loading ? <Spin /> : <I n="refresh" />}
+          </button>
+        }
+      />
+      <div className="scroll">
+        {members.map((m) => (
+          <Away key={m.host.id} host={m.host} />
+        ))}
+        <Sec t="Servers" />
+        {members.map((m) => {
+          const text = m.p.error ?? m.p.problem ?? m.cloud.err;
+          return <Err key={m.host.id} text={text && several ? `${m.host.name}: ${text}` : text} />;
+        })}
+        <div className="rows">
+          {servers.map(({ host, s }) => (
+            <Row
+              key={`${host.id}/${s.name}`}
+              icon={<StateIcon s={s} />}
+              l={s.name}
+              d={[s.words, s.place, s.size].filter(Boolean).join(" · ")}
+              v={s.is === "making" && s.setup ? clock(s.setup.took + Math.max(0, Date.now() - members.find((m) => m.host === host)!.cloud.at)) : monthly(s.price, s.free) || undefined}
+              onClick={() => go(serverPath(host.id, p.id, s.name))}
+            />
+          ))}
+          {asking && <Row icon={<Spin />} l="Asking for your servers…" />}
+          <Row i="plus" l="New server" cls="pri" disabled={!lead.host.up} onClick={() => go(path(lead.host.id, p.id, "new"))} />
+        </div>
+        <div className="note">{p.hint}</div>
+        {members.map((m) => (
+          <Account key={m.host.id} client={client} {...m} several={several} />
+        ))}
+        <div style={{ height: 16 }} />
+      </div>
+    </>
+  );
+}
+
+/** A computer's account at the provider. */
+function Account({ client, host, p, cloud, several }: Props & { several: boolean }) {
   const { doing, err, run } = useDo();
   const [ask, setAsk] = useState(false);
-  const since = useSince(cloud, p.servers.some((s) => s.is === "making"));
-  const add = () => go(path(host.id, p.id, "new"));
   const setLimit = (n: number) => void run("limit", async () => (await call(client, host.id, "limit", { provider: p.id, n }), cloud.load()));
   const step = (n: number, l: string, i: "minus" | "plus") => (
     <button className="ib" aria-label={l} disabled={!host.up || !!doing || n < 1 || n > p.most} onClick={() => (haptic(5), setLimit(n))}>
@@ -242,55 +323,30 @@ function Shop({ client, host, p, cloud }: Props) {
   );
   return (
     <>
-      <Hdr
-        back={path("")}
-        t={p.name}
-        s={host.name}
-        r={
-          <button className="ib fg" aria-label="Refresh" disabled={!host.up || p.loading} onClick={() => (haptic(5), void cloud.load(p.id))}>
-            {p.loading ? <Spin /> : <I n="refresh" />}
-          </button>
-        }
-      />
-      <div className="scroll">
-        <Away host={host} />
-        <Sec t="Servers" />
-        <Err text={p.error ?? p.problem ?? cloud.err} />
-        <div className="rows">
-          {p.servers.map((s) => (
+      <Sec t={several ? `Account on ${host.name}` : "Account"} />
+      <div className="rows">
+        {p.connected ? (
+          <>
             <Row
-              key={s.name}
-              icon={<StateIcon s={s} />}
-              l={s.name}
-              d={[s.words, s.place, s.size].filter(Boolean).join(" · ")}
-              v={s.is === "making" && s.setup ? clock(s.setup.took + since) : monthly(s.price, s.free) || undefined}
-              onClick={() => go(serverPath(host.id, p.id, s.name))}
+              i="server"
+              l="Servers allowed"
+              d="For you and your agents"
+              c={
+                <span style={{ display: "flex", alignItems: "center" }}>
+                  {step(p.limit - 1, "Fewer", "minus")}
+                  <b style={{ minWidth: 20, textAlign: "center", fontWeight: 500 }}>{p.limit}</b>
+                  {step(p.limit + 1, "More", "plus")}
+                </span>
+              }
             />
-          ))}
-          {!p.asked && !p.servers.length && <Row icon={<Spin />} l="Asking for your servers…" />}
-          <Row i="plus" l="New server" cls="pri" disabled={!host.up} onClick={add} />
-        </div>
-        <div className="note">{p.hint}</div>
-        {p.image && <div className="note">WinferOS image: {p.image} New servers start from it. It's a snapshot in your account, for about a cent a month.</div>}
-        <Sec t="Account" />
-        <div className="rows">
-          <Row
-            i="server"
-            l="Servers allowed"
-            d="For you and your agents"
-            c={
-              <span style={{ display: "flex", alignItems: "center" }}>
-                {step(p.limit - 1, "Fewer", "minus")}
-                <b style={{ minWidth: 20, textAlign: "center", fontWeight: 500 }}>{p.limit}</b>
-                {step(p.limit + 1, "More", "plus")}
-              </span>
-            }
-          />
-          <Row i="power" l={`Disconnect ${p.name}`} d={p.canLeave ? undefined : "Once the servers winfer made are gone"} cls="dang" chev={false} disabled={!host.up || !p.canLeave || !!doing} onClick={() => setAsk(true)} />
-        </div>
-        <Err text={err} />
-        <div style={{ height: 16 }} />
+            <Row i="power" l={`Disconnect ${p.name}`} d={p.canLeave ? undefined : "Once the servers winfer made are gone"} cls="dang" chev={false} disabled={!host.up || !p.canLeave || !!doing} onClick={() => setAsk(true)} />
+          </>
+        ) : (
+          <Row i="key" l={`Connect ${p.name}`} d="Not connected" onClick={() => go(path(host.id, p.id, "connect"))} />
+        )}
       </div>
+      {p.image && <div className="note">WinferOS image: {p.image} New servers start from it. It's a snapshot in your account, for about a cent a month.</div>}
+      <Err text={err} />
       {ask && (
         <Confirm
           title={`Disconnect ${p.name}?`}
@@ -345,7 +401,7 @@ const KEPT = "Kept in step with your computer until it's deleted or unpaired";
 
 // ---- a new one ----
 
-function NewServer({ client, host, p, cloud }: Props) {
+function NewServer({ client, host, p, cloud, from }: Props & { from: Host[] }) {
   const [offers, setOffers] = useState<CloudOffers | null>(null);
   const [name, setName] = useState("");
   const [size, setSize] = useState("");
@@ -421,6 +477,14 @@ function NewServer({ client, host, p, cloud }: Props) {
       <Hdr back={back} t="New server" s={p.name} />
       <div className="scroll">
         <Away host={host} />
+        {from.length > 1 && (
+          <>
+            <Sec t="Ordered from" />
+            <div style={{ padding: "4px 18px" }}>
+              <Seg value={host.id} options={from.map((h) => ({ v: h.id, l: h.name }))} onChange={(id) => replaceRoute(path(id, p.id, "new"))} />
+            </div>
+          </>
+        )}
         <Sec t="Name" />
         <div style={{ padding: "6px 18px" }}>
           <label className="field">

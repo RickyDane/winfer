@@ -1,6 +1,6 @@
 // The cloud servers of a paired computer (feature `cloud`): pure. The rules of what's picked are those of the
 // computer's own order form (new_server.rs).
-import type { CloudOffers, CloudProvider, CloudServer, CloudSize } from "../protocol";
+import type { CloudData, CloudOffers, CloudProvider, CloudServer, CloudSize } from "../protocol";
 
 /** So many sizes are shown at first. */
 const FEW = 3;
@@ -52,6 +52,48 @@ export function summary(p: CloudProvider): string {
   if (!p.asked) return "Asking for your servers…";
   const n = p.servers.length;
   return n === 0 ? "No servers" : n === 1 ? "1 server" : `${n} servers`;
+}
+
+/** Computers that WinferConnect links, directly or through one another, together; the order stays. */
+export function linkedGroups<T>(hosts: T[], dataOf: (h: T) => CloudData | null | undefined): T[][] {
+  const linked = (a: T, b: T) => {
+    const [x, y] = [dataOf(a), dataOf(b)];
+    return !!x?.on && !!y?.on && (!!(y.id && x.linked?.includes(y.id)) || !!(x.id && y.linked?.includes(x.id)));
+  };
+  let groups: T[][] = [];
+  for (const h of hosts) {
+    const joins = groups.filter((g) => g.some((o) => linked(o, h)));
+    const one = [...joins.flat(), h];
+    groups = joins.length ? groups.flatMap((g) => (g === joins[0] ? [one] : joins.includes(g) ? [] : [g])) : [...groups, one];
+  }
+  return groups;
+}
+
+/** A provider's servers as several computers list them, each once: from the one that made it, if that can be reached. */
+export function mergedServers<T extends { up: boolean }>(at: { host: T; p: CloudProvider }[]): { host: T; s: CloudServer }[] {
+  const rank = (x: { host: T; s: CloudServer }) => (x.host.up ? 2 : 0) + (x.s.linked ? 0 : 1);
+  const all = new Map<unknown, { host: T; s: CloudServer }>();
+  for (const { host, p } of at)
+    for (const s of p.servers) {
+      // (One the provider has no id for yet is only the computer's that ordered it.)
+      const key = s.server ?? s;
+      const was = all.get(key);
+      if (!was || rank({ host, s }) > rank(was)) all.set(key, { host, s });
+    }
+  return [...all.values()];
+}
+
+/** One provider's row for several computers. */
+export function mergedProvider(at: { host: { up: boolean }; p: CloudProvider }[]): CloudProvider {
+  const on = at.filter((x) => x.p.connected);
+  return {
+    ...(on[0] ?? at[0]).p,
+    connected: on.length > 0,
+    connecting: at.some((x) => x.p.connecting),
+    error: on.find((x) => x.p.error)?.p.error ?? null,
+    asked: on.every((x) => x.p.asked),
+    servers: mergedServers(on).map((x) => x.s),
+  };
 }
 
 export const isGitUrl = (text: string) => /^(https?:\/\/|ssh:\/\/|git:\/\/|git@)\S+$/.test(text.trim());

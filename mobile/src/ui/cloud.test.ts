@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CloudOffers, CloudProvider, CloudServer, CloudSize } from "../protocol";
-import { clock, few, isGitUrl, joinPath, money, monthly, moving, sizeAt, sizesAt, summary } from "./cloud";
+import { clock, few, isGitUrl, joinPath, linkedGroups, mergedProvider, mergedServers, money, monthly, moving, sizeAt, sizesAt, summary } from "./cloud";
 
 const size = (id: string, memory: number, prices: Record<string, number>): CloudSize => ({ id, cores: 2, memory, disk: 40, arm: false, prices: Object.fromEntries(Object.entries(prices).map(([k, v]) => [k, [v, v / 730]])) });
 const offers = { sizes: [size("s", 2, { a: 3, b: 3 }), size("m", 4, { a: 5 }), size("l", 8, { a: 9, b: 9 }), size("xl", 16, { a: 20, b: 18 }), size("xxl", 32, { a: 40 })] } as CloudOffers;
@@ -39,5 +39,29 @@ describe("words", () => {
   it("tells a repository from a folder", () => {
     expect([isGitUrl("https://github.com/a/b"), isGitUrl("git@github.com:a/b.git"), isGitUrl("~/code"), isGitUrl("https://a b")]).toEqual([true, true, false, false]);
     expect([joinPath("~", "a"), joinPath("/", "a")]).toEqual(["~/a", "/a"]);
+  });
+});
+
+describe("linked computers", () => {
+  const data = (id: string, linked: string[], on = true) => ({ on, id, linked, providers: [] });
+  const server = (server: string | null, linked: string | null) => ({ server, linked, name: server ?? "failed" }) as CloudServer;
+  const at = (up: boolean, connected: boolean, servers: CloudServer[]) => ({ host: { up }, p: { id: "vultr", connected, asked: connected, connecting: false, error: null, servers } as unknown as CloudProvider });
+
+  it("are one group, the others aren't", () => {
+    const said = { a: data("A", ["B"]), b: data("B", []), c: data("C", []), d: data("D", ["B"]), old: { on: true, providers: [] } };
+    expect(linkedGroups(["a", "b", "c", "d", "old", "silent"], (h) => said[h as keyof typeof said])).toEqual([["a", "b", "d"], ["c"], ["old"], ["silent"]]);
+    expect(linkedGroups(["a", "b"], (h) => (h === "a" ? data("A", ["B"], false) : data("B", ["A"])))).toEqual([["a"], ["b"]]);
+  });
+
+  it("list each server once, from the one that made it", () => {
+    const [paired, made] = [at(true, true, [server("1", "paired")]), at(true, true, [server("1", null), server(null, null)])];
+    expect(mergedServers([paired, made]).map((x) => [x.host, x.s.server])).toEqual([[made.host, "1"], [made.host, null]]);
+    const away = at(false, true, [server("1", null)]);
+    expect(mergedServers([away, paired])[0].host).toBe(paired.host);
+  });
+
+  it("are connected if one of them is", () => {
+    const p = mergedProvider([at(true, false, []), at(true, true, [server("1", null)])]);
+    expect([p.connected, p.asked, p.servers.length]).toEqual([true, true, 1]);
   });
 });

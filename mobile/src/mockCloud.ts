@@ -28,7 +28,7 @@ const setup = (at: number, failed = false) => ({ id: "s1", steps: steps(at, fail
 export class MockCloud {
   private shops: Shop[];
 
-  constructor() {
+  constructor(private id = "Mock desktop") {
     const shop = (id: string, name: string, servers: Made[] | null, over: Partial<Shop> = {}): Shop => ({
       id, name, connected: !!servers, connecting: false, loading: false, problem: null, secrets: servers ? [] : [`${id.toUpperCase()}_API_KEY`], console: "https://example.com", limit: 3, most: 20, asked: !!servers, error: null, image: null,
       keyHint: `Make one in ${name}'s console, with permission to read and write.`, usually: "3 minutes",
@@ -53,7 +53,7 @@ export class MockCloud {
         const at = Math.floor(ms / STEP_MS);
         Object.assign(s, at >= STEPS.length ? { is: "ready", words: "Ready", up: true, setup: { ...setup(STEPS.length), took: STEPS.length * STEP_MS } } : { setup: { ...setup(at), took: ms } });
       }
-    return { on: true, providers: this.shops.map((p) => ({ ...p, canLeave: p.servers.every((s) => s.linked), servers: p.servers.map((s) => ({ ...s })) })) };
+    return { on: true, id: this.id, linked: ["Mock desktop", "Mock server 1", "Mock server 2"].filter((x) => x !== this.id), providers: this.shops.map((p) => ({ ...p, canLeave: p.servers.every((s) => s.linked), servers: p.servers.map((s) => ({ ...s })) })) };
   }
 
   private offers(p: Shop): CloudOffers {

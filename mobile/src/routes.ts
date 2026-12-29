@@ -8,7 +8,7 @@ export type Route =
   // A machine connected to a paired one through WinferConnect.
   | { name: "connected"; id: string }
   // A computer's integrations (`machine` null: all computers'), one provider there, and below it a server or the order form.
-  | { name: "cloud"; machine: string | null; provider?: string; page?: "new"; server?: string }
+  | { name: "cloud"; machine: string | null; provider?: string; page?: "new" | "connect"; server?: string }
   | { name: "pane"; id: string }
   | { name: "task"; id: string; paneId?: string }
   | { name: "project"; workspaceId: string }
@@ -56,8 +56,8 @@ export function parseRoute(hash: string): Route {
   if (machine) return { name: "machine", id: dec(machine[1]) };
   const connected = h.match(/^\/settings\/connected\/(.+)$/);
   if (connected) return { name: "connected", id: dec(connected[1]) };
-  const cloud = h.match(/^\/settings\/integrations(?:\/([^/]+)\/([^/]+)(?:\/(new)|\/server\/(.+))?)?$/);
-  if (cloud) return { name: "cloud", machine: cloud[1] ? dec(cloud[1]) : null, provider: cloud[2] && dec(cloud[2]), page: cloud[3] ? "new" : undefined, server: cloud[4] && dec(cloud[4]) };
+  const cloud = h.match(/^\/settings\/integrations(?:\/([^/]+)\/([^/]+)(?:\/(new|connect)|\/server\/(.+))?)?$/);
+  if (cloud) return { name: "cloud", machine: cloud[1] ? dec(cloud[1]) : null, provider: cloud[2] && dec(cloud[2]), page: (cloud[3] as "new" | "connect" | undefined) ?? undefined, server: cloud[4] && dec(cloud[4]) };
   if (h === "/pair") return { name: "pair", step: "welcome" };
   if (h === "/pair/paste") return { name: "pair", step: "paste" };
   return { name: "threads" };
