@@ -4,7 +4,7 @@ import {
   GitPullRequestDraft, Globe, Hand, House, Image, Info, Keyboard, Laptop, Layers, LayoutGrid, Link, ListChecks, ListFilter, Lock, Map as MapIcon, MessageCircleQuestionMark,
   MessageSquare, Mic, Monitor, Moon, Pencil, Pin, Plus, Power, QrCode, RefreshCw, RotateCw, Search, Server, Settings, Share, SlidersHorizontal, Smartphone, Sparkles,
   Square, SquareTerminal, Star, Trash, WifiOff, X, Zap, Paperclip, Delete, CornerDownLeft, ExternalLink, Save, FileCode, FileImage, FileArchive, FileVideo, FileAudio,
-  FileSpreadsheet, FileJson, FileTerminal, ArrowUpDown, Minus, Wrench, FolderSearch, FilePen, MessageSquareText, type LucideIcon,
+  FileSpreadsheet, FileJson, FileTerminal, ArrowUpDown, Minus, Wrench, FolderSearch, FilePen, MessageSquareText, Cloud, KeyRound, ShoppingCart, Tag, type LucideIcon,
 } from "lucide-react";
 import type { CSSProperties } from "react";
 import { PROVIDER_LOGOS } from "../../../src/features/providers/logos";
@@ -21,7 +21,7 @@ const SET = {
   paste: ClipboardPaste, msg: MessageSquare, msgText: MessageSquareText, pin: Pin, hand: Hand, power: Power, code: Code, torch: Flashlight, attach: Paperclip, del: Delete,
   enter: CornerDownLeft, open: ExternalLink, save: Save, edit: FilePen, pencil: Pencil, minus: Minus, wrench: Wrench, folderSearch: FolderSearch,
   fileCode: FileCode, fileImage: FileImage, fileArchive: FileArchive, fileVideo: FileVideo, fileAudio: FileAudio, fileSheet: FileSpreadsheet, fileJson: FileJson,
-  fileShell: FileTerminal, sort: ArrowUpDown,
+  fileShell: FileTerminal, sort: ArrowUpDown, cloud: Cloud, key: KeyRound, cart: ShoppingCart, tag: Tag,
 } satisfies Record<string, LucideIcon>;
 export type IconId = keyof typeof SET;
 

@@ -916,6 +916,9 @@ impl Root {
                 self.watch_machines(cx);
                 return reply(self.phone_machines());
             }
+            if kind == "cloud.call" {
+                return self.on_phone_cloud(&req, reply, window, cx);
+            }
             if kind == "transcripts.call" {
                 return reply(self.on_phone_transcripts(&req, window, cx));
             }

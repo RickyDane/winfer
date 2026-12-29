@@ -16,6 +16,7 @@ import { UsageSheet } from "../ui/UsageSheet";
 import { setShowBgNotesOverride, useShowBgNotes } from "./bgNotes";
 import { linkState } from "./common";
 import { ConnectedPage, ConnectedSection } from "./Connected";
+import { Integrations, IntegrationsRow } from "./Integrations";
 import { setCompactToolsOverride, useCompactTools } from "./compactTools";
 
 type PushState = "unsupported" | "ios-browser" | "denied" | "off" | "on" | "busy";
@@ -93,6 +94,7 @@ function machineInfo(state: ReturnType<typeof useClient>, p: Pairing, isActive: 
 }
 
 export function Settings({ client, mock, onChanged, route }: { client: DesktopClient; mock: boolean; onChanged: () => void; route: Route }) {
+  if (route.name === "cloud") return <Integrations client={client} route={route} onChanged={onChanged} />;
   if (route.name === "connected") return <ConnectedPage client={client} id={route.id} />;
   if (route.name === "machine") return <MachinePage client={client} id={route.id} onChanged={onChanged} />;
   if (route.name === "settings" && route.page === "notifications") return <Notifications client={client} mock={mock} />;
@@ -156,6 +158,7 @@ function SettingsMain({ client, mock, onChanged }: { client: DesktopClient; mock
           <Row i="plus" l="Pair another machine" cls="pri" onClick={() => go("/pair")} />
         </div>
         <ConnectedSection client={client} />
+        <IntegrationsRow client={client} />
         <Sec t="Plan" />
         <div className="rows">
           <Row i="chart" l="Usage & limits" d="Accounts and what is left of each limit" onClick={() => setUsage(true)} />

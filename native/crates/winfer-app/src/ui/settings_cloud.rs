@@ -33,6 +33,8 @@ use winfer_core::winfer_os::Installed;
 mod new_server;
 #[path = "server_page.rs"]
 mod server_page;
+#[path = "phone_cloud.rs"]
+mod phone_cloud;
 
 pub(super) const TOOL: &str = "cloud_servers";
 /// Older than this, a page that's opened asks the provider again.
@@ -68,6 +70,8 @@ pub(super) struct CloudUi {
     last: Vec<(String, Result<String, String>)>,
     deleting: Vec<String>,
     waking: Vec<String>,
+    /// What failed of what a phone asked for, by server: it has no toasts of this machine.
+    failed: HashMap<String, String>,
     /// From when on each paired machine is looked for in the user's accounts again.
     checked: HashMap<String, Instant>,
     /// The cards' clocks are running.
@@ -281,6 +285,8 @@ enum By {
     User,
     /// The user, on the card of that setup.
     Card(String),
+    /// The user, on their phone, where they were asked already.
+    Phone,
     /// `chat`: its pane shows a chat, which gets a card. `asker`: what waits for the answer there.
     Agent { call: String, who: String, pane: String, chat: bool, asker: Option<Asker> },
 }
@@ -316,7 +322,7 @@ impl By {
 
     fn title(&self, user: &str, agent: &str) -> String {
         match self {
-            By::User | By::Card(_) => user.to_string(),
+            By::User | By::Card(_) | By::Phone => user.to_string(),
             By::Agent { who, .. } => format!("{who} wants to {agent}"),
         }
     }
@@ -370,6 +376,50 @@ impl Logins {
 enum Want {
     New { name: String, size: Option<String>, place: Option<String>, pause: bool, channel: Option<Channel> },
     Again(String),
+}
+
+impl Want {
+    /// What it comes to, in words and as a card shows it, with the logins it would get. `stops`: how many
+    /// agents a restart there would stop. Blocks.
+    fn look_at(self, p: Provider, stops: usize, repos: &[String]) -> Result<(Job, String, Facts, Logins), String> {
+        let (job, about, facts) = match self {
+            Want::New { name, size, place, pause, channel } => {
+                let (order, about, facts) = cloud::get().quote_facts(p, &name, Wish { size: size.as_deref(), place: place.as_deref(), pause, channel })?;
+                (Job::Create(order), format!("{about}\n\nIt's billed to your {} account.", p.name()), facts)
+            }
+            Want::Again(name) => {
+                let server = cloud::get().servers(p)?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
+                if server.linked.is_some() {
+                    let stops = if stops > 0 { format!(" If winfer itself is updated it restarts, which stops agents at work there ({stops} now).") } else { String::new() };
+                    let about = format!("{name} gets the newest winfer, WinferOS and agents, through Winfer Connect; work there stays.{stops}");
+                    (Job::SetUp { p, name, update: true }, about, Facts { place: server.place, size: server.size, ..Facts::default() })
+                } else {
+                    let about = format!("{name} gets the newest WinferOS; work there stays.");
+                    (Job::SetUp { p, name, update: server.ready }, about, facts_of(&server))
+                }
+            }
+        };
+        Ok((job, about, facts, Logins::find(repos)))
+    }
+}
+
+/// What deleting a server means, for the question.
+fn delete_text(p: Provider, name: &str) -> String {
+    let costs = if p == Provider::Instabox { "" } else { ", and it stops costing money" };
+    let other = cloud::get().linked_peer(name).map(|peer| {
+        let paired = crate::connect::peer_name(&peer).filter(|n| n != name).map(|n| format!(" It's paired as {n}.")).unwrap_or_default();
+        format!(" This winfer didn't make it: other machines and people may be using it.{paired}")
+    }).unwrap_or_default();
+    format!("{} deletes it with everything on it{costs}. Work there that wasn't pushed is lost. This can't be undone.{other}", p.name())
+}
+
+/// Where a provider's key comes from.
+fn key_hint(p: Provider) -> &'static str {
+    match p {
+        Provider::Hetzner => "Make one in Hetzner's console: your project → Security → API tokens, with permission to read and write. A project of its own keeps agents' servers apart from your others.",
+        Provider::Vultr => "Make one on Vultr's website: Account → API. It only works from the addresses allowed there, so allow yours or any.",
+        Provider::Instabox => "Make one in instabox's dashboard: API keys. It only makes servers for accounts with a card on file, also on the free plan.",
+    }
 }
 
 enum Job {
@@ -447,20 +497,22 @@ impl Root {
         ToolOutcome::Later
     }
 
+    /// How many agents are at work on the linked server that's to be updated.
+    fn stops(&self, want: &Want) -> usize {
+        let Want::Again(name) = want else { return 0 };
+        cloud::get().linked_peer(name).map_or(0, |peer| {
+            let (working, waiting, _, _) = self.machine_sessions(&peer);
+            working + waiting
+        })
+    }
+
     /// Shows what the server costs and which logins it gets, and orders it or sets it up (again)
     /// once the user has agreed. Others may be in the making; only the questions come one by one.
     fn ask_server(&mut self, p: Provider, want: Want, by: By, window: &mut Window, cx: &mut Context<Self>) {
         let repos = self.git_repos(cx);
         let in_chat = matches!(by, By::Card(_) | By::Agent { chat: true, .. });
-        let linked = match &want {
-            Want::Again(name) => cloud::get().linked_peer(name),
-            Want::New { .. } => None,
-        };
-        let stops = linked.as_ref().map_or(0, |peer| {
-            let (working, waiting, _, _) = self.machine_sessions(peer);
-            working + waiting
-        });
-        let linked = linked.is_some();
+        let linked = matches!(&want, Want::Again(name) if cloud::get().linked_peer(name).is_some());
+        let stops = self.stops(&want);
         let began = Instant::now();
         cx.spawn_in(window, async move |this, cx| {
             while !in_chat {
@@ -470,27 +522,7 @@ impl Root {
                     Err(_) => return,
                 }
             }
-            let quote = crate::backend::background(move || {
-                let (job, about, facts) = match want {
-                    Want::New { name, size, place, pause, channel } => {
-                        let (order, about, facts) = cloud::get().quote_facts(p, &name, Wish { size: size.as_deref(), place: place.as_deref(), pause, channel })?;
-                        (Job::Create(order), format!("{about}\n\nIt's billed to your {} account.", p.name()), facts)
-                    }
-                    Want::Again(name) => {
-                        let server = cloud::get().servers(p)?.into_iter().find(|s| s.name == name).ok_or(format!("There's no server named {name} at {} that winfer made.", p.name()))?;
-                        if server.linked.is_some() {
-                            let stops = if stops > 0 { format!(" If winfer itself is updated it restarts, which stops agents at work there ({stops} now).") } else { String::new() };
-                            let about = format!("{name} gets the newest winfer, WinferOS and agents, through Winfer Connect; work there stays.{stops}");
-                            let facts = Facts { place: server.place, size: server.size, ..Facts::default() };
-                            return Ok((Job::SetUp { p, name, update: true }, about, facts, Logins::find(&repos)));
-                        }
-                        let about = format!("{name} gets the newest WinferOS; work there stays.");
-                        (Job::SetUp { p, name, update: server.ready }, about, facts_of(&server))
-                    }
-                };
-                Ok::<_, String>((job, about, facts, Logins::find(&repos)))
-            })
-            .await
+            let quote = crate::backend::background(move || want.look_at(p, stops, &repos)).await
             .unwrap_or_else(|_| Err("winfer couldn't look that up.".into()));
             let (job, about, facts, logins) = match quote {
                 Ok(q) => q,
@@ -542,7 +574,7 @@ impl Root {
                     return by.answer(false, LATE.into());
                 }
                 let pane = match &by {
-                    By::User | By::Card(_) => None,
+                    By::User | By::Card(_) | By::Phone => None,
                     By::Agent { pane, .. } => Some(pane.clone()),
                 };
                 let (again, update) = (matches!(job, Job::SetUp { .. }), job.updates());
@@ -587,7 +619,7 @@ impl Root {
                     (id.clone(), agreed)
                 }
                 By::Agent { pane, .. } => (server_card::change(|s| s.add(p, job.name(), facts, names.clone(), matches!(job, Job::SetUp { .. }), Some(pane.clone()), now_ms())), false),
-                By::User => return None,
+                By::User | By::Phone => return None,
             };
             server_card::change(|s| s.change(&id, |s| s.update = job.updates()));
             let (tx, answer) = async_channel::bounded(1);
@@ -844,6 +876,7 @@ impl Root {
         if self.cloud.making(job.name()) {
             return Err(format!("{} is being set up already.", job.name()));
         }
+        self.cloud.failed.remove(job.name());
         // An agent in a terminal has neither a card nor a page that shows it.
         let toasts = pane.as_ref().is_some_and(|p| !self.has_chat(p));
         enum News {
@@ -1053,12 +1086,7 @@ impl Root {
 
     fn ask_delete_server(&mut self, p: Provider, name: String, by: By, window: &mut Window, cx: &mut Context<Self>) {
         let title = by.title(&format!("Delete the server {name}?"), &format!("delete the server {name}"));
-        let costs = if p == Provider::Instabox { "" } else { ", and it stops costing money" };
-        let other = cloud::get().linked_peer(&name).map(|peer| {
-            let paired = crate::connect::peer_name(&peer).filter(|n| *n != name).map(|n| format!(" It's paired as {n}.")).unwrap_or_default();
-            format!(" This winfer didn't make it: other machines and people may be using it.{paired}")
-        }).unwrap_or_default();
-        let detail = format!("{} deletes it with everything on it{costs}. Work there that wasn't pushed is lost. This can't be undone.{other}", p.name());
+        let detail = delete_text(p, &name);
         let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), &[PromptButton::Ok("Delete".into()), PromptButton::Cancel("Keep".into())], cx);
         let began = Instant::now();
         cx.spawn(async move |this, cx| {
@@ -1069,10 +1097,17 @@ impl Root {
                 let _ = this.update(cx, |this, cx| this.toast(format!("{name} wasn't deleted: the agent no longer waits for that answer."), cx));
                 return by.answer(false, "The user didn't answer in time. The server is still there.".into());
             }
-            let _ = this.update(cx, |this, cx| {
-                this.cloud.deleting.push(name.clone());
-                this.toast_progress(toast_key(&name), format!("Deleting the server {name}"), cx);
-            });
+            let _ = this.update(cx, |this, cx| this.delete_server(p, name, by, cx));
+        })
+        .detach();
+    }
+
+    /// The user agreed to it.
+    fn delete_server(&mut self, p: Provider, name: String, by: By, cx: &mut Context<Self>) {
+        self.cloud.deleting.push(name.clone());
+        self.cloud.failed.remove(&name);
+        self.toast_progress(toast_key(&name), format!("Deleting the server {name}"), cx);
+        cx.spawn(async move |this, cx| {
             let gone = name.clone();
             let result = crate::backend::background(move || cloud::get().delete(p, &gone)).await.unwrap_or_else(|_| Err("winfer couldn't delete it.".into()));
             match &result {
@@ -1090,7 +1125,13 @@ impl Root {
                         this.cards_changed(cx);
                         this.toast_update(toast_key(&name), ToastKind::Success, format!("The server {name} is deleted"), None, cx);
                     }
-                    Err(e) => this.toast_update(toast_key(&name), ToastKind::Error, format!("Couldn't delete {name}: it may still {}", if p == Provider::Instabox { "be there" } else { "cost money" }), Some(e), cx),
+                    Err(e) => {
+                        let text = format!("Couldn't delete {name}: it may still {}", if p == Provider::Instabox { "be there" } else { "cost money" });
+                        if matches!(by, By::Phone) {
+                            this.cloud.failed.insert(name.clone(), format!("{text}. {e}"));
+                        }
+                        this.toast_update(toast_key(&name), ToastKind::Error, text, Some(e), cx);
+                    }
                 }
                 this.reload_clouds(cx);
             });
@@ -1104,6 +1145,7 @@ impl Root {
             return by.answer(false, format!("{name} is being woken already."));
         }
         self.cloud.waking.push(name.clone());
+        self.cloud.failed.remove(&name);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let which = name.clone();
@@ -1114,8 +1156,10 @@ impl Root {
             }
             let _ = this.update(cx, |this, cx| {
                 this.cloud.waking.retain(|w| *w != name);
-                if let (Err(e), By::User) = (result, &by) {
-                    this.toast_err(&format!("Couldn't wake {name}"), e, cx);
+                match (result, &by) {
+                    (Err(e), By::User) => this.toast_err(&format!("Couldn't wake {name}"), e, cx),
+                    (Err(e), By::Phone) => drop(this.cloud.failed.insert(name.clone(), format!("Couldn't wake {name}. {e}"))),
+                    _ => {}
                 }
                 this.reload_clouds(cx);
                 cx.notify();
@@ -1224,9 +1268,14 @@ impl Root {
     fn connect_cloud(&mut self, p: Provider, secret: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.settings.as_ref().map(|s| s.cloud.keys[index(p)].clone()) else { return };
         let typed = input.read(cx).value().to_string();
+        self.connect_cloud_with(p, secret, typed, |_| {}, window, cx);
+    }
+
+    /// `then` hears how it went.
+    fn connect_cloud_with(&mut self, p: Provider, secret: Option<String>, typed: String, then: impl FnOnce(Result<(), String>) + 'static, window: &mut Window, cx: &mut Context<Self>) {
         let shop = self.cloud.shop(p);
         if shop.connecting {
-            return;
+            return then(Err(format!("{} is being connected already.", p.name())));
         }
         shop.connecting = true;
         shop.problem = None;
@@ -1246,26 +1295,30 @@ impl Root {
             .unwrap_or_else(|_| Err("winfer couldn't try the key.".into()));
             let _ = this.update_in(cx, |this, window, cx| {
                 if result.is_ok() {
-                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                    if let Some(input) = this.settings.as_ref().map(|s| s.cloud.keys[index(p)].clone()) {
+                        input.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
                     this.link_cloud_servers(p, cx);
                 }
                 let shop = this.cloud.shop(p);
                 shop.connecting = false;
-                shop.problem = result.err();
+                shop.problem = result.clone().err();
                 this.load_cloud(p, cx);
                 cx.notify();
+                then(result);
             });
         })
         .detach();
     }
 
-    fn disconnect_cloud(&mut self, p: Provider, cx: &mut Context<Self>) {
+    fn disconnect_cloud(&mut self, p: Provider, then: impl FnOnce(Result<(), String>) + 'static, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let result = crate::backend::background(move || cloud::get().disconnect(p)).await.unwrap_or(Ok(()));
             let _ = this.update(cx, |this, cx| {
-                this.cloud.shop(p).problem = result.err();
+                this.cloud.shop(p).problem = result.clone().err();
                 this.load_cloud(p, cx);
                 cx.notify();
+                then(result);
             });
         })
         .detach();
@@ -1296,11 +1349,6 @@ impl Root {
         let ready = !connecting && !input.read(cx).value().trim().is_empty();
         let connect = button(c, "cloud-connect", None, if connecting { "Connecting…" } else { "Connect" }, Look::Primary, ready)
             .when(ready, |d| d.on_click(cx.listener(move |this, _, window, cx| this.connect_cloud(p, None, window, cx))));
-        let how = match p {
-            Provider::Hetzner => "Make one in Hetzner's console: your project → Security → API tokens, with permission to read and write. A project of its own keeps agents' servers apart from your others.",
-            Provider::Vultr => "Make one on Vultr's website: Account → API. It only works from the addresses allowed there, so allow yours or any.",
-            Provider::Instabox => "Make one in instabox's dashboard: API keys. It only makes servers for accounts with a card on file, also on the free plan.",
-        };
         let open = button(c, "cloud-console", Some(IconName::ExternalLink), format!("Open {}", p.name()), Look::Plain, true).on_click(move |_, _, cx| cx.open_url(p.console()));
         let secrets = secrets.into_iter().map(|name| {
             let secret = name.clone();
@@ -1310,7 +1358,7 @@ impl Root {
         let key = div().max_w(px(480.0)).pt(SP_4)
             .child(server_page::label(c, server_page::label_icon(c, IconName::KeyRound), "API key"))
             .child(div().flex().items_center().gap(SP_4).child(div().flex_1().min_w_0().child(field(c, 200.0).w_full().child(Input::new(&input).appearance(false).text_size(T_SM)))).child(connect))
-            .child(div().mt(SP_4).text_size(T_SM).text_color(c.muted).child(how))
+            .child(div().mt(SP_4).text_size(T_SM).text_color(c.muted).child(key_hint(p)))
             .child(div().mt(SP_6).flex().flex_wrap().gap(SP_3).child(open).children(secrets));
         page.child(sect(c, &format!("Connect {}", p.name())).hint("Then you can order servers here, or have agents do it. winfer sets them up with WinferOS, pairs them and signs them in.").child(key))
             .child(div().mt(px(28.0)).child(note(c, IconName::Info, "The key stays in this machine's keychain; agents never see it. Nothing is ordered before you've seen the price and agreed, and nothing is deleted without asking you. winfer only touches servers it made.")))

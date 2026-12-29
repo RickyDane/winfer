@@ -334,7 +334,7 @@ pub fn pick(state: &CodeState, answered: usize, n: usize, typed: &str) -> Option
 
 /// The protocol extensions this desktop answers (`welcome.features`, docs/mobile/protocol.md
 /// "Features"). A phone hides what a machine doesn't list, so older desktops keep working.
-pub const PHONE_FEATURES: [&str; 14] = ["pr", "mode", "ultracode", "start.worktree", "start.files", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts", "pictures", "machines"];
+pub const PHONE_FEATURES: [&str; 15] = ["pr", "mode", "ultracode", "start.worktree", "start.files", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts", "pictures", "machines", "cloud"];
 
 /// A phone's `pane.new` with the files it uploaded first (`files: [{key, name}]`, feature
 /// `start.files`) as its first message takes them: a WinferCode chat's `attachments`, for another
