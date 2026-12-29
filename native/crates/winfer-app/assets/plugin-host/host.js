@@ -194,6 +194,15 @@
         reveal: (key) => call("vault.reveal", { plugin: id, key }),
         exec: ({ command, cwd, keys, timeoutSec }) => call("vault.exec", { plugin: id, command, cwd, keys, timeoutSec: timeoutSec ?? null }),
         fill: ({ workspaceId, key, selector, tab }) => call("vault.fill", { plugin: id, workspaceId, key, selector, tab: tab ?? null }),
+        sync: {
+          status: () => call("vault.sync", { plugin: id }),
+          set: (machine, on) => call("vault.syncSet", { plugin: id, machine, on: !!on }),
+          resolve: (key, machine, keep) => call("vault.syncResolve", { plugin: id, key, machine, theirs: keep === "theirs" }),
+          onChange(handler) {
+            runtime.vaultListeners.add(handler);
+            return track(() => runtime.vaultListeners.delete(handler));
+          },
+        },
       },
       confirm(message, opts = {}) {
         // Without an explicit caller, an agent tool running alone for this plugin is the asker.
@@ -235,7 +244,7 @@
 
   async function activate(plugin) {
     const manifest = plugin.manifest;
-    const runtime = { tools: [], pages: [], agentTools: [], commands: new Map(), listeners: new Set(), disposers: [], module: null };
+    const runtime = { tools: [], pages: [], agentTools: [], commands: new Map(), listeners: new Set(), vaultListeners: new Set(), disposers: [], module: null };
     runtimes.set(plugin.id, runtime);
     const problems = [];
     for (const raw of manifest.tools ?? []) {
@@ -433,6 +442,17 @@
           document.documentElement.style.colorScheme = msg.mode;
           document.documentElement.dataset.theme = msg.id;
           document.documentElement.dataset.mode = msg.mode;
+          return;
+        case "vault":
+          for (const rt of runtimes.values()) {
+            for (const handler of rt.vaultListeners) {
+              try {
+                handler();
+              } catch (err) {
+                console.error(err);
+              }
+            }
+          }
           return;
         case "frame":
           return showFrame(msg);

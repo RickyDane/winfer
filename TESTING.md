@@ -309,11 +309,18 @@ Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it lin
 
 ## Secrets plugin
 - [ ] Install Secrets → a "Secrets" tab appears in the title bar (and "Secrets: manage stored secrets" in ⌘K).
-- [ ] Add API_TOKEN (any value), a login with a username, and an env var with "Ask before agents use it" off. Show / Hide / Copy / Edit (empty value keeps it) / Delete work; the values are in Keychain Access under `dev.winfer.app.plugin.secrets`, not in `plugin-data/secrets/vault.json`.
+- [ ] Add API_TOKEN (any value), a login with a username, and an env var with "Ask before agents use it" off. Pointing at a row shows Show / Hide and Copy; clicking it opens the editor (empty value keeps it), which also has Delete. Only the one that doesn't ask has a badge; from six secrets on there's a search and a filter by kind; the values are in Keychain Access under `dev.winfer.app.plugin.secrets`, not in `plugin-data/secrets/vault.json`.
 - [ ] Ask Claude Code "list my secrets": it calls list_secrets and sees names, descriptions and the username, no values.
 - [ ] Ask it to run `echo $API_TOKEN | tee out.txt`: winfer asks first (shows the command); the reply says `[secret API_TOKEN]`. Decline → the agent is told the user declined. The env var without approval runs without asking.
 - [ ] Open a login page in the browser panel and ask the agent to fill the password field with the login's secret: it's typed in without the agent seeing it.
 - [ ] Turn the plugin off → the tab and the agent tools are gone (new agents don't list them).
+- [ ] The page follows the theme, light and dark, and the accent (Settings → Appearance) right when it's changed, as other plugins' pages do. Tab reaches every row and its buttons; Esc closes the editor and the focus is back on the row.
+- [ ] Sync, on two paired desktops (two instances, see 6c) with the plugin: the page's "Sync" lists the other one, off.
+  On at A only: A says to switch it on there, B that A wants to sync, and no secret moves. On at B, too: both have all
+  secrets, "In sync". Adding, editing and deleting on one shows on the other's open page; the delete dialog names it.
+- [ ] Quit B, change a secret on A, start B: it follows. Change the same secret on both while apart: each keeps its own
+  and offers "Keep this one" / "Use …'s"; either choice ends it on both.
+- [ ] A server is never listed. Switching off or unpairing leaves the secrets on both.
 
 ## Knowledge Base plugin
 In the dev server, `?kb` installs it with a fake graph (`?kb=empty` starts without one, `?kb=missing` without graphify).

@@ -146,6 +146,7 @@ pass are on disk. Keys look like environment variables (`API_TOKEN`).
 | `reveal(key)` | The value, to show the user. Never give it to an agent. |
 | `exec({ command, cwd, keys, timeoutSec? })` | Runs a shell command with those secrets as environment variables; `{ code, timedOut, output }` with the values (also base64/URL-encoded) replaced by `[secret KEY]`. |
 | `fill({ workspaceId, key, selector, tab? })` | Types a secret into a field of the workspace's browser tab; resolves to the tab's URL. |
+| `sync` | Keeps the vault the same on the user's paired desktops (WinferConnect). Undefined in versions without it. `status()` → `{ machines: [{ id, name, online, on, theirs }], conflicts: [{ key, machine, name, updatedAt, sameValue }] }`; `set(machine, on)` (both computers have to switch it on); `resolve(key, machine, "ours" \| "theirs")`; `onChange(handler)`. |
 
 ### Page styles
 

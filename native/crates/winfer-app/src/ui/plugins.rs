@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use winfer_backend::{browser, plugins as backend_plugins, vault};
+use winfer_core::vault_sync;
 use wry::{Rect, WebView, WebViewBuilder, dpi};
 
 const HOST_HTML: &str = include_str!("../../assets/plugin-host/index.html");
@@ -363,15 +364,23 @@ pub fn parse_bus(c: &Value) -> Result<BusCommand, String> {
     })
 }
 
-fn css_vars(theme_id: &str) -> Value {
+fn css_hex(color: Hsla) -> String {
+    let c = Rgba::from(color);
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
+}
+
+/// The theme's colors for plugin pages, with the user's accent as `colors` has it.
+fn css_vars(theme_id: &str, colors: &Colors) -> Value {
     let def = theme::theme_by_id(theme_id);
     let u = &def.ui;
-    let soft = format!("{}{}", u.accent, if def.mode == "light" { "22" } else { "26" });
+    let accent = css_hex(colors.accent);
+    let soft = format!("{accent}{}", if def.mode == "light" { "22" } else { "26" });
     json!({
         "--color-app": u.app, "--color-panel": u.panel, "--color-panel-raised": u.panel_raised, "--color-hover": u.hover,
         "--color-active": u.active, "--color-border": u.border, "--color-border-strong": u.border_strong, "--color-fg": u.fg,
-        "--color-fg-muted": u.fg_muted, "--color-fg-subtle": u.fg_subtle, "--color-accent": u.accent, "--color-accent-soft": soft,
-        "--color-on-accent": u.on_accent, "--color-success": u.success, "--color-warning": u.warning, "--color-danger": u.danger,
+        "--color-fg-muted": u.fg_muted, "--color-fg-subtle": u.fg_subtle, "--color-accent": accent, "--color-accent-soft": soft,
+        "--color-on-accent": css_hex(colors.on_accent), "--color-success": u.success, "--color-warning": u.warning, "--color-danger": u.danger,
         "--color-claude": u.claude,
     })
 }
@@ -444,10 +453,13 @@ impl Root {
             return;
         }
         let theme_id = self.state.read(cx).theme.clone();
-        if theme_id != self.plugins.sent_theme {
+        let colors = theme::colors(&theme_id);
+        // The accent is a setting of its own: a new one goes to the pages like a new theme.
+        let look = format!("{theme_id} {}", css_hex(colors.accent));
+        if look != self.plugins.sent_theme {
             let mode = theme::theme_by_id(&theme_id).mode.clone();
-            self.send_to_host(json!({ "type": "theme", "id": theme_id, "mode": mode, "vars": css_vars(&theme_id) }));
-            self.plugins.sent_theme = theme_id;
+            self.send_to_host(json!({ "type": "theme", "id": theme_id, "mode": mode, "vars": css_vars(&theme_id, &colors) }));
+            self.plugins.sent_theme = look;
         }
         self.push_plugin_state(cx);
         let page = match self.state.read(cx).view() {
@@ -640,6 +652,13 @@ impl Root {
         cx.notify();
     }
 
+    /// `vault://changed`: another machine changed a synced secret, or how syncing stands.
+    pub(super) fn on_vault_changed(&mut self) {
+        if self.plugins.ready {
+            self.send_to_host(json!({ "type": "vault" }));
+        }
+    }
+
     fn ask_host(&mut self, msg: Value, waiting: Waiting) {
         self.plugins.request_serial += 1;
         let id = self.plugins.request_serial;
@@ -748,11 +767,31 @@ impl Root {
                 let (plugin, key) = (s("plugin"), s("key"));
                 let value = a["value"].as_str().map(str::to_string);
                 let meta = a["meta"].as_object().cloned();
-                blocking(self, cx, Box::new(move || to_json_result(vault::vault_set(plugin, key, value, meta))));
+                blocking(self, cx, Box::new(move || {
+                    let saved = to_json_result(vault::vault_set(plugin, key, value, meta));
+                    vault_sync::refresh();
+                    saved
+                }));
             }
             "vault.delete" => {
                 let (plugin, key) = (s("plugin"), s("key"));
-                blocking(self, cx, Box::new(move || vault::vault_delete(plugin, key).map(|_| Value::Null)));
+                blocking(self, cx, Box::new(move || {
+                    let deleted = vault::vault_delete(plugin, key).map(|_| Value::Null);
+                    vault_sync::refresh();
+                    deleted
+                }));
+            }
+            "vault.sync" => {
+                let plugin = s("plugin");
+                blocking(self, cx, Box::new(move || Ok(json!({ "machines": vault_sync::machines(&plugin), "conflicts": vault_sync::conflicts(&plugin) }))));
+            }
+            "vault.syncSet" => {
+                let (plugin, machine, on) = (s("plugin"), s("machine"), a["on"] == true);
+                blocking(self, cx, Box::new(move || vault_sync::set(&plugin, &machine, on).map(|_| Value::Null)));
+            }
+            "vault.syncResolve" => {
+                let (plugin, key, machine, theirs) = (s("plugin"), s("key"), s("machine"), a["theirs"] == true);
+                blocking(self, cx, Box::new(move || vault_sync::resolve(&plugin, &key, &machine, theirs).map(|_| Value::Null)));
             }
             "vault.reveal" => {
                 let (plugin, key) = (s("plugin"), s("key"));
@@ -1198,9 +1237,23 @@ pub(super) fn reveal(path: &std::path::Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BusCommand, fill_template, matches_search, parse_bus};
+    use super::{BusCommand, css_vars, fill_template, matches_search, parse_bus};
     use crate::ui::root::commands::{Command, PaneRef};
     use serde_json::json;
+
+    #[test]
+    fn pages_get_the_users_accent() {
+        let vars = |theme: &str, accent: &str| css_vars(theme, &crate::theme::colors_with(theme, accent, true));
+        let blue = vars("dark", "blue");
+        assert_eq!((&blue["--color-accent"], &blue["--color-accent-soft"]), (&json!("#4f8cff"), &json!("#4f8cff26")));
+        assert_eq!(vars("light", "blue")["--color-accent-soft"], "#2563eb22");
+        // No hue of its own: the text colour, with dark text on it.
+        let mono = vars("dark", "mono");
+        assert_eq!(mono["--color-accent"], mono["--color-fg"]);
+        assert_ne!(mono["--color-on-accent"], "#ffffff");
+        // Another theme keeps its own.
+        assert_eq!(vars("nord", "blue")["--color-accent"], crate::theme::theme_by_id("nord").ui.accent.to_lowercase());
+    }
 
     #[test]
     fn templates_fill_every_string() {

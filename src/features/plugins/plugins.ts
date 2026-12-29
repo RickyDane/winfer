@@ -158,6 +158,39 @@ export interface SecretInfo {
   updatedAt: number;
 }
 
+/** A paired desktop, as `vault.sync` sees it. */
+export interface VaultMachine {
+  id: string;
+  name: string;
+  online: boolean;
+  /** This computer's switch for it. */
+  on: boolean;
+  /** Its switch for this computer; null while it hasn't said (offline, or an older winfer). */
+  theirs: boolean | null;
+}
+
+/** A secret changed on both computers: each keeps its own until the user picks one. */
+export interface VaultConflict {
+  key: string;
+  /** The other computer's id and name. */
+  machine: string;
+  name: string | null;
+  /** When its value changed (Unix ms). */
+  updatedAt: number;
+  /** Only the metadata differs. */
+  sameValue: boolean;
+}
+
+/** Keeps the vault the same on paired desktops (WinferConnect) that both switched it on. */
+export interface VaultSync {
+  status(): Promise<{ machines: VaultMachine[]; conflicts: VaultConflict[] }>;
+  set(machine: string, on: boolean): Promise<void>;
+  /** Ends a conflict: `ours` goes to the other computer, `theirs` replaces the value here. */
+  resolve(key: string, machine: string, keep: "ours" | "theirs"): Promise<void>;
+  /** Called when a synced secret or the status changed. */
+  onChange(handler: () => void): Disposer;
+}
+
 /** A plugin's secrets in the OS keychain. Values never come back except through `reveal`. */
 export interface PluginVault {
   list(): Promise<SecretInfo[]>;
@@ -170,6 +203,8 @@ export interface PluginVault {
   exec(opts: { command: string; cwd: string; keys: string[]; timeoutSec?: number }): Promise<{ code: number | null; timedOut: boolean; output: string }>;
   /** Types a secret into a field of the workspace's browser tab (the active one, or the first whose URL contains `tab`). */
   fill(opts: { workspaceId: string; key: string; selector: string; tab?: string }): Promise<string>;
+  /** Only in the native app, from the version that added it. */
+  sync?: VaultSync;
 }
 
 /** What a plugin's `activate` receives. */

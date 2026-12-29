@@ -10,8 +10,8 @@ Plan and decisions: `docs/plans/winfer-connect.md`.
   16 random bytes, base64url (22 chars), made on first start.
 - Paired instances in the secret store (OS keychain, service `<identifier>.connect`, account `peers`; a JSON file when
   `WINFER_VAULT_FILE` is set): `[{peerId, name, kind: desktop|server, pairKey, createdAt, lastSeen?, notify,
-  lastAddr?, relayUrl?}]`. `relayUrl` is the relay the pairing met on, when it isn't this instance's own. `lastAddr` is where the
-  peer last answered directly (`ip:port`).
+  memory, vaults, lastAddr?, relayUrl?}]`. `relayUrl` is the relay the pairing met on, when it isn't this instance's own.
+  `lastAddr` is where the peer last answered directly (`ip:port`).
 
 ## Frames
 
@@ -231,6 +231,24 @@ The receiver applies tombstones first; a deletion beats any change and tombstone
 changed on both sides: a hand edit beats an automatic one, else the newer revision wins, and the other text is kept as a
 conflict until the user picks one (Settings → WinferConnect). The suggestion buffer never leaves its machine. Messages are
 sealed like all others. Code: `winfer-connect/src/caps.rs`, `winfer-core/src/memory/{sync,wire}.rs`.
+
+### Secrets
+
+Paired **desktops** can keep a plugin's vault (the Secrets plugin's) the same. Off by default, per machine (the Secrets
+page, or Settings → WinferConnect; `vaults` in the stored peer), and only once **both** sides switched it on: until then
+neither names nor values leave, and what comes is ignored. Servers never take part.
+
+| t | from | fields |
+|---|---|---|
+| `vault.hello` | desktop | `on: [plugin ids]` it syncs with the receiver; when the link comes up or changes, and on switching |
+| `vault.have` | either | `plugin`, `have {KEY: versions}`: the changes the sender has, deletions included; once both have it on |
+| `vault.put` | either | `plugin`, `items: [{key, versions, gone?, updatedAt, meta, value?}]`: what the receiver lacks; answers `vault.have`, and follows later changes |
+
+`versions` is `{machineId: Unix ms of its last change, always growing}`. The side whose versions include all of the
+other's wins. Changed on both sides without knowing of each other: the same content merges, a change beats a deletion,
+and otherwise both keep their own value until the user picks one on the Secrets page. The versions are kept next to the
+names in the plugin's `vault.json`; values only in the keychain. Switching off or unpairing stops the syncing and
+leaves what's there. Code: `winfer-core/src/vault_sync.rs`.
 
 ### Agent tools
 

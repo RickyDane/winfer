@@ -117,6 +117,7 @@ interface Pane {
   } | null;
   reply: string | null; // last assistant reply when done
   config?: { model: string; label: string; effort: string; efforts: string[]; mode?: string; yolo?: boolean; cwd?: string | null; branch?: string | null } | null; // winfer code chats only
+  cwd?: string | null; worktreePath?: string | null; // relative file links in its text start from its worktree, else its folder
 }
 interface Message {
   id: string; role: "user" | "assistant" | "tool" | "notice"; // also "bg", "thinking" (see mobile/src/protocol.ts)
@@ -268,7 +269,7 @@ size, modified?}]}`, `read {path}` → `{path, kind: text|markdown|image|binary|
 since `expected`), `comment {path, afterLine, body, expected}` (adds `<!-- @user: body -->` after the line), `open {path}`
 (in the desktop's viewer, without switching its panel), `close {path}`, `download_stat {path}` → `{name, size, mime,
 modified}` (files up to 512 MB), `download_chunk {path, offset, len}` → `{data (base64), offset, size, eof}` (`len` capped
-at 256 KB so a chunk fits a relay frame; the phone saves the reassembled Blob via `<a download>`). Every op sends
+at 256 KB so a chunk fits a relay frame; the phone saves the reassembled Blob via `<a download>`, and draws a `.pdf` from it with pdf.js). Every op sends
 `workspaceId`; for a paired machine's workspace the desktop answers `docs`, `list`, `read` (with `readOnly: true`) and
 downloads over Connect's `file.call` (`list`/`stat`/`read_bytes` with `root`, so that machine rejects `..` and symlink
 escapes too); `write`/`comment` are refused there.

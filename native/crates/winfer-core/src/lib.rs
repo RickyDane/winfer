@@ -51,6 +51,7 @@ pub mod status;
 pub mod teams;
 pub mod terminal;
 pub mod theme;
+pub mod vault_sync;
 pub mod version;
 pub mod watchers;
 pub mod winfer_os;

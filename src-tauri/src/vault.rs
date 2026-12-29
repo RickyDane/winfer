@@ -4,10 +4,12 @@
 //! and their descriptions (never the values) is kept in `<app data>/plugin-data/<id>/vault.json`.
 //! Values leave Rust only to be shown to the user (`vault_reveal`), as environment variables
 //! of a command whose output is redacted (`vault_exec`), or typed into a browser field
-//! (`browser::browser_fill_secret`) — never in a reply to an agent.
+//! (`browser::browser_fill_secret`) — never in a reply to an agent. The native app also syncs a
+//! vault with paired desktops the user switched it on for (`winfer_core::vault_sync`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::Engine;
@@ -29,11 +31,38 @@ pub struct SecretInfo {
     pub updated_at: u64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct Index {
+/// What sync knows of a key: which changes, by the machines that made them, its state here includes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    /// The last change of each machine (its id → Unix ms, always growing).
+    pub versions: BTreeMap<String, u64>,
+    /// The secret as `versions` describes it; one that differs was changed since.
     #[serde(default)]
-    secrets: BTreeMap<String, SecretInfo>,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub meta: serde_json::Map<String, Value>,
+    /// Deleted; kept so other machines delete it, too.
+    #[serde(default)]
+    pub gone: bool,
 }
+
+/// `vault.json`: everything about a vault's secrets but the values.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Index {
+    #[serde(default)]
+    pub secrets: BTreeMap<String, SecretInfo>,
+    /// Only for keys that were ever synced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sync: BTreeMap<String, Track>,
+    /// Synced keys the user deleted, until sync has taken note.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub deleted: BTreeSet<String>,
+}
+
+/// Held while an index is read, changed and written: the user's edits and synced ones come from
+/// different threads.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// Environment-variable style names, so a key can be used as `$KEY` in a command.
 pub fn valid_key(key: &str) -> bool {
@@ -43,7 +72,7 @@ pub fn valid_key(key: &str) -> bool {
         && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-pub(crate) fn service(plugin: &str) -> String {
+pub fn service(plugin: &str) -> String {
     format!("dev.winfer.app.plugin.{plugin}")
 }
 
@@ -176,13 +205,39 @@ fn index_path(dir: &Path) -> PathBuf {
 }
 
 fn read_index(dir: &Path) -> Index {
-    std::fs::read_to_string(index_path(dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    try_read_index(dir).unwrap_or_default()
+}
+
+/// An error: there is one, but it can't be read. Changing it then would drop what's in it.
+fn try_read_index(dir: &Path) -> Result<Index, String> {
+    match std::fs::read_to_string(index_path(dir)) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("the list of secrets is damaged: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Index::default()),
+        Err(e) => Err(format!("couldn't read the list of secrets: {e}")),
+    }
 }
 
 fn write_index(dir: &Path, index: &Index) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(index).map_err(|e| e.to_string())?;
-    std::fs::write(index_path(dir), json).map_err(|e| e.to_string())
+    // Whole or not at all: a reader never sees it half-written.
+    let tmp = dir.join("vault.json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, index_path(dir)).map_err(|e| e.to_string())
+}
+
+/// Changes an enabled plugin's index; written only when `f` changed it. `f` may read and write
+/// `values`, but must not call this module's other functions.
+pub fn with_index<R>(plugin: &str, f: impl FnOnce(&mut Index) -> R) -> Result<R, String> {
+    let dir = vault_dir(plugin)?;
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut index = try_read_index(&dir)?;
+    let before = index.clone();
+    let out = f(&mut index);
+    if index != before {
+        write_index(&dir, &index)?;
+    }
+    Ok(out)
 }
 
 fn now_ms() -> u64 {
@@ -206,7 +261,8 @@ fn set(dir: &Path, plugin: &str, key: &str, value: Option<&str>, meta: serde_jso
     if !valid_key(key) {
         return Err(format!("“{key}” isn't a valid name: use capital letters, digits and _ (like API_TOKEN)"));
     }
-    let mut index = read_index(dir);
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut index = try_read_index(dir)?;
     let existing = index.secrets.get(key).cloned();
     if existing.is_none() && value.is_none() {
         return Err(format!("{key} needs a value"));
@@ -225,8 +281,12 @@ fn set(dir: &Path, plugin: &str, key: &str, value: Option<&str>, meta: serde_jso
 }
 
 fn delete(dir: &Path, plugin: &str, key: &str) -> Result<(), String> {
-    let mut index = read_index(dir);
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut index = try_read_index(dir)?;
     index.secrets.remove(key);
+    if index.sync.contains_key(key) {
+        index.deleted.insert(key.to_string());
+    }
     values::delete(&service(plugin), key)?;
     write_index(dir, &index)
 }
@@ -357,6 +417,32 @@ mod tests {
         assert!(list(&dir).is_empty());
         assert!(values::get(&service("p"), "TOKEN").is_err());
         assert!(set(&dir, "p", "bad name", Some("x"), Default::default()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deleted_secret_is_noted_only_if_it_was_synced() {
+        let dir = std::env::temp_dir().join(format!("winfer-vault-{:x}", rand::random::<u64>()));
+        for key in ["SYNCED", "OWN"] {
+            set(&dir, "q", key, Some("value"), Default::default()).unwrap();
+        }
+        let mut index = read_index(&dir);
+        index.sync.insert("SYNCED".into(), Track::default());
+        write_index(&dir, &index).unwrap();
+        for key in ["SYNCED", "OWN"] {
+            delete(&dir, "q", key).unwrap();
+        }
+        assert_eq!(read_index(&dir).deleted, BTreeSet::from(["SYNCED".to_string()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_list_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("winfer-vault-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(index_path(&dir), "{\"secrets\": {").unwrap();
+        assert!(set(&dir, "r", "TOKEN", Some("v"), Default::default()).unwrap_err().contains("damaged"));
+        assert_eq!(std::fs::read_to_string(index_path(&dir)).unwrap(), "{\"secrets\": {");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

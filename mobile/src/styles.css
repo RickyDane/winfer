@@ -674,3 +674,12 @@ html[data-nav="tab"]::view-transition-old(root),html[data-nav="tab"]::view-trans
 .foot.two {flex-direction:row}.foot.two .btn {flex:1;padding:0 10px}
 .field.txt {height:auto;min-height:50px;padding:12px 14px;font:15px var(--font)}
 .field.txt textarea {flex:1;min-width:0;resize:none;line-height:1.45}
+.pdf {position:relative;flex:1;min-height:0;display:flex}
+.pdf-scroll {flex:1;min-width:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;touch-action:pan-x pan-y;overflow-anchor:none;background:var(--panel)}
+.pdf-scroll::-webkit-scrollbar {display:none}
+.pdf-pages {display:flex;flex-direction:column;gap:var(--gap);padding:var(--gap);width:calc(var(--pw) + 2*var(--gap));box-sizing:border-box}
+.pdf-page {flex:none;width:var(--pw);background:#fff;color:#555;overflow:hidden;box-shadow:0 0 0 1px var(--border)}
+.pdf-page canvas {display:block;width:100%;height:100%}
+.pdf-page small {display:block;padding:12px}
+.pdf-at {position:absolute;left:50%;bottom:calc(var(--sb) + 12px);transform:translateX(-50%);padding:4px 10px;border-radius:999px;background:var(--glass-bg);border:1px solid var(--glass-edge);backdrop-filter:blur(16px);font-size:12px;font-variant-numeric:tabular-nums;color:var(--fg);pointer-events:none}
+.pdf-track {display:block;width:180px;margin:10px auto 0}

@@ -331,6 +331,9 @@ export interface Pane {
   /** The thread's branch (its worktree's) and the folder's checked-out branch otherwise. */
   branch?: string | null;
   head?: string | null;
+  /** The folder it works in, and its worktree's: what file links in its text start from. */
+  cwd?: string | null;
+  worktreePath?: string | null;
 }
 
 export type TaskStage = "planning" | "running" | "checking" | "needs-you" | "ready" | "merged" | "failed" | "cancelled";

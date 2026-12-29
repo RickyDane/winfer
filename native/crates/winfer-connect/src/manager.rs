@@ -44,6 +44,8 @@ pub struct PeerView {
     pub last_seen: Option<u64>,
     pub notify: bool,
     pub memory: bool,
+    /// The plugins whose vault may sync with it.
+    pub vaults: Vec<String>,
     pub link: LinkState,
 }
 
@@ -361,6 +363,7 @@ impl Connect {
                 last_seen: p.last_seen,
                 notify: p.notify,
                 memory: p.memory,
+                vaults: p.vaults.clone(),
                 link: links.get(&p.peer_id).map(Link::state).unwrap_or_default(),
             })
             .collect();
@@ -506,6 +509,21 @@ impl Connect {
         }
         self.save();
         self.changed();
+    }
+
+    /// Whether a plugin's vault syncs with this peer. False: it isn't a paired desktop.
+    pub fn set_vault(&self, peer_id: &str, plugin: &str, on: bool) -> bool {
+        {
+            let mut peers = self.0.peers.lock().unwrap();
+            let Some(p) = peers.iter_mut().find(|p| p.peer_id == peer_id && p.kind == Kind::Desktop) else { return false };
+            p.vaults.retain(|v| v != plugin);
+            if on {
+                p.vaults.push(plugin.to_string());
+            }
+        }
+        self.save();
+        self.changed();
+        true
     }
 
     pub fn rename_peer(&self, peer_id: &str, name: &str) {

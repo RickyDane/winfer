@@ -208,6 +208,8 @@ pub struct MachineView {
     pub created_at: u64,
     pub notify: bool,
     pub memory: bool,
+    /// The Secrets plugin's vault syncs with it.
+    pub secrets: bool,
     pub info: Option<MachineInfo>,
     /// A newer winferd it found, and whether it runs in Docker (servers).
     pub update: Option<String>,
@@ -537,6 +539,7 @@ impl Root {
             created_at: p.created_at,
             notify: p.notify,
             memory: p.memory,
+            secrets: p.vaults.iter().any(|v| v == "secrets"),
             info,
             update: self.updates_of(&p.peer_id).and_then(|r| r.winfer.latest),
             docker: server.is_some_and(|s| s.docker),
@@ -1034,7 +1037,7 @@ mod tests {
         cx.update(gpui_kit::component::init);
         let m = MachineView {
             peer: "p".into(), name: "Laptop".into(), server: false, reach: Reach::Up, via: Some("LAN"), rtt: Some(4), last_seen: None, error: None,
-            relay_connected: true, created_at: 0, notify: false, memory: false, info: None, update: None, docker: false, up_since: None,
+            relay_connected: true, created_at: 0, notify: false, memory: false, secrets: false, info: None, update: None, docker: false, up_since: None,
         };
         let card = MachineCard { root: gpui_kit::WeakEntity::new_invalid(), m, c: crate::theme::colors("dark"), sessions: (0, 0, 0, 0), providers: Vec::new(), rtt: Vec::new(), closed: false };
         let (_, vcx) = cx.add_window_view(|_, _| Chip(card));
@@ -1087,7 +1090,7 @@ mod tests {
     #[test]
     fn a_phone_gets_the_numbers_only_of_a_machine_thats_there() {
         let info = MachineInfo::parse(&json!({"version": "0.50.0", "os": "linux", "osName": "Debian 13", "arch": "x86_64", "stats": {"cpus": 4, "cpu": 12.6, "memTotal": 8e9, "memUsed": 2e9}}));
-        let view = |reach| MachineView { peer: "p".into(), name: "box".into(), server: true, reach, via: None, rtt: None, last_seen: None, error: None, relay_connected: true, created_at: 0, notify: true, memory: true, info: Some(info.clone()), update: Some("0.51.0".into()), docker: false, up_since: None };
+        let view = |reach| MachineView { peer: "p".into(), name: "box".into(), server: true, reach, via: None, rtt: None, last_seen: None, error: None, relay_connected: true, created_at: 0, notify: true, memory: true, secrets: false, info: Some(info.clone()), update: Some("0.51.0".into()), docker: false, up_since: None };
         let up = phone_details(json!({"id": "p"}), &view(Reach::Up), [1, 0, 3]);
         assert_eq!(up, json!({"id": "p", "system": "Debian 13 · x64", "version": "0.50.0", "update": "0.51.0", "cpu": 13.0, "memory": [2e9, 8e9], "disk": null, "threads": 3, "working": 1, "waiting": 0}));
         let off = phone_details(json!({"id": "p"}), &view(Reach::Offline), [0, 0, 3]);
