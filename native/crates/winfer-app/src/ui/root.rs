@@ -227,8 +227,8 @@ const GAP: f32 = 8.0;
 const MIN_SIDEBAR: f32 = 180.0;
 const MAX_SIDEBAR: f32 = 520.0;
 const MIN_SIDE_PANEL: f32 = 280.0;
-/// The panes keep at least this width next to the side panel (the panel gives way first); a tile
-/// arrangement that would make one narrower shows stacked there.
+/// The panes keep at least this width next to the side panel (the panel gives way first). The
+/// tiles in it keep the user's arrangement however narrow they get.
 const MIN_PANE_COLUMN: f32 = 340.0;
 
 pub fn bind_keys(cx: &mut App) {
@@ -565,17 +565,19 @@ fn place(node: &LayoutNode, bounds: Bounds<Pixels>, path: &mut Vec<usize>, rects
     }
 }
 
-/// The drop zone for a pane dragged over `bounds`: its nearest edge (panes in one column: top
-/// or bottom).
-fn drop_side(bounds: Bounds<Pixels>, at: Point<Pixels>, stacked: bool) -> DropSide {
+/// The drop zone for a pane dragged over `bounds`: its nearest edge.
+fn drop_side(bounds: Bounds<Pixels>, at: Point<Pixels>) -> DropSide {
     let x = (at.x - bounds.left()) / bounds.size.width;
     let y = (at.y - bounds.top()) / bounds.size.height;
-    layout::nearest_side(x as f64, y as f64, stacked)
+    layout::nearest_side(x as f64, y as f64)
 }
 
-/// The arrangement the Overview shows and edits: the open group's (its own, or the default one
-/// for a fresh group), else the Overview's.
+/// The arrangement the current view shows and [`edit_arrangement`] changes: the project's in its
+/// tab, the open group's (its own, or the default one for a fresh group), else the Overview's.
 fn arrangement(s: &AppState, narrow: bool) -> Option<LayoutNode> {
+    if s.view() == View::Workspace {
+        return s.active().and_then(|w| w.layout.clone());
+    }
     match s.group_view() {
         Some(g) => g.layout(narrow),
         None => s.overview.layout.clone(),
@@ -600,19 +602,6 @@ fn edit_arrangement(s: &mut AppState, narrow: bool, f: impl FnOnce(&LayoutNode) 
     } else if let Some(tree) = s.overview.layout.as_ref() {
         s.overview.layout = Some(f(tree));
     }
-}
-
-/// How many columns of a usable width fit side by side in `bounds` (at least one).
-fn columns_that_fit(bounds: Bounds<Pixels>) -> usize {
-    let width = bounds.size.width / px(1.0);
-    (((width + GAP) / (MIN_PANE_COLUMN + GAP)).floor() as usize).max(1)
-}
-
-/// Whether `tree` placed in `bounds` would leave some tile narrower than a usable column.
-fn too_narrow_for_columns(tree: &LayoutNode, bounds: Bounds<Pixels>) -> bool {
-    let mut rects = Vec::new();
-    place(tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
-    rects.iter().any(|r| r.bounds.size.width < px(MIN_PANE_COLUMN))
 }
 
 fn status_color(status: AgentStatus, c: &Colors) -> Hsla {
@@ -2045,39 +2034,11 @@ impl Root {
         width > 0.0 && width < winfer_core::groups::NARROW_WIDTH
     }
 
-    /// The layout the tiles show instead of `tree` while the side panel is open and `tree` would
-    /// leave a tile narrower than a usable column: a grid of the columns that fit (one column when
-    /// only one does). Display only; the saved layout is untouched until the user arranges the
-    /// reflowed tiles (see [`Self::edit_shown_arrangement`]).
-    fn reflowed_tiles(&self, tree: &LayoutNode, cx: &App) -> Option<LayoutNode> {
-        if !self.state.read(cx).browser_open || leaves(tree).len() < 2 || self.tile_bounds.size.width <= px(0.0) {
-            return None;
-        }
-        too_narrow_for_columns(tree, self.tile_bounds).then(|| layout::reflowed(tree, columns_that_fit(self.tile_bounds)))
-    }
-
-    /// Applies a drop to the arrangement the tiles show. While they show reflowed, the edit
-    /// starts from what shows, and that becomes the saved arrangement: a pane dropped beside
-    /// another stays beside it instead of the reflow undoing it. Tiles the project filter hides
-    /// keep a place at the end.
+    /// Applies a drop to the arrangement the tiles show and keeps it.
     fn edit_shown_arrangement(&mut self, f: impl FnOnce(&LayoutNode) -> LayoutNode, cx: &mut Context<Self>) {
         let narrow = self.narrow_tiles();
-        let reflowed = self.tile_layout(cx).filter(|(_, _, reflowed)| *reflowed).map(|(_, shown, _)| shown);
         self.state.update(cx, |s, cx| {
-            match reflowed {
-                Some(shown) => {
-                    let mut next = f(&shown);
-                    edit_arrangement(s, narrow, |full| {
-                        for id in leaves(full) {
-                            if !leaves(&next).contains(&id) {
-                                next = layout::add_tile(Some(&next), &id);
-                            }
-                        }
-                        next
-                    });
-                }
-                None => edit_arrangement(s, narrow, f),
-            }
+            edit_arrangement(s, narrow, f);
             cx.notify();
         });
     }
@@ -2116,26 +2077,15 @@ impl Root {
         self.edit_shown_arrangement(|l| layout::move_pane(l, &id, &target, side), cx);
     }
 
-    /// The saved layout of the current view, the layout the tiles show for it, and whether that
-    /// is a reflowed one (beside the side panel).
-    pub(super) fn tile_layout(&self, cx: &App) -> Option<(LayoutNode, LayoutNode, bool)> {
-        let tree = self.shown_layout(cx)?;
-        Some(match self.reflowed_tiles(&tree, cx) {
-            Some(shown) => (tree, shown, true),
-            None => (tree.clone(), tree, false),
-        })
-    }
-
     fn mouse_released(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let drag = self.drag.take();
         if let Some(Drag::Pane { id, active: true, .. }) = drag {
-            if let Some((_, shown, _)) = self.tile_layout(cx) {
+            if let Some(shown) = self.shown_layout(cx) {
                 let mut rects = Vec::new();
                 place(&shown, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
                 if let Some(target) = rects.iter().find(|r| r.id != id && r.bounds.contains(&event.position)) {
-                    // Any edge of any tile, in the Overview and in a group alike; tiles in one
-                    // column (no room for two beside the side panel) take top and bottom only.
-                    let side = drop_side(target.bounds, event.position, layout::is_one_column(&shown));
+                    // Any edge of any tile, in the Overview and in a group alike.
+                    let side = drop_side(target.bounds, event.position);
                     let target = target.id.clone();
                     self.edit_shown_arrangement(|l| layout::move_pane(l, &id, &target, side), cx);
                 }
@@ -2499,10 +2449,8 @@ impl Root {
         let order = leaves(&tree);
         let mut rects = Vec::new();
         let mut gutters = Vec::new();
-        match (&zoomed, self.reflowed_tiles(&tree, cx)) {
-            (Some(id), _) if order.contains(id) => rects.push(Rect { id: id.clone(), bounds }),
-            // Reflowed beside the side panel: equal sizes, no gutters (they'd resize the saved layout).
-            (_, Some(shown)) => place(&shown, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
+        match &zoomed {
+            Some(id) if order.contains(id) => rects.push(Rect { id: id.clone(), bounds }),
             // No gutters while the project filter hides tiles (their paths would miss the saved layout).
             _ if self.state.read(cx).view() == View::Overview && self.state.read(cx).group_view().is_none() && self.thread_ui.overview_only.is_some() => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
             // Nor while the project tab hides settled threads' panes.
@@ -2633,11 +2581,11 @@ impl Root {
 
     fn drop_indicator(&self, c: &Colors, cx: &App) -> Option<impl IntoElement + use<>> {
         let Some(Drag::Pane { id, at, active: true, .. }) = &self.drag else { return None };
-        let (_, shown, _) = self.tile_layout(cx)?;
+        let shown = self.shown_layout(cx)?;
         let mut rects = Vec::new();
         place(&shown, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
         let target = rects.iter().find(|r| r.id != *id && r.bounds.contains(at))?;
-        let side = drop_side(target.bounds, *at, layout::is_one_column(&shown));
+        let side = drop_side(target.bounds, *at);
         let b = target.bounds;
         let (mut origin, mut extent) = (b.origin, b.size);
         match side {
@@ -3452,7 +3400,7 @@ mod save_tests {
 
 #[cfg(test)]
 mod arrangement_tests {
-    use super::{GAP, MIN_PANE_COLUMN, columns_that_fit, edit_arrangement, too_narrow_for_columns};
+    use super::{arrangement, drop_side, edit_arrangement};
     use crate::model::AppState;
     use crate::model::layout::{self, DropSide, LayoutNode, SplitDir, leaves, path_to};
     use gpui_kit::{Bounds, point, px, size};
@@ -3507,35 +3455,35 @@ mod arrangement_tests {
     }
 
     #[test]
-    fn tiles_stack_beside_the_side_panel_only_when_a_column_would_be_too_narrow() {
-        let ids: Vec<String> = ["a", "b", "c"].into_iter().map(String::from).collect();
-        let tall = Bounds::new(point(px(0.0), px(0.0)), size(px(MIN_PANE_COLUMN * 1.5), px(900.0)));
-        let wide = Bounds::new(point(px(0.0), px(0.0)), size(px(MIN_PANE_COLUMN * 4.0), px(900.0)));
-        let columns = layout::build_preset(layout::Preset::Columns, &ids).unwrap();
-        let rows = layout::build_preset(layout::Preset::Rows, &ids).unwrap();
-        assert!(too_narrow_for_columns(&columns, tall));
-        assert!(!too_narrow_for_columns(&columns, wide));
-        // One above the other is never too narrow: those drops work beside the panel.
-        assert!(!too_narrow_for_columns(&rows, tall));
+    fn a_resize_in_the_project_tab_starts_from_the_projects_own_layout() {
+        let mut s = state(&["thread:a", "thread:b"]);
+        for _ in 0..3 {
+            s.add_pane("shell", crate::model::AddPane::default());
+        }
+        s.set_view(crate::model::View::Workspace);
+        let ids = leaves(s.active().and_then(|w| w.layout.as_ref()).unwrap());
+        s.active_mut().unwrap().layout = layout::build_preset(layout::Preset::Columns, &ids);
+        // The sizes a gutter drag starts from belong to the layout it changes: three, not the
+        // Overview's two.
+        assert_eq!(arrangement(&s, false), s.active().and_then(|w| w.layout.clone()));
+        assert_ne!(arrangement(&s, false), s.overview.layout);
+        s.set_view(crate::model::View::Overview);
+        assert_eq!(arrangement(&s, false), s.overview.layout);
     }
 
     #[test]
-    fn many_tiles_beside_the_side_panel_reflow_into_the_columns_that_fit() {
-        let area = |w: f32| Bounds::new(point(px(0.0), px(0.0)), size(px(w), px(900.0)));
-        assert_eq!(columns_that_fit(area(MIN_PANE_COLUMN * 1.5)), 1);
-        assert_eq!(columns_that_fit(area(MIN_PANE_COLUMN * 2.0 + GAP)), 2);
-        assert_eq!(columns_that_fit(area(1100.0)), 3);
-        assert_eq!(columns_that_fit(area(0.0)), 1);
-        // Seven tiles of the auto layout are too narrow at 1100pt but show side by side, not in one column.
-        let ids: Vec<String> = ["a", "b", "c", "d", "e", "f", "g"].into_iter().map(String::from).collect();
-        let auto = layout::build_preset(layout::Preset::Auto, &ids).unwrap();
-        assert!(too_narrow_for_columns(&auto, area(1100.0)));
-        let shown = layout::reflowed(&auto, columns_that_fit(area(1100.0)));
-        assert!(!layout::is_one_column(&shown));
-        assert!(!too_narrow_for_columns(&shown, area(1100.0)));
-        // A drop beside a reflowed tile starts from what shows, so the result fits and stays.
-        let moved = layout::move_pane(&shown, "b", "a", DropSide::Bottom);
-        let moved = layout::move_pane(&moved, "c", "a", DropSide::Right);
-        assert!(!too_narrow_for_columns(&moved, area(1100.0)));
+    fn tiles_in_one_column_can_be_dropped_beside_each_other_again() {
+        let mut s = state(&["thread:a", "thread:b", "thread:c"]);
+        let ids = leaves(s.overview.layout.as_ref().unwrap());
+        s.overview.layout = layout::build_preset(layout::Preset::Rows, &ids);
+        // A narrow column, as beside a wide side panel.
+        let a = Bounds::new(point(px(0.0), px(0.0)), size(px(340.0), px(300.0)));
+        let side = drop_side(a, point(px(330.0), px(150.0)));
+        assert_eq!(side, DropSide::Right);
+        edit_arrangement(&mut s, false, |l| layout::move_pane(l, "thread:b", "thread:a", side));
+        let tree = s.overview.layout.unwrap();
+        let LayoutNode::Split { dir: SplitDir::Col, children, .. } = &tree else { panic!("{tree:?}") };
+        assert!(matches!(&children[0], LayoutNode::Split { dir: SplitDir::Row, .. }), "{tree:?}");
+        assert_eq!(leaves(&children[0]), ["thread:a", "thread:b"]);
     }
 }
