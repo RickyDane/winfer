@@ -162,7 +162,8 @@ fn pair_by_link_talk_and_revoke() {
     let (server_id, desk_id) = (peers.0[0].peer_id.clone(), peers.1[0].peer_id.clone());
 
     wait("links up", || (desk.connect.is_up(&server_id) && server.connect.is_up(&desk_id)).then_some(()));
-    assert_eq!(desk.connect.status().peers[0].link.via, Some("relay"));
+    // On the relay, or by now directly: they told each other where they listen.
+    assert!(desk.connect.status().peers[0].link.via.is_some());
     assert!(desk.connect.status().peers[0].link.post_quantum && server.connect.status().peers[0].link.post_quantum);
 
     desk.connect.send(&server_id, json!({"t": "hello", "x": 1}));
@@ -322,6 +323,13 @@ fn frames_are_binary_only_where_the_relay_takes_them() {
         wait("message", || (got.lock().unwrap().first() == Some(&msg)).then_some(()));
         let after = *seen.lock().unwrap();
         assert_eq!((after.0 - before.0, after.1 - before.1), if binary { (0, 1) } else { (1, 0) });
+        // In several frames: random, so that compressing doesn't make it fit in one.
+        let noise: String = (0..50_000).map(|_| winfer_connect::crypto::b64(&winfer_connect::crypto::random::<24>())).collect();
+        let big = json!({"t": "big", "s": noise});
+        b.send(big.clone());
+        wait("chunked message", || (got.lock().unwrap().last() == Some(&big)).then_some(()));
+        let chunked = *seen.lock().unwrap();
+        assert!(if binary { chunked.1 - after.1 } else { chunked.0 - after.0 } > 1);
     }
 }
 
