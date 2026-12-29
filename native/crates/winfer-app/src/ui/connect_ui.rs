@@ -326,7 +326,8 @@ pub(super) fn agent_tools() -> Vec<Value> {
             "prompt": {"type": "string"},
             "model": {"type": "string", "description": "The agent's model (default: its own)"},
             "worktree": {"type": "boolean", "description": "Its own git worktree (default: the workspace's setting); false for commands and chores"},
-            "workspace": {"type": "string", "description": "Workspace name on that machine (default: its first)"}
+            "workspace": {"type": "string", "description": "Workspace name on that machine (default: its first)"},
+            "wait": {"type": "boolean", "description": "Default true: you're told when it finishes, with its final reply. false: separate work you don't need to hear about"}
         }, "required": ["machine", "provider"]}}),
         json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, archive or restore it, or close the pane.", "inputSchema": {"type": "object", "properties": {
             "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "archive", "restore", "close"]},
@@ -1676,10 +1677,10 @@ impl Root {
                     args["workspace"] = json!(ws);
                 }
                 // The conductor hears about it (it has no thread); a thread's chat gets it as a
-                // sub-agent. Anyone else's agents are not followed.
+                // sub-agent, unless it said it doesn't wait for it. Anyone else's agents are not followed.
                 let parent = if pane == crate::voice::CONDUCTOR {
                     Some(None)
-                } else if self.state.read(cx).pane(pane).is_some() || crate::voice::is_orchestrator(pane) {
+                } else if crate::voice::is_orchestrator(pane) || (a["wait"] != false && self.state.read(cx).pane(pane).is_some()) {
                     Some(Some(pane))
                 } else {
                     None

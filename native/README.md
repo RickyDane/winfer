@@ -40,7 +40,8 @@ Plugins run in an embedded wry webview, as they are DOM and JS.
 - [x] Background transcripts (`ui/transcripts_ui.rs`, `winfer_core::transcripts`): ⇧⌘L (Ctrl+Shift+Alt+K) starts and stops, on-device recognition through the wake listener on macOS and with a downloaded speech model (Parakeet v3, 672 MB, `wake/local.rs`, `wake/speech_model.rs`) on Windows and Linux, summaries, chats and threads from them, Jarvis's `transcripts` and `transcribe` tools, and the phone (`transcripts.call` in docs/mobile/protocol.md), which can record too. `WINFER_NATIVE_VIEW=transcripts:demo` shows made-up ones, `WINFER_NATIVE_SPEECH_MODEL=1` the model's download on macOS
 - [x] Command bus and full keymap (user overrides honored), command palette, shortcut sheet
 - [x] winfer MCP tools for agents: `list_panes`, `read_pane`, `send_to_pane`, `spawn_agent`, `open_url`, `notify_user`,
-  `ask_user` (dialog), `bg` notes. Exercised end to end through `mcp-stdio` except `open_url` and `ask_user`
+  `ask_user` (dialog), `bg` notes. Threads an agent starts and waits for (`wait` on `spawn_agent`/`start_thread`) are
+  watched for it and report back into its chat (`ui/thread_waits.rs`). Exercised end to end through `mcp-stdio` except `open_url` and `ask_user`
 - [x] New pane dialog (branches, worktrees), model picker, worktree changes view, merge, discard
 - [x] Thread-first: every new chat session is a thread (⌘T new session, ⌘D/⌘⇧D a new one beside/below the focused
   pane or tile, ⌘N/⌘⇧N the New thread dialog, ⌘W closes a thread and asks about its worktrees); shells and terminal

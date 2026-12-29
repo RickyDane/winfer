@@ -549,6 +549,10 @@ pub(super) struct Home {
     remote_calls: HashMap<String, String>,
     /// Panes on paired machines the conductor started or messaged.
     pub follows: super::home_follow::Follows,
+    /// The threads agents here wait for (kept as `home.waits`).
+    pub(super) waits: Vec<super::thread_waits::Wait>,
+    /// Agents started to be told of one, and when.
+    pub(super) wait_boots: HashMap<String, Instant>,
     /// When tasks were last started or messaged (for [`STARTUP_GRACE`]).
     poked: HashMap<String, Instant>,
     /// Forked tasks whose orchestrator stopped with an error, until it starts again.
@@ -600,6 +604,12 @@ impl Watch {
     /// For a pane just started, first seen at `status`: whatever it did since then counts.
     pub fn started(status: AgentStatus) -> Self {
         Self { seen: AgentStatus::Idle, next: None, worked: matches!(status, AgentStatus::Working | AgentStatus::Done) }
+    }
+
+    /// For a pane at `status` that was just given something to do: its next end counts, even when
+    /// it's never seen working.
+    pub fn armed(status: AgentStatus) -> Self {
+        Self { seen: status, next: None, worked: true }
     }
 
     /// One tick with the pane at `now`: what to tell the orchestrator, once a change has settled.
@@ -887,6 +897,7 @@ impl Root {
         self.home.changes = s.rest.get("home").and_then(|h| serde_json::from_value(h["changes"].clone()).ok()).unwrap_or_default();
         self.home.direct = s.rest.get("home").and_then(|h| serde_json::from_value(h["direct"].clone()).ok()).unwrap_or_default();
         self.home.closing = s.rest.get("home").and_then(|h| serde_json::from_value(h["closing"].clone()).ok()).unwrap_or_default();
+        self.home.waits = s.rest.get("home").and_then(|h| serde_json::from_value(h["waits"].clone()).ok()).unwrap_or_default();
         let mut classified = Vec::new();
         for t in self.home.tasks.iter_mut().filter(|t| t.managed_by_home.is_none()) {
             let briefed: Vec<bool> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| p.task_goal.is_some() || p.orchestrator_title.is_some()).collect();
@@ -995,6 +1006,7 @@ impl Root {
         let tasks = serde_json::to_value(&self.home.tasks).unwrap_or_default();
         let direct = serde_json::to_value(&self.home.direct).unwrap_or_default();
         let closing = serde_json::to_value(&self.home.closing).unwrap_or_default();
+        let waits = serde_json::to_value(&self.home.waits).unwrap_or_default();
         self.update_state(cx, |s| {
             let entry = s.rest.entry("home".to_string()).or_insert_with(|| json!({}));
             if !entry.is_object() {
@@ -1003,6 +1015,7 @@ impl Root {
             entry["tasks"] = tasks;
             entry["direct"] = direct;
             entry["closing"] = closing;
+            entry["waits"] = waits;
         });
         self.mobile_home_status(cx);
     }
@@ -1750,6 +1763,7 @@ impl Root {
         self.sync_home_mentions(cx);
         self.tick_models(cx);
         self.tick_follows(cx);
+        self.tick_waits(cx);
         // Catches what closed or was removed by other ways (another machine, git, the folder).
         self.settle_home_tasks(cx);
         if self.home.conductor.is_none() && self.home.forks.is_empty() && !self.home.tasks.iter().any(|t| t.stage.open()) {

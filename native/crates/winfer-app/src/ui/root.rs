@@ -196,6 +196,8 @@ mod spoken_ui;
 mod proactive_ui;
 #[path = "home_follow.rs"]
 mod home_follow;
+#[path = "thread_waits.rs"]
+mod thread_waits;
 #[path = "home_nav.rs"]
 pub(super) mod home_nav;
 #[path = "home_view.rs"]

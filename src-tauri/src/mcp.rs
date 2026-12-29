@@ -74,7 +74,8 @@ fn tools() -> Value {
                 "workspace": { "type": "string", "description": "Another workspace's name (\"machine/name\" on a paired machine); default: yours" },
                 "model": { "type": "string", "description": "The agent's model (default: its own default). WinferCode takes any provider's model spec, e.g. codex/gpt-…" },
                 "effort": { "type": "string", "description": "Reasoning effort, e.g. low, medium, high" },
-                "title": { "type": "string", "description": "A short name for its thread (2–4 words, what it works on, e.g. \"CSV export API\"). Always name your agents" }
+                "title": { "type": "string", "description": "A short name for its thread (2–4 words, what it works on, e.g. \"CSV export API\"). Always name your agents" },
+                "wait": { "type": "boolean", "description": "Whether you need its result (default true when it gets a prompt): winfer then sends you its final reply as a message when it finishes, and the answer to this call says so; don't poll it, end your turn when nothing else is left. false: separate work the user follows in its own thread; you won't hear of it" }
             }, "required": ["provider"] }
         },
         {
