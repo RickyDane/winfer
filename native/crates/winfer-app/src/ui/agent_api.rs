@@ -864,6 +864,8 @@ impl Root {
                 let fresh = s.workspaces.iter().find(|w| w.id == ws.id).cloned().unwrap_or_default();
                 if headless || ws.id != s.active_workspace_id || s.view() != View::Workspace {
                     self.start_detached(&new_id, cx);
+                } else {
+                    self.start_unless_drawn(&new_id, cx);
                 }
                 let index = order(&fresh).iter().position(|p| p.id == new_id).unwrap_or(0) + 1;
                 let what = if provider.id == "shell" { "pane" } else { "sub-thread, pane" };
@@ -992,6 +994,22 @@ impl Root {
         session.resize(120, 32);
         self.keep_settled_down(id, &session, cx);
         terminal::spawn(session, pane, settings, self.events.clone());
+    }
+
+    /// A new pane that shows starts when it's drawn, at its real size. While winfer's window is
+    /// covered or on another Space nothing is drawn: it starts anyway after a moment.
+    pub(super) fn start_unless_drawn(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |this, cx| {
+                let started = this.code_models.contains_key(&id) || SESSIONS.get(&id).is_some_and(|s| s.spawned.load(std::sync::atomic::Ordering::Relaxed));
+                if !started {
+                    this.start_detached(&id, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn answer_question(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {

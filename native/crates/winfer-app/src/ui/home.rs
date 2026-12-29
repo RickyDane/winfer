@@ -3031,6 +3031,8 @@ impl Root {
         let s = self.state.read(cx);
         if headless || ws_id != s.active_workspace_id || s.view() != View::Workspace {
             self.start_detached(&pane, cx);
+        } else {
+            self.start_unless_drawn(&pane, cx);
         }
         task.panes.push(pane.clone());
         self.note_direct_pane(&pane);
@@ -3177,6 +3179,8 @@ impl Root {
         let s = self.state.read(cx);
         if headless || ws_id != s.active_workspace_id || s.view() != View::Workspace {
             self.start_detached(&id, cx);
+        } else {
+            self.start_unless_drawn(&id, cx);
         }
         Ok(id)
     }
