@@ -345,7 +345,7 @@ impl Root {
                 (true, false) => format!("Sent to {label}."),
             });
         }
-        let keys = if text.contains('\n') { format!("\x1b[200~{}\x1b[201~", text.replace("\r\n", "\r").replace('\n', "\r")) } else { text.to_string() };
+        let keys = super::typed(text, pane.provider == "shell");
         if pane.remote.is_some() {
             let sent = crate::connect_term::send_input(id, &keys) && (!submit || crate::connect_term::send_input(id, "\r"));
             if !sent {
