@@ -22,7 +22,7 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) type PeerAnswer = Box<dyn FnOnce(&mut Root, Result<Value, String>, &mut Context<Root>)>;
 const TERM_REQUESTS: [&str; 4] = ["term.attach", "term.in", "term.resize", "term.detach"];
 const TOOL_REQUESTS: [&str; 1] = ["tool.call"];
-const REQUESTS: [&str; 21] = ["pane.convert", "thread.settle", "thread.archive", "thread.close", "panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry", "bg.stop"];
+const REQUESTS: [&str; 22] = ["pane.convert", "thread.settle", "thread.archive", "thread.close", "panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry", "bg.stop", "bg.tail"];
 
 #[derive(Clone, Debug, Default)]
 pub struct RemotePane {
@@ -238,6 +238,9 @@ pub(super) struct ConnectClient {
     pub share_waits: bool,
     /// When a frame (or the timer, when none is drawn) last looked for changes to share.
     pub share_checked: Option<Instant>,
+    /// Outputs of what runs for a pane on another machine, as last asked for (`bg.tail`), by
+    /// (peer, its pane, task).
+    pub bg_tails: HashMap<(String, String, String), super::pane_header::BgTail>,
     /// Workspace removals asked of another machine: request id → what to say once it's done.
     pub removing: HashMap<String, String>,
     seq: u64,

@@ -193,7 +193,8 @@ struct HeaderBgItem {
     remote: Option<(String, String)>,
     /// The paired machine whose disk has `log_file`: it can't be read here.
     host: Option<String>,
-    /// The end of that log, as the machine last sent it ([`Cmd::TaskTail`]).
+    /// The end of that log, as the machine last sent it ([`Cmd::TaskTail`], or `bg.tail` for
+    /// what runs for its pane there).
     host_tail: Option<String>,
 }
 
@@ -205,6 +206,27 @@ impl HeaderBgItem {
             (None, Some(path)) => bg_log_tail(path, n),
             (None, None) => Vec::new(),
         }
+    }
+
+    /// What its expanded row shows: the log's end, else the last lines it reported.
+    fn output_lines(&self) -> Vec<String> {
+        let lines = self.log_lines(BG_OUTPUT_LINES);
+        if !lines.is_empty() {
+            return lines;
+        }
+        self.recent_lines.iter().rev().take(BG_OUTPUT_LINES).rev().cloned().collect()
+    }
+}
+
+/// A machine's answer to `bg.tail`: the output's end and its log's path there, or why there's none.
+pub(super) type BgTail = Result<(String, Option<String>), String>;
+
+fn bg_tail_answer(answer: Result<Value, String>, machine: &str) -> BgTail {
+    match answer {
+        Ok(m) if m["t"] == "ack" && m["ok"] == true => Ok((m["tail"].as_str().unwrap_or_default().to_string(), m["log"].as_str().map(str::to_string))),
+        Ok(m) => Err(m["error"].as_str().unwrap_or("It didn't work.").to_string()),
+        // An older winfer drops the request without a word.
+        Err(_) => Err(format!("No answer from {machine}. Its winfer may need an update.")),
     }
 }
 
@@ -1989,6 +2011,10 @@ impl Root {
                 let Some(id) = t["id"].as_str().filter(|id| seen.insert(id.to_string())) else { continue };
                 let text = |k: &str| t[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
                 let agent = (t["kind"] == "agent").then(|| text("label").unwrap_or_else(|| "agent".into()));
+                let (host_tail, log_file) = match self.connect.bg_tails.get(&(r.peer.clone(), r.pane.clone(), id.to_string())) {
+                    Some(Ok((tail, log))) => (Some(tail.clone()), log.clone()),
+                    _ => (None, None),
+                };
                 out.push(HeaderBgItem {
                     id: id.to_string(),
                     title: text("title").unwrap_or_else(|| id.to_string()),
@@ -1997,12 +2023,12 @@ impl Root {
                     last: text("detail"),
                     recent_lines: Vec::new(),
                     started_at: t["startedAt"].as_u64().unwrap_or_else(crate::code::state::now_ms),
-                    log_file: None,
+                    log_file,
                     from_code: false,
                     persistent: t["label"] == "persistent",
                     remote: Some((r.peer.clone(), r.pane.clone())),
                     host: Some(r.peer.clone()),
-                    host_tail: None,
+                    host_tail,
                     agent,
                 });
             }
@@ -2025,20 +2051,47 @@ impl Root {
         }
     }
 
-    /// Asks a chat on another machine for the end of each log the popover shows open: its files
-    /// can't be read here.
+    /// Asks for the end of each output the popover shows open that's on another machine, whose
+    /// files can't be read here: its chat there, or for what runs for its pane there, the machine.
     fn poll_bg_tails(&mut self, cx: &mut Context<Self>) {
-        let Some((pane_id, _)) = &self.bg_popover else { return };
-        let Some(model) = self.chat_model(pane_id) else { return };
-        let ids: Vec<String> = self
-            .running_bg_items(pane_id, cx)
-            .into_iter()
-            .filter(|t| t.from_code && t.agent.is_none() && t.host.is_some() && t.log_file.is_some() && self.bg_expanded.contains(&t.id))
-            .map(|t| t.id)
-            .collect();
-        for id in ids {
-            model.update(cx, |m, cx| m.send(crate::code::protocol::Cmd::TaskTail(id), cx));
+        let Some((pane_id, _)) = self.bg_popover.clone() else { return };
+        let model = self.chat_model(&pane_id);
+        for t in self.running_bg_items(&pane_id, cx) {
+            if !self.bg_expanded.contains(&t.id) {
+                continue;
+            }
+            if let Some((peer, there)) = t.remote {
+                self.ask_bg_tail(peer, there, t.id, cx);
+            } else if t.from_code && t.agent.is_none() && t.host.is_some() && t.log_file.is_some()
+                && let Some(model) = &model
+            {
+                model.update(cx, |m, cx| m.send(crate::code::protocol::Cmd::TaskTail(t.id), cx));
+            }
         }
+    }
+
+    fn ask_bg_tail(&mut self, peer: String, there: String, id: String, cx: &mut Context<Self>) {
+        let msg = serde_json::json!({"t": "bg.tail", "paneId": there, "taskId": id});
+        let (from, key) = (peer.clone(), (peer.clone(), there, id));
+        self.ask_peer(&peer, msg, std::time::Duration::from_secs(10), Box::new(move |this, answer, cx| {
+            let machine = crate::connect::peer_name(&from).unwrap_or_else(|| "the other machine".into());
+            let tail = bg_tail_answer(answer, &machine);
+            // One missed answer doesn't wipe the output already shown.
+            if tail.is_err() && this.connect.bg_tails.get(&key).is_some_and(Result::is_ok) {
+                return;
+            }
+            this.connect.bg_tails.insert(key, tail);
+            cx.notify();
+        }), cx);
+    }
+
+    /// A background item's output as its row shows it here, and its log's path, for a machine
+    /// that mirrors this pane (`bg.tail`); None when it isn't running.
+    pub(super) fn bg_output_of(&self, pane_id: &str, id: &str, cx: &App) -> Option<(String, Option<String>)> {
+        let item = self.running_bg_items(pane_id, cx).into_iter().find(|t| t.id == id)?;
+        let tail = item.output_lines().join("\n");
+        // Only a log on this disk: one on a third machine can't be opened through this one.
+        Some((tail, item.log_file.filter(|_| item.host.is_none())))
     }
 
     /// Stops a running subagent (`winfer code` task) or background shell (MCP `bg` task) of a pane.
@@ -2173,19 +2226,19 @@ impl Root {
     /// task, "Show in chat".
     fn render_bg_output(&self, pane_id: &str, item: &HeaderBgItem, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> Div {
         use crate::ui::kit::{self, Look, Size};
-        let mut lines = item.log_lines(BG_OUTPUT_LINES);
-        if lines.is_empty() {
-            lines = item.recent_lines.iter().rev().take(BG_OUTPUT_LINES).rev().cloned().collect();
-        }
+        let lines = item.output_lines();
         // No height cap: the tail is already short, and in a capped flex column the clipped lines
         // shrink below their text height. The popover's list scrolls instead.
         let mut out = div().flex().flex_col().rounded_lg().bg(c.app).border_1().border_color(c.border).px_2p5().py_2()
             .font_family(mono).text_size(px(11.0)).line_height(px(16.0)).text_color(c.muted);
         if lines.is_empty() {
-            let empty = match &item.host {
-                // Only the other machine's chat process can be asked for a log.
-                Some(peer) if item.agent.is_none() && !item.from_code => format!("Output is only on {}", crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into())),
-                Some(_) if item.log_file.is_some() && item.host_tail.is_none() => "Loading…".into(),
+            let empty = match (&item.remote, &item.host) {
+                (Some((peer, there)), _) => match self.connect.bg_tails.get(&(peer.clone(), there.clone(), item.id.clone())) {
+                    None => "Loading…".into(),
+                    Some(Err(why)) => why.clone(),
+                    Some(Ok(_)) => "No output yet".into(),
+                },
+                (None, Some(_)) if item.log_file.is_some() && item.host_tail.is_none() => "Loading…".into(),
                 _ => "No output yet".into(),
             };
             out = out.child(div().text_color(c.subtle).child(empty));
@@ -2418,7 +2471,7 @@ fn bg_live_dot(color: Hsla, id: SharedString) -> impl IntoElement {
 mod tests {
     use super::super::home::TaskMode;
     use super::{
-        HeaderArchiveKind, HeaderCloseKind, archive_thread_confirm_detail, bg_log_tail, close_thread_confirm_detail, cost_breakdown, pane_header_cursor, strip_ansi,
+        HeaderArchiveKind, HeaderCloseKind, archive_thread_confirm_detail, bg_log_tail, bg_tail_answer, close_thread_confirm_detail, cost_breakdown, pane_header_cursor, strip_ansi,
         tail_lines, thread_header_capabilities,
     };
 
@@ -2506,6 +2559,15 @@ mod tests {
         assert_eq!(tail_lines(log, 10).first().map(String::as_str), Some("start"));
         assert!(tail_lines("", 5).is_empty());
         assert_eq!(strip_ansi("\u{1b}[1;31merror\u{1b}[0m: \u{1b}[2Kdone"), "error: done");
+    }
+
+    #[test]
+    fn another_machines_output_or_why_there_is_none() {
+        let ok = serde_json::json!({ "t": "ack", "ok": true, "tail": "a\nb", "log": "/w/w1.log" });
+        assert_eq!(bg_tail_answer(Ok(ok), "Studio"), Ok(("a\nb".to_string(), Some("/w/w1.log".to_string()))));
+        let gone = serde_json::json!({ "t": "ack", "ok": false, "error": "That task isn't running anymore." });
+        assert_eq!(bg_tail_answer(Ok(gone), "Studio"), Err("That task isn't running anymore.".to_string()));
+        assert_eq!(bg_tail_answer(Err("timeout".into()), "Studio"), Err("No answer from Studio. Its winfer may need an update.".to_string()));
     }
 
     #[test]

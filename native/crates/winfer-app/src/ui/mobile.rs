@@ -1375,6 +1375,14 @@ impl Root {
                     reply(json!({ "t": "ack", "ok": false, "error": "That task isn't running anymore." }));
                 }
             }
+            // A paired machine's popover shows the output of what runs here for this pane.
+            "bg.tail" => {
+                let id = req["taskId"].as_str().unwrap_or_default();
+                reply(match self.bg_output_of(&pane.id, id, cx) {
+                    Some((tail, log)) => json!({ "t": "ack", "ok": true, "tail": tail, "log": log }),
+                    None => json!({ "t": "ack", "ok": false, "error": "That task isn't running anymore." }),
+                });
+            }
             other => reply(json!({ "t": "error", "error": format!("unknown request {other}") })),
         }
     }

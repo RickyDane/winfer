@@ -183,6 +183,8 @@ Settings → Connect → Relay URL to `http://127.0.0.1:8799` on both. `WINFER_C
 - [ ] Click a remote shell: it opens as a tile "… · <machine>"; typing works; the other machine's tile says "Viewed on
   <name> · Take back"; Take back → this tile says "Sized by <name> · Fit here"; typing takes the size back.
 - [ ] Click a remote WinferCode chat: the chat UI shows its transcript; sending a message runs it on the other machine.
+- [ ] Have an agent on the other machine start a watcher and a background shell, then open the background chip on its tile
+  here and expand each row: the output appears and keeps updating, and "Open log" shows the whole log.
 - [ ] Quit and reopen: remote tiles come back and re-attach. Quit the other machine: tiles say "offline · reconnecting…".
 - [ ] A remote agent finishing while you're away from it: native notification "<title> · finished on <machine>"; none
   while you were active on that machine in the last 2 minutes.
