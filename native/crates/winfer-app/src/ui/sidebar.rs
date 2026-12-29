@@ -661,7 +661,7 @@ pub(super) fn pr_look(pr: &super::pull_requests::Pr, c: Colors) -> (AnyElement, 
 
 /// "#123" top right on a row (mockup `.r1 .prl`): no frame, its colour shows how it stands; opens it
 /// in the browser panel.
-fn pr_chip(row: &str, pr: super::pull_requests::Pr, c: Colors, mono: SharedString, cx: &mut Context<Root>) -> Stateful<Div> {
+fn pr_chip(row: &str, thread: ThreadKind, pr: super::pull_requests::Pr, c: Colors, mono: SharedString, cx: &mut Context<Root>) -> Stateful<Div> {
     let (icon, color, tip) = pr_look(&pr, c);
     let draft = pr.state == super::pull_requests::PrState::Draft;
     let url = pr.url;
@@ -683,7 +683,7 @@ fn pr_chip(row: &str, pr: super::pull_requests::Pr, c: Colors, mono: SharedStrin
         .on_click(cx.listener(move |this, _, window, cx| {
             // The link, not the row.
             cx.stop_propagation();
-            this.execute(Command::BrowserOpen { url: url.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx);
+            this.browse_from_thread(&thread, url.clone(), crate::ui::browser::OpenMode::ReuseSite, window, cx);
         }))
         .child(icon)
         .child(format!("#{}", pr.number))
@@ -1670,7 +1670,7 @@ impl Root {
                 .items_center()
                 .justify_center()
                 .children(slots.mark.as_deref().map(|m| crate::ui::code_pickers::mark(c, m, f32::from(ICON_SM), 1.0)));
-            let pr_chip = pr.map(|pr| pr_chip(item.id.as_str(), pr, c, mono.clone(), cx));
+            let pr_chip = pr.map(|pr| pr_chip(item.id.as_str(), item.kind.clone(), pr, c, mono.clone(), cx));
             let time = slots.time.map(|t| div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(t));
             let status = compact_status_icon(item, slots.status, c);
             return row
@@ -1683,7 +1683,7 @@ impl Root {
                 .into_any_element();
         }
 
-        let pr_chip = pr.map(|pr| pr_chip(item.id.as_str(), pr, c, mono.clone(), cx));
+        let pr_chip = pr.map(|pr| pr_chip(item.id.as_str(), item.kind.clone(), pr, c, mono.clone(), cx));
         if show_workspace {
             row = row
                 .child(

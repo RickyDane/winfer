@@ -1646,9 +1646,63 @@ impl Root {
         }
     }
 
+    /// Opens a link of a pane in the browser of the machine the pane runs on, whichever machine's
+    /// tab the panel shows.
+    pub(super) fn browse_from_pane(&mut self, pane_id: &str, url: String, mode: crate::ui::browser::OpenMode, window: &mut Window, cx: &mut Context<Self>) {
+        let remote = {
+            let s = self.state.read(cx);
+            s.pane(pane_id).and_then(|p| {
+                let r = p.remote.clone()?;
+                let workspace = s.workspaces.iter().find(|w| w.id == p.workspace_id).and_then(|w| w.remote.as_ref()).filter(|w| w.peer == r.peer).map(|w| w.workspace.clone());
+                Some((r.peer, Some(r.pane), workspace))
+            })
+        };
+        match remote {
+            Some((peer, pane, workspace)) => self.browse_on(&peer, pane.as_deref(), workspace.as_deref(), url, mode, cx),
+            None => self.execute(Command::BrowserOpen { url, mode }, window, cx),
+        }
+    }
+
+    /// `browse_from_pane` for a thread's row in the sidebar, which may have no pane open here.
+    pub(super) fn browse_from_thread(&mut self, thread: &threads::ThreadKind, url: String, mode: crate::ui::browser::OpenMode, window: &mut Window, cx: &mut Context<Self>) {
+        match thread {
+            threads::ThreadKind::Pane { pane_id, .. } => self.browse_from_pane(pane_id, url, mode, window, cx),
+            threads::ThreadKind::Task { task_id, .. } => {
+                let remote = self.task(task_id).and_then(|t| Some((t.machine.clone()?, t.remote_pane.clone())));
+                match remote {
+                    Some((peer, pane)) => self.browse_on(&peer, pane.as_deref(), None, url, mode, cx),
+                    None => self.execute(Command::BrowserOpen { url, mode }, window, cx),
+                }
+            }
+        }
+    }
+
+    /// Opens `url` in a paired machine's browser, saying so when that fails: it must not land on
+    /// this machine instead, where a `localhost` is another one.
+    fn browse_on(&mut self, peer: &str, pane: Option<&str>, workspace: Option<&str>, url: String, mode: crate::ui::browser::OpenMode, cx: &mut Context<Self>) {
+        let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+        let there = match self.connect.mirrors.get(peer) {
+            Some(m) => m.link_workspace(pane, workspace),
+            None => workspace.map(str::to_string),
+        };
+        let Some(there) = there else {
+            self.toast(format!("Couldn't open the link: {machine} isn't connected"), cx);
+            return;
+        };
+        self.reveal_browser(cx);
+        let id = winfer_core::connect_browser::remote_id(peer, &there);
+        let opened = self.browser.update(cx, |b, cx| b.open_url(url, mode, Some(id), cx));
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = opened.await {
+                let _ = this.update(cx, |this, cx| this.toast(format!("Couldn't open the link on {machine}: {e}"), cx));
+            }
+        })
+        .detach();
+    }
+
     fn open_link(&mut self, pane_id: String, link: terminal::Link, editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         match link {
-            terminal::Link::Web(url) => self.execute(Command::BrowserOpen { url, mode: crate::ui::browser::OpenMode::ReuseExact }, window, cx),
+            terminal::Link::Web(url) => self.browse_from_pane(&pane_id, url, crate::ui::browser::OpenMode::ReuseExact, window, cx),
             terminal::Link::File { path, line } => {
                 let (remote, cwd, roots) = {
                     let s = self.state.read(cx);

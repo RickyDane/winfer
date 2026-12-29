@@ -2,14 +2,17 @@
 //! screencast (port of `src/features/browser/BrowserPanel.tsx` and `BrowserView.tsx`).
 
 mod agent;
+mod bookmarks;
 mod context_menu;
 mod cursor;
 mod dialogs;
 pub mod find;
 mod ime;
+mod more_menu;
 pub mod native;
 #[cfg(windows)]
 pub mod overlay;
+mod pins;
 mod selection;
 pub mod shortcuts;
 pub mod zoom;
@@ -80,10 +83,6 @@ pub struct ConsoleEntry {
     pub source: Option<String>,
 }
 
-/// Panel widths (px) below which the zoom control drops its percentage, and below which it goes.
-const ZOOM_LABEL_MIN: f32 = 440.0;
-const ZOOM_HIDE_BELOW: f32 = 340.0;
-
 /// A page edge being dragged to size the page.
 #[derive(Clone, Copy)]
 struct SizeDrag {
@@ -132,6 +131,12 @@ fn favicon_image(data_url: &str, dark: bool) -> Option<Arc<Image>> {
     let mut png = std::io::Cursor::new(Vec::new());
     rgba.write_to(&mut png, image::ImageFormat::Png).ok()?;
     Some(Arc::new(Image::from_bytes(ImageFormat::Png, png.into_inner())))
+}
+
+/// Pinned tabs first, in the order they were pinned, then the others as the browser listed them.
+fn order_tabs(tabs: &mut [Tab], pinned: &[String], listed: &[String]) {
+    let place = |ids: &[String], id: &str| ids.iter().position(|i| i == id).unwrap_or(usize::MAX);
+    tabs.sort_by_key(|t| (place(pinned, &t.id), place(listed, &t.id)));
 }
 
 fn tab_label(tab: &Tab) -> String {
@@ -1138,6 +1143,12 @@ fn browsers_of(s: &AppState) -> (Vec<(String, String)>, Option<String>) {
     (s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect(), front)
 }
 
+/// Where a page opens that no workspace was named for: the shown browser if it's this machine's,
+/// else the workspace in front.
+fn own_workspace(shown: Option<&str>, front: Option<String>) -> Option<String> {
+    shown.filter(|id| !ops::is_remote(id)).map(str::to_string).or(front)
+}
+
 /// Resolves which workspace's browser tab the panel displays:
 /// - In `View::Workspace` (`!show_all`), always limited to the active workspace.
 /// - In Overview and other views (`show_all`), keeps `current` while that workspace still exists
@@ -1292,7 +1303,7 @@ pub struct BrowserPanel {
     /// physical mouse-up mustn't send a duplicate `mouseReleased`.
     swallowed: bool,
     /// The panel is to have GPUI's focus, from the next frame on: its page took the keyboard by
-    /// itself, or picking started, which Escape ends.
+    /// itself, or picking started or the "⋯" menu opened, which Escape ends.
     wants_focus: bool,
     /// Keys the option list took the press of; their releases aren't the page's.
     menu_keys: HashSet<String>,
@@ -1301,6 +1312,15 @@ pub struct BrowserPanel {
     /// Console and network entries per tab id.
     console: HashMap<String, Vec<ConsoleEntry>>,
     console_open: bool,
+    /// The list of bookmarks shows under the toolbar.
+    bookmarks_open: bool,
+    /// The toolbar's "⋯" menu is open, and where its button was last painted.
+    more_open: bool,
+    tab_menu: Option<more_menu::TabMenu>,
+    pins: pins::Pins,
+    /// Each browser's tab ids as it listed them last, where an unpinned tab goes back to.
+    listed_tabs: HashMap<String, Vec<String>>,
+    more_button: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     picking: bool,
     /// The element under the pointer while picking, with its tab id.
     pick_box: Option<(String, PickHover)>,
@@ -1460,6 +1480,12 @@ impl BrowserPanel {
             attach_count: 0,
             console: HashMap::new(),
             console_open: false,
+            bookmarks_open: false,
+            more_open: false,
+            tab_menu: None,
+            pins: Default::default(),
+            listed_tabs: HashMap::new(),
+            more_button: Default::default(),
             picking: false,
             pick_box: None,
             pick_next: None,
@@ -1733,7 +1759,7 @@ impl BrowserPanel {
         }
     }
 
-    fn set_tabs(&mut self, workspace: String, tabs: Vec<Tab>, cx: &mut Context<Self>) {
+    fn set_tabs(&mut self, workspace: String, mut tabs: Vec<Tab>, cx: &mut Context<Self>) {
         for gone in self.tabs.get(&workspace).into_iter().flatten().filter(|old| !tabs.iter().any(|t| t.id == old.id)) {
             self.page_sizes.remove(&gone.id);
             self.page_zooms.remove(&gone.id);
@@ -1754,6 +1780,10 @@ impl BrowserPanel {
             }
         }
         let had_tabs = self.tabs.get(&workspace).is_some_and(|t| !t.is_empty());
+        let listed: Vec<String> = tabs.iter().map(|t| t.id.clone()).collect();
+        self.pins_seen(&workspace, &tabs, cx);
+        order_tabs(&mut tabs, &self.pins.ids(), &listed);
+        self.listed_tabs.insert(workspace.clone(), listed);
         self.tabs.insert(workspace.clone(), tabs);
         self.show_coming_tab();
         if self.tabs.get(&workspace).is_some_and(|t| !t.is_empty()) {
@@ -2701,6 +2731,7 @@ impl BrowserPanel {
             NavAction::HardReload => self.reload(true, cx),
             NavAction::Stop => self.stop_loading(),
             NavAction::FocusAddress => self.focus_address(window, cx),
+            NavAction::Bookmark => self.toggle_bookmark(cx),
         }
     }
 
@@ -2861,6 +2892,13 @@ impl BrowserPanel {
         }
         if self.select_menu.is_some() {
             self.menu_key(&event.keystroke.key, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if (self.more_open || self.tab_menu.is_some()) && event.keystroke.key == "escape" {
+            self.close_menus();
+            self.menu_keys.insert("escape".into());
+            cx.notify();
             cx.stop_propagation();
             return;
         }
@@ -3229,14 +3267,23 @@ impl BrowserPanel {
 
     /// Opens `url` in the browser panel according to `mode`: taking over a tab on the same site,
     /// focusing an existing tab already showing the exact same page, or opening a new tab.
-    /// Resolves to the (label, url) of a tab it took over, if any.
+    /// Resolves to the (label, url) of a tab it took over, if any. Without a `workspace` it opens on
+    /// this machine, also while the panel shows another one's tab.
     pub fn open_url(&mut self, input: String, mode: OpenMode, workspace: Option<String>, cx: &mut Context<Self>) -> Task<Result<Option<(String, String)>, String>> {
-        let Some(workspace) = workspace.or_else(|| self.workspace.clone()).or_else(|| self.state.read(cx).active().map(|w| w.id.clone())) else {
+        let Some(workspace) = workspace.or_else(|| own_workspace(self.workspace.as_deref(), browsers_of(self.state.read(cx)).1)) else {
             return Task::ready(Err("No workspace is open.".to_string()));
         };
+        if let Some(peer) = remote_peer(&workspace).map(str::to_string) {
+            self.remote_names.entry(workspace.clone()).or_insert_with(|| crate::connect::peer_name(&peer).unwrap_or_else(|| "Another machine".into()));
+            // Its tabs show here even where the workspace in front has no tile of that machine.
+            self.shown_server = Some(peer);
+        }
         let url = normalize_url(&input);
         cx.spawn(async move |this, cx| {
-            let needs_open = this.update(cx, |this, _| !this.tabs.contains_key(&workspace)).map_err(|e| e.to_string())?;
+            // Another machine's is listed without tabs while it isn't running.
+            let needs_open = this
+                .update(cx, |this, _| this.tabs.get(&workspace).is_none_or(|t| t.is_empty() && ops::is_remote(&workspace)))
+                .map_err(|e| e.to_string())?;
             if needs_open {
                 let target = workspace.clone();
                 let tabs = tauri::async_runtime::spawn(async move {
@@ -3251,7 +3298,11 @@ impl BrowserPanel {
             let w = workspace.clone();
             let plan = this
                 .update(cx, |this, _| {
-                    let tabs = this.tabs.get(&w).cloned().unwrap_or_default();
+                    let mut tabs = this.tabs.get(&w).cloned().unwrap_or_default();
+                    if mode == OpenMode::ReuseSite {
+                        // A pinned tab keeps its page.
+                        tabs.retain(|t| !this.pins.contains(&t.id));
+                    }
                     let current = this.active_tab.get(&w).map(String::as_str);
                     plan_open_tab(&tabs, current, &u, mode)
                 })
@@ -3282,7 +3333,9 @@ impl BrowserPanel {
             let w = workspace.clone();
             this.update(cx, |this, cx| {
                 this.active_tab.insert(w.clone(), id);
-                if this.state.read(cx).view() != View::Workspace {
+                let s = this.state.read(cx);
+                // In front of another machine's tab too, unless it's for a workspace that isn't open.
+                if s.view() != View::Workspace || ops::is_remote(&w) || s.active_workspace_id == w {
                     this.workspace = Some(w);
                 }
                 cx.notify();
@@ -3435,6 +3488,7 @@ impl BrowserPanel {
     }
 
     fn close_tab(&mut self, workspace: String, tab: String) {
+        self.pins.closing(&tab);
         if let Some(url) = self
             .tabs
             .get(&workspace)
@@ -3485,19 +3539,26 @@ impl BrowserPanel {
                 }
             }
         }
-        let multi = groups.len() > 1;
+        // This machine's workspaces are named when several show; another machine's tabs carry its
+        // badge instead.
+        let label_local = groups.iter().filter(|(id, ..)| !ops::is_remote(id)).count() > 1;
         let shown_workspace = self.workspace.clone();
         let active_bg = c.raised; // same surface as the toolbar below, so the tab joins it
         for (group_index, (workspace, workspace_name, tabs)) in groups.into_iter().enumerate() {
-            if multi && group_index > 0 {
+            // The machine's name for its icon (the workspace's could say something else).
+            let machine = remote_peer(&workspace).map(|peer| (crate::connect::peer_name(peer).unwrap_or_else(|| workspace_name.clone()), is_server(peer)));
+            if group_index > 0 {
                 previous_active = None;
-                strip = strip.child(div().mx(SP_2).mb(px(9.0)).h(px(14.0)).w(px(1.0)).flex_shrink_0().bg(c.border_strong));
+                strip = strip.child(if machine.is_some() {
+                    div().w(SP_6).flex_shrink_0()
+                } else {
+                    div().mx(SP_2).mb(px(9.0)).h(px(14.0)).w(px(1.0)).flex_shrink_0().bg(c.border_strong)
+                });
             }
-            // On its own, another machine's still says whose it is.
-            if (multi || ops::is_remote(&workspace)) && !workspace_name.is_empty() {
+            if label_local && machine.is_none() && !workspace_name.is_empty() {
                 strip = strip.child(
                     div()
-                        .max_w(px(if ops::is_remote(&workspace) { 160.0 } else { 96.0 }))
+                        .max_w(px(96.0))
                         .flex_shrink_0()
                         .truncate()
                         .px_0p5()
@@ -3505,7 +3566,7 @@ impl BrowserPanel {
                         .text_size(px(10.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c.subtle)
-                        .child(workspace_name),
+                        .child(workspace_name.clone()),
                 );
             }
             let active = self.active_tab.get(&workspace).cloned();
@@ -3531,37 +3592,80 @@ impl BrowserPanel {
                 let (select, close, middle) = (tab.id.clone(), tab.id.clone(), tab.id.clone());
                 let (select_ws, close_ws, middle_ws) = (workspace.clone(), workspace.clone(), workspace.clone());
                 let group = SharedString::from(format!("tab-group-{}-{}", workspace, tab.id));
+                let icon = match &machine {
+                    // The machine's icon on the page's corner, cut out of the tab's surface.
+                    Some((name, server)) => div()
+                        .relative()
+                        .flex_shrink_0()
+                        .child(icon)
+                        .child(
+                            div().absolute().right(px(-6.0)).bottom(px(-5.0)).p(px(1.0)).rounded(px(3.0))
+                                .bg(if is_active { active_bg } else { c.app })
+                                .when(!is_active, |d| d.group_hover(group.clone(), move |d| d.bg(c.hover)))
+                                .child(crate::ui::root::machines::machine_icon(None, name, *server).size(px(9.0)).text_color(c.fg)),
+                        )
+                        .into_any_element(),
+                    None => icon,
+                };
+                let pinned = self.pins.contains(&tab.id);
+                // What a tab doesn't say itself: whose it is, and a pinned one's title.
+                let tab_tip = match (pinned, machine.is_some()) {
+                    (true, true) => Some(format!("{} · {workspace_name}", tab_label(&tab))),
+                    (true, false) => Some(tab_label(&tab)),
+                    (false, true) => Some(workspace_name.clone()),
+                    (false, false) => None,
+                }
+                .map(SharedString::from);
+                let (menu, menu_ws) = (tab.id.clone(), workspace.clone());
                 strip = strip.child(
-                    div().id(SharedString::from(format!("tab-{}-{}", workspace, tab.id))).group(group.clone()).relative().flex().items_center().gap(SP_4).min_w_0().flex_basis(px(200.0)).max_w(px(200.0)).flex_shrink(1.0)
-                        .h(px(32.0)).pl(SP_6).pr(SP_4).rounded_tl(R_MD).rounded_tr(R_MD).text_size(T_SM).cursor_pointer()
+                    div().id(SharedString::from(format!("tab-{}-{}", workspace, tab.id))).group(group.clone()).relative().flex().items_center()
+                        .map(|d| if pinned { d.w(px(38.0)).flex_shrink_0().justify_center() } else { d.gap(SP_4).min_w_0().flex_basis(px(200.0)).max_w(px(200.0)).flex_shrink(1.0).pl(SP_6).pr(SP_4) })
+                        .h(px(32.0)).rounded_tl(R_MD).rounded_tr(R_MD).text_size(T_SM).cursor_pointer()
                         .when(is_active, |d| d.bg(active_bg).text_color(c.fg))
                         .when(!is_active, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                         .when(separator, |d| d.child(div().absolute().left_0().top(px(9.0)).bottom(px(9.0)).w(px(1.0)).bg(c.border_strong)))
                         .when(is_active, |d| d.child(tab_foot(active_bg, true)).child(tab_foot(active_bg, false)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        // Not over the tab's menu.
+                        .when_some(tab_tip.filter(|_| self.tab_menu.is_none()), |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+                        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                            // The menu's.
+                            if e.is_right_click() {
+                                return;
+                            }
                             this.workspace = Some(select_ws.clone());
                             this.active_tab.insert(select_ws.clone(), select.clone());
                             cx.notify();
                         }))
-                        // Middle click closes, like any browser.
+                        // Middle click closes, like any browser; not a pinned one, by accident.
                         .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.close_tab(middle_ws.clone(), middle.clone());
+                            if !pinned {
+                                this.close_tab(middle_ws.clone(), middle.clone());
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_tab_menu(menu_ws.clone(), menu.clone(), e.position, cx);
                         }))
                         .child(icon)
-                        .child(div().flex_1().min_w_0().truncate().child(tab_label(&tab)))
-                        .when(agent, |d| d.child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(Hsla { a: 0.16, ..c.accent })
+                        // An agent at work in a pinned tab: a dot, for want of room.
+                        .when(pinned && agent, |d| d.child(div().absolute().top(px(5.0)).right(px(6.0)).size(px(6.0)).rounded_full().bg(c.accent)))
+                        .when(!pinned, |d| d.child(div().flex_1().min_w_0().truncate().child(tab_label(&tab))))
+                        .when(agent && !pinned, |d| d.child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(Hsla { a: 0.16, ..c.accent })
                             .child(Icon::new(IconName::Bot).size(px(10.0)).text_color(c.accent))))
-                        .child(
+                        .when(!pinned, |d| d.child(
                             div().id(SharedString::from(format!("tab-close-{}-{}", workspace, tab.id))).size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded_sm().cursor_pointer()
                                 .when(!is_active, |d| d.invisible().group_hover(group.clone(), |d| d.visible()))
                                 .hover(move |d| d.bg(c.active))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                                    if e.is_right_click() {
+                                        return;
+                                    }
                                     cx.stop_propagation();
                                     this.close_tab(close_ws.clone(), close.clone());
                                 }))
                                 .child(Icon::new(IconName::X).size(px(11.0)).text_color(c.subtle)),
-                        ),
+                        )),
                 );
             }
         }
@@ -3574,8 +3678,8 @@ impl BrowserPanel {
         )
     }
 
-    /// Back, forward, reload; one rounded address field (connection, URL, certificates); the
-    /// picker, the console with its error count, and the device toggle.
+    /// Back, forward, reload; one rounded address field (connection, URL, bookmark star); the
+    /// picker, and the "⋯" menu (`more_menu.rs`) with the console's error count.
     fn render_toolbar(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = move |id: &'static str, icon: IconName, on: bool| {
             div().id(id).relative().size(H_BTN).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
@@ -3584,10 +3688,7 @@ impl BrowserPanel {
         };
         let tip = |text: &'static str| move |window: &mut Window, cx: &mut App| Tooltip::new(text).build(window, cx);
         let mobile = self.is_mobile();
-        let certs_off = self.workspace.as_ref().is_some_and(|w| self.invalid_certs.contains(w));
-        let sized = self.active().is_some_and(|(_, t)| self.sizes.contains_key(&t.id));
-        let zoomable = !mobile && self.zoom_origin().is_some() && f32::from(self.panel_bounds.size.width) >= ZOOM_HIDE_BELOW;
-        let errors = self.active().map_or(0, |(_, t)| self.console.get(&t.id).map_or(0, |l| l.iter().filter(|e| e.level == "error").count()));
+        let errors = self.console_errors();
         let active_tab = self.active().map(|(_, t)| t);
         let loading = active_tab.is_some_and(|t| t.loading);
         let can_back = active_tab.and_then(|t| t.can_go_back).unwrap_or(true);
@@ -3620,17 +3721,24 @@ impl BrowserPanel {
                     .child(Input::new(&self.address).appearance(false).small()),
             )
             .children(active_tab.and_then(|t| self.agents.chip(&t.id, self.panel_bounds.size.width, c)))
-            .child(
-                div().id("tls").flex_shrink_0().rounded_full().px_1p5().py_0p5().text_size(px(10.0)).cursor_pointer()
-                    .text_color(if certs_off { c.danger } else { c.subtle }).when(certs_off, |d| d.bg(Hsla { a: 0.14, ..c.danger }))
-                    .hover(move |d| d.bg(c.active))
-                    .tooltip(tip("Allow invalid HTTPS certificates…"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cert_prompt = !this.cert_prompt;
-                        cx.notify();
-                    }))
-                    .child("TLS"),
-            );
+            .when_some(self.bookmarked(cx), |d, saved| {
+                d.child(
+                    div().id("bookmark-page").size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().cursor_pointer()
+                        .text_color(c.subtle).hover(move |d| d.bg(c.active).text_color(c.fg))
+                        .tooltip(tip(match (saved, MAC) {
+                            (true, true) => "Remove bookmark (⌘D)",
+                            (true, false) => "Remove bookmark (Ctrl+D)",
+                            (false, true) => "Bookmark this page (⌘D)",
+                            (false, false) => "Bookmark this page (Ctrl+D)",
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_bookmark(cx)))
+                        .child(if saved {
+                            svg().path("solid/star.svg").size(px(12.0)).text_color(c.accent).into_any_element()
+                        } else {
+                            Icon::new(IconName::Star).size(px(12.0)).into_any_element()
+                        }),
+                )
+            });
         div()
             .flex()
             .items_center()
@@ -3674,26 +3782,25 @@ impl BrowserPanel {
             )
             .child(omni)
             .child(button("pick", IconName::MousePointer2, self.picking).tooltip(tip("Pick an element and send it to the agent")).on_click(cx.listener(|this, _, _, cx| this.toggle_pick(cx))))
-            .child(button("console", IconName::Code, self.console_open).tooltip(tip("Console and network errors")).on_click(cx.listener(|this, _, _, cx| {
-                this.console_open = !this.console_open;
-                cx.notify();
-            }))
-            .when(errors > 0, |d| d.child(div().absolute().top(px(1.0)).right(px(0.0)).min_w(px(14.0)).h(px(14.0)).px(px(3.0)).flex().items_center().justify_center().rounded_full().bg(c.danger)
-                .text_size(px(9.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui_kit::white()).child(errors.min(99).to_string()))))
-            .when(sized || mobile, |d| d.child(button("fit", IconName::Proportions, false).tooltip(tip(if mobile { "Back to the phone size" } else { "Fit the page to the panel" })).on_click(cx.listener(|this, _, _, cx| this.fit_page(cx)))))
-            .child(button("device", if mobile { IconName::Smartphone } else { IconName::Monitor }, mobile).tooltip(tip(if mobile { "Desktop view" } else { "Mobile view" })).on_click(cx.listener(move |this, _, _, cx| this.set_device(!mobile, cx))))
-            .child(button("undock", if self.undocked { IconName::PanelRight } else { IconName::AppWindow }, false)
-                .tooltip(tip(if self.undocked { "Dock the browser back into the side panel" } else { "Undock the browser into its own window" }))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleWindow))))
-            .when(zoomable, |d| d.child(self.render_zoom(c, cx)))
+            // While it's on, a way back that doesn't need the menu.
+            .when(mobile, |d| d.child(button("device", IconName::Smartphone, true).tooltip(tip("Desktop view")).on_click(cx.listener(|this, _, _, cx| this.set_device(false, cx)))))
+            .child(button("more", IconName::Ellipsis, self.more_open).when(!self.more_open, |d| d.tooltip(tip("More"))).on_click(cx.listener(|this, _, _, cx| this.toggle_more_menu(cx)))
+                .child({
+                    let place = self.more_button.clone();
+                    canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {}).absolute().size_full()
+                })
+                .when(errors > 0, |d| d.child(div().absolute().top(px(1.0)).right(px(0.0)).min_w(px(14.0)).h(px(14.0)).px(px(3.0)).flex().items_center().justify_center().rounded_full().bg(c.danger)
+                    .text_size(px(9.5)).font_weight(FontWeight::SEMIBOLD).text_color(gpui_kit::white()).child(errors.min(99).to_string()))))
     }
 
-    /// "− 100% +" at the toolbar's right end: icon buttons and the percentage, which resets on
-    /// click. Narrow panels keep just the two buttons (the address field needs the room), very
-    /// narrow ones drop the whole control (⌘+ ⌘− ⌘0 still work).
+    /// How many errors the shown page logged.
+    fn console_errors(&self) -> usize {
+        self.active().and_then(|(_, t)| self.console.get(&t.id)).map_or(0, |l| l.iter().filter(|e| e.level == "error").count())
+    }
+
+    /// "− 100% +" in the "⋯" menu: icon buttons and the percentage, which resets on click.
     fn render_zoom(&self, c: Colors, cx: &mut Context<Self>) -> Div {
         let zoom = self.zoom(cx);
-        let width = f32::from(self.panel_bounds.size.width);
         let tip = |text: &'static str| move |window: &mut Window, cx: &mut App| Tooltip::new(text).build(window, cx);
         let step = |id: &'static str, icon: IconName, action: zoom::ZoomAction, label: &'static str, cx: &mut Context<Self>| {
             let on = zoom::can_step(zoom, action);
@@ -3706,17 +3813,16 @@ impl BrowserPanel {
                 .on_click(cx.listener(move |this, _, _, cx| this.zoom_page(action, cx)))
                 .child(Icon::new(icon).size(ICON_XS))
         };
-        let label = width >= ZOOM_LABEL_MIN;
         div().flex().items_center().flex_shrink_0()
             .child(step("zoom-out", IconName::Minus, zoom::ZoomAction::Out, "Zoom out (⌘−)", cx))
-            .when(label, |d| d.child(
+            .child(
                 div().id("zoom").h(H_BTN_SM).min_w(px(38.0)).px(SP_2).flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
                     .text_size(T_XS).text_color(if zoom == 1.0 { c.muted } else { c.accent })
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
                     .tooltip(tip("Reset zoom (⌘0)"))
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_page(zoom::ZoomAction::Reset, cx)))
                     .child(format!("{}%", zoom::percent(zoom))),
-            ))
+            )
             .child(step("zoom-in", IconName::Plus, zoom::ZoomAction::In, "Zoom in (⌘+)", cx))
     }
 
@@ -3996,6 +4102,12 @@ impl Render for BrowserPanel {
         }
         let select_menu = self.render_select_menu(rect, c, cx);
         let context_menu = self.render_context_menu(c, window, cx);
+        let more_menu = self.render_more_menu(c, window, cx);
+        if self.tab_menu.as_ref().is_some_and(|m| !self.tabs.get(&m.workspace).is_some_and(|tabs| tabs.iter().any(|t| t.id == m.tab))) {
+            self.tab_menu = None;
+        }
+        let tab_menu = self.render_tab_menu(c, window, cx);
+        let menu_open = self.more_open || self.tab_menu.is_some();
         let dialog = self.render_dialog(c, window, cx);
         let find_bar = self.render_find(c, cx);
         #[cfg(windows)]
@@ -4010,6 +4122,9 @@ impl Render for BrowserPanel {
         let accent = c.accent;
         let dark = theme::theme_by_id(&theme_id).mode != "light";
         let console = if self.console_open { self.render_console(c, cx) } else { None };
+        let bookmarks = self.bookmark_rows(dark, cx);
+        let bookmark_bar = self.render_bookmark_bar(&bookmarks, c, cx);
+        let bookmark_list = self.bookmarks_open.then(|| self.render_bookmark_list(&bookmarks, c, cx));
         let notice = self.notice.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(4)).map(|(t, _)| t.clone());
         let picking = self.picking;
         let undocked = self.undocked;
@@ -4257,7 +4372,7 @@ impl Render for BrowserPanel {
                         move |bounds, page, window, cx| {
                             if native {
                                 let Some((tab, hitbox)) = page else { return };
-                                let keys = input_focus.is_focused(window) && !picking && !asks;
+                                let keys = input_focus.is_focused(window) && !picking && !asks && !menu_open;
                                 native::paint_still(window, page_rect(bounds, own), &hitbox);
                                 native::mouse(window, hitbox, picking || asks);
                                 native::keyboard(window, &tab, keys);
@@ -4330,6 +4445,10 @@ impl Render for BrowserPanel {
             }))
             .child(self.render_tabs(show_all, active_workspace.as_deref(), &workspaces, c, dark, cx))
             .child(self.render_toolbar(c, cx))
+            .children(more_menu)
+            .children(tab_menu)
+            .children(bookmark_bar)
+            .children(bookmark_list)
             .children(find_bar)
             .when(certs_off || self.cert_prompt, |d| d.child(
                 div().flex_shrink_0().px_3().py_2().flex().flex_wrap().items_center().gap_2().text_size(T_XS).text_color(c.danger).bg(Hsla { a: 0.1, ..c.danger })
@@ -4542,6 +4661,27 @@ mod tests {
         assert_eq!(resolve_shown_workspace(true, Some("ws-b"), Some("ws-a"), &ids, &tabs).as_deref(), Some("ws-b"));
         assert_eq!(resolve_shown_workspace(true, Some("ws-c"), Some("ws-a"), &ids, &tabs).as_deref(), Some("ws-a"));
         assert_eq!(resolve_shown_workspace(true, Some("ws-c"), Some("ws-c"), &ids, &tabs).as_deref(), Some("ws-a"));
+    }
+
+    #[test]
+    fn pinned_tabs_come_first_and_go_back_to_their_place() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let listed = ids(&["a", "b", "c", "d"]);
+        let mut tabs: Vec<Tab> = listed.iter().map(|id| Tab { id: id.clone(), ..Default::default() }).collect();
+        let order = |tabs: &[Tab]| tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        super::order_tabs(&mut tabs, &ids(&["d", "b"]), &listed);
+        assert_eq!(order(&tabs), ids(&["d", "b", "a", "c"]));
+        super::order_tabs(&mut tabs, &ids(&["b"]), &listed);
+        assert_eq!(order(&tabs), ids(&["b", "a", "c", "d"]));
+    }
+
+    #[test]
+    fn pages_open_on_this_machine_while_another_ones_tab_shows() {
+        let front = || Some("ws-a".to_string());
+        assert_eq!(super::own_workspace(Some("ws-b"), front()).as_deref(), Some("ws-b"));
+        assert_eq!(super::own_workspace(Some("peer|ws-x"), front()).as_deref(), Some("ws-a"));
+        assert_eq!(super::own_workspace(None, front()).as_deref(), Some("ws-a"));
+        assert_eq!(super::own_workspace(Some("peer|ws-x"), None), None);
     }
 
     #[test]

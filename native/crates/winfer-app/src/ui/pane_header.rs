@@ -1331,7 +1331,7 @@ impl Root {
             }
         };
 
-        let url_el = active_pane.and_then(|p| p.dev_url.clone()).map(|u| {
+        let url_el = active_pane.and_then(|p| Some((p.id.clone(), p.dev_url.clone()?))).map(|(pane, u)| {
             let open = u.clone();
             div()
                 .id(SharedString::from(format!("url-{id}")))
@@ -1354,7 +1354,7 @@ impl Root {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.execute(Command::BrowserOpen { url: open.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx);
+                    this.browse_from_pane(&pane, open.clone(), crate::ui::browser::OpenMode::ReuseSite, window, cx);
                 }))
                 .when(compact, |d| d.px_0().w(px(24.0)).justify_center())
                 .when(!compact, |d| d.child("Launch"))

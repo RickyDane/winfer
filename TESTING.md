@@ -80,7 +80,7 @@ Tick what works; note anything that doesn't (what you did, what you expected, wh
 
 ## 5. Browser
 - [ ] Address bar: `github.com` loads; clicking, scrolling and typing in the page work; back/forward/reload.
-- [ ] Phone icon toggles mobile view.
+- [ ] The browser's ⋯ menu: bookmarks, console (errors are counted on the ⋯ button), mobile view, zoom, invalid certificates, its own window. It shows over the page; Escape and a click beside it close it. In mobile view a phone icon in the toolbar goes back.
 - [ ] Run a dev server in a terminal (e.g. `npm run dev`): a `localhost:5173` chip appears in the pane header; clicking it opens the preview.
 - [ ] Crosshair (⌘⇧C): hover highlights elements; click → element details are pasted into the agent's prompt (not sent).
 - [ ] Console icon shows a red count when the page logs errors; "Send errors to agent" pastes them.
@@ -90,6 +90,8 @@ Tick what works; note anything that doesn't (what you did, what you expected, wh
 - [ ] macOS app bundle, pages as native views: scrolling has momentum, the cursor changes over links and text, right-click shows the page's menu, a `<select>` opens macOS's own list, and typing with an input method (Japanese, dead keys) works.
 - [ ] ⌘F, ⌘+, ⌘0, ⌘T, ⌘W and ⌘L work with the keyboard in the page; the command palette, menus and tooltips show over it.
 - [ ] A page's `confirm()` shows winfer's dialog; Enter and Escape answer it. "Choose File" opens macOS's picker.
+- [ ] Browser bookmarks: the star in the address field (or ⌘D / Ctrl+D) saves the page; ⋯ → Bookmarks lists them; pinning one there puts it in a bar under the toolbar. Click opens it in the tab, ⌘/Ctrl-click or middle click in a new one. All of it is still there after a restart.
+- [ ] Right-click a browser tab → Pin tab: it goes first, as its icon only (title on hover), without a close button; middle click doesn't close it and an agent opening a page of the same site doesn't take it over. ⌘1 / Ctrl+1 is the first pinned one. Unpin puts it back in its place. After a restart the pinned ones open again with the workspace's browser, on the page they showed last; ones that were unpinned or closed don't.
 - [ ] Undock the browser, resize it, dock it again: the page keeps its state. While the window is covered, an agent can still click and take screenshots.
 - [ ] Log in to a site, quit with ⌘Q, start again: still logged in. Activity Monitor shows no `winfer-browser-helper` left after quitting.
 - [ ] macOS app bundle: sign in to a Google account. If it asks for a passkey, Chromium's "Passkeys" window offers a QR code for the phone (macOS asks once for Bluetooth) and Cancel goes back to the page; quitting with that window open leaves no crash report.
@@ -196,10 +198,12 @@ Settings → Connect → Relay URL to `http://127.0.0.1:8799` on both. `WINFER_C
   branch and machine; "Close and remove worktree" deletes both there, "keep worktree" leaves them. A pane's "Close on that
   machine" offers the same; a machine on an older winfer offers only the plain close.
 - [ ] Browser tabs of the other desktop: open a page in its browser panel; here right-click the machine (or its
-  workspace) → "Show its browser" → the panel shows that tab under "‹machine› · ‹workspace›"; Overview lists its tabs too.
+  workspace) → "Show its browser" → the panel shows that tab with the machine's icon on its favicon ("‹machine› · ‹workspace›" on hover); Overview lists its tabs too.
   Click, type, go back, open and close a tab. The other machine's own panel keeps showing the page, at its size, all
   the while (narrow its window: the page here follows); with that panel closed the page fills this one (headless) or
   keeps its size (native). An agent there resizing the page: both show the new size. Quit the other: its tabs leave.
+  With a remote tab in front, click a link in a chat or terminal of this machine: it opens here. Click one in a tile (or
+  the PR number or dev server link) of a remote thread: it opens in that machine's browser, whichever tab was in front.
   Watch the same tab from two more machines, one at a smaller window or on the relay: the page on the machine it runs on
   doesn't flicker or change scale, and neither watching panel jumps between sizes.
   Dev aid: `WINFER_NATIVE_CONNECT_BROWSER=1`, and `WINFER_NATIVE_LAYER=browser` on the other.
@@ -262,7 +266,7 @@ Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it lin
   or git URL added there is selected at once (search cleared, keyboard back in the list) and the thread starts in it,
   also when that machine has another project of the same name. Esc closes only the folder dialog.
 - [ ] Browser on a server: open a tile of a server agent, have it use its browser tools (or open a page through
-  `$WINFER_CDP_URL`) → the browser panel shows the server's tab after the workspace's own (its name in the strip);
+  `$WINFER_CDP_URL`) → the browser panel shows the server's tab after the workspace's own (a server icon on its favicon, its name on hover);
   click and type in it, go back/forward, open and close a tab; stop the server → its tabs leave the panel. Restart
   the app with a server tile open → the tile still shows the server's pane (it must never start a local agent).
   Dev aid: `WINFER_NATIVE_BROWSER_INPUT_FILE=/tmp/x` (`click x y` / `type text` lines).
@@ -292,7 +296,7 @@ Build with `cargo build -p winferd` (Linux: in Docker, `rust:1-bookworm`; it lin
 - Unsigned build; no auto-update yet.
 - Windows: status hooks are unlikely to work yet.
 - Windows browser panel: an agent's `browser.newPage()` in the default context fails ("browserContextId is missing"), as on macOS; agents use contexts of their own.
-- Browser tabs aren't restored after restart; IME/composed input in the browser isn't supported.
+- Browser tabs aren't restored after restart (pinned ones are); IME/composed input in the browser isn't supported.
 - No undo for voice actions.
 
 ## Plugins

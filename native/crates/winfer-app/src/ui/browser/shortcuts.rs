@@ -26,6 +26,8 @@ pub enum NavAction {
     HardReload,
     Stop,
     FocusAddress,
+    /// Save the page as a bookmark, or remove it.
+    Bookmark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,15 +82,17 @@ pub fn tab_shortcut(key: &str, m: &Modifiers, mac: bool) -> Option<TabAction> {
 }
 
 /// Platform navigation and address-bar shortcuts:
-/// - macOS: ⌘R / ⌘⇧R (reload / hard reload), ⌘. (stop), ⌘[ / ⌘] (back / forward), ⌘L (address bar)
+/// - macOS: ⌘R / ⌘⇧R (reload / hard reload), ⌘. (stop), ⌘[ / ⌘] (back / forward), ⌘L (address bar),
+///   ⌘D (bookmark)
 /// - Win/Linux: Ctrl+R / F5 / Ctrl+Shift+R / Ctrl+F5 (reload / hard reload), Alt+Left / Alt+Right
-///   (back / forward), Ctrl+L / Alt+D / F6 (address bar)
+///   (back / forward), Ctrl+L / Alt+D / F6 (address bar), Ctrl+D (bookmark)
 pub fn nav_shortcut(key: &str, m: &Modifiers, mac: bool) -> Option<NavAction> {
     let k = key.to_ascii_lowercase();
     if primary_mod(m, mac) {
         match k.as_str() {
             "r" => return Some(if m.shift { NavAction::HardReload } else { NavAction::Reload }),
             "l" if !m.shift => return Some(NavAction::FocusAddress),
+            "d" if !m.shift => return Some(NavAction::Bookmark),
             "[" if mac && !m.shift => return Some(NavAction::Back),
             "]" if mac && !m.shift => return Some(NavAction::Forward),
             "." if mac && !m.shift => return Some(NavAction::Stop),
@@ -368,6 +372,9 @@ mod tests {
         assert_eq!(nav_shortcut("]", &cmd, true), Some(NavAction::Forward));
         assert_eq!(nav_shortcut(".", &cmd, true), Some(NavAction::Stop));
         assert_eq!(nav_shortcut("l", &cmd, true), Some(NavAction::FocusAddress));
+        assert_eq!(nav_shortcut("d", &cmd, true), Some(NavAction::Bookmark));
+        assert_eq!(nav_shortcut("d", &ctrl, false), Some(NavAction::Bookmark));
+        assert_eq!(nav_shortcut("d", &alt, false), Some(NavAction::FocusAddress));
 
         assert_eq!(nav_shortcut("r", &ctrl, false), Some(NavAction::Reload));
         assert_eq!(nav_shortcut("f5", &plain, false), Some(NavAction::Reload));

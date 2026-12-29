@@ -172,6 +172,21 @@ pub struct Mirror {
     pub converts_panes: bool,
 }
 
+impl Mirror {
+    /// The workspace there whose browser a link of `pane` opens in: the pane's own, else
+    /// `fallback`, else the first one.
+    pub fn link_workspace(&self, pane: Option<&str>, fallback: Option<&str>) -> Option<String> {
+        self.panes
+            .iter()
+            .find(|p| Some(p.id.as_str()) == pane)
+            .map(|p| p.workspace_id.as_str())
+            .filter(|w| !w.is_empty())
+            .or(fallback)
+            .or(self.workspaces.first().map(|w| w.0.as_str()))
+            .map(str::to_string)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ServerInfo {
     pub version: String,
@@ -3041,6 +3056,16 @@ mod tests {
         }
         assert!(!crate::connect_term::is_reclaimed(local));
         terminal::close(local);
+    }
+
+    #[test]
+    fn links_open_in_the_workspace_of_their_pane() {
+        let pane = |id: &str, ws: &str| RemotePane { id: id.into(), workspace_id: ws.into(), ..Default::default() };
+        let m = super::Mirror { panes: vec![pane("p1", "w2"), pane("p2", "")], workspaces: vec![("w1".into(), "web".into()), ("w2".into(), "api".into())], ..Default::default() };
+        assert_eq!(m.link_workspace(Some("p1"), Some("w1")).as_deref(), Some("w2"));
+        assert_eq!(m.link_workspace(Some("p2"), Some("w2")).as_deref(), Some("w2"));
+        assert_eq!(m.link_workspace(Some("gone"), None).as_deref(), Some("w1"));
+        assert_eq!(super::Mirror::default().link_workspace(Some("p1"), None), None);
     }
 
     #[test]
