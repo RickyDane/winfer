@@ -22,7 +22,7 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_PARENT, GetAncestor, GetClassNameW, IsChild, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    GA_PARENT, GetAncestor, GetClassNameW, IsChild, IsIconic, IsWindowVisible, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{BOOL, HSTRING, Interface as _, PCWSTR, PWSTR};
 
@@ -1360,6 +1360,36 @@ fn read_all(stream: &IStream) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
+/// Gives a tab its place in the window of `layer`. The page draws at its visual's origin all the
+/// same; this is where WebView2 puts its own popups (menus, a select's options) and the tab's unseen
+/// window, which goes off the screen while the layer's window isn't there to be above it
+/// ([`pump::AWAY`]).
+fn set_bounds(controller: &ICoreWebView2Controller, layer: &layer::Layer) {
+    let (width, height) = layer.page_size();
+    // SAFETY: plain calls on the thread of the window and of WebView2.
+    unsafe {
+        let gone = IsIconic(layer.hwnd).as_bool() || !IsWindowVisible(layer.hwnd).as_bool();
+        let (left, top) = if gone { (pump::AWAY, pump::AWAY) } else { layer.page_origin() };
+        let _ = controller.SetBounds(RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        });
+    }
+}
+
+/// The window of layer `host` moved, or was minimized, restored, shown or hidden: the tab it shows
+/// goes along, which WebView2 doesn't see to by itself. Main thread, not from inside GPUI.
+pub(crate) fn follow(host: *mut c_void) {
+    let Some(layer) = layer::find(host) else { return };
+    let Some(key) = layer.state.borrow().tab else { return };
+    let Some(controller) = STATE.with_borrow(|s| s.tabs.get(&key)?.controller.clone()) else { return };
+    set_bounds(&controller, &layer);
+    // SAFETY: a plain WebView2 call on its thread.
+    let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+}
+
 /// Puts a tab into the window of layer `host` at `frame`, or parks it.
 pub fn place(target: &str, at: Option<(*mut c_void, Frame)>) {
     let Some((key, controller, composition, before)) = STATE.with_borrow(|s| {
@@ -1399,8 +1429,6 @@ pub fn place(target: &str, at: Option<(*mut c_void, Frame)>) {
         gone.set_tab(None);
     }
     layer.set_frame(frame);
-    let (width, height) = layer.page_size();
-    let (left, top) = layer.page_origin();
     layer.set_tab(Some(key));
     let (scale, backdrop) = {
         let s = layer.state.borrow();
@@ -1425,14 +1453,7 @@ pub fn place(target: &str, at: Option<(*mut c_void, Frame)>) {
                 B: b,
             });
         }
-        // The page draws at its visual's origin all the same; the place in the window is where
-        // WebView2 puts its own popups (menus, a select's options).
-        let _ = controller.SetBounds(RECT {
-            left,
-            top,
-            right: left + width,
-            bottom: top + height,
-        });
+        set_bounds(&controller, &layer);
         let _ = controller.SetIsVisible(true);
     }
     layer.commit();

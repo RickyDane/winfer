@@ -339,6 +339,9 @@ extern "system" fn on_window(
     } else if msg == WM_WINDOWPOSCHANGED {
         for layer in all().iter().filter(|l| l.hwnd == hwnd) {
             super::cover::arrange(layer);
+            // Later: this may be from inside GPUI, and before the window is as it will be.
+            let host = layer.host() as usize;
+            super::pump::on_main(move || super::engine::follow(host as *mut c_void));
         }
     } else if msg == WM_NCDESTROY {
         // SAFETY: this window's own subclass.

@@ -25,6 +25,12 @@ static QUIT: AtomicBool = AtomicBool::new(false);
 
 const WM_JOBS: u32 = WM_APP + 0x3c1;
 
+/// Left of and above every screen. WebView2 gives each tab a top-level window of its own, unseen but
+/// there for the mouse, where the tab's bounds are in its parent window, even a hidden one: on a
+/// screen it takes the clicks meant for the desktop's icons. Not -32000, where Windows puts minimized
+/// windows.
+pub(crate) const AWAY: i32 = -20_000;
+
 /// Makes the window jobs go through. Main thread, before anything else here.
 pub fn install() {
     if WINDOW.load(Ordering::SeqCst) != 0 {
@@ -45,8 +51,8 @@ pub fn install() {
             w!("WinferBrowserJobs"),
             None,
             WS_POPUP,
-            0,
-            0,
+            AWAY,
+            AWAY,
             1,
             1,
             None,
@@ -64,7 +70,7 @@ pub fn install() {
     }
 }
 
-/// The hidden window, as a parent for the tabs no window shows.
+/// The hidden window, as a parent for the tabs no window shows: off every screen ([`AWAY`]).
 pub fn window() -> HWND {
     HWND(WINDOW.load(Ordering::SeqCst) as *mut _)
 }
