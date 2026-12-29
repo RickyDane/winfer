@@ -34,6 +34,10 @@ describe("parseRoute", () => {
     expect(parseRoute("#/settings/machines")).toEqual({ name: "settings", page: "machines" });
     expect(parseRoute("#/settings/machine/abc")).toEqual({ name: "machine", id: "abc" });
     expect(parseRoute("#/settings/connected/a%2Fb")).toEqual({ name: "connected", id: "a/b" });
+    expect(parseRoute("#/settings/integrations")).toEqual({ name: "cloud", machine: null });
+    expect(parseRoute("#/settings/integrations/m%201/vultr/new")).toEqual({ name: "cloud", machine: "m 1", provider: "vultr", page: "new" });
+    expect(parseRoute("#/settings/integrations/m/vultr/server/box%20(4%2F1)")).toEqual({ name: "cloud", machine: "m", provider: "vultr", server: "box (4/1)" });
+    expect(["", "/m/vultr", "/m/vultr/new"].map((p) => depthOf(parseRoute(`#/settings/integrations${p}`)))).toEqual([1, 2, 3]);
     expect(parseRoute("#/pair")).toEqual({ name: "pair", step: "welcome" });
     expect(parseRoute("#/pair/paste")).toEqual({ name: "pair", step: "paste" });
   });

@@ -67,7 +67,7 @@ Plugins run in an embedded wry webview, as they are DOM and JS.
 - [x] Settings → Accounts (Claude Code, Codex, Antigravity: add, sign in, order, enable, remove) and account failover for terminal panes;
   Settings → Usage (cost/token charts, models, by task, limits with projections, tool stats)
 - [x] Title bar: provider menu on New (usage left, default star, per-model start), live-voice button, TLS toggle in the browser, pane notes, review "send back", full Diagnostics page (memory timeline, log folder, crash log)
-- [x] Mobile bridge: same wire protocol (mirror, threads, send, choose, approve, new pane). Chat panes (winfer code) stream their live thread to the phone and hand it their exact approvals and question forms, answered from the phone; plugin approvals show on the phone too
+- [x] Mobile bridge: same wire protocol (mirror, threads, send, choose, approve, new pane). Chat panes (winfer code) stream their live thread to the phone and hand it their exact approvals and question forms, answered from the phone; plugin approvals show on the phone too. Its Settings list the machines on WinferConnect and manage the cloud servers of Settings → Integrations (`ui/phone_cloud.rs`)
 - [x] Winfer Connect (`crates/winfer-connect`, docs/connect/protocol.md): pair winfer instances by pair link (relay)
   or on the LAN (mDNS + 6-digit code), end-to-end encrypted over the relay with a direct LAN path when possible;
   Settings → WinferConnect; the sidebar's Connected section with each machine's sessions, approve/decline/interrupt/close and

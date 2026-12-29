@@ -17,6 +17,9 @@ const NOTIFY_THROTTLE: Duration = Duration::from_secs(5);
 /// Requests that are this instance's to answer (the rest are answers and pushes for us).
 /// How long an agent's call on another machine may take.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What to do with a paired machine's answer.
+pub(super) type PeerAnswer = Box<dyn FnOnce(&mut Root, Result<Value, String>, &mut Context<Root>)>;
 const TERM_REQUESTS: [&str; 4] = ["term.attach", "term.in", "term.resize", "term.detach"];
 const TOOL_REQUESTS: [&str; 1] = ["tool.call"];
 const REQUESTS: [&str; 21] = ["pane.convert", "thread.settle", "thread.archive", "thread.close", "panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry", "bg.stop"];
@@ -270,6 +273,8 @@ pub(super) struct ConnectClient {
     tool_calls: HashMap<String, String>,
     /// Agents' calls waiting on a request's reply (ack, usage): request id → (MCP call, what, machine).
     tool_waits: HashMap<String, (String, &'static str, String)>,
+    /// What a phone asked a paired machine for through this one: by machine and request id.
+    phone_waits: HashMap<(String, String), PeerAnswer>,
     /// `thread.get` requests waiting for their chat, by request id.
     chat_reads: HashMap<String, ChatRead>,
     /// Sign-ins pushed and not yet answered: request id → (account here, its label, its fingerprint, batch).
@@ -694,11 +699,31 @@ impl Root {
         id
     }
 
+    /// Asks a paired machine; `then` gets its answer, or why there's none.
+    pub(super) fn ask_peer(&mut self, peer: &str, msg: Value, wait: Duration, then: PeerAnswer, cx: &mut Context<Self>) {
+        let key = (peer.to_string(), self.connect_request(peer, msg, None));
+        self.connect.phone_waits.insert(key.clone(), then);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(then) = this.connect.phone_waits.remove(&key) {
+                    then(this, Err("The server didn't answer in time.".into()), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// `connect://message`.
     pub(super) fn on_connect_message(&mut self, payload: &Value, window: &mut Window, cx: &mut Context<Self>) {
         let peer = payload["peer"].as_str().unwrap_or_default().to_string();
         let msg = &payload["msg"];
         let kind = msg["t"].as_str().unwrap_or_default();
+        if matches!(kind, "ack" | "error" | "fs" | "server.key" | "mobile.pairing")
+            && let Some(then) = self.connect.phone_waits.remove(&(peer.clone(), msg["id"].as_str().unwrap_or_default().to_string()))
+        {
+            return then(self, Ok(msg.clone()), cx);
+        }
         if matches!(kind, "ack" | "error" | "usage") {
             self.tool_reply(msg);
         }
@@ -2968,9 +2993,17 @@ impl KeptView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, ThreadPlan, Value, View, is_diff_request, no_spawn_workspace, parse_status, plan_remote_threads, show_exit, show_snapshot, spawn_workspace, terminal};
+    use super::{AgentStatus, Duration, Instant, KeptView, REQUESTS, RemotePane, SESSIONS, TERM_REQUESTS, TOOL_REQUESTS, ThreadPlan, Value, View, is_diff_request, no_spawn_workspace, parse_status, plan_remote_threads, show_exit, show_snapshot, spawn_workspace, terminal};
     use crate::model::{AddPane, AppState};
     use gpui_kit::gpui;
+
+    /// An agent on a paired machine could otherwise order and delete the user's servers without a question.
+    #[test]
+    fn what_only_phones_may_ask_isnt_taken_from_machines() {
+        for kind in ["cloud.call", "machines.get", "transcripts.call"] {
+            assert!(!REQUESTS.contains(&kind) && !TERM_REQUESTS.contains(&kind) && !TOOL_REQUESTS.contains(&kind), "{kind}");
+        }
+    }
 
     #[test]
     fn a_machines_diff_request_is_answered_and_its_answer_is_not() {

@@ -136,7 +136,34 @@ behaves as before; an older phone ignores the new fields and never sends the new
 | `changes` | `changes.get {paneId}` → `changes {paneId, branch, base, files: {path, kind: "M"\|"A"\|"D", add, del, binary?}[], add, del}` (merge-base with the base branch to the working tree, untracked files included; read off the UI thread); `changes.diff {paneId, path}` → `diff {paneId, path, diff, cut?}` (that file's unified diff, at most 256 KB) |
 | `usage.accounts` | `usage.autoSwitch` (move an agent to its next account at a limit) and `accounts[].active` (the account new sessions use); `usage.set {autoSwitch: bool}` → `ack` |
 | `machines` | `machines.get` → `machines {on, items: {id, name, server, online, via: "lan"\|"relay"\|null, rttMs, lastSeen, system?, version?, update?, cpu? (%), memory? ([used, total] bytes), disk?, threads?, working?, waiting?}[]}`: the machines paired with this one through WinferConnect (`on`: it's switched on), which the phone asks for every 10 s while it shows them. Servers (winferd) list it too, without the fields after `lastSeen`. Not answered to paired machines |
+| `cloud` | `cloud.call`: the cloud servers of Settings → Integrations (Hetzner, Vultr, instabox), see "Cloud servers" |
 | `push.prefs` | `welcome.pushCategories` (`needs`: approvals and questions, `ready`: finished, `error`), `welcome.pushPrefs` (this phone's, unset kinds on); `push.prefs {prefs: {needs?, ready?, error?}}` → `ack` with `value` (all of them). The push sender skips a phone for kinds it turned off. Handled by the relay side, so servers (winferd) list it too |
+
+### Cloud servers
+
+Feature `cloud`: Settings → Integrations → Hetzner, Vultr and instabox, on the phone. One request, `cloud.call {op, provider?, name?, …}`,
+answered with `ack {ok, value?, error?}`; with several machines the phone says which one it asks. Not for paired machines, so an
+agent on one can't order with it. winferd doesn't have it. The types are in mobile/src/protocol.ts (`CloudData`, `CloudServer`, `CloudOffers`).
+
+The phone shows the price, the sign-ins and what a deletion does before the user taps, so the desktop doesn't ask again. What was shown
+comes along: an order that costs more than `monthly` by now is refused, sign-ins that aren't in `logins` aren't sent, and nothing is done to
+a server whose id isn't `server` anymore.
+
+| op | fields | value |
+|---|---|---|
+| `get` | `refresh?` (a provider to ask again now), `provider?` and `name?` (the server whose page is open) | `CloudData`: every provider with its servers. `looked`: the server that was named, also if its order failed and there is none (`null`: nothing is known of it). The phone asks every 10 s, and every 2 s while something is under way |
+| `connect` | `provider`, `key` or `secret` (the name of one of `secrets`) | once the key was tried |
+| `disconnect` | `provider` | refused while there are servers winfer made |
+| `limit` | `provider`, `n` | how many servers there may be now |
+| `offers` | `provider`, `size?` and `place?` (picked before) | `CloudOffers`: sizes, locations and prices, with what's usual picked |
+| `order` | `provider`, `name`, `size`, `place`, `pause`, `channel`, `monthly` (the price shown), `logins` (the sign-ins shown) | `{name}` once it's under way; `get` tells how it goes |
+| `quote` | `provider`, `name`, `server?` (its id) | `{about, update, logins}`: what an update or another setup does |
+| `setup` | as `quote`, and `logins` | once it's under way |
+| `logins`, `wake`, `delete` | `provider`, `name`, `server?` | once it's under way; `CloudServer.failed` says if a wake or a deletion failed |
+| `folders`, `open` | as above, `path` | `{path, parent, dirs: {name, git}[], truncated}`; `{workspace, name}` of the folder as a workspace there. These and the next ones need the server connected (`up`) |
+| `clone` | as above, `path` (the folder it goes into), `url` | `{workspace, name, path}` once it's cloned: up to 10 min |
+| `key` | as above | `{key}`: its deploy key, for private repositories |
+| `pair` | as above | `{link}`: pairs the phone with the server itself |
 
 ### Transcripts
 

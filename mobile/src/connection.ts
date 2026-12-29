@@ -4,6 +4,10 @@ import { markServer, relayOrigin, type Pairing } from "./pairing";
 import type { DesktopMsg, PhoneMsg, Presence } from "./protocol";
 
 const REQUEST_TIMEOUT = 20_000;
+/** Those that ask a cloud provider, and a clone on a server. */
+const CLOUD_TIMEOUT = 60_000;
+const CLONE_TIMEOUT = 600_000;
+const timeoutOf = (msg: PhoneMsg) => (msg.t !== "cloud.call" ? REQUEST_TIMEOUT : msg.op === "clone" ? CLONE_TIMEOUT : CLOUD_TIMEOUT);
 const MAX_BACKOFF = 30_000;
 /** How often the open app re-reads the desktop's panes, healing anything lost on the way. */
 const RESYNC_EVERY = 20_000;
@@ -171,7 +175,7 @@ export class RelayClient extends BaseClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error("Desktop didn't answer"));
-      }, REQUEST_TIMEOUT);
+      }, timeoutOf(msg));
       this.pending.set(id, { resolve, reject, timer });
       ws.send(frame);
     });
