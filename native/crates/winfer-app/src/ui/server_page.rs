@@ -18,7 +18,7 @@ const WIDE: f32 = 620.0;
 /// Room for how far a setup is, in the list.
 const RAIL: f32 = 210.0;
 /// Each part of a setup: when it's done, while it's at work, and its icon before that.
-const STEPS: [(&str, &str, IconName); 5] = [
+pub(super) const STEPS: [(&str, &str, IconName); 5] = [
     ("Order placed", "Ordering the server", IconName::CreditCard),
     ("Server started", "Waiting for the server to start", IconName::Power),
     ("WinferOS put on it", "Putting WinferOS on it", IconName::Download),
@@ -153,7 +153,7 @@ fn steps(c: Colors, s: &Setup, now: u64) -> Div {
 
 /// How a server is doing, for its page and its row.
 #[derive(Clone, Debug, PartialEq)]
-enum How {
+pub(super) enum How {
     Making,
     /// Why, and whether there's a server at all.
     Failed(String, bool),
@@ -198,12 +198,12 @@ impl How {
 }
 
 /// A server as it's shown, from what the provider and its setup say: one of them may know nothing yet.
-struct Shown {
+pub(super) struct Shown {
     p: Provider,
     name: String,
-    server: Option<Server>,
-    setup: Option<Setup>,
-    how: How,
+    pub(super) server: Option<Server>,
+    pub(super) setup: Option<Setup>,
+    pub(super) how: How,
 }
 
 /// Whether a setup, of the paired machine `of` or one this winfer made, is about the server of that name
@@ -213,33 +213,94 @@ fn is_about(of: Option<&str>, server: Option<&Server>, linked: Option<&str>) -> 
 }
 
 impl Shown {
-    fn words(&self) -> &'static str {
+    pub(super) fn words(&self) -> &'static str {
         match self.how {
             How::Making if self.setup.as_ref().is_some_and(|s| s.update) => "Being updated",
             _ => self.how.words(),
         }
     }
 
-    /// Where it is, and its cores, memory and disk, each after its icon.
-    fn spec(&self, c: Colors) -> Div {
+    /// Where it is, if that says anything, and its "4 cores · 8 GB · 160 GB disk".
+    pub(super) fn place_and_size(&self) -> (Option<String>, String) {
         let setup = self.setup.as_ref();
         let size = self.server.as_ref().map(|s| s.size.clone()).filter(|s| s.contains(' ')).or(setup.map(|s| s.size.clone()).filter(|s| !s.is_empty())).or(self.server.as_ref().map(|s| s.size.clone()));
         let place = self.server.as_ref().map(|s| s.place.clone()).or(setup.map(|s| s.place.clone())).filter(|_| self.p != Provider::Instabox);
-        let size = size.unwrap_or_default();
+        (place.filter(|p| !p.is_empty()), size.unwrap_or_default())
+    }
+
+    /// The same, each after its icon.
+    fn spec(&self, c: Colors) -> Div {
+        let (place, size) = self.place_and_size();
         div().flex().flex_wrap().items_center().gap_x(SP_7)
-            .children(place.filter(|p| !p.is_empty()).map(|p| marked(c, IconName::MapPin, p)))
+            .children(place.map(|p| marked(c, IconName::MapPin, p)))
             .children(size.split(" · ").filter(|p| !p.is_empty()).map(|p| marked(c, spec_icon(p), p.to_string())))
     }
 
     /// "$40.00", "free" or nothing.
-    fn price(&self) -> String {
+    pub(super) fn price(&self) -> String {
         let listed = self.server.as_ref().and_then(|s| s.price.split(" a month").next()).filter(|p| !p.is_empty());
         listed.map(str::to_string).or(self.setup.as_ref().map(|s| s.price.clone())).unwrap_or_default()
     }
 
-    fn ready(&self) -> bool {
+    pub(super) fn ready(&self) -> bool {
         !matches!(self.how, How::Making | How::Failed(..))
     }
+
+    pub(super) fn linked(&self) -> bool {
+        self.server.as_ref().is_some_and(|s| s.linked.is_some())
+    }
+
+    /// Something about its last setup that needs the user, and the setup whose sign-ins can be sent again.
+    pub(super) fn trouble(&self) -> Option<(String, Option<String>)> {
+        let setup = self.setup.as_ref()?;
+        match &setup.state {
+            Stage::Ready { trouble: Some(Trouble::Unpaired(why)) } => Some((format!("It isn't paired with this winfer. {why} “Update” tries again."), None)),
+            Stage::Ready { trouble: Some(Trouble::Logins(why)) } => Some((format!("Not all sign-ins arrived. {why}"), Some(setup.id.clone()))),
+            Stage::Failed { why, .. } => Some((format!("The update failed. {why}"), None)),
+            _ => None,
+        }
+    }
+
+    /// Only the winfer that made it can log in there.
+    pub(super) fn ssh(&self) -> Option<String> {
+        let made = self.server.as_ref().filter(|s| s.linked.is_none()).and_then(|s| s.ip.as_deref()).map(|ip| cloud::get().ssh_command(ip));
+        made.or(self.setup.as_ref().and_then(|s| s.ssh.clone())).filter(|s| !s.is_empty())
+    }
+
+    /// What a setup that failed left behind.
+    pub(super) fn left(&self) -> &'static str {
+        match &self.how {
+            How::Failed(_, false) => "Nothing was ordered.",
+            _ if server_card::free(&self.price()) => "The server is there. Setting it up again goes on where it stopped.",
+            _ => "The server is there and costs money until you delete it. Setting it up again goes on where it stopped.",
+        }
+    }
+
+    pub(super) fn pauses(&self) -> bool {
+        self.setup.as_ref().is_some_and(|s| s.pauses) || self.p == Provider::Instabox && server_card::free(&self.price())
+    }
+}
+
+/// How long a setup usually takes.
+pub(super) fn usually(p: Provider) -> &'static str {
+    if p == Provider::Instabox { "a minute and a half" } else { "3 minutes" }
+}
+
+/// Which servers a provider's page lists, and when they cost money.
+pub(super) fn list_hint(p: Provider) -> &'static str {
+    match p {
+        Provider::Instabox => "The ones winfer made, and paired machines from this account. A paused one costs next to nothing, and is offline until you wake it.",
+        _ => "The ones winfer made, and paired machines from this account. They cost money until you delete them, also when they're off.",
+    }
+}
+
+/// Why a server that this winfer didn't make is listed.
+pub(super) fn linked_text(p: Provider) -> String {
+    format!("It's here because it's paired with this winfer and in your {} account. This winfer didn't make it. Unpaired, it leaves this list.", p.name())
+}
+
+pub(super) fn update_text(linked: bool) -> &'static str {
+    if linked { "Brings the newest winfer, WinferOS and agents, and sends your sign-ins. Work there stays." } else { "Brings the newest WinferOS and sends your sign-ins again. Work there stays." }
 }
 
 impl Root {
@@ -292,15 +353,33 @@ impl Root {
     }
 
     pub(super) fn open_on_server(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let linked = cloud::get().linked_peer(name);
-        let peer = winfer_core::connect::get().and_then(|c| c.peers().into_iter().find(|p| linked.as_ref().map_or(p.name == name, |l| p.peer_id == *l) && c.is_up(&p.peer_id)));
-        match peer {
-            Some(peer) => self.open_remote_folder(&peer.peer_id, FolderFor::Workspace, window, cx),
+        match self.server_peer(name) {
+            Some(peer) => self.open_remote_folder(&peer, FolderFor::Workspace, window, cx),
             None => self.toast_err("Can't open a workspace there", format!("{name} isn't connected right now."), cx),
         }
     }
 
-    fn shown_server(&mut self, p: Provider, name: &str) -> Shown {
+    /// The paired machine that server is, if it's connected now.
+    pub(super) fn server_peer(&self, name: &str) -> Option<String> {
+        let linked = cloud::get().linked_peer(name);
+        winfer_core::connect::get().and_then(|c| c.peers().into_iter().find(|p| linked.as_ref().map_or(p.name == name, |l| p.peer_id == *l) && c.is_up(&p.peer_id))).map(|p| p.peer_id)
+    }
+
+    /// Names on a provider's page: the servers there, then those ordered just now, which it doesn't list yet.
+    pub(super) fn listed(&mut self, p: Provider) -> Vec<String> {
+        let mut names: Vec<String> = self.cloud.shop(p).servers.iter().flatten().flatten().map(|s| s.name.clone()).collect();
+        let coming: Vec<String> = self.cloud.now.iter().map(|n| n.0.clone()).filter(|n| !names.contains(n) && server_card::read(|all| all.of_server(n).is_some_and(|s| s.provider() == Some(p)))).collect();
+        names.extend(coming);
+        names
+    }
+
+    /// Whether the provider can be disconnected now. (A key that no longer works can always go.)
+    pub(super) fn can_leave(&mut self, p: Provider) -> bool {
+        let busy = !self.cloud.now.is_empty() || self.cloud.asking || !self.cloud.deleting.is_empty();
+        !busy && !matches!(&self.cloud.shop(p).servers, Some(Ok(all)) if all.iter().any(|s| s.linked.is_none()))
+    }
+
+    pub(super) fn shown_server(&mut self, p: Provider, name: &str) -> Shown {
         let server = self.cloud.shop(p).servers.iter().flatten().flatten().find(|s| s.name == name).cloned();
         let setup = server_card::read(|all| all.of_server(name).cloned()).filter(|s| is_about(s.peer.as_deref(), server.as_ref(), cloud::get().linked_peer(name).as_deref())).filter(|s| s.provider() == Some(p) && matches!(s.state, Stage::Running | Stage::Ready { .. } | Stage::Failed { .. }));
         let how = match (&server, setup.as_ref().map(|s| &s.state)) {
@@ -338,23 +417,17 @@ impl Root {
         let refresh = kit::icon_button(c, "cloud-refresh", false).child(Icon::new(IconName::RefreshCw).size(px(14.0))).when(refreshing, |d| d.opacity(0.4))
             .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
             .when(!refreshing, |d| d.on_click(cx.listener(move |this, _, _, cx| this.load_cloud(p, cx))));
-        let busy = !self.cloud.now.is_empty() || self.cloud.asking || !self.cloud.deleting.is_empty();
-        // (A key that no longer works can always go.)
-        let free = !busy && !matches!(&self.cloud.shop(p).servers, Some(Ok(all)) if all.iter().any(|s| s.linked.is_none()));
+        let free = self.can_leave(p);
         let leave = button(c, "cloud-disconnect", Some(IconName::Unplug), "Disconnect", Look::Ghost, free)
             .tooltip(move |window, cx| Tooltip::new(if free { "Removes the API key from this machine's keychain" } else { "You can disconnect once the servers winfer made are gone" }).build(window, cx))
-            .when(free, |d| d.on_click(cx.listener(move |this, _, _, cx| this.disconnect_cloud(p, cx))));
+            .when(free, |d| d.on_click(cx.listener(move |this, _, _, cx| this.disconnect_cloud(p, |_| {}, cx))));
         Some(div().flex_shrink_0().flex().items_center().gap(SP_3).child(allowed).child(div().ml(SP_3).w(px(1.0)).h(px(16.0)).bg(c.border_strong)).child(refresh).child(leave))
     }
 
     pub(super) fn cloud_shop(&mut self, page: Div, p: Provider, c: Colors, cx: &mut Context<Self>) -> Div {
         let new = |id: &'static str, cx: &mut Context<Self>| button(c, id, Some(IconName::Plus), "New server", Look::Primary, true).on_click(cx.listener(move |this, _, window, cx| this.open_new_server(p, window, cx)));
         let got = self.cloud.shop(p).servers.clone();
-        let mut names: Vec<String> = got.iter().flatten().flatten().map(|s| s.name.clone()).collect();
-        // Ordered just now, or about to be: the provider doesn't list those yet.
-        let coming = self.cloud.now.iter().map(|n| n.0.clone()).filter(|n| !names.contains(n) && server_card::read(|all| all.of_server(n).is_some_and(|s| s.provider() == Some(p))));
-        let coming: Vec<String> = coming.collect();
-        names.extend(coming);
+        let names = self.listed(p);
         let empty = names.is_empty() && matches!(got, Some(Ok(_)));
         let servers = match got {
             Some(Err(e)) => banner(c.danger, IconName::CircleX, e).into_any_element(),
@@ -372,15 +445,11 @@ impl Root {
         };
         // An empty page has the button in its middle.
         let actions = div().when(!empty, |d| d.child(new("cloud-new", cx)));
-        let hint = match p {
-            Provider::Instabox => "The ones winfer made, and paired machines from this account. A paused one costs next to nothing, and is offline until you wake it.",
-            _ => "The ones winfer made, and paired machines from this account. They cost money until you delete them, also when they're off.",
-        };
         // The image that new servers start from, at Vultr.
         let image = self.cloud.shop(p).image.clone().map(|state| div().mt(SP_7).flex().gap(SP_4).text_size(T_SM).text_color(c.muted)
             .child(div().h(px(19.0)).flex().items_center().child(label_icon(c, IconName::HardDrive)))
             .child(div().flex_1().min_w_0().child(format!("WinferOS image: {state} New servers start from it. It's a snapshot in your account, for about a cent a month."))));
-        page.child(sect(c, &format!("{} servers", p.name())).hint(hint).right(actions).child(servers)).children(image)
+        page.child(sect(c, &format!("{} servers", p.name())).hint(list_hint(p)).right(actions).child(servers)).children(image)
     }
 
     fn server_row(&self, s: &Shown, wide: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
@@ -423,7 +492,7 @@ impl Root {
             let name = name.to_string();
             button(c, "server-delete", Some(IconName::Trash), "Delete server", Look::Danger, idle).when(idle, |d| d.on_click(cx.listener(move |this, _, window, cx| this.ask_delete_server(p, name.clone(), By::User, window, cx))))
         };
-        let linked = s.server.as_ref().is_some_and(|s| s.linked.is_some());
+        let linked = s.linked();
         let act = match &s.how {
             How::Ready => {
                 let name = name.to_string();
@@ -446,10 +515,8 @@ impl Root {
         let main = if s.ready() { self.server_settings(&s, again("server-again", "Update", Look::Plain, cx).into_any_element(), delete(cx).into_any_element(), c, cx) } else {
             let there = matches!(s.how, How::Failed(_, true));
             let note = match &s.how {
-                How::Making => format!("Usually ready after {}. You can leave this page, winfer tells you when it's done.", if p == Provider::Instabox { "a minute and a half" } else { "3 minutes" }),
-                How::Failed(_, false) => "Nothing was ordered.".into(),
-                _ if server_card::free(&s.price()) => "The server is there. Setting it up again goes on where it stopped.".into(),
-                _ => "The server is there and costs money until you delete it. Setting it up again goes on where it stopped.".into(),
+                How::Making => format!("Usually ready after {}. You can leave this page, winfer tells you when it's done.", usually(p)),
+                _ => s.left().into(),
             };
             let note = div().text_size(T_SM).text_color(c.muted).child(note);
             match &s.setup {
@@ -479,11 +546,10 @@ impl Root {
             _ => "WinferOS".into(),
         };
         let from = channel.map(|c| format!("{} channel, ", channel_name(c))).unwrap_or_default();
-        let pauses = s.setup.as_ref().is_some_and(|s| s.pauses) || p == Provider::Instabox && free;
+        let pauses = s.pauses();
         if linked {
             // What another winfer put on it and what it costs, nobody told this one.
-            let text = format!("It's here because it's paired with this winfer and in your {} account. This winfer didn't make it. Unpaired, it leaves this list.", p.name());
-            let side = div().child(cost.mb(px(20.0))).child(note(c, IconName::Link, text));
+            let side = div().child(cost.mb(px(20.0))).child(note(c, IconName::Link, linked_text(p)));
             return page.pt(px(34.0)).child(head).child(columns(c, self.settings_width(), main, side));
         }
         let side = div().child(cost.mb(px(20.0))).child(gets(c, p, os, &from, s.setup.as_ref().map(|s| s.logins.as_slice()), pauses.then(|| server_card::pausing(free))));
@@ -492,21 +558,11 @@ impl Root {
 
     /// The left side for a server that's ready.
     fn server_settings(&mut self, s: &Shown, again: AnyElement, delete: AnyElement, c: Colors, cx: &mut Context<Self>) -> Div {
-        // Something about its last setup that needs the user.
-        let trouble = s.setup.as_ref().and_then(|setup| match &setup.state {
-            Stage::Ready { trouble: Some(Trouble::Unpaired(why)) } => Some((format!("It isn't paired with this winfer. {why} “Update” tries again."), None)),
-            Stage::Ready { trouble: Some(Trouble::Logins(why)) } => Some((format!("Not all sign-ins arrived. {why}"), Some(setup.id.clone()))),
-            Stage::Failed { why, .. } => Some((format!("The update failed. {why}"), None)),
-            _ => None,
-        });
-        let trouble = trouble.map(|(text, resend)| {
+        let trouble = s.trouble().map(|(text, resend)| {
             let resend = resend.map(|id| button(c, "server-logins", Some(IconName::Send), "Send again", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.send_logins_again(id.clone(), cx))));
             div().mb(px(20.0)).child(banner(c.warning, IconName::TriangleAlert, text).items_center().children(resend))
         });
-        let linked = s.server.as_ref().is_some_and(|s| s.linked.is_some());
-        // Only the winfer that made it can log in there.
-        let ssh = s.server.as_ref().filter(|_| !linked).and_then(|s| s.ip.as_deref()).map(|ip| cloud::get().ssh_command(ip)).or(s.setup.as_ref().and_then(|s| s.ssh.clone()));
-        let ssh = ssh.map(|command| {
+        let ssh = s.ssh().map(|command| {
             let copied = command.clone();
             div().mb(px(22.0)).child(label(c, label_icon(c, IconName::SquareTerminal), "Connect in a terminal"))
                 .child(div().h(px(36.0)).flex().items_center().gap(SP_4).pl(SP_5).pr(SP_2).rounded(R_SM).border_1().border_color(c.border).bg(alpha(c.fg, 0.02))
@@ -517,7 +573,7 @@ impl Root {
                     }))))
         });
         div().children(trouble).children(ssh).child(rows(c)
-            .child(srow(c, "Update").icon(IconName::RefreshCw).desc(if linked { "Brings the newest winfer, WinferOS and agents, and sends your sign-ins. Work there stays." } else { "Brings the newest WinferOS and sends your sign-ins again. Work there stays." }).control(again))
+            .child(srow(c, "Update").icon(IconName::RefreshCw).desc(update_text(s.linked())).control(again))
             .child(srow(c, "Delete").icon(IconName::Trash).desc("With everything on it. Work that wasn't pushed is lost.").control(delete)))
     }
 

@@ -742,6 +742,7 @@ impl Root {
             "read_pane" => {
                 let (ws, pane) = resolve_any(self.state.read(cx), ws, &a["pane"])?;
                 let (ws, pane) = (&ws, &pane);
+                self.thread_was_read(&me.id, &pane.id, pane.status);
                 let lines = a["lines"].as_f64().unwrap_or(80.0).clamp(1.0, 400.0) as usize;
                 // A WinferCode pane is a chat, not a terminal screen: its transcript.
                 // Its open question follows, in full: the screen may cut it or not show it at all.
@@ -778,7 +779,11 @@ impl Root {
                 if me.id == crate::voice::CONDUCTOR {
                     self.conductor_takes_pane(&pane.id, cx)?;
                 }
-                let sent = self.send_text(&pane.id, text, a["submit"] != false, cx)?;
+                let mut sent = self.send_text(&pane.id, text, a["submit"] != false, cx)?;
+                if a["submit"] != false && self.thread_was_asked(&me.id, &pane.id, pane.status) {
+                    self.save_home(cx);
+                    sent = format!("{sent} {}", super::thread_waits::WAITING);
+                }
                 let target = describe(self.state.read(cx), ws, &pane);
                 let line: String = text.lines().next().unwrap_or("").chars().take(80).collect();
                 self.update_state(cx, |s| s.log_activity(&ws.id, format!("{who} → {target}: {line}"), Some(me.provider.clone())));
@@ -808,12 +813,20 @@ impl Root {
                 let sub_thread = parent.is_some() || should_spawn_headless(me, &provider.id, false);
                 let headless = sub_thread && provider.id != "shell" && !s.open_sub_threads_as_panes();
                 let title = a["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+                // Its result comes back to the agent that starts it.
+                let waits = provider.id != "shell" && super::thread_waits::spawn_waits(a) && self.can_wait(&me.id, cx);
+                let told = match waits {
+                    true => format!(" {}", super::thread_waits::WAITING),
+                    false if a["wait"] == false => format!(" {}", super::thread_waits::NOT_WAITING),
+                    false => String::new(),
+                };
+                let report = if waits { super::thread_waits::REPORT_NOTE } else { "" };
                 let opts = AddPane {
                     task_goal,
                     // The name the spawning agent gives it (its orchestrator's, for a task's agents).
                     orchestrator_title: title.clone(),
                     workspace_id: Some(ws.id.clone()),
-                    prompt: a["prompt"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string),
+                    prompt: a["prompt"].as_str().filter(|s| !s.trim().is_empty()).map(|p| format!("{p}{report}")),
                     worktree: a["worktree"].as_bool(),
                     model: match a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "default") {
                         // A model as said ("haiku") becomes the spec or id the agent takes.
@@ -835,14 +848,18 @@ impl Root {
                         t.custom_name = true;
                         task = t.clone();
                     }
+                    if waits {
+                        self.wait_for_thread(&me.id, &new_id, if task.name.is_empty() { &task.goal } else { &task.name });
+                    }
                     self.save_home(cx);
                     self.update_state(cx, |s| s.log_activity(&ws.id, format!("{who} started {} as {}", provider.name, task.title()), Some(me.provider.clone())));
                     let s = self.state.read(cx);
                     let fresh = s.workspaces.iter().find(|w| w.id == ws.id).cloned().unwrap_or_default();
                     let index = order(&fresh).iter().position(|p| p.id == new_id).unwrap_or(0) + 1;
                     let name = if task.custom_name { format!("“{}”", task.name) } else { task.title() };
-                    return Ok(format!("Started {} as a new thread, {name} (pane {index}): the user sees it in the sidebar and can open its chat.", provider.name));
+                    return Ok(format!("Started {} as a new thread, {name} (pane {index}): the user sees it in the sidebar and can open its chat.{told}", provider.name));
                 }
+                let wait_title = title.unwrap_or_else(|| provider.name.clone());
                 let new_id = self.state.update(cx, |s, cx| {
                     let id = s.add_pane(&provider.id, opts);
                     s.log_activity(&ws.id, format!("{who} started {}", provider.name), Some(me.provider.clone()));
@@ -860,14 +877,20 @@ impl Root {
                     self.note_direct_pane(&new_id);
                     self.save_home(cx);
                 }
+                if waits {
+                    self.wait_for_thread(&me.id, &new_id, &wait_title);
+                    self.save_home(cx);
+                }
                 let s = self.state.read(cx);
                 let fresh = s.workspaces.iter().find(|w| w.id == ws.id).cloned().unwrap_or_default();
                 if headless || ws.id != s.active_workspace_id || s.view() != View::Workspace {
                     self.start_detached(&new_id, cx);
+                } else {
+                    self.start_unless_drawn(&new_id, cx);
                 }
                 let index = order(&fresh).iter().position(|p| p.id == new_id).unwrap_or(0) + 1;
                 let what = if provider.id == "shell" { "pane" } else { "sub-thread, pane" };
-                Ok(format!("Started {} as {what} {index}.", provider.name))
+                Ok(format!("Started {} as {what} {index}.{told}", provider.name))
             }
             "notify_user" => {
                 let message = a["message"].as_str().unwrap_or("An agent needs you").to_string();
@@ -992,6 +1015,22 @@ impl Root {
         session.resize(120, 32);
         self.keep_settled_down(id, &session, cx);
         terminal::spawn(session, pane, settings, self.events.clone());
+    }
+
+    /// A new pane that shows starts when it's drawn, at its real size. While winfer's window is
+    /// covered or on another Space nothing is drawn: it starts anyway after a moment.
+    pub(super) fn start_unless_drawn(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |this, cx| {
+                let started = this.code_models.contains_key(&id) || SESSIONS.get(&id).is_some_and(|s| s.spawned.load(std::sync::atomic::Ordering::Relaxed));
+                if !started {
+                    this.start_detached(&id, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn answer_question(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {

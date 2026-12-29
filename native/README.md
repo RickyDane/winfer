@@ -40,7 +40,8 @@ Plugins run in an embedded wry webview, as they are DOM and JS.
 - [x] Background transcripts (`ui/transcripts_ui.rs`, `winfer_core::transcripts`): ⇧⌘L (Ctrl+Shift+Alt+K) starts and stops, on-device recognition through the wake listener on macOS and with a downloaded speech model (Parakeet v3, 672 MB, `wake/local.rs`, `wake/speech_model.rs`) on Windows and Linux, summaries, chats and threads from them, Jarvis's `transcripts` and `transcribe` tools, and the phone (`transcripts.call` in docs/mobile/protocol.md), which can record too. `WINFER_NATIVE_VIEW=transcripts:demo` shows made-up ones, `WINFER_NATIVE_SPEECH_MODEL=1` the model's download on macOS
 - [x] Command bus and full keymap (user overrides honored), command palette, shortcut sheet
 - [x] winfer MCP tools for agents: `list_panes`, `read_pane`, `send_to_pane`, `spawn_agent`, `open_url`, `notify_user`,
-  `ask_user` (dialog), `bg` notes. Exercised end to end through `mcp-stdio` except `open_url` and `ask_user`
+  `ask_user` (dialog), `bg` notes. Threads an agent starts and waits for (`wait` on `spawn_agent`/`start_thread`) are
+  watched for it and report back into its chat (`ui/thread_waits.rs`). Exercised end to end through `mcp-stdio` except `open_url` and `ask_user`
 - [x] New pane dialog (branches, worktrees), model picker, worktree changes view, merge, discard
 - [x] Thread-first: every new chat session is a thread (⌘T new session, ⌘D/⌘⇧D a new one beside/below the focused
   pane or tile, ⌘N/⌘⇧N the New thread dialog, ⌘W closes a thread and asks about its worktrees); shells and terminal
@@ -66,7 +67,7 @@ Plugins run in an embedded wry webview, as they are DOM and JS.
 - [x] Settings → Accounts (Claude Code, Codex, Antigravity: add, sign in, order, enable, remove) and account failover for terminal panes;
   Settings → Usage (cost/token charts, models, by task, limits with projections, tool stats)
 - [x] Title bar: provider menu on New (usage left, default star, per-model start), live-voice button, TLS toggle in the browser, pane notes, review "send back", full Diagnostics page (memory timeline, log folder, crash log)
-- [x] Mobile bridge: same wire protocol (mirror, threads, send, choose, approve, new pane). Chat panes (winfer code) stream their live thread to the phone and hand it their exact approvals and question forms, answered from the phone; plugin approvals show on the phone too
+- [x] Mobile bridge: same wire protocol (mirror, threads, send, choose, approve, new pane). Chat panes (winfer code) stream their live thread to the phone and hand it their exact approvals and question forms, answered from the phone; plugin approvals show on the phone too. Its Settings list the machines on WinferConnect and manage the cloud servers of Settings → Integrations (`ui/phone_cloud.rs`)
 - [x] Winfer Connect (`crates/winfer-connect`, docs/connect/protocol.md): pair winfer instances by pair link (relay)
   or on the LAN (mDNS + 6-digit code), end-to-end encrypted over the relay with a direct LAN path when possible;
   Settings → WinferConnect; the sidebar's Connected section with each machine's sessions, approve/decline/interrupt/close and

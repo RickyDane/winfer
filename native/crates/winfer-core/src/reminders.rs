@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::usage::duration;
 
 /// What the native app adds to winfer's MCP server instructions.
-pub const INSTRUCTIONS: &str = "For \"remind me…\" or \"at 5 tell me…\" use remind; for \"tell me when X finishes or appears\" use watch (a persistent watcher winfer keeps running even after your session ends). Don't use sleep loops or wait_for_usage_reset for either.";
+pub const INSTRUCTIONS: &str = "For \"remind me…\" or \"at 5 tell me…\" use remind; for \"tell me when X finishes or appears\" use watch (a persistent watcher winfer keeps running even after your session ends). Don't use sleep loops or wait_for_usage_reset for either. Agents and threads you start and wait for (wait) need none of these: winfer sends you their final reply when they finish.";
 
 /// Every reminder's message starts with this; other features pick reminders out by it.
 pub const PREFIX: &str = "[winfer] Reminder:";

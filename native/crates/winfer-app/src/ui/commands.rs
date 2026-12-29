@@ -582,6 +582,20 @@ impl Toasts {
     }
 }
 
+/// Longest line typed into an agent as it is.
+const MAX_TYPED: usize = 80;
+
+/// `text` as it goes into a terminal. Several lines go as a paste, so that they don't submit one
+/// by one; so does a long line for an agent: Claude Code takes such a burst for a paste anyway,
+/// and the Enter after it as part of that, leaving the message unsent.
+pub(super) fn typed(text: &str, shell: bool) -> String {
+    if text.contains('\n') || (!shell && text.chars().count() > MAX_TYPED) {
+        format!("\x1b[200~{}\x1b[201~", text.replace("\r\n", "\r").replace('\n', "\r"))
+    } else {
+        text.to_string()
+    }
+}
+
 impl Root {
     pub(super) fn update_state(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppState)) {
         self.state.update(cx, |s, cx| {
@@ -625,11 +639,8 @@ impl Root {
 
     pub(super) fn type_into(&self, id: &str, text: &str, submit: bool, cx: &mut Context<Self>) {
         let Some(session) = SESSIONS.get(id) else { return };
-        if text.contains('\n') {
-            session.send(&format!("\x1b[200~{}\x1b[201~", text.replace("\r\n", "\r").replace('\n', "\r")));
-        } else {
-            session.send(text);
-        }
+        let shell = self.state.read(cx).pane(id).is_some_and(|p| p.provider == "shell");
+        session.send(&typed(text, shell));
         if submit {
             session.send("\r");
             status::set_task(&self.state, id, text, cx);
@@ -637,8 +648,7 @@ impl Root {
     }
 
     fn pane_in_direction(&self, from: &str, dir: Direction, cx: &App) -> Option<String> {
-        // Navigate the panes as they show (reflowed while the side panel is open).
-        let (_, tree, _) = self.tile_layout(cx)?;
+        let tree = self.shown_layout(cx)?;
         let mut rects = Vec::new();
         place(&tree, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
         let origin = rects.iter().find(|r| r.id == from)?.bounds;
@@ -1477,8 +1487,17 @@ pub(super) fn worktree_info(info: &crate::model::WorktreeInfo) -> Result<winfer_
 
 #[cfg(test)]
 mod tests {
-    use super::{BINDINGS, Command, Toast, ToastKind, Toasts, canonical, chord_for, event_chord, format_chord, infer_toast_kind, slug, split_toast_text, toast_lifetime};
+    use super::{BINDINGS, Command, Toast, ToastKind, Toasts, canonical, chord_for, event_chord, format_chord, infer_toast_kind, slug, split_toast_text, toast_lifetime, typed};
     use std::time::Duration;
+
+    #[test]
+    fn long_lines_go_into_agents_as_a_paste() {
+        let long = "a".repeat(200);
+        assert_eq!(typed("hi", false), "hi");
+        assert_eq!(typed(&long, false), format!("\x1b[200~{long}\x1b[201~"));
+        assert_eq!(typed(&long, true), long);
+        assert_eq!(typed("a\r\nb", true), "\x1b[200~a\rb\x1b[201~");
+    }
 
     #[test]
     fn toast_kind_is_inferred_from_wording() {

@@ -377,7 +377,7 @@ impl Root {
     }
 
     /// Whether a thread's chat can take a message now; None: the thread is gone.
-    fn pane_free(&self, id: &str, cx: &App) -> Option<bool> {
+    pub(super) fn pane_free(&self, id: &str, cx: &App) -> Option<bool> {
         let pane = self.state.read(cx).pane(id)?;
         if pane.archived {
             return None;

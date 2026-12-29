@@ -34,7 +34,7 @@ export interface FormQuestion {
 }
 
 /** Protocol extensions a machine answers (`welcome.features`); see "Features" in docs/mobile/protocol.md. */
-export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "start.files" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs" | "transcripts" | "pictures" | "machines";
+export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "start.files" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs" | "transcripts" | "pictures" | "machines" | "cloud";
 
 /** Feature `machines`: a machine paired with the computer (or server) through WinferConnect. A server leaves out what follows `lastSeen`. */
 export interface ConnectedMachine {
@@ -77,6 +77,112 @@ export interface TranscriptItem {
   making: boolean;
   summarized: boolean;
 }
+export type CloudOp = "get" | "connect" | "disconnect" | "limit" | "offers" | "order" | "quote" | "setup" | "logins" | "wake" | "delete" | "folders" | "open" | "clone" | "key" | "pair";
+
+/** A part of a server's setup; `took` in ms. */
+export interface CloudStep {
+  text: string;
+  is: "done" | "now" | "failed" | "next";
+  more: string | null;
+  took: number | null;
+}
+
+/** A cloud server as its page on the computer shows it. */
+export interface CloudServer {
+  name: string;
+  /** The provider's id of it: what's done to it names this, so that it can't hit another one of that name. */
+  server: string | null;
+  is: "making" | "failed" | "paused" | "off" | "ready" | "waking" | "deleting";
+  words: string;
+  why: string | null;
+  /** The server exists (a failed setup may have left none). */
+  there: boolean;
+  place: string | null;
+  size: string;
+  /** "$40.00", "free", or empty when nobody knows. */
+  price: string;
+  free: boolean;
+  billed: string | null;
+  channel: "stable" | "nebula" | null;
+  /** Why it's listed, for one that computer didn't make. */
+  linked: string | null;
+  ssh: string | null;
+  setup: { id: string; steps: CloudStep[]; took: number; logins: string[]; os: string | null; update: boolean; ready: boolean } | null;
+  /** `again`: the sign-ins can be sent again. */
+  trouble: { text: string; again: string | null } | null;
+  left: string | null;
+  pauses: string | null;
+  updates: string;
+  /** The computer is connected to it now. */
+  up: boolean;
+  /** The phones paired with the server itself, by device id. */
+  phones: string[];
+  /** Why the last thing asked for from a phone failed. */
+  failed: string | null;
+  /** The question before it's deleted. */
+  deletes: string;
+}
+
+export interface CloudProvider {
+  id: string;
+  name: string;
+  connected: boolean;
+  connecting: boolean;
+  loading: boolean;
+  problem: string | null;
+  /** Secrets on the computer that look like this provider's key, by name. */
+  secrets: string[];
+  console: string;
+  keyHint: string;
+  limit: number;
+  most: number;
+  canLeave: boolean;
+  /** The provider has answered before. */
+  asked: boolean;
+  error: string | null;
+  image: string | null;
+  hint: string;
+  usually: string;
+  servers: CloudServer[];
+}
+/** `cloud.call` `get`. `on`: WinferConnect is on there. */
+export interface CloudData {
+  on: boolean;
+  providers: CloudProvider[];
+  /** The server named in the request, also if it was never made: an order that failed. Null: there's none. */
+  looked?: CloudServer | null;
+}
+
+export interface CloudSize {
+  id: string;
+  cores: number;
+  memory: number;
+  disk: number;
+  arm: boolean;
+  /** [a month, an hour] by place; no entry: not to be had there. */
+  prices: Record<string, [number, number]>;
+}
+/** `cloud.call` `offers`: what can be ordered, with what's usual picked. */
+export interface CloudOffers {
+  name: string;
+  size: string;
+  place: string;
+  problem: string | null;
+  places: { id: string; label: string }[];
+  sizes: CloudSize[];
+  currency: string;
+  taxed: boolean;
+  pauses: "never" | "choice" | "always";
+  /** When it pauses: on a paid plan, on the free one. */
+  pausing: [string, string];
+  systems: { channel: "stable" | "nebula"; version: string | null; noImage: boolean }[];
+  channel: "stable" | "nebula" | null;
+  made: string;
+  billed: [string, string];
+  /** The sign-ins it gets. */
+  logins: string[];
+}
+
 /** `transcripts.call` `list` (and `start`, `stop`). `cant`: why the computer can't record. */
 export interface TranscriptList {
   items: TranscriptItem[];
@@ -438,6 +544,8 @@ export type PhoneMsg =
   | { t: "config.get"; paneId: string }
   | { t: "models.get"; provider: string }
   | { t: "machines.get" }
+  // Feature `cloud`: the computer's cloud servers (Settings → Integrations there).
+  | ({ t: "cloud.call"; op: CloudOp; provider?: string; name?: string } & Record<string, unknown>)
   | { t: "usage.get"; range?: UsageRange }
   | { t: "pane.set"; paneId: string; model?: string; effort?: string; mode?: string; ultracode?: boolean }
   | { t: "pane.new"; workspaceId: string; provider?: string; text?: string; model?: string; effort?: string; mode?: string; worktree?: boolean; files?: UploadedFile[] }

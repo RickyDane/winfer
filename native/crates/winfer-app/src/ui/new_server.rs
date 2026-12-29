@@ -18,12 +18,12 @@ pub(super) const PLACE_MENU: &str = "new-server-place";
 const FEW: usize = 3;
 
 /// What the provider has, and what of it is chosen.
-struct Choice {
-    offers: Offers,
-    size: String,
-    place: String,
+pub(super) struct Choice {
+    pub(super) offers: Offers,
+    pub(super) size: String,
+    pub(super) place: String,
     /// Each channel's WinferOS.
-    systems: [System; 2],
+    pub(super) systems: [System; 2],
 }
 
 pub(super) struct NewServer {
@@ -95,7 +95,7 @@ fn free_name(taken: &[String]) -> String {
 }
 
 /// Slow: asks the provider. The offers, a name that's free, and what's in the way of any order.
-fn look_up(p: Provider, before: Option<(String, String)>) -> Result<(Choice, String, Option<String>), String> {
+pub(super) fn look_up(p: Provider, before: Option<(String, String)>) -> Result<(Choice, String, Option<String>), String> {
     // Meanwhile, as it's asked elsewhere.
     let systems = std::thread::spawn(cloud::get().systems(p));
     let offers = cloud::get().offers(p)?;

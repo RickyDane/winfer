@@ -140,7 +140,7 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
       }}
     />
   ) :
-    route.name === "settings" || route.name === "machine" || route.name === "connected" ? (
+    route.name === "settings" || route.name === "machine" || route.name === "connected" || route.name === "cloud" ? (
       <Settings client={client} mock={mock} onChanged={onChanged} route={route} />
     ) : route.name === "usage" ? (
       <Usage client={client} />

@@ -24,7 +24,7 @@ pub(super) const TOOL: &str = "start_thread";
 pub(super) const MAX_PER_MESSAGE: usize = 6;
 
 /// Added to the system prompt of a WinferCode thread that may split (see [`Root::split_prompt`]).
-pub(super) const SPLIT_PROMPT: &str = "Parallel threads: before you start on a message from the user, check whether it holds two or more independent tasks (each could be done, checked and committed on its own, without another's result). If it does, your first step is to hand each such task to a thread of its own with winfer's `start_thread` tool (mcp__winfer__start_thread; load it first if it's deferred), one call per task, all in one response: winfer runs them in parallel, each in its own worktree, which is faster than doing them one after another. Keep for yourself only tasks that depend on each other or touch the same code (keep those together), and quick questions or one-line edits. Never split a single task into parts; at most 6 threads per message. Give each thread a short title and a self-contained prompt: the goal, the context it needs from this chat, the files involved, how to check the result, and to commit on its own branch. Threads run on your model and effort; pass `model`/`effort` only when the user named one for all tasks or for that task (\"use Opus for the refactor\", \"do these on Gemini\", \"high effort\"). Then do what you kept, and reply with one short line listing the threads you started, each as the markdown link the tool returns (e.g. \"Started 2 threads: [CSV export](winfer://thread/…), [Docs](winfer://thread/…)\"); if the tool says it used another model than the one named, say so in that line. Don't ask first.";
+pub(super) const SPLIT_PROMPT: &str = "Parallel threads: before you start on a message from the user, check whether it holds two or more independent tasks (each could be done, checked and committed on its own, without another's result). If it does, your first step is to hand each such task to a thread of its own with winfer's `start_thread` tool (mcp__winfer__start_thread; load it first if it's deferred), one call per task, all in one response: winfer runs them in parallel, each in its own worktree, which is faster than doing them one after another. Keep for yourself only tasks that depend on each other or touch the same code (keep those together), and quick questions or one-line edits. Never split a single task into parts; at most 6 threads per message. Give each thread a short title and a self-contained prompt: the goal, the context it needs from this chat, the files involved, how to check the result, and to commit on its own branch. Threads run on your model and effort; pass `model`/`effort` only when the user named one for all tasks or for that task (\"use Opus for the refactor\", \"do these on Gemini\", \"high effort\"). Set `wait` on each: true when the thread's result belongs in this chat (an investigation, review or comparison you report on, or something you build on); false when it's separate work the user follows in its own thread. winfer watches the ones you wait for and sends you their final replies as messages when they finish: never poll them, set up a watcher or ask the user to tell you; end your turn when nothing else is left and go on when the messages arrive. Then do what you kept, and reply with one short line listing the threads you started, each as the markdown link the tool returns (e.g. \"Started 2 threads: [CSV export](winfer://thread/…), [Docs](winfer://thread/…)\"); if the tool says it used another model than the one named, say so in that line. Don't ask first.";
 
 /// The end of a split-off thread's first prompt: it doesn't split its own task again.
 pub(super) fn child_note(parent: &str) -> String {
@@ -39,8 +39,9 @@ pub(super) fn tool() -> Value {
             "title": { "type": "string", "description": "A short name for the thread (2-5 words, what it works on)" },
             "prompt": { "type": "string", "description": "The task, self-contained: goal, context from this chat, files, how to check it, and to commit on its branch" },
             "model": { "type": "string", "description": "Only when the user named a model for this task or all of them, as said (e.g. \"opus\", \"gemini\") or a model spec; default: yours" },
-            "effort": { "type": "string", "description": "Only when the user named one (e.g. low, medium, high); default: yours" }
-        }, "required": ["title", "prompt"] }
+            "effort": { "type": "string", "description": "Only when the user named one (e.g. low, medium, high); default: yours" },
+            "wait": { "type": "boolean", "description": "true: you need its result here (to report, compare or build on): winfer sends you its final reply when it finishes, so don't poll. false: separate work the user follows in its own thread; you won't hear of it" }
+        }, "required": ["title", "prompt", "wait"] }
     })
 }
 
@@ -80,6 +81,8 @@ pub(super) struct ThreadSpec {
     pub prompt: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The caller wants its result.
+    pub wait: bool,
     /// Said back to the caller when the model or effort differs from what was asked.
     pub note: Option<String>,
 }
@@ -129,7 +132,7 @@ pub(super) fn parse(a: &Value, inherited: (Option<String>, Option<String>), mode
         (e, _) => e,
     };
     let note = (!notes.is_empty()).then(|| notes.join("; "));
-    Ok(ThreadSpec { title, prompt, model, effort, note })
+    Ok(ThreadSpec { title, prompt, model, effort, wait: a["wait"] == true, note })
 }
 
 fn is_default(s: &str) -> bool {
@@ -261,7 +264,9 @@ impl Root {
         let models = self.code_models.get(pane_id).map(|m| m.read(cx).state.models.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| self.known_models(pane_id, cx));
         let spec = parse(a, self.caller_model(pane_id, cx), &models)?;
         let message = self.code_models.get(pane_id).and_then(|m| {
-            m.read(cx).state.items.iter().rev().find(|i| matches!(i, crate::code::state::Item::User { .. })).map(|i| i.key().to_string())
+            // Not winfer's own messages: news of a thread doesn't start the count over.
+            let users = |i: &&crate::code::state::Item| matches!(i, crate::code::state::Item::User { text, .. } if !crate::code::home_event::is_injected(text));
+            m.read(cx).state.items.iter().rev().find(users).map(|i| i.key().to_string())
         });
         count_one(pane_id, message.as_deref().unwrap_or_default())?;
         let (ws_id, ws_name, provider) = {
@@ -276,14 +281,18 @@ impl Root {
             Some(t) => t.goal.clone(),
             None => self.pane_label(pane_id, cx),
         };
-        let prompt = format!("{}{}", spec.prompt, child_note(&parent_title));
+        let report = if spec.wait { super::thread_waits::REPORT_NOTE } else { "" };
+        let prompt = format!("{}{}{report}", spec.prompt, child_note(&parent_title));
         // The split-off thread starts in the background: the user stays on the parent thread.
-        let (task, _pane) = self.keeping_focus(cx, |this, cx| {
+        let (task, pane) = self.keeping_focus(cx, |this, cx| {
             this.start_direct_light_task(&ws_id, &ws_name, &provider, &prompt, Some(true), spec.model.clone(), spec.effort.clone(), FirstMessage::default(), cx)
         })?;
         if let Some(t) = self.task_mut(&task.id) {
             t.name = spec.title.clone();
             t.split_from = Some(parent.as_ref().map_or_else(|| pane_id.to_string(), |p| p.id.clone()));
+        }
+        if spec.wait {
+            self.wait_for_thread(pane_id, &pane, &spec.title);
         }
         self.save_home(cx);
         self.update_state(cx, |s| s.log_activity(&ws_id, format!("Split off thread “{}”", spec.title), Some(provider.clone())));
@@ -291,7 +300,7 @@ impl Root {
         let on = spec.model.as_deref().map_or_else(|| "the default model".to_string(), |m| names::model_name(m, None));
         let effort = spec.effort.as_deref().map(|e| format!(" · {e}")).unwrap_or_default();
         let note = spec.note.map(|n| format!(" Note: {n}.")).unwrap_or_default();
-        Ok(format!("Started thread {} (id {}) on {on}{effort}, in its own worktree. Link: {}{note}", spec.title, task.id, link(&task.id, &spec.title)))
+        Ok(format!("Started thread {} (id {}) on {on}{effort}, in its own worktree. Link: {}{note} {}", spec.title, task.id, link(&task.id, &spec.title), if spec.wait { super::thread_waits::WAITING } else { super::thread_waits::NOT_WAITING }))
     }
 
     /// A `winfer://thread/<task id>` link in a chat: opens that thread.
@@ -375,6 +384,8 @@ mod tests {
         let spec = parse(&json!({ "title": format!("{long}\nmore"), "prompt": " do it " }), inherited(), &models()).unwrap();
         assert_eq!(spec.title.chars().count(), 60);
         assert_eq!(spec.prompt, "do it");
+        assert!(!spec.wait);
+        assert!(parse(&json!({ "title": "x", "prompt": "y", "wait": true }), inherited(), &models()).unwrap().wait);
     }
 
     #[test]
@@ -455,6 +466,6 @@ mod tests {
         assert_eq!(link("t-3", "CSV [export]"), "[CSV export](winfer://thread/t-3)");
         assert_eq!(short("Docs"), "Docs");
         assert_eq!(short("Please do these: 1) build a small CLI"), "Please do these: 1) bui…");
-        assert!(tool()["inputSchema"]["required"].as_array().unwrap().len() == 2);
+        assert_eq!(tool()["inputSchema"]["required"], json!(["title", "prompt", "wait"]));
     }
 }

@@ -1,6 +1,7 @@
 // `?mock=1`: an in-memory desktop so the UI runs without relay or winfer.
 import { BaseClient } from "./client";
 import { MockPanel } from "./mockPanel";
+import { MockCloud } from "./mockCloud";
 import { MockTranscripts } from "./mockTranscripts";
 import type { ConnectedMachine, DesktopMsg, HomeTask, Message, ModelOption, Pane, PhoneMsg, Provider, Workspace } from "./protocol";
 import { shownText } from "./upload";
@@ -139,7 +140,7 @@ const MODES_DESKTOP = [
 ];
 
 /** Every protocol extension (`?mock=1&legacy=1`: none, as an older desktop). */
-const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "start.files", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts", "pictures", "machines"];
+const FEATURES = ["pr", "mode", "ultracode", "start.worktree", "start.files", "form", "plan", "stats", "changes", "usage.accounts", "push.prefs", "transcripts", "pictures", "machines", "cloud"];
 const legacy = () => typeof location !== "undefined" && new URLSearchParams(location.search).has("legacy");
 
 /** The demo thread's changed files and a diff per file. */
@@ -511,6 +512,7 @@ export class MockClient extends BaseClient {
   private n = 100;
   private panel = new MockPanel((msg) => this.apply(msg));
   private said = new MockTranscripts((msg) => this.apply(msg));
+  private cloud = new MockCloud();
   private pushPrefs: Record<string, boolean> = { needs: true, ready: true, error: true };
   private autoSwitch = true;
 
@@ -541,7 +543,7 @@ export class MockClient extends BaseClient {
         version: "mock",
         vapidPublicKey: "",
         server,
-        ...(!legacy() && { features: FEATURES, pushCategories: ["needs", "ready", "error"], pushPrefs: { ...this.pushPrefs } }),
+        ...(!legacy() && { features: FEATURES.filter((f) => f !== "cloud" || !server), pushCategories: ["needs", "ready", "error"], pushPrefs: { ...this.pushPrefs } }),
       });
       this.apply(this.mirror());
     }, 150);
@@ -857,6 +859,10 @@ export class MockClient extends BaseClient {
       case "push.prefs":
         Object.assign(this.pushPrefs, msg.prefs);
         return { t: "ack", id, ok: true, value: { ...this.pushPrefs } };
+      case "cloud.call": {
+        const r = this.cloud.handle(msg);
+        return r.error ? { t: "ack", id, ok: false, error: r.error } : { t: "ack", id, ok: true, value: r.value };
+      }
       case "transcripts.call": {
         if (msg.op === "thread") {
           const started = await this.request({ t: "pane.new", workspaceId: msg.workspaceId as string, text: msg.text as string });
