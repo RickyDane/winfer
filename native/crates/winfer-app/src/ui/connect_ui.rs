@@ -2992,9 +2992,17 @@ impl KeptView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, ThreadPlan, Value, View, is_diff_request, no_spawn_workspace, parse_status, plan_remote_threads, show_exit, show_snapshot, spawn_workspace, terminal};
+    use super::{AgentStatus, Duration, Instant, KeptView, REQUESTS, RemotePane, SESSIONS, TERM_REQUESTS, TOOL_REQUESTS, ThreadPlan, Value, View, is_diff_request, no_spawn_workspace, parse_status, plan_remote_threads, show_exit, show_snapshot, spawn_workspace, terminal};
     use crate::model::{AddPane, AppState};
     use gpui_kit::gpui;
+
+    /// An agent on a paired machine could otherwise order and delete the user's servers without a question.
+    #[test]
+    fn what_only_phones_may_ask_isnt_taken_from_machines() {
+        for kind in ["cloud.call", "machines.get", "transcripts.call"] {
+            assert!(!REQUESTS.contains(&kind) && !TERM_REQUESTS.contains(&kind) && !TOOL_REQUESTS.contains(&kind), "{kind}");
+        }
+    }
 
     #[test]
     fn a_machines_diff_request_is_answered_and_its_answer_is_not() {
