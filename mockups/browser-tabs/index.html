@@ -1,0 +1,125 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser tabs across machines: mockups</title>
+<style>
+:root{--app:#09090b;--panel:#111113;--raised:#161619;--hover:#1c1c20;--active:#232328;--border:#1f1f23;--strong:#2c2c31;--fg:#ececf0;--muted:#a1a1aa;--subtle:#71717a;--accent:#7c8cff}
+body.light{--app:#f4f4f5;--panel:#fafafa;--raised:#ffffff;--hover:#ececee;--active:#e4e4e7;--border:#e4e4e7;--strong:#d4d4d8;--fg:#18181b;--muted:#52525b;--subtle:#8b8b93;--accent:#4f5ff0}
+*{box-sizing:border-box}
+body{margin:0;padding:32px;background:var(--panel);color:var(--fg);font:12px -apple-system,"Segoe UI",Inter,sans-serif;max-width:1120px}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:14px;margin:36px 0 2px}
+p{margin:0 0 10px;color:var(--muted);line-height:1.5}
+.cap{color:var(--subtle);margin:12px 0 5px;font-size:11px}
+#theme{position:fixed;top:16px;right:16px;background:var(--raised);color:var(--fg);border:1px solid var(--strong);border-radius:6px;padding:5px 10px;cursor:pointer}
+.win{border:1px solid var(--strong);border-radius:10px;background:var(--app);position:relative}
+.strip{display:flex;align-items:center;height:40px;padding:0 8px;gap:2px;min-width:0}
+.bar{height:42px;background:var(--raised);border-top:1px solid var(--border);border-radius:0 0 9px 9px;display:flex;align-items:center;gap:14px;padding:0 14px;color:var(--muted);font-size:14px}
+.omni{flex:1;height:28px;border-radius:14px;background:var(--app);font-size:12px;color:var(--subtle);display:flex;align-items:center;padding:0 12px;white-space:nowrap;overflow:hidden}
+svg{flex:none;width:14px;height:14px}
+.tab{display:flex;align-items:center;gap:8px;height:28px;padding:0 6px 0 10px;border-radius:7px;flex:0 1 190px;min-width:40px;color:var(--muted);cursor:pointer;position:relative}
+.tab:hover{background:var(--hover);color:var(--fg)}
+.tab.on{color:var(--fg);background:var(--active);min-width:120px}
+.t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 18px),transparent)}
+.x{width:16px;height:16px;border-radius:4px;display:flex;align-items:center;justify-content:center;color:var(--subtle);visibility:hidden;flex:none;font-size:13px}
+.tab:hover .x,.tab.on .x{visibility:visible}.x:hover{background:var(--hover)}
+.plus{width:28px;height:28px;border-radius:6px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:18px;font-weight:300;cursor:pointer;flex:none}
+.plus:hover,.chip:hover{background:var(--hover);color:var(--fg)}
+.sp{flex:1}
+.rule{width:1px;height:16px;background:var(--strong);margin:0 8px;flex:none}
+.chip{display:flex;align-items:center;gap:6px;height:26px;padding:0 8px;border-radius:6px;color:var(--subtle);white-space:nowrap;flex:none;cursor:pointer}
+.chip svg{width:13px;height:13px}
+.n{font-size:10px;font-variant-numeric:tabular-nums;color:var(--subtle)}
+
+/* A: underline */
+.A .strip{gap:0;border-bottom:0}
+.A .tab{height:40px;border-radius:0;background:none;padding:0 8px 0 12px}
+.A .tab.on::after{content:"";position:absolute;left:12px;right:12px;bottom:-1px;height:2px;border-radius:2px;background:var(--fg);z-index:1}
+.A .rule{height:20px;margin:0 6px}
+
+/* C: trays */
+.C .strip{gap:6px}
+.tray{display:flex;align-items:center;gap:2px;height:32px;padding:2px;border-radius:9px;border:1px solid var(--border);min-width:0;flex:0 1 auto}
+.tray .tab{height:26px}.tray .chip{height:26px}
+.tray.shut{flex:none;cursor:pointer;padding:0 8px;gap:7px;color:var(--subtle)}
+.tray.shut:hover{background:var(--hover);color:var(--fg)}
+.tray.shut .fav{margin-right:-3px}
+
+/* D: compact */
+.D .tab{flex:0 0 36px;justify-content:center;padding:0;gap:0}
+.D .tab .t,.D .tab .x{display:none}
+.D .tab.on{flex:0 1 260px;justify-content:flex-start;padding:0 6px 0 10px;gap:8px}
+.D .tab.on .t,.D .tab.on .x{display:flex}
+.D .tab.on .t{display:block}
+.ico{position:relative;display:flex}
+.badge{position:absolute;right:-5px;bottom:-4px;width:9px;height:9px;border-radius:3px;background:var(--app);display:flex;align-items:center;justify-content:center;color:var(--muted)}
+.badge svg{width:9px;height:9px}
+
+.menu{position:absolute;top:36px;left:8px;z-index:3;background:var(--raised);border:1px solid var(--strong);border-radius:9px;padding:4px;width:250px;box-shadow:0 10px 30px #0006;display:none}
+.menu.open{display:block}
+.row{display:flex;align-items:center;gap:8px;height:34px;padding:0 8px;border-radius:6px;cursor:pointer}
+.row:hover{background:var(--hover)}
+.row small{color:var(--subtle);display:block;font-size:10px}
+.row>div{flex:1;line-height:1.25}
+.pick{color:var(--fg);border:1px solid var(--border)}
+</style>
+<button id="theme">Light / dark</button>
+<h1>Browser tabs across machines</h1>
+<p>Four directions. All use winfer's own theme colors, shorten “MacBook Pro von Ricky · winfer” to the machine's kind (full name on hover), and replace the all-caps workspace label. Tabs, menus and collapsed groups are clickable.</p>
+<div id="out"></div>
+<script>
+const svg=(p,a='fill="none" stroke="currentColor" stroke-width="1.4"')=>`<svg viewBox="0 0 16 16" ${a}>${p}</svg>`;
+const icons={
+ laptop:svg('<rect x="3" y="3.5" width="10" height="7" rx="1"/><path d="M1.5 12.5h13"/>'),
+ desktop:svg('<rect x="2" y="2.5" width="12" height="8.5" rx="1"/><path d="M5.5 13.5h5M8 11v2.5"/>'),
+ devops:svg('<path fill="#2f8fe0" d="M15 3v9.500L11 15.500 4.500 13.200v2.200L1.500 11.500l9.500.8V4.200L15 3zM11 4L5.700.8v2.100L1.800 4.100.8 5.500v4.200l1.600.7V5.800z"/>',''),
+ winfer:svg('<rect width="16" height="16" rx="4" fill="#4b3f9e"/><path d="M4 4.500l1.700 7L8 6.500l2.300 5 1.700-7" fill="none" stroke="#fff" stroke-width="1.500"/>',''),
+};
+const data=[
+ {id:'here',name:'This PC',ws:'margo',full:'This PC · margo',kind:'desktop',tabs:[['devops','My Open Tasks (all projects)'],['devops','Commit 038ab900: Prevent duplicate loads'],['devops','Pull request 425: Load lists lazily']]},
+ {id:'mac',name:'MacBook Pro',ws:'winfer',full:'MacBook Pro von Ricky · winfer',kind:'laptop',tabs:[['winfer','WinferOS: operating system for agents']]},
+];
+const state={};
+const esc=s=>s.replace(/"/g,'&quot;');
+function tab(v,g,i,badge){
+ const [f,title]=g.tabs[i],on=state[v].on===g.id+i;
+ const ico=badge?`<span class="ico">${icons[f]}<span class="badge">${icons[g.kind]}</span></span>`:icons[f];
+ return `<div class="tab${on?' on':''}" data-on="${g.id+i}" data-g="${g.id}" title="${esc(title+'\n'+g.full)}">${ico}<span class="t">${title}</span><span class="x">×</span></div>`;
+}
+const tabs=(v,g,badge)=>g.tabs.map((_,i)=>tab(v,g,i,badge)).join('');
+const chip=(g,text,extra='')=>`<div class="chip ${extra}" title="${esc(g.full)}">${icons[g.kind]}${text}</div>`;
+const plus='<div class="plus" title="New tab">+</div>';
+const render={
+ A:(v,gs)=>gs.map((g,k)=>(k?'<div class="rule"></div>':'')+(k?chip(g,g.name):'')+tabs(v,g)).join('')+plus,
+ B:(v,gs)=>{const g=gs.find(g=>g.id===state[v].machine)||gs[0];
+  const pick=gs.length>1?`<div class="chip pick" data-menu>${icons[g.kind]}${g.name}<span class="n">⌄</span></div><div class="rule"></div>`:'';
+  const menu=`<div class="menu${state[v].open?' open':''}">`+gs.map(m=>`<div class="row" data-machine="${m.id}">${icons[m.kind]}<div>${m.name}<small>${m.ws} · ${m.tabs.length} tab${m.tabs.length>1?'s':''}</small></div>${m===g?'✓':''}</div>`).join('')+'</div>';
+  return pick+tabs(v,g)+plus+menu;},
+ C:(v,gs)=>gs.map(g=>{
+  if(gs.length<2)return tabs(v,g);
+  if(state[v].machine!==g.id)return `<div class="tray shut" data-machine="${g.id}" title="${esc(g.full)}">${icons[g.kind]}<span>${g.name}</span>${g.tabs.slice(0,3).map(t=>`<span class="fav">${icons[t[0]]}</span>`).join('')}<span class="n">&nbsp;${g.tabs.length}</span></div>`;
+  return `<div class="tray" style="flex:0 1 ${g.tabs.length*192+40}px"><div class="chip" title="${esc(g.full)}">${icons[g.kind]}</div>${tabs(v,g)}</div>`;}).join('')+plus,
+ D:(v,gs)=>gs.map((g,k)=>(k?'<div class="rule"></div>':'')+tabs(v,g,k>0)).join('')+plus+'<div class="sp"></div>',
+};
+const variants=[
+ ['A','Underline','The quietest version of what you have: no boxed tabs or curved feet. A 2px line marks the active tab, and each other machine starts with a device icon and short name.'],
+ ['B','Machine switcher','The strip only ever shows one machine’s tabs. A picker on the left switches machines, so there are no inline labels or dividers. Cost: one extra click to reach another machine.'],
+ ['C','Collapsing groups','Each machine is a group. The one you’re in is open, the others fold into a pill with favicons and a tab count. Click a pill to open it. My recommendation.'],
+ ['D','Compact','Only the active tab shows its title; the rest are icons. Other machines’ tabs carry a small device badge. Fits many tabs, but same-site tabs look alike until you hover.'],
+];
+const cases=[['Two machines',data,'100%'],['Narrow side panel',data,'480px'],['One machine only',data.slice(0,1),'100%']];
+function draw(){
+ document.getElementById('out').innerHTML=variants.map(([v,name,desc])=>{
+  state[v]??={on:'here1',machine:'here',open:false};
+  return `<h2>${v} · ${name}</h2><p>${desc}</p>`+cases.map(([label,gs,w])=>`<div class="cap">${label}</div><div class="win ${v}" data-v="${v}" style="width:${w}"><div class="strip">${render[v](v,gs)}</div><div class="bar"><span>←</span><span>→</span><span>↻</span><div class="omni">dev.azure.com/margo/_git/app/commit/038ab900</div></div></div>`).join('');
+ }).join('');
+}
+document.addEventListener('click',e=>{
+ if(e.target.id==='theme')return document.body.classList.toggle('light');
+ const win=e.target.closest('.win');if(!win)return;
+ const s=state[win.dataset.v],t=e.target.closest('[data-on]'),m=e.target.closest('[data-machine]');
+ if(t){s.on=t.dataset.on;s.machine=t.dataset.g;}
+ if(m){s.machine=m.dataset.machine;s.on=s.machine+'0';}
+ s.open=!!e.target.closest('[data-menu]')&&!s.open;
+ draw();
+});
+draw();
+</script>

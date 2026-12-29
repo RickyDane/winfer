@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Browser header mockups, round 2</title>
+<style>
+:root{--app:#0f0f11;--panel:#161618;--raised:#1e1e21;--hover:#1f1f21;--active:#262628;--border:#242426;--strong:#2d2d2f;--fg:#ececee;--muted:#9d9da6;--subtle:#66666e;--ok:#5fd38d;--lift:#2b2b2f;--shadow:#0008}
+body.light{--app:#ececf0;--panel:#f5f5f8;--raised:#fff;--hover:#eaeaf0;--active:#e0e0e7;--border:#e6e6ea;--strong:#d7d7dd;--fg:#18181b;--muted:#52525b;--subtle:#8a8a93;--ok:#16a34a;--lift:#fff;--shadow:#0002}
+*{box-sizing:border-box}
+body{margin:0;padding:32px;background:var(--panel);color:var(--fg);font:12px/1.4 -apple-system,"Segoe UI",Inter,sans-serif}
+main{max-width:1060px}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:14px;margin:44px 0 2px}
+p{margin:0 0 12px;color:var(--muted);max-width:760px}
+.cap{color:var(--subtle);margin:16px 0 6px;font-size:11px}
+#theme{position:fixed;top:16px;right:16px;z-index:9;background:var(--raised);color:var(--fg);border:1px solid var(--strong);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+svg{flex:none;display:block;width:14px;height:14px}
+.win{position:relative;border:1px solid var(--strong);border-radius:10px;background:var(--app)}
+.page{height:84px;border-radius:0 0 9px 9px;background:var(--panel);border-top:1px solid var(--border);padding:18px 22px;overflow:hidden}
+.page i{display:block;height:7px;border-radius:4px;background:var(--active);margin-bottom:9px}
+.bar{display:flex;align-items:center;gap:4px;height:44px;padding:0 8px;min-width:0}
+.b{width:28px;height:28px;border-radius:6px;display:flex;align-items:center;justify-content:center;color:var(--muted);flex:none;cursor:pointer}
+.b:hover{background:var(--active);color:var(--fg)}.b svg{width:15px;height:15px}.b.off{opacity:.35}
+.omni{position:relative;flex:1;min-width:0;height:30px;border-radius:8px;background:var(--app);display:flex;align-items:center;gap:8px;padding:0 10px;color:var(--muted);margin:0 4px}
+.omni svg{width:12px;height:12px}
+.cut{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.grow{flex:1}
+.host{color:var(--fg)}
+.dev{display:flex;align-items:center;gap:6px;color:var(--fg);white-space:nowrap;flex:none}
+.vr{width:1px;height:14px;background:var(--strong);flex:none}
+.tab{position:relative;display:flex;align-items:center;gap:8px;min-width:32px;color:var(--muted);cursor:pointer}
+.tab:hover,.tab.on{color:var(--fg)}
+.x{position:absolute;right:6px;top:50%;margin-top:-8px;width:16px;height:16px;border-radius:4px;display:none;align-items:center;justify-content:center;color:var(--muted)}
+.x svg{width:10px;height:10px}.tab:hover .x{display:flex;background:var(--active)}
+.x:hover{color:var(--fg)}
+.count{color:var(--subtle);font-variant-numeric:tabular-nums}
+
+/* E one bar */
+.E .bar{height:46px;background:var(--panel);border-radius:9px 9px 0 0}
+.E .tab{height:30px;width:32px;justify-content:center;border-radius:8px;flex:none}
+.E .tab:hover{background:var(--active)}
+.E .omni{background:var(--raised);border:1px solid var(--strong);flex:1 1 200px}
+.E .gap{width:10px;flex:none}
+
+/* F title bar */
+.F .bar{background:var(--panel);border-radius:9px 9px 0 0;height:46px}
+.F .omni{background:none;justify-content:center;cursor:pointer}
+.F .omni:hover{background:var(--hover)}
+.F .name{color:var(--fg);font-weight:500}
+.F .omni .fav svg{width:14px;height:14px}
+.pop{position:absolute;z-index:5;top:42px;left:50%;transform:translateX(-50%);width:min(400px,calc(100% - 16px));background:var(--raised);border:1px solid var(--strong);border-radius:10px;padding:6px;box-shadow:0 14px 36px var(--shadow)}
+.sec{display:flex;align-items:center;gap:7px;color:var(--subtle);padding:8px 8px 4px;font-size:11px}
+.sec svg{width:12px;height:12px}
+.pop .tab,.H .tab{height:30px;padding:0 8px;border-radius:6px}
+.pop .tab:hover,.pop .tab.on{background:var(--active)}
+.F .page.tall{height:270px}
+
+/* G joined tabs */
+.G .strip{display:flex;align-items:flex-end;height:38px;padding:0 8px;min-width:0}
+.G .tab{height:32px;flex:0 1 190px;padding:0 12px;border-radius:8px 8px 0 0}
+.G .tab.on{background:var(--raised);flex-shrink:.3}
+.G .tab:not(.on):hover{background:var(--hover)}
+.G .bar{background:var(--raised)}
+.G .space{width:22px;flex:none}
+.G .b{align-self:center;margin-left:4px}.G .bar .b{margin:0}
+
+/* H rail */
+.H{display:flex;overflow:hidden}
+.H .rail{width:212px;flex:none;padding:6px;border-right:1px solid var(--border)}
+.H .tab.on{background:var(--active)}
+.H .right{flex:1;min-width:0;background:var(--panel)}
+.H .page{height:212px;border-radius:0}
+.H .sec{padding-top:10px}
+.H .sec .b{width:20px;height:20px;margin:-4px -2px -4px auto}
+.H.thin .rail{width:46px}.H.thin .tab{justify-content:center;padding:0}
+.H.thin .sec{justify-content:center;padding:10px 0 6px}
+.H.thin .cut.t,.H.thin .sec span,.H.thin .sec .b,.H.thin .tab .x{display:none}
+
+/* I segmented */
+.I .bar{background:var(--panel);border-radius:9px 9px 0 0}
+.I .seg{display:flex;padding:2px;border-radius:8px;background:var(--app);flex:none}
+.I .seg div{display:flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:6px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.I .seg .on{background:var(--lift);color:var(--fg);box-shadow:0 1px 2px var(--shadow)}
+.I .strip{display:flex;height:34px;background:var(--panel);border-top:1px solid var(--border)}
+.I .tab{flex:1 1 0;justify-content:center;padding:0 24px;border-right:1px solid var(--border);background:var(--app)}
+.I .tab.on{background:var(--panel)}
+.I .strip .b{height:33px;width:36px;border-radius:0}
+.I .narrow .seg div span{display:none}
+</style>
+<button id="theme">Light / dark</button>
+<main>
+<h1>Browser header, round 2</h1>
+<p>Five different structures, including the toolbar this time, in winfer's exact theme colors. Click tabs, the title in F and the toggle in I to switch; the other buttons are only drawn. Hover a device icon for the machine's full name. <a href="index.html" style="color:inherit">Round 1</a></p>
+<div id="out"></div>
+</main>
+<script>
+const S=(p)=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
+const I={
+ laptop:S('<rect x="4" y="4" width="16" height="12" rx="2"/><path d="M2 20h20"/>'),
+ desktop:S('<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>'),
+ back:S('<path d="m12 19-7-7 7-7M19 12H5"/>'),fwd:S('<path d="m12 5 7 7-7 7M5 12h14"/>'),
+ reload:S('<path d="M21 12a9 9 0 1 1-9-9c2.500 0 4.900 1 6.700 2.700L21 8M21 3v5h-5"/>'),
+ lock:S('<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'),
+ plus:S('<path d="M12 5v14M5 12h14"/>'),x:S('<path d="M18 6 6 18M6 6l12 12"/>'),
+ down:S('<path d="m6 9 6 6 6-6"/>'),pick:S('<path d="m4 4 7 17 2.500-7.500L21 11z"/>'),
+ more:S('<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>'),
+ board:'<svg viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#2f7fd6"/><path d="M4.500 8.200 7 10.700l4.500-5" stroke="#fff" stroke-width="1.700" fill="none"/></svg>',
+ commit:'<svg viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#2f7fd6"/><circle cx="8" cy="8" r="2.200" stroke="#fff" stroke-width="1.500" fill="none"/><path d="M2.500 8h3M10.500 8h3" stroke="#fff" stroke-width="1.500"/></svg>',
+ pr:'<svg viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#2f7fd6"/><path d="M5 4.500v7M11 11.500V7.500a2 2 0 0 0-2-2H7.500" stroke="#fff" stroke-width="1.500" fill="none"/></svg>',
+ win:'<svg viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#5b4bb5"/><path d="m4 5 1.700 6L8 6.500l2.300 4.500L12 5" fill="none" stroke="#fff" stroke-width="1.500"/></svg>'};
+const M=[
+ {id:'pc',name:'This PC',full:'This PC · margo',icon:'desktop',tabs:[
+  {id:'a',f:'board',t:'My Open Tasks (all projects)',h:'dev.azure.com',p:'/margo/_workitems'},
+  {id:'b',f:'commit',t:'Commit 038ab900: Prevent duplicate loads',h:'dev.azure.com',p:'/margo/_git/app/commit/038ab900'},
+  {id:'c',f:'pr',t:'Pull request 425: Load lists lazily',h:'dev.azure.com',p:'/margo/_git/app/pullrequest/425'}]},
+ {id:'mac',name:'MacBook Pro',full:'MacBook Pro von Ricky · winfer',icon:'laptop',tabs:[
+  {id:'d',f:'win',t:'WinferOS: operating system for agents',h:'localhost:5173',p:'/os'}]}];
+const btn=(i,t,a='')=>`<div class="b ${a}" title="${t}">${I[i]}</div>`;
+const nav=btn('back','Back')+btn('fwd','Forward','off')+btn('reload','Reload');
+const tools=n=>(n?'':btn('pick','Pick an element'))+btn('more','Console, mobile view, undock, zoom');
+const plus=btn('plus','New tab');
+const page=(c='')=>`<div class="page ${c}"><i style="width:34%"></i><i style="width:72%"></i><i style="width:58%"></i></div>`;
+const tab=(m,t,s,text=true)=>`<div class="tab${t.id===s.on?' on':''}" data-tab="${t.id}" title="${t.t}&#10;${m.full}">${I[t.f]}${text?`<span class="cut t">${t.t}</span><span class="x">${I.x}</span>`:''}</div>`;
+const dev=(m)=>`<span class="dev" title="${m.full}">${I[m.icon]}${m.name}</span><span class="vr"></span>`;
+const url=t=>`<span class="cut grow"><span class="host">${t.h}</span>${t.p}</span>`;
+const omni=(m,t,multi)=>`<div class="omni">${multi&&m.id!=='pc'?dev(m):I.lock}${url(t)}</div>`;
+const R={
+ E:(s,m,t,n)=>`<div class="bar">${n?btn('back','Back'):nav}${M.map((g,k)=>(k?'<div class="gap"></div>':'')+g.tabs.map(x=>x.id===t.id?`<div class="omni" title="${x.t}"><span title="${g.full}">${k?I[g.icon]:I[x.f]}</span>${k?`<span class="host" style="white-space:nowrap">${g.name}</span><span class="vr"></span>`:''}${url(x)}</div>`:tab(g,x,s,false)).join('')).join('')}${plus}${tools(n)}</div>${page()}`,
+ F:(s,m,t,n)=>`<div class="bar">${nav}<div class="omni" data-open><span class="fav">${I[t.f]}</span><span class="cut name">${t.t}</span>${m.id!=='pc'?`<span title="${m.full}">${I[m.icon]}</span>`:''}${n?'':`<span class="count">4 tabs</span>`}${I.down}</div>${plus}${tools(n)}</div>${s.open?`<div class="pop"><div class="omni" style="margin:0 0 2px;justify-content:flex-start;background:var(--app)">${I.lock}${url(t)}</div>${M.map(g=>`<div class="sec" title="${g.full}">${I[g.icon]}<span>${g.name}</span></div>${g.tabs.map(x=>tab(g,x,s)).join('')}`).join('')}</div>`:''}${page(s.open?'tall':'')}`,
+ G:(s,m,t,n)=>`<div class="strip">${M.map((g,k)=>(k?'<div class="space"></div>':'')+g.tabs.map(x=>tab(g,x,s)).join('')).join('')}${plus}</div><div class="bar">${nav}${omni(m,t,true)}${tools(n)}</div>${page()}`,
+ H:(s,m,t,n)=>`<div class="rail">${M.map(g=>`<div class="sec" title="${g.full}">${I[g.icon]}<span>${g.name}</span>${plus}</div>${g.tabs.map(x=>tab(g,x,s)).join('')}`).join('')}</div><div class="right"><div class="bar">${nav}<div class="omni">${I.lock}${url(t)}</div>${tools(n)}</div>${page()}</div>`,
+ I:(s,m,t,n)=>`<div class="bar ${n?'narrow':''}">${nav}<div class="omni">${I.lock}${url(t)}</div><div class="seg">${M.map(g=>`<div class="${g===m?'on':''}" data-m="${g.id}" title="${g.full}">${I[g.icon]}<span>${g.name}</span></div>`).join('')}</div>${tools(n)}</div><div class="strip">${m.tabs.map(x=>tab(m,x,s)).join('')}${plus}</div>${page()}`};
+const V=[
+ ['E','One bar','Tabs and toolbar share a single row. The active tab becomes the address field, the others are icons beside it. Saves about 38px of height; titles of other tabs need a hover.'],
+ ['F','Title only','No tab strip. The header shows the page title, and clicking it opens the address and all tabs grouped by machine. The least on screen, at one extra click per tab switch.'],
+ ['G','Clean strip','Familiar tabs with no labels or lines between them, only a small gap between machines. The address field names the machine when the page is on another one.'],
+ ['H','Side rail','Tabs move to a list on the left, where machine names work as ordinary headings and titles have room. Shrinks to icons in a narrow panel. Uses width instead of height.'],
+ ['I','Machine toggle','The machine is a two-way toggle in the toolbar, and the tabs below fill the full width evenly. Shows one machine at a time, and gets a dropdown beyond three machines.']];
+const st={};
+const html=k=>{const [v,c]=k.split('-'),s=st[k],m=M.find(m=>m.tabs.some(t=>t.id===s.on)),n=c==='2';return R[v](s,m,m.tabs.find(t=>t.id===s.on),n)};
+out.innerHTML=V.map(([v,name,d])=>`<h2>${v} · ${name}</h2><p>${d}</p>`+['On this machine','On the MacBook','Narrow side panel'].map((l,c)=>{const k=v+'-'+c;st[k]={on:c===1?'d':'b',open:v==='F'&&c===1};return `<div class="cap">${l}</div><div class="win ${v}${v==='H'&&c===2?' thin':''}" data-k="${k}"${c===2?' style="width:460px;max-width:100%"':''}>${html(k)}</div>`}).join('')).join('');
+document.onclick=e=>{
+ if(e.target.id==='theme')return document.body.classList.toggle('light');
+ const w=e.target.closest('.win');if(!w)return;
+ const s=st[w.dataset.k],t=e.target.closest('[data-tab]'),m=e.target.closest('[data-m]'),was=s.open;
+ if(e.target.closest('.pop')&&!t)return;
+ s.open=!!e.target.closest('[data-open]')&&!was;
+ if(t)s.on=t.dataset.tab;
+ if(m)s.on=M.find(x=>x.id===m.dataset.m).tabs[0].id;
+ w.innerHTML=html(w.dataset.k);
+};
+</script>
+</html>

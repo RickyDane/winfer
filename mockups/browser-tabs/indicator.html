@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Machine indicator mockups</title>
+<style>
+:root{--app:#0f0f11;--panel:#161618;--raised:#1e1e21;--hover:#1f1f21;--active:#262628;--border:#242426;--strong:#2d2d2f;--fg:#ececee;--muted:#9d9da6;--subtle:#66666e;--line:#4a4a51}
+body.light{--app:#ececf0;--panel:#f5f5f8;--raised:#fff;--hover:#e4e4ea;--active:#e0e0e7;--border:#e6e6ea;--strong:#d7d7dd;--fg:#18181b;--muted:#52525b;--subtle:#8a8a93;--line:#b4b4bd}
+*{box-sizing:border-box}
+body{margin:0;padding:32px;background:var(--panel);color:var(--fg);font:12px/1.4 -apple-system,"Segoe UI",Inter,sans-serif}
+main{max-width:1000px}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:14px;margin:36px 0 2px}
+p{margin:0 0 12px;color:var(--muted);max-width:720px}
+.cap{color:var(--subtle);margin:12px 0 5px;font-size:11px}
+#theme{position:fixed;top:16px;right:16px;z-index:9;background:var(--raised);color:var(--fg);border:1px solid var(--strong);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+svg{flex:none;display:block;width:14px;height:14px}
+.win{border:1px solid var(--strong);border-radius:10px;background:var(--app)}
+.strip{display:flex;align-items:flex-end;height:38px;padding:0 8px;min-width:0}
+.bar{height:30px;background:var(--raised);border-radius:0 0 9px 9px;padding:9px 12px}
+.bar i{display:block;height:12px;border-radius:6px;background:var(--app)}
+.tab{position:relative;display:flex;align-items:center;gap:8px;height:32px;padding:0 10px 0 12px;border-radius:8px 8px 0 0;flex:0 1 190px;min-width:34px;color:var(--muted);cursor:pointer}
+.tab:not(.on):hover{background:var(--hover);color:var(--fg)}
+.tab.on{background:var(--raised);color:var(--fg);flex-shrink:.35}
+.tab.on::before,.tab.on::after{content:"";position:absolute;bottom:0;width:8px;height:8px}
+.tab.on::before{left:-8px;background:radial-gradient(circle at 0 0,transparent 7.5px,var(--raised) 8px)}
+.tab.on::after{right:-8px;background:radial-gradient(circle at 100% 0,transparent 7.5px,var(--raised) 8px)}
+.t{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plus{width:28px;height:28px;margin:0 0 2px 4px;display:flex;align-items:center;justify-content:center;color:var(--muted);flex:none}
+.grp{display:contents}
+.rule{width:1px;height:14px;margin:0 4px 9px;background:var(--strong);flex:none}
+/* the indicator: centred on the tabs' own middle */
+.m{position:relative;display:flex;align-items:center;gap:6px;height:32px;flex:none;color:var(--muted);white-space:nowrap;cursor:default}
+.m svg{width:13px;height:13px}
+.m[data-tip]:hover{color:var(--fg)}
+[data-tip]:hover::after{content:attr(data-tip);position:absolute;z-index:4;top:36px;left:0;background:var(--raised);color:var(--fg);border:1px solid var(--strong);border-radius:6px;padding:4px 8px;box-shadow:0 6px 18px #0005;white-space:nowrap}
+.now .m{height:auto;margin-bottom:7px;padding:0 2px;font-size:10px;font-weight:500;color:var(--subtle);max-width:160px;overflow:hidden;display:block;text-overflow:ellipsis}
+.v1 .m{margin:0 10px 0 20px}
+.v2 .m{margin:0 6px 0 18px;width:20px;justify-content:center}.v2 .m svg{width:15px;height:15px}
+.v3 .m{height:22px;margin:0 10px 5px 14px;padding:0 8px;border-radius:6px;background:var(--active);font-size:11px}
+.v4 .grp.r{display:flex;position:relative;min-width:0;flex:0 .4 292px;margin-left:14px}.v4 .r .tab{flex-shrink:1}
+.v4 .m{margin:0 10px 0 8px}
+.v4 .grp.r::before{content:"";position:absolute;left:4px;right:4px;top:-3px;height:1px;background:var(--line)}
+.v5 .r .tab:first-child{margin-left:14px}
+.ico{position:relative;flex:none}
+.ico b{position:absolute;right:-6px;bottom:-5px;padding:1px;border-radius:3px;background:var(--app);color:var(--fg)}
+.on .ico b{background:var(--raised)}.ico b svg{width:9px;height:9px}
+.v6 .r .tab:first-child{margin-left:14px}
+.two{min-width:0;line-height:1.15}.two .t{display:block}.two small{display:block;font-size:10px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+</style>
+<button id="theme">Light / dark</button>
+<main>
+<h1>Machine indicator</h1>
+<p>Same tab strip as today, only the machine indicator changes. Click tabs to switch, hover an indicator for the full name.</p>
+<div id="out"></div>
+</main>
+<script>
+const S=p=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
+const I={laptop:S('<rect x="4" y="4" width="16" height="12" rx="2"/><path d="M2 20h20"/>'),
+ studio:S('<rect x="3" y="7" width="18" height="11" rx="3"/><path d="M7 14h2M13 14h4"/>'),
+ globe:S('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>'),plus:S('<path d="M12 5v14M5 12h14"/>'),
+ blue:'<svg viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#2f7fd6"/><path d="M4.500 8.200 7 10.700l4.500-5" stroke="#fff" stroke-width="1.700" fill="none"/></svg>'};
+const pc={tabs:[['a','blue','My Open Tasks (all projects)'],['b','blue','Pull request 425: Load lists lazily']]};
+const studio={name:'Mac Studio',full:'Mac Studio von Ricky · winfer',icon:'studio',tabs:[['c','globe','localhost:5173']]};
+const mac={name:'MacBook Pro',full:'MacBook Pro von Ricky · winfer',icon:'laptop',tabs:[['d','globe','WinferOS: operating system']]};
+const cases=[['Viewing a tab on the Mac Studio',[pc,studio],'c'],['Two other machines',[pc,studio,mac],'a'],['Narrow side panel',[pc,studio],'c']];
+const full=g=>`<div class="m" data-tip="${g.full}">${I[g.icon]}${g.name}</div>`;
+const V=[
+ ['now','Now','For comparison. Small dim text, set lower than the tab titles, running right up to the tab.',g=>`<div class="rule"></div><div class="m">${g.full}</div>`],
+ ['v1','1 · Icon and short name','Device icon plus “Mac Studio”, same size and height as the tab titles. Space replaces the divider. My recommendation.',full],
+ ['v2','2 · Icon only','Just the device icon; the name shows on hover. Smallest, but two machines of the same kind look identical.',g=>`<div class="m" data-tip="${g.full}">${I[g.icon]}</div>`],
+ ['v3','3 · Soft tag','The short name in a small filled tag, so it clearly reads as a label and not as a tab.',full],
+ ['v4','4 · Group line','Icon and short name, with a hairline across the top of everything on that machine. Shows exactly which tabs belong to it.',full],
+ ['v5','5 · Badge on the tab','No separate indicator. Each tab on another machine has a small device badge on its icon. The name shows on hover.',()=>'',(g,t)=>`<span class="ico">${I[t[1]]}<b>${I[g.icon]}</b></span><span class="t">${t[2]}</span>`],
+ ['v6','6 · Second line in the tab','The machine name sits under the page title, inside the tab. Always readable and takes no extra width, but repeats on every tab.',()=>'',(g,t)=>`${I[t[1]]}<span class="two"><span class="t">${t[2]}</span><small>${g.name}</small></span>`]];
+const st={};
+const strip=(v,c)=>{const [, , ,ind,inner]=V[v];return cases[c][1].map(g=>`<div class="grp${g.name?' r':''}">${g.name?ind(g):''}${g.tabs.map(t=>`<div class="tab${st[v+'-'+c]===t[0]?' on':''}" data-t="${t[0]}"${g.name&&inner?` data-tip="${g.full}"`:''}>${g.name&&inner?inner(g,t):I[t[1]]+`<span class="t">${t[2]}</span>`}</div>`).join('')}</div>`).join('')+`<div class="plus">${I.plus}</div>`};
+out.innerHTML=V.map(([k,n,d],v)=>`<h2>${n}</h2><p>${d}</p>`+cases.map(([l,,on],c)=>{st[v+'-'+c]=on;return `<div class="cap">${l}</div><div class="win ${k}"${c===2?' style="width:460px;max-width:100%"':''}><div class="strip" data-k="${v}-${c}">${strip(v,c)}</div><div class="bar"><i></i></div></div>`}).join('')).join('');
+document.onclick=e=>{
+ if(e.target.id==='theme')return document.body.classList.toggle('light');
+ const t=e.target.closest('[data-t]');if(!t)return;
+ const s=t.closest('.strip'),k=s.dataset.k;st[k]=t.dataset.t;s.innerHTML=strip(...k.split('-'));
+};
+</script>
+</html>
