@@ -508,6 +508,7 @@ impl Root {
             || s.diff_pane_id.is_some()
             || !self.questions.is_empty()
             || !self.plugins.approvals.is_empty()
+            || self.link_dialog_open()
             || self.orchestration.has_layer()
             || self.plugins.apps_open
             || self.release_notes_open()

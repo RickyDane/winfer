@@ -144,6 +144,8 @@ mod git_logins;
 pub(crate) mod machines;
 #[path = "machine_updates.rs"]
 mod machine_updates;
+#[path = "link_ui.rs"]
+mod link_ui;
 #[path = "os_install.rs"]
 mod os_install;
 #[path = "connect_folder.rs"]
@@ -2681,6 +2683,9 @@ impl Root {
             cx.notify();
             return true;
         }
+        if self.close_link_dialog(cx) {
+            return true;
+        }
         if self.usage_info_open {
             self.usage_info_open = false;
             cx.notify();
@@ -3259,6 +3264,7 @@ impl Render for Root {
         let branch_dialog = self.render_branch_dialog(&c, cx);
         let context_menu = self.render_menu(&c, window, cx);
         let approval = self.render_approval(&c, cx);
+        let link_dialog = self.render_link_dialog(&c, cx);
         let whats_new = self.render_whats_new(&c, cx);
         let usage_info = self.render_usage_info(&c, cx);
         self.sync_voice_strip(cx);
@@ -3432,6 +3438,7 @@ impl Render for Root {
             .children(approval)
             .children(whats_new)
             .children(usage_info)
+            .children(link_dialog)
             .children(kit_gallery)
             .children(toasts)
             .children(drag_shield)

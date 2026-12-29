@@ -19,4 +19,4 @@ pub mod tls;
 pub mod transport;
 pub mod wire;
 
-pub use manager::{Connect, Event, LinkAsk, Linkable, Linking, PairStatus, PeerView, Status};
+pub use manager::{Connect, Event, LINK_TOOL, LinkAsk, LinkBy, LinkDone, LinkEnd, LinkRequest, LinkStage, Linkable, Linking, PairStatus, PeerView, Status, link_tool, linkable_line};

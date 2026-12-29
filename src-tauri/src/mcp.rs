@@ -389,7 +389,8 @@ fn reply_wait(call: &Call) -> Duration {
             let secs = t.as_f64().or_else(|| t.as_str()?.trim().parse().ok()).filter(|s| *s > 0.0).unwrap_or(120.0);
             APPROVE_WAIT + Duration::from_secs(secs.clamp(1.0, 1800.0) as u64)
         }
-        "fill_secret_in_browser" => APPROVE_WAIT,
+        // `link_machine` gives the user five minutes by itself, and says so when they're over.
+        "fill_secret_in_browser" | "link_machine" => APPROVE_WAIT,
         // The user is asked first, like with `ask_user`.
         "cloud_servers" if matches!(call.args["action"].as_str(), Some("create" | "set_up" | "delete")) => ASK_WAIT,
         _ => Duration::from_secs(300),

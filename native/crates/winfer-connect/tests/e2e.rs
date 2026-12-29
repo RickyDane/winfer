@@ -14,7 +14,7 @@ use winfer_connect::pairing::{Kind, Paired};
 use winfer_connect::peers::{Peer, Persist};
 use winfer_connect::store::SecretStore;
 use winfer_connect::keys::PairKeys;
-use winfer_connect::{Connect, Event, PairStatus, link, transport};
+use winfer_connect::{Connect, Event, LinkBy, LinkRequest, LinkStage, PairStatus, link, transport};
 
 type Rooms = Arc<Mutex<HashMap<String, Vec<(u64, mpsc::UnboundedSender<Message>)>>>>;
 
@@ -435,8 +435,11 @@ fn a_desktop_introduces_its_machines() {
     studio.connect.revoke(&cid);
     wait("server forgot it", || (!server.connect.peers().iter().any(|p| p.peer_id == sid)).then_some(()));
     linkable(&studio, "my cloud");
-    // Servers know nothing of the others.
-    assert_eq!(server.connect.linkable(), []);
+    // A server knows the others, too, but gets nowhere without the user.
+    linkable(&server, "pc");
+    server.connect.link_machine(&pid).unwrap();
+    assert_eq!(wait("refused", || error(&server)), "Only computers can ask for that.");
+    assert!(pc.connect.status().link_ask.is_none() && book.connect.link_requests().is_empty());
 }
 
 #[test]
@@ -529,4 +532,313 @@ fn wrong_or_expired_links_are_refused() {
     assert!(a.connect.pair_join_link("hello", false).is_err());
     let own = a.connect.pair_create_link();
     assert!(a.connect.pair_join_link(&own, false).unwrap_err().contains("own"));
+}
+
+type Told = Arc<Mutex<Vec<Result<String, String>>>>;
+
+/// An agent on `n` asks for a link with `machine`; what it's told lands in the list.
+fn agent_asks(n: &Node, machine: &str) -> (Result<(), String>, Told) {
+    let told: Told = Arc::default();
+    let sink = told.clone();
+    let by = LinkBy { agent: "Claude Code".into(), thread: "Release checks".into(), reason: format!("Run the tests on {machine}.") };
+    (n.connect.request_link(machine, by, Box::new(move |r| sink.lock().unwrap().push(r))), told)
+}
+
+fn answer(told: &Told) -> Result<String, String> {
+    let first = wait("the agent is told", || told.lock().unwrap().first().cloned());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(told.lock().unwrap().len(), 1, "told once");
+    first
+}
+
+fn question(n: &Node) -> LinkRequest {
+    wait("the user is asked", || n.connect.link_requests().into_iter().find(|r| r.stage == LinkStage::Asking))
+}
+
+fn no_question(n: &Node) {
+    wait("not asked anymore", || n.connect.link_requests().is_empty().then_some(()));
+}
+
+fn linked(a: &Node, b: &Node) -> bool {
+    let (ia, ib) = (a.connect.me().id, b.connect.me().id);
+    a.connect.is_up(&ib) && b.connect.is_up(&ia)
+}
+
+fn knows(a: &Node, b: &Node) -> bool {
+    let id = b.connect.me().id;
+    a.connect.peers().iter().any(|p| p.peer_id == id)
+}
+
+#[test]
+fn an_agent_on_a_server_gets_a_link_once_the_user_agrees() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (home, forge, atlas) = (node("home4", Kind::Desktop, &relay), node("forge4", Kind::Server, &relay), node("atlas4", Kind::Server, &relay));
+    paired(&home, &forge);
+    paired(&home, &atlas);
+    linkable(&forge, "atlas4");
+    linkable(&atlas, "forge4");
+
+    // What can't be asked never reaches the user.
+    assert!(agent_asks(&forge, "nowhere").0.unwrap_err().contains("Could be: atlas4."));
+    assert!(agent_asks(&forge, "home4").0.unwrap_err().contains("already"));
+    assert!(forge.connect.request_link("atlas4", LinkBy::default(), Box::new(|_| panic!("not asked"))).unwrap_err().contains("reason"));
+
+    let (asked, told) = agent_asks(&forge, " ATLAS4 ");
+    asked.unwrap();
+    let q = question(&home);
+    assert_eq!((q.from.name.as_str(), q.to.name.as_str(), q.by.agent.as_str(), q.by.thread.as_str(), q.by.reason.as_str()), ("forge4", "atlas4", "Claude Code", "Release checks", "Run the tests on  ATLAS4 .".replace("  ", " ").as_str()));
+    // Nothing happens before the answer, and a server has no user to ask.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!knows(&forge, &atlas) && !knows(&atlas, &forge) && told.lock().unwrap().is_empty());
+    assert!(forge.connect.link_requests().is_empty() && atlas.connect.link_requests().is_empty());
+
+    home.connect.answer_request(&q.id, true);
+    assert!(answer(&told).unwrap().contains("atlas4 is linked with this machine. Its panes"));
+    assert!(linked(&forge, &atlas));
+    no_question(&home);
+    wait("the user hears of it", || notices(&home).contains(&"forge4 is now linked with atlas4.".to_string()).then_some(()));
+    assert!(!forge.connect.link_busy() && !atlas.connect.link_busy());
+}
+
+#[test]
+fn a_no_ends_it_and_the_agent_cant_nag() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (home, forge, atlas) = (node("home5", Kind::Desktop, &relay), node("forge5", Kind::Server, &relay), node("atlas5", Kind::Server, &relay));
+    paired(&home, &forge);
+    paired(&home, &atlas);
+    linkable(&forge, "atlas5");
+    linkable(&atlas, "forge5");
+    let (asked, told) = agent_asks(&forge, "atlas5");
+    asked.unwrap();
+    home.connect.answer_request(&question(&home).id, false);
+    assert!(answer(&told).unwrap_err().contains("doesn't want"));
+    no_question(&home);
+    assert!(!forge.connect.link_busy());
+    // Again, and from the other side: told no without the user hearing of it.
+    for n in [&forge, &atlas] {
+        let other = if std::ptr::eq(n, &forge) { "atlas5" } else { "forge5" };
+        let (asked, told) = agent_asks(n, other);
+        asked.unwrap();
+        assert!(answer(&told).unwrap_err().contains("Don't ask again"));
+        assert!(home.connect.link_requests().is_empty());
+    }
+    assert!(!knows(&forge, &atlas) && !knows(&atlas, &forge));
+}
+
+#[test]
+fn each_of_the_users_computers_asks_and_one_answer_counts() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (home, work, forge, atlas) = (node("home6", Kind::Desktop, &relay), node("work6", Kind::Desktop, &relay), node("forge6", Kind::Server, &relay), node("atlas6", Kind::Server, &relay));
+    for m in [&home, &work] {
+        paired(m, &forge);
+        paired(m, &atlas);
+    }
+    wait("known through both", || {
+        linkable(&forge, "atlas6");
+        let (h, w) = (home.connect.status().peers, work.connect.status().peers);
+        (h.iter().chain(&w).filter(|p| p.link.via.is_some()).count() == 4).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let (asked, told) = agent_asks(&forge, "atlas6");
+    asked.unwrap();
+    let (_, q) = (question(&home), question(&work));
+    work.connect.answer_request(&q.id, true);
+    no_question(&home);
+    answer(&told).unwrap();
+    assert!(linked(&forge, &atlas));
+    no_question(&work);
+}
+
+#[test]
+fn an_agent_on_a_computer_can_be_answered_there_or_at_the_other() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (home, studio, atlas, pc) = (node("home7", Kind::Desktop, &relay), node("studio7", Kind::Desktop, &relay), node("atlas7", Kind::Server, &relay), node("pc7", Kind::Desktop, &relay));
+    for m in [&studio, &atlas, &pc] {
+        paired(&home, m);
+    }
+    linkable(&studio, "pc7");
+    linkable(&studio, "atlas7");
+
+    // Yes where the agent runs.
+    let (asked, told) = agent_asks(&studio, "atlas7");
+    asked.unwrap();
+    question(&home);
+    studio.connect.answer_request(&question(&studio).id, true);
+    no_question(&home);
+    answer(&told).unwrap();
+    assert!(linked(&studio, &atlas));
+    no_question(&studio);
+
+    // Yes at the other; the third, a computer, asks its own user, and it's cancelled meanwhile.
+    let (asked, told) = agent_asks(&studio, "pc7");
+    asked.unwrap();
+    home.connect.answer_request(&question(&home).id, true);
+    wait("the pc asks", || pc.connect.status().link_ask);
+    wait("both show it", || [&home, &studio].iter().all(|n| n.connect.link_requests().iter().all(|r| r.stage == LinkStage::Linking) && n.connect.link_requests().len() == 1).then_some(()));
+    home.connect.answer_request(&home.connect.link_requests()[0].id, false);
+    assert!(answer(&told).is_err());
+    wait("the pc doesn't ask anymore", || pc.connect.status().link_ask.is_none().then_some(()));
+    no_question(&home);
+    no_question(&studio);
+    assert!(!knows(&studio, &pc) && !studio.connect.link_busy());
+}
+
+#[test]
+fn a_no_where_the_agent_runs_counts_everywhere() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (home, studio, atlas) = (node("home8", Kind::Desktop, &relay), node("studio8", Kind::Desktop, &relay), node("atlas8", Kind::Server, &relay));
+    paired(&home, &studio);
+    paired(&home, &atlas);
+    linkable(&studio, "atlas8");
+    linkable(&atlas, "studio8");
+    let (asked, told) = agent_asks(&studio, "atlas8");
+    asked.unwrap();
+    question(&home);
+    studio.connect.answer_request(&question(&studio).id, false);
+    assert!(answer(&told).unwrap_err().contains("doesn't want"));
+    no_question(&home);
+    assert!(agent_asks(&studio, "atlas8").0.unwrap_err().contains("Don't ask again"));
+    let (asked, told) = agent_asks(&atlas, "studio8");
+    asked.unwrap();
+    assert!(answer(&told).unwrap_err().contains("Don't ask again"));
+    // The user themselves can still link them.
+    studio.connect.link_machine(&atlas.connect.me().id).unwrap();
+    wait("linked by hand", || linked(&studio, &atlas).then_some(()));
+}
+
+#[test]
+fn a_link_that_failed_can_be_tried_again_or_closed() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (home, forge, atlas) = (node("home9", Kind::Desktop, &relay), node("forge9", Kind::Server, &relay), node("atlas9", Kind::Desktop, &relay));
+    paired(&home, &forge);
+    paired(&home, &atlas);
+    linkable(&forge, "atlas9");
+    let aid = atlas.connect.me().id;
+    let gone = || {
+        atlas.connect.set_enabled(false);
+        wait("atlas is gone", || (!home.connect.is_up(&aid)).then_some(()));
+    };
+    let back = || {
+        atlas.connect.set_enabled(true);
+        linkable(&forge, "atlas9");
+        wait("home knows it's ready", || home.connect.is_up(&aid).then_some(()));
+    };
+    let failed = || wait("failed", || home.connect.link_requests().into_iter().find_map(|r| if let LinkStage::Failed { error, retry } = r.stage { Some((error, retry)) } else { None }));
+
+    // Offline when the user says yes; the agent waits on, and the second try works.
+    let (asked, told) = agent_asks(&forge, "atlas9");
+    asked.unwrap();
+    let q = question(&home);
+    gone();
+    home.connect.answer_request(&q.id, true);
+    assert_eq!(failed(), ("atlas9 is offline.".into(), true));
+    assert!(told.lock().unwrap().is_empty());
+    back();
+    home.connect.answer_request(&q.id, true);
+    let ask = wait("atlas asks", || atlas.connect.status().link_ask);
+    // Offline in the middle of it.
+    gone();
+    assert_eq!(failed(), ("It went offline.".into(), true));
+    back();
+    home.connect.answer_request(&q.id, true);
+    let again = wait("atlas asks again", || atlas.connect.status().link_ask.filter(|a| a.id != ask.id));
+    atlas.connect.answer_link(&again.id, true).unwrap();
+    answer(&told).unwrap();
+    assert!(linked(&forge, &atlas));
+    no_question(&home);
+
+    // Closed instead: the agent hears why, and may ask again.
+    forge.connect.revoke(&aid);
+    linkable(&forge, "atlas9");
+    let (asked, told) = agent_asks(&forge, "atlas9");
+    asked.unwrap();
+    let q = question(&home);
+    home.connect.answer_request(&q.id, true);
+    let ask = wait("atlas asks", || atlas.connect.status().link_ask);
+    atlas.connect.answer_link(&ask.id, false).unwrap();
+    assert_eq!(failed(), ("atlas9 declined.".into(), true));
+    home.connect.answer_request(&q.id, false);
+    assert!(answer(&told).unwrap_err().contains("atlas9 declined."));
+    no_question(&home);
+    let (asked, told) = agent_asks(&forge, "atlas9");
+    asked.unwrap();
+    question(&home);
+    // The one that asked goes away: so does the question.
+    forge.connect.set_enabled(false);
+    assert!(answer(&told).unwrap_err().contains("switched off"));
+    no_question(&home);
+}
+
+#[test]
+fn a_server_cant_answer_for_the_user() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (home, forge, atlas, evil) = (node("home10", Kind::Desktop, &relay), node("forge10", Kind::Server, &relay), node("atlas10", Kind::Server, &relay), node("evil10", Kind::Server, &relay));
+    paired(&home, &forge);
+    paired(&home, &atlas);
+    let (hid, aid) = (home.connect.me().id, atlas.connect.me().id);
+    linkable(&forge, "atlas10");
+    let marker = |n: usize| {
+        forge.connect.send(&hid, json!({"t": "marker"}));
+        wait("arrived", || (home.events.lock().unwrap().iter().filter(|e| matches!(e, Event::Message { msg, .. } if msg["t"] == "marker")).count() == n).then_some(()));
+    };
+    // A link that would pair atlas with somebody else isn't even asked about.
+    forge.connect.send(&hid, json!({"t": "machine.link", "id": "1", "machine": aid, "link": evil.connect.pair_create_link(), "ask": {"reason": "x"}}));
+    marker(1);
+    assert!(home.connect.link_requests().is_empty());
+    // Its own is, but it can't say yes itself; asking twice still is one question.
+    let link = forge.connect.pair_create_link();
+    forge.connect.send(&hid, json!({"t": "machine.link", "id": "2", "machine": aid, "link": link, "ask": {"reason": "x"}}));
+    forge.connect.send(&hid, json!({"t": "machine.link", "id": "3", "machine": aid, "link": link, "ask": {"agent": 5, "reason": "y"}}));
+    forge.connect.send(&hid, json!({"t": "machine.approve", "id": "3"}));
+    marker(2);
+    let all = home.connect.link_requests();
+    assert_eq!((all.len(), &all[0].stage), (1, &LinkStage::Asking));
+    forge.connect.send(&hid, json!({"t": "machine.approve", "id": all[0].id}));
+    forge.connect.send(&hid, json!({"t": "machine.approved", "id": all[0].id}));
+    marker(3);
+    assert_eq!(home.connect.link_requests(), all);
+    assert_eq!(atlas.connect.peers().len(), 1);
+    // Taken back.
+    forge.connect.send(&hid, json!({"t": "machine.unlink", "id": "3"}));
+    no_question(&home);
+}
+
+#[test]
+fn the_status_can_be_read_while_machines_come_and_go() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (home, forge) = (node("home11", Kind::Desktop, &relay), node("forge11", Kind::Server, &relay));
+    paired(&home, &forge);
+    let (hid, fid) = (home.connect.me().id, forge.connect.me().id);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = (0..4).map(|_| {
+        let (c, stop) = (home.connect.clone(), stop.clone());
+        std::thread::spawn(move || while !stop.load(std::sync::atomic::Ordering::Relaxed) { let _ = c.status(); })
+    }).collect();
+    let (tx, done) = std::sync::mpsc::channel();
+    let (h, f) = (home.connect.clone(), forge.connect.clone());
+    std::thread::spawn(move || {
+        for _ in 0..500 {
+            // Each makes the other tell its machines again.
+            f.send(&hid, json!({"t": "machines.get"}));
+            h.send(&fid, json!({"t": "machines.get"}));
+            h.linkable();
+            f.send(&hid, json!({"t": "machines", "machines": []}));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        h.status();
+        let _ = tx.send(());
+    });
+    assert!(done.recv_timeout(Duration::from_secs(20)).is_ok(), "a deadlock");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
 }

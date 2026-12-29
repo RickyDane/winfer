@@ -196,6 +196,7 @@ fn classify_tool(t: &ToolCall) -> Assessment {
         "push_sign_in" => Assessment::new(A::Safe, Change).with(A::ChangeSettings, "signs another machine in with your accounts"),
         "push_git_login" => Assessment::new(A::Safe, Change).with(A::ChangeSettings, "lets another machine use your git logins"),
         "pair_machine" => Assessment::new(A::Safe, Change).with(A::ChangeSettings, "pairs another machine"),
+        "link_machine" => Assessment::new(A::Safe, Change).with(A::ChangeSettings, "links two of your machines"),
         "fill_secret_in_browser" => Assessment::new(A::Safe, Change).with(A::EnterPassword, "types a stored secret into a page"),
         "send_to_pane" | "broadcast" => pane_text(t, s("text")),
         "spawn_agent" | "spawn_remote_agent" => {
@@ -721,6 +722,7 @@ mod tests {
             (tool("fill_secret_in_browser", json!({ "secret": "x", "selector": "input" })), A::EnterPassword, Change),
             (tool("push_sign_in", json!({ "machine": "box" })), A::ChangeSettings, Change),
             (tool("push_git_login", json!({ "machine": "box" })), A::ChangeSettings, Change),
+            (tool("link_machine", json!({ "machine": "box", "reason": "x" })), A::ChangeSettings, Change),
             (tool("review_action", json!({ "action": "merge" })), A::Disruptive, Change),
             (tool("review_action", json!({ "action": "discard" })), A::Delete, Change),
             (tool("open_url", json!({ "url": "https://github.com" })), A::Safe, Change),

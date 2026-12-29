@@ -98,6 +98,7 @@ impl Root {
             let status = connect.status();
             self.linking_changed(connect, &status, cx);
             self.ask_link(status.link_ask, window, cx);
+            self.link_requests_changed(status.link_requests, cx);
             if connect.unread().is_none() {
                 self.drop_unpaired_servers(&status.peers, cx);
             }
@@ -199,7 +200,8 @@ impl Root {
             self.execute(Command::Settings(Some("connect".into())), window, cx);
             return true;
         }
-        false
+        // Its dialog is open already.
+        id == super::link_ui::NOTIFICATION
     }
 
     fn connect_tick(&mut self, cx: &mut Context<Self>) {
@@ -436,7 +438,7 @@ impl Root {
         let mut all = status.linkable.clone();
         // The machine between them went away: it may still work, and can be cancelled.
         if let Some(l) = linking.filter(|l| !all.iter().any(|a| a.id == l.id)) {
-            all.push(Linkable { id: l.id.clone(), name: l.name.clone(), kind: l.kind, via: String::new(), via_name: "The other machine".into(), up: true, ready: true });
+            all.push(Linkable { id: l.id.clone(), name: l.name.clone(), kind: l.kind, via: String::new(), via_name: "The other machine".into(), up: true, ready: true, asks: false });
         }
         if all.is_empty() {
             return None;

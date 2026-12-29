@@ -105,18 +105,28 @@ Two machines paired with the same desktop pair without a code: that desktop (M) 
 
 | message | from → to | |
 |---|---|---|
-| `machines` | all | `machines [{id, name, kind, up, ready}]`: the others the sender is paired with. Only a desktop lists any, and only to desktops; a server's is empty and says that it knows introductions, which `ready` passes on |
+| `machines` | all | `machines [{id, name, kind, up, ready}]`, `asks?`: the others the sender is paired with. Only a desktop lists any (to servers, too, so that their agents can name them); a server's is empty and says that it knows introductions, which `ready` passes on. `asks`: it can ask its user for an agent |
 | `machines.get` | all | on every link up: send `machines` again |
-| `machine.link` | S → M | `id`, `machine` (V), `link`: S's own pair link (5 min) |
+| `machine.link` | S → M | `id`, `machine` (V), `link`: S's own pair link (5 min), `ask?` `{agent, thread, reason}`: an agent wants it, so M's user decides |
+| `machine.approved` | M → S | `id`: M's user said yes; S takes the request back from the others it asked |
+| `machine.approve` | S → M | `id`: S's user said yes there (desktops only) |
 | `machine.join` | M → V | `id`, `machine` (S), `name`, `kind`, `link`: a server joins by itself, a desktop asks its user |
-| `machine.linked` | V → M → S | `id`, `ok`, `error?` |
-| `machine.unlink` | S → M → V | `id`: S doesn't wait anymore |
+| `machine.linked` | V → M → S | `id`, `ok`, `error?`, `declined?`: the user said no |
+| `machine.unlink` | S → M → V | `id`, `error?`, `declined?`: S doesn't wait anymore |
 
 The pairing is the one over a link above, confirmed by both sides themselves; each also checks that the other claims the
 instance id and the kind M named, so a server can't come out as a desktop. M is trusted: it learns no `pairKey` by passing
 the link on, but as it has the link's key, a hostile M could pair in the other's place (it controls both already). V
-doesn't replace a pairing it has. M refuses requests from servers (agents have a shell
+doesn't replace a pairing it has. M refuses requests from servers without `ask` (agents have a shell
 there) and links that aren't the requester's own; V joins only for a desktop it's paired with.
+
+**An agent's request** (`link_machine {machine, reason}`, on servers and desktops): S sends `machine.link` with `ask` to
+every desktop that knows V and `asks`, and each shows a dialog; S does, too, if it's a desktop. The first answer counts.
+Nothing reaches V before the yes. The dialog shows the machines under the names M knows them by; `ask` is S's word, cut
+to one line each, without control or text direction characters. After a no, M (and S) refuse these two machines for ten
+minutes without asking, in either direction; the user can still link them in Settings. If linking fails, S isn't told
+until the user closes the dialog, so they can try again with the same link while S waits (5 minutes in all). A server can't
+send `machine.approve`: it has no user to speak for. A desktop V still asks its own user.
 
 ## Relay (`relay/`)
 
@@ -259,7 +269,7 @@ numbered across all workspaces) and `pane_action {pane, action: approve|decline|
 host's pane id or a number in the host's own `list_panes_all` order: callers pass the N of `machine:N` through, so
 addresses never depend on a stale mirror. Clients time out after 30 s.
 
-Agents see these as tools (both kinds of machine): `list_machines`, `list_remote_panes`, `spawn_remote_agent`,
+Agents see these as tools (both kinds of machine): `list_machines`, `link_machine` (see Linking through another machine), `list_remote_panes`, `spawn_remote_agent`,
 `remote_pane_action`, `read_pane`/`send_to_pane` on `"<machine>:<n>"`, `list_reviews`, `review_action`, and for
 workspaces `add_workspace`/`remove_workspace` (this machine; not the caller's own) and
 `new_remote_workspace`/`remove_remote_workspace` (any paired machine: `tool.call` `add_workspace` (folder or clone, up

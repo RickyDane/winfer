@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>An agent asks to link two machines — mockup</title>
+<style>
+/* Same tokens as mockups/connect-overhaul; the modal follows kit.rs (modal_frame, modal_head, modal_inset, modal_foot). */
+:root {
+  --app: #0f0f11; --pnl: #161618; --raised: #1b1b1e; --hov: #1e1e21; --act: #262629;
+  --line: #242426; --line2: #313135; --tx: #ececee; --tx2: #a3a3a8; --tx3: #7d7d84;
+  --acc: #8b7cff; --ok: #5fd38d; --warn: #f0b44c; --bad: #f07070; --scrim: rgba(0,0,0,.55);
+  --shadow: 0 24px 60px rgba(0,0,0,.6);
+  --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+  color-scheme: dark;
+}
+:root.light {
+  --app: #f3f3f5; --pnl: #ffffff; --raised: #ffffff; --hov: #ebebee; --act: #e4e4e8;
+  --line: #e4e4e8; --line2: #d2d2d8; --tx: #1b1b1f; --tx2: #5c5c65; --tx3: #777780;
+  --acc: #6a58e8; --ok: #1f9254; --warn: #a86a00; --bad: #c93a3a; --scrim: rgba(20,20,28,.32);
+  --shadow: 0 24px 60px rgba(20,20,40,.25);
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 14px; font: 13px/1.5 var(--sans); color: var(--tx); background: var(--app); -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+button:focus-visible { outline: 3px solid color-mix(in srgb, var(--acc) 45%, transparent); }
+svg.i { flex-shrink: 0; display: block; }
+p { margin: 0; }
+
+/* Review bar (not part of the design) */
+.bar { display: flex; flex-wrap: wrap; gap: 4px; max-width: 980px; margin: 0 auto 12px; }
+.bar button { padding: 5px 10px; border-radius: 7px; color: var(--tx2); font-size: 12px; }
+.bar button:hover { background: var(--hov); color: var(--tx); }
+.bar button.on { background: var(--act); color: var(--tx); }
+.bar .theme { margin-left: auto; }
+
+/* App window */
+.win { position: relative; max-width: 980px; height: 600px; margin: 0 auto; display: flex; overflow: hidden; border: 1px solid var(--line2); border-radius: 12px; background: var(--app); }
+.side { width: 210px; padding: 14px 10px; flex-shrink: 0; }
+.side h6 { margin: 0 8px 6px; font-size: 11px; font-weight: 500; color: var(--tx3); }
+.side div { padding: 6px 8px; border-radius: 7px; color: var(--tx2); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.side div.on { background: var(--act); color: var(--tx); }
+.side h6:not(:first-child) { margin-top: 18px; }
+.chat { flex: 1; min-width: 0; margin: 8px 8px 8px 0; border: 1px solid var(--line); border-radius: 10px; background: var(--pnl); display: flex; flex-direction: column; }
+.chat header { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 14px; border-bottom: 1px solid var(--line); font-weight: 500; }
+.chat header span { display: inline-flex; align-items: center; gap: 5px; color: var(--tx3); font-weight: 400; font-size: 12px; }
+.log { flex: 1; padding: 22px 24px; display: flex; flex-direction: column; gap: 16px; }
+.me { align-self: flex-end; max-width: 80%; padding: 8px 12px; border-radius: 10px; background: var(--act); }
+.tool { display: flex; align-items: center; gap: 8px; color: var(--tx2); font-size: 12.5px; }
+.tool em { font-style: normal; color: var(--tx3); }
+.tool.wait em { color: var(--warn); } .tool.ok em { color: var(--ok); } .tool.no em { color: var(--bad); }
+.composer { margin: 0 14px 14px; height: 40px; padding: 0 12px; display: flex; align-items: center; border: 1px solid var(--line2); border-radius: 10px; color: var(--tx3); }
+
+/* Modal */
+.scrim { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; background: var(--scrim); }
+.modal { width: 100%; max-width: 478px; padding: 8px; border: 1px solid var(--line2); border-radius: 14px; background: var(--app); box-shadow: var(--shadow); }
+.head { display: flex; align-items: center; gap: 8px; height: 34px; margin-bottom: 6px; padding: 0 2px 0 10px; font-weight: 500; }
+.head > span { flex: 1; min-width: 0; }
+.head .i { color: var(--acc); }
+.kbd { height: 17px; padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--hov); color: var(--tx3); font-size: 10px; line-height: 15px; }
+.x { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 7px; }
+.x .i { color: var(--tx3); } .x:hover { background: var(--hov); }
+.inset { border: 1px solid var(--line); border-radius: 10px; background: var(--pnl); padding: 20px; }
+.pair { display: grid; grid-template-columns: 1fr 72px 1fr; align-items: start; text-align: center; }
+.mach b { display: block; margin-top: 8px; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.mach small { color: var(--tx3); font-size: 11.5px; }
+.tile { width: 44px; height: 44px; margin: 0 auto; display: grid; place-items: center; border: 1px solid var(--line2); border-radius: 11px; background: var(--raised); color: var(--tx2); }
+.wire { height: 44px; display: flex; align-items: center; color: var(--tx3); }
+.wire::before, .wire::after { content: ""; flex: 1; border-top: 1.5px dashed var(--line2); }
+.wire .i { margin: 0 7px; }
+.wire.on { color: var(--ok); } .wire.on::before, .wire.on::after { border-top: 1.5px solid var(--ok); }
+.wire.bad { color: var(--bad); }
+.wire.busy .i { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .wire.busy .i { animation-duration: 4s; } }
+.who { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.who p + p { margin-top: 4px; color: var(--tx2); }
+.means { margin-top: 14px; color: var(--tx2); font-size: 12.5px; }
+.means strong { color: var(--tx); font-weight: 500; }
+.foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 8px 2px 0; }
+.foot span { flex: 1; min-width: 0; padding-left: 8px; color: var(--tx3); font-size: 11.5px; }
+.btn { height: 28px; padding: 0 10px; border-radius: 6px; font-weight: 500; white-space: nowrap; color: var(--tx2); }
+.btn:hover { background: var(--hov); color: var(--tx); }
+.btn.pri { background: var(--tx); color: var(--pnl); } .btn.pri:hover { opacity: .9; }
+.toast { position: absolute; right: 18px; bottom: 18px; display: flex; align-items: center; gap: 9px; padding: 10px 13px; border: 1px solid var(--line2); border-radius: 10px; background: var(--raised); box-shadow: var(--shadow); font-size: 12.5px; }
+.toast .i { color: var(--ok); }
+@media (max-width: 720px) { .side { display: none; } .chat { margin-left: 8px; } }
+</style>
+</head>
+<body>
+<nav class="bar" id="bar"></nav>
+<main class="win" id="win"></main>
+<script>
+const P = {
+  server: '<rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 6h.01M6 18h.01"/>',
+  laptop: '<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+  unlink: '<path d="m18.84 12.25 1.72-1.71a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="m5.17 11.75-1.71 1.71a5 5 0 0 0 7.07 7.07l1.71-1.71"/><path d="M8 2v3M2 8h3M16 19v3M19 16h3"/>',
+  loader: '<path d="M21 12a9 9 0 1 1-6.22-8.56"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  terminal: '<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>',
+};
+const I = (n, s = 14) => `<svg class="i" aria-hidden="true" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
+
+const STATES = { ask: 'Asking', linking: 'Linking', linked: 'Linked', desktop: 'Other side is a computer', failed: 'Failed', declined: 'Declined' };
+let state = 'ask', target = 'atlas', timer;
+
+const mach = (icon, name, sub) => `<div class="mach"><div class="tile">${I(icon, 20)}</div><b>${name}</b><small>${sub}</small></div>`;
+
+function modal() {
+  if (state === 'linked' || state === 'declined') return '';
+  const desk = target === 'MacBook';
+  const wire = { ask: ['', 'link'], linking: ['busy', 'loader'], desktop: ['busy', 'loader'], failed: ['bad', 'unlink'] }[state];
+  const title = { ask: `Link forge with ${target}?`, linking: `Linking forge with ${target}`, desktop: `Linking forge with ${target}`, failed: `Couldn’t link forge with ${target}` }[state];
+  const body = {
+    ask: `<div class="who"><p>Claude Code on forge is asking, in “Release checks”:</p><p>“Run the release tests on ${target}.”</p></div>
+      <p class="means"><strong>This works in both directions.</strong> Agents on either machine get full control of the other: files, terminals and agents. It stays until you unpair them.</p>`,
+    linking: `<p class="means">This takes a few seconds. You can keep working; the agent continues once they’re linked.</p>`,
+    desktop: `<p class="means">MacBook is a computer, so it asks for a yes on its own screen, too. The agent waits up to 5 minutes.</p>`,
+    failed: `<p class="means">${target} went offline before it answered. Nothing was changed on either machine.</p>`,
+  }[state];
+  const foot = {
+    ask: `<button class="btn" data-go="declined">Don’t link</button><button class="btn pri" data-go="linking">Link machines</button>`,
+    linking: `<button class="btn" data-go="declined">Cancel</button>`,
+    desktop: `<button class="btn" data-go="declined">Cancel</button>`,
+    failed: `<button class="btn" data-go="declined">Close</button><button class="btn pri" data-go="linking">Try again</button>`,
+  }[state];
+  return `<div class="scrim"><section class="modal" role="dialog" aria-modal="true" aria-label="${title}">
+    <div class="head">${I('link')}<span>${title}</span><i class="kbd" style="font-style:normal">esc</i><button class="x" data-go="declined" aria-label="Close">${I('x')}</button></div>
+    <div class="inset"><div class="pair">${mach('server', 'forge', 'Server')}<div class="wire ${wire[0]}">${I(wire[1], 16)}</div>${mach(desk ? 'laptop' : 'server', target, desk ? 'Computer' : 'Server')}</div>${body}</div>
+    <div class="foot">${foot}</div></section></div>`;
+}
+
+function render() {
+  const row = {
+    ask: ['wait', 'Waiting for your answer'], linking: ['', 'Linking…'], desktop: ['wait', 'Waiting for an answer on MacBook'],
+    linked: ['ok', 'Linked'], failed: ['no', 'Failed'], declined: ['no', 'Not linked'],
+  }[state];
+  const after = {
+    linked: `<div class="tool">${I('terminal')}Start an agent on ${target} <em>Running</em></div><p>forge and ${target} are linked now. The release tests are running on ${target}.</p>`,
+    declined: `<p>I can’t reach ${target} from here without that link. I can run the release tests on forge instead, or you can start them from this computer.</p>`,
+  }[state] || '';
+  document.getElementById('win').innerHTML = `
+    <aside class="side"><h6>forge</h6><div class="on">Release checks</div><div>Relay load test</div><h6>This computer</h6><div>Usage drawer</div><div>Docs for 0.9</div></aside>
+    <section class="chat"><header>Release checks <span>${I('server', 12)}forge</span></header>
+      <div class="log"><p class="me">Can you run the release tests on ${target}, too?</p>
+        <p>${target} isn’t linked with forge yet, so I’ll ask you to link them.</p>
+        <div class="tool ${row[0]}">${I('link')}Link with ${target} <em>${row[1]}</em></div>${after}</div>
+      <div class="composer">Message Claude Code</div></section>
+    ${modal()}
+    ${state === 'linked' ? `<div class="toast" role="status">${I('check')}forge is now linked with ${target}.</div>` : ''}`;
+  document.getElementById('bar').innerHTML = Object.entries(STATES).map(([k, v]) => `<button class="${k === state ? 'on' : ''}" data-go="${k}">${v}</button>`).join('') + '<button class="theme" data-theme>Light / dark</button>';
+}
+
+function go(next) {
+  clearTimeout(timer);
+  if (next === 'desktop') target = 'MacBook';
+  else if (next === 'ask') target = 'atlas';
+  state = next;
+  render();
+  if (next === 'linking') timer = setTimeout(() => go('linked'), 2200);
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if ('theme' in b.dataset) return document.documentElement.classList.toggle('light');
+  if (b.dataset.go) go(b.dataset.go);
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && modal()) go('declined'); });
+render();
+</script>
+</body>
+</html>

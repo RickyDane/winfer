@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 mod intro;
-pub use intro::{LinkAsk, Linkable, Linking};
+pub use intro::{LINK_TOOL, LinkAsk, LinkBy, LinkDone, LinkEnd, LinkRequest, LinkStage, Linkable, Linking, link_tool, linkable_line};
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -89,6 +89,8 @@ pub struct Status {
     pub linking: Option<Linking>,
     /// A machine that wants to be linked with this one, until the user answers.
     pub link_ask: Option<LinkAsk>,
+    /// What agents want linked, until the user answers and it's done.
+    pub link_requests: Vec<LinkRequest>,
     /// The LAN port, while listening.
     pub lan_port: Option<u16>,
     pub lan_error: Option<String>,
@@ -142,6 +144,8 @@ struct Reach {
     next: Option<Instant>,
     dialing: bool,
 }
+
+const EXPIRED: &str = "The pairing expired.";
 
 pub type OnEvent = Arc<dyn Fn(Event) + Send + Sync>;
 
@@ -346,7 +350,8 @@ impl Connect {
     }
 
     pub fn status(&self) -> Status {
-        let (linkable, linking, link_ask) = (self.linkable(), self.linking(), self.link_ask());
+        // These take `intro`'s lock, which comes before those held below.
+        let (linkable, linking, link_ask, link_requests) = (self.linkable(), self.linking(), self.link_ask(), self.link_requests());
         let config = self.0.config.lock().unwrap().clone();
         let links = self.0.links.lock().unwrap();
         let peers = self
@@ -382,6 +387,7 @@ impl Connect {
             linkable,
             linking,
             link_ask,
+            link_requests,
             lan_port,
             lan_error,
             enabled: config.enabled,
@@ -637,7 +643,7 @@ impl Connect {
                 let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
                     Ok(ev) => ev,
                     Err(_) => {
-                        this.pair_fail(id, "The pairing expired.");
+                        this.pair_fail(id, EXPIRED);
                         break;
                     }
                 };

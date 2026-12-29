@@ -1550,7 +1550,26 @@ impl Host {
                     .collect();
                 let here = self.with_state(|s| s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", "));
                 let me = format!("You're on {} (server, this machine; workspaces: {here}). Its files and commands are yours directly; the machines below only through these tools:", connect.status().name);
-                Ok(if rows.is_empty() { format!("{me}\nNo paired machines.") } else { format!("{me}\n{}", rows.join("\n")) })
+                let mut out = if rows.is_empty() { format!("{me}\nNo paired machines.") } else { format!("{me}\n{}", rows.join("\n")) };
+                if let Some(more) = winfer_connect::linkable_line(&connect.linkable()) {
+                    out = format!("{out}\n{more}");
+                }
+                Ok(out)
+            }
+            winfer_connect::LINK_TOOL => {
+                let (agent, thread) = {
+                    let s = self.state.lock();
+                    s.pane(me).map_or(("An agent".to_string(), String::new()), |p| (s.provider_name(&p.provider), s.pane_label(p)))
+                };
+                // An untitled pane is labelled by its agent.
+                let thread = if thread == agent { String::new() } else { thread };
+                let by = winfer_connect::LinkBy { agent, thread, reason: a["reason"].as_str().unwrap_or_default().into() };
+                let call = call.to_string();
+                let done = move |r: Result<String, String>| mcp_reply(&call, r.is_ok(), &r.unwrap_or_else(|e| e));
+                return match connect.request_link(a["machine"].as_str().unwrap_or_default(), by, Box::new(done)) {
+                    Ok(()) => Some(None),
+                    Err(e) => Some(Some(Err(e))),
+                };
             }
             "list_remote_panes" => return Some(self.forward(call, a["machine"].as_str().unwrap_or_default(), "list_panes_all", json!({}), &caller())),
             "add_workspace" => {
@@ -2048,6 +2067,7 @@ fn server_tools() -> Vec<Value> {
     let pane = json!({"type": "string", "description": "\"<machine>:<number>\" from list_remote_panes"});
     vec![
         json!({"name": "list_machines", "description": "List the winfer machines paired with this server (Winfer Connect): name, desktop or server, online or not. Their panes are reachable with list_remote_panes, read_pane and send_to_pane (pane \"<machine>:<number>\"), spawn_remote_agent and remote_pane_action. You run on this machine, not on any listed one: work on another machine only through these tools.", "inputSchema": {"type": "object", "properties": {}}}),
+        winfer_connect::link_tool(),
         json!({"name": "list_remote_panes", "description": "List a paired machine's workspaces and panes. Address panes as \"<machine>:<number>\" in read_pane, send_to_pane and remote_pane_action.", "inputSchema": {"type": "object", "properties": {"machine": machine}, "required": ["machine"]}}),
         json!({"name": "spawn_remote_agent", "description": "Start an agent pane on a paired machine, optionally with a first prompt, in an existing workspace there, in its own git worktree unless worktree: false. Running commands needs no new workspace. To run more commands on a machine, first look for a pane of yours there (list_remote_panes) and send them to it with send_to_pane; start another only when you need one running alongside.", "inputSchema": {"type": "object", "properties": {
             "machine": machine, "provider": {"type": "string", "description": "Agent id, e.g. claude, codex, winfer, or shell (types the prompt as a command; never reports finished)"},

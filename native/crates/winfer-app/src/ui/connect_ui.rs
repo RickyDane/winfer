@@ -303,6 +303,8 @@ pub(super) struct ConnectClient {
     pub git: super::git_logins::GitLogins,
     /// The "New workspace on ‹machine›" dialog.
     pub folder: Option<super::connect_folder::FolderDialog>,
+    /// What agents want linked (`link_machine`).
+    pub links: super::link_ui::LinkUi,
 }
 
 /// An account's label and its `account.push` (with its id and the sign-in's fingerprint), or why not.
@@ -370,6 +372,7 @@ pub(super) fn agent_tools() -> Vec<Value> {
         super::settings_cloud::tool(),
         super::machine_updates::tool(),
         json!({"name": "update_server", "description": "Update a paired winfer server (winferd) to the newest release; it restarts. list_machines shows which have an update; update_machines updates several, desktops and agent CLIs too.", "inputSchema": {"type": "object", "properties": {"machine": machine}, "required": ["machine"]}}),
+        winfer_connect::link_tool(),
         json!({"name": "pair_machine", "description": "Pair another machine with this one. mode \"link\": make a one-time pair link (10 minutes) and the commands that install and pair a server with it (run one on the server; the pairing then completes by itself). \"join\": join a pair link another winfer made. \"nearby\": ask a machine on this network (list_machines shows them) to pair; \"address\": the same by host:port. Nearby and address pairings show a code on both screens that the user confirms.", "inputSchema": {"type": "object", "properties": {
             "mode": {"type": "string", "enum": ["link", "join", "nearby", "address"]},
             "link": {"type": "string", "description": "For join: the winfer-connect: link"},
@@ -1682,6 +1685,7 @@ impl Root {
                 if rows.len() == 1 {
                     rows.push("No paired machines (pair_machine pairs one).".into());
                 }
+                rows.extend(winfer_connect::linkable_line(&status.linkable));
                 if !status.nearby.is_empty() {
                     rows.push(format!("Nearby, not paired: {}", status.nearby.iter().map(|n| n.name.clone()).collect::<Vec<_>>().join(", ")));
                 }
@@ -1871,6 +1875,7 @@ impl Root {
             super::git_logins::TOOL => Some(self.git_login_tool(call, a, who, window, cx)),
             super::os_install::TOOL => Some(ToolOutcome::Done(self.install_os_tool(a, pane, cx))),
             super::settings_cloud::TOOL => Some(self.cloud_tool(call, a, who, pane, window, cx)),
+            winfer_connect::LINK_TOOL => Some(self.link_tool(call, a, pane, who, cx)),
             "pair_machine" => Some(ToolOutcome::Done(self.pair_tool(a))),
             "list_sign_ins" => {
                 let call = call.to_string();
@@ -2289,6 +2294,8 @@ impl Root {
             });
         }
         self.tick_git_logins(self.connect.ticks, cx);
+        #[cfg(debug_assertions)]
+        self.dev_link_answer(cx);
         // Development aid: open "New workspace on ‹server›" (`WINFER_NATIVE_CONNECT_FOLDER=1`, or a
         // git URL to clone it into the home folder).
         #[cfg(debug_assertions)]

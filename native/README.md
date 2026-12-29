@@ -75,7 +75,7 @@ Plugins run in an embedded wry webview, as they are DOM and JS.
   size; native notifications for remote sessions; agent tools for all of it (`list_machines`, `list_remote_panes`,
   `spawn_remote_agent`, `remote_pane_action`, `machine:N` panes in `read_pane`/`send_to_pane`, `add_workspace`/`remove_workspace`,
   `new_remote_workspace`/`remove_remote_workspace` (servers and desktops alike),
-  `list_reviews`/`review_action`, `machine_usage`, `update_server`, `pair_machine`, `install_winfer_os`,
+  `list_reviews`/`review_action`, `machine_usage`, `update_server`, `pair_machine`, `link_machine`, `install_winfer_os`,
   `list_sign_ins`/`push_sign_in`, `push_git_login`;
   a server's own agents reach paired machines the same way)
 - [x] WinferOS from a chat (`/os`), the command palette and `install_winfer_os`; servers for agents at Hetzner, Vultr and instabox
@@ -155,6 +155,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_SIDEBAR_DENSITY=compact|comfortable`: starts with these sidebar thread rows
 - `WINFER_NATIVE_DEVICE_DEMO=1` (`menu`: with the start menu open): the Devices panel shows two made-up Android devices, one mirrored with a drawn screen; `WINFER_NATIVE_LAYER=devices` opens it
 - `WINFER_NATIVE_CONNECT_SELECT=first|<machine name>|@me|@pair` (with `WINFER_NATIVE_LAYER=settings:connect`): Settings → WinferConnect opens on that machine; `WINFER_NATIVE_CONNECT_CARD=1` also draws its hover card there; `WINFER_NATIVE_MACHINE_FILTER=<machine name>`: the sidebar shows that machine's threads (and its strip)
+- `WINFER_NATIVE_LINK_ANSWER=<file>`: answers the dialog of an agent's `link_machine` as a click would, once the file says `yes`, `no` or `esc`
 - `WINFER_NATIVE_WORKSPACE=<dir>`: opens a workspace for this folder at launch
 - `WINFER_NATIVE_VIEW=start|workspace|overview|home|branches`: starts in this view instead of the start page;
   `branches:remote`, `branches:prs`, `branches:pipelines` open that tab of the Branches page, `branches:select` picks two local branches
