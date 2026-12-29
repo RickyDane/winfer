@@ -6,6 +6,7 @@ mod bookmarks;
 mod context_menu;
 mod cursor;
 mod dialogs;
+mod downloads;
 pub mod find;
 mod ime;
 mod more_menu;
@@ -84,8 +85,8 @@ pub struct ConsoleEntry {
 }
 
 /// Panel widths (px) below which the zoom control drops its percentage, and below which it goes.
-const ZOOM_LABEL_MIN: f32 = 440.0;
-const ZOOM_HIDE_BELOW: f32 = 340.0;
+const ZOOM_LABEL_MIN: f32 = 472.0;
+const ZOOM_HIDE_BELOW: f32 = 372.0;
 
 /// A page edge being dragged to size the page.
 #[derive(Clone, Copy)]
@@ -406,6 +407,23 @@ pub(crate) mod ops {
         }
         let app = app();
         browser::browser_stop_loading(app.clone(), app.state::<BrowserManager>(), ws, tab).await
+    }
+
+    pub async fn cancel_download(ws: String, id: String) -> Res<()> {
+        if is_remote(&ws) {
+            return remote::call(&ws, "downloadCancel", json!({"id": id})).await.map(drop);
+        }
+        let app = app();
+        browser::downloads::browser_download_cancel(app.clone(), app.state::<BrowserManager>(), ws, id).await
+    }
+
+    /// The tab that stayed open because a page came instead of the file.
+    pub async fn retry_download(ws: String, url: String) -> Res<Option<String>> {
+        if is_remote(&ws) {
+            return parse(remote::call(&ws, "downloadRetry", json!({"url": url})).await);
+        }
+        let app = app();
+        browser::downloads::browser_download_retry(app.clone(), app.state::<BrowserManager>(), ws, url).await
     }
 
     /// One input event; a server's isn't answered (pointer moves come many a second).
@@ -1304,8 +1322,7 @@ pub struct BrowserPanel {
     context_menu: Option<ContextMenu>,
     /// The JavaScript dialog open on each tab, by (workspace, tab).
     dialogs: HashMap<(String, String), JsDialogState>,
-    /// The latest download of each workspace's browser: (download id, what to say).
-    downloads: HashMap<String, (String, String)>,
+    downloads: downloads::Downloads,
     /// The native file picker is open for a page.
     choosing_files: bool,
     /// Monotonic counter for left presses so a slow `select_probe` from an earlier click can't
@@ -1482,7 +1499,7 @@ impl BrowserPanel {
             select_menu: None,
             context_menu: None,
             dialogs: HashMap::new(),
-            downloads: HashMap::new(),
+            downloads: Default::default(),
             choosing_files: false,
             press_seq: 0,
             swallowed: false,
@@ -1558,10 +1575,7 @@ impl BrowserPanel {
                 cx.notify();
             }
             "browser://download" => {
-                let (Some(ws), Some(id)) = (payload["workspaceId"].as_str(), payload["id"].as_str()) else { return };
-                let text = download_text(payload, ops::is_remote(ws));
-                self.downloads.insert(ws.to_string(), (id.to_string(), text));
-                cx.notify();
+                self.on_download(payload, cx);
             }
             "browser://file-chooser" => {
                 let (Some(ws), Some(tab), Some(node)) = (payload["workspaceId"].as_str(), payload["targetId"].as_str(), payload["node"].as_i64()) else { return };
@@ -1570,9 +1584,7 @@ impl BrowserPanel {
                     return;
                 }
                 if ops::is_remote(ws) {
-                    let text = "Uploading files to another machine's browser isn't supported yet.".to_string();
-                    self.downloads.insert(ws.to_string(), (String::new(), text));
-                    cx.notify();
+                    self.flash("Uploading files to another machine's browser isn't supported yet.", cx);
                     return;
                 }
                 self.choose_files(ws.to_string(), tab.to_string(), node, payload["multiple"] == true, cx);
@@ -1711,6 +1723,9 @@ impl BrowserPanel {
             }
             "browser://disconnected" => {
                 self.dialogs.retain(|(ws, _), _| payload.as_str() != Some(ws.as_str()));
+                if let Some(ws) = payload.as_str() {
+                    self.downloads_cut_off(ws, cx);
+                }
                 if payload.as_str() == self.workspace.as_deref() {
                     self.page_sizes.clear();
                     self.detach();
@@ -2848,7 +2863,7 @@ impl BrowserPanel {
             let _ = this.update(cx, |this, cx| {
                 this.choosing_files = false;
                 if let Err(err) = sent {
-                    this.downloads.insert(ws, (String::new(), format!("Upload failed: {err}")));
+                    this.flash(format!("Upload failed: {err}"), cx);
                 }
                 cx.notify();
             });
@@ -2907,7 +2922,7 @@ impl BrowserPanel {
             cx.stop_propagation();
             return;
         }
-        if (self.more_open || self.tab_menu.is_some()) && event.keystroke.key == "escape" {
+        if (self.more_open || self.tab_menu.is_some() || self.downloads_open()) && event.keystroke.key == "escape" {
             self.close_menus();
             self.menu_keys.insert("escape".into());
             cx.notify();
@@ -3787,6 +3802,7 @@ impl BrowserPanel {
             )
             .child(omni)
             .child(button("pick", IconName::MousePointer2, self.picking).tooltip(tip("Pick an element and send it to the agent")).on_click(cx.listener(|this, _, _, cx| this.toggle_pick(cx))))
+            .child(self.render_downloads_button(c, cx))
             // While it's on, a way back that doesn't need the menu.
             .when(mobile, |d| d.child(button("device", IconName::Smartphone, true).tooltip(tip("Desktop view")).on_click(cx.listener(|this, _, _, cx| this.set_device(false, cx)))))
             .child(button("undock", if self.undocked { IconName::PanelRight } else { IconName::AppWindow }, false)
@@ -4118,7 +4134,8 @@ impl Render for BrowserPanel {
             self.tab_menu = None;
         }
         let tab_menu = self.render_tab_menu(c, window, cx);
-        let menu_open = self.more_open || self.tab_menu.is_some();
+        let downloads = self.render_downloads(c, window, cx);
+        let menu_open = self.more_open || self.tab_menu.is_some() || self.downloads_open();
         let dialog = self.render_dialog(c, window, cx);
         let find_bar = self.render_find(c, cx);
         #[cfg(windows)]
@@ -4457,6 +4474,7 @@ impl Render for BrowserPanel {
             .child(self.render_tabs(show_all, active_workspace.as_deref(), &workspaces, c, dark, cx))
             .child(self.render_toolbar(c, cx))
             .children(more_menu)
+            .children(downloads)
             .children(tab_menu)
             .children(bookmark_bar)
             .children(bookmark_list)
@@ -4476,16 +4494,6 @@ impl Render for BrowserPanel {
                     .child("Reload the page after changing this setting."),
             ))
             .when(picking, |d| d.child(div().flex_shrink_0().px_3().py_1().text_size(T_XS).text_color(c.accent).bg(Hsla { a: 0.12, ..c.accent }).child("Click an element to send it to the agent · Esc to cancel")))
-            .when_some(self.workspace.clone().and_then(|ws| self.downloads.get(&ws).map(|(_, text)| (ws.clone(), text.clone()))), |d, (ws, text)| {
-                d.child(
-                    div().flex_shrink_0().px_3().py_1().flex().items_center().gap_2().text_size(T_XS).text_color(c.fg).bg(c.raised)
-                        .child(div().flex_1().min_w_0().truncate().child(text))
-                        .child(div().id("download-dismiss").cursor_pointer().text_color(c.muted).child("✕").on_click(cx.listener(move |this, _, _, cx| {
-                            this.downloads.remove(&ws);
-                            cx.notify();
-                        }))),
-                )
-            })
             .when_some(notice, |d, t| d.child(div().flex_shrink_0().px_3().py_1().text_size(T_XS).text_color(c.fg).bg(c.raised).child(t)))
             .children(console)
             .child(div().flex_1().min_h_0().relative().when(!undocked, |d| d.rounded_b(px(11.0)).overflow_hidden())
@@ -4508,28 +4516,8 @@ fn outline_pick(rect: Bounds<Pixels>, [l, t, r, b]: [f32; 4], accent: Hsla, wind
     window.paint_quad(gpui_kit::outline(outline, accent, BorderStyle::Solid));
 }
 
-/// The panel's line about a `browser://download` event.
-fn download_text(payload: &Value, remote: bool) -> String {
-    let name = payload["name"].as_str().unwrap_or("download");
-    let (received, total) = (payload["received"].as_f64().unwrap_or(0.0), payload["total"].as_f64().unwrap_or(0.0));
-    match payload["state"].as_str() {
-        Some("progress") if total > 0.0 => format!("Downloading {name}: {:.0}%", (received / total * 100.0).min(100.0)),
-        Some("progress") => format!("Downloading {name}: {:.1} MB", received / 1_048_576.0),
-        Some("saved") if remote => format!("Saved {name} to the Downloads folder there"),
-        Some("saved") => format!("Saved {name} to Downloads"),
-        _ => format!("{name}: {}", payload["message"].as_str().unwrap_or("the download failed")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn download_lines() {
-        let line = |state: &str, remote| super::download_text(&serde_json::json!({"name": "a.zip", "state": state, "received": 1.0, "total": 4.0}), remote);
-        assert_eq!(line("progress", false), "Downloading a.zip: 25%");
-        assert_eq!(line("saved", true), "Saved a.zip to the Downloads folder there");
-    }
-
     #[test]
     fn editing_shortcuts_per_platform() {
         let ctrl = Modifiers { control: true, ..Default::default() };

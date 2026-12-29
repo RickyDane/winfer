@@ -646,6 +646,8 @@ async fn call(host: &Host, client: &str, msg: &Value) -> Result<Value, String> {
         "navigate" => done(browser::browser_navigate(app.clone(), manager(), ws, tab, s(msg, "url")).await.map_err(|e| e.to_string())),
         "reload" => done(browser::browser_reload(app.clone(), manager(), ws, tab, msg["ignoreCache"] == true).await.map_err(|e| e.to_string())),
         "stopLoading" => done(browser::browser_stop_loading(app.clone(), manager(), ws, tab).await.map_err(|e| e.to_string())),
+        "downloadCancel" => done(browser::downloads::browser_download_cancel(app.clone(), manager(), ws, s(msg, "id")).await.map_err(|e| e.to_string())),
+        "downloadRetry" => browser::downloads::browser_download_retry(app.clone(), manager(), ws, s(msg, "url")).await.map(|tab| json!(tab)).map_err(|e| e.to_string()),
         "history" => done(browser::browser_history(app.clone(), manager(), ws, tab, msg["delta"].as_i64().unwrap_or(0)).await.map_err(|e| e.to_string())),
         "input" => done(browser::browser_input(app.clone(), manager(), ws, tab, s(msg, "method"), msg["params"].clone()).await.map_err(|e| e.to_string())),
         "resize" => {

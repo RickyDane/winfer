@@ -89,11 +89,12 @@ impl BrowserPanel {
     pub(super) fn close_menus(&mut self) {
         self.more_open = false;
         self.tab_menu = None;
+        self.close_downloads();
     }
 }
 
 /// A menu's frame at `at`, no taller than the window has room below.
-fn popup(id: &'static str, at: Point<Pixels>, width: f32, viewport: Size<Pixels>, c: Colors) -> Stateful<Div> {
+pub(super) fn popup(id: &'static str, at: Point<Pixels>, width: f32, viewport: Size<Pixels>, c: Colors) -> Stateful<Div> {
     div()
         .id(id)
         .absolute()
@@ -118,7 +119,7 @@ fn popup(id: &'static str, at: Point<Pixels>, width: f32, viewport: Size<Pixels>
 }
 
 /// `menu` over everything; a press beside it closes it.
-fn over_page(menu: Stateful<Div>, viewport: Size<Pixels>, cx: &mut Context<BrowserPanel>) -> AnyElement {
+pub(super) fn over_page(menu: Stateful<Div>, viewport: Size<Pixels>, cx: &mut Context<BrowserPanel>) -> AnyElement {
     let dismiss = |this: &mut BrowserPanel, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<BrowserPanel>| {
         cx.stop_propagation();
         this.close_menus();

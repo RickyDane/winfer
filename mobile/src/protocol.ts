@@ -76,6 +76,8 @@ export interface TranscriptItem {
   live: boolean;
   /** Its summary is being written. */
   making: boolean;
+  /** While a long one's parts are read for its summary: which, of how many. */
+  part?: [number, number] | null;
   summarized: boolean;
 }
 export type CloudOp = "get" | "connect" | "disconnect" | "limit" | "offers" | "order" | "quote" | "setup" | "logins" | "wake" | "delete" | "folders" | "open" | "clone" | "key" | "pair";

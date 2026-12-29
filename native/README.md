@@ -36,7 +36,7 @@ Plugins run in an embedded wry webview, as they are DOM and JS.
 - [x] Terminal: alacritty core, renderer, keyboard, mouse, selection, paste, OSC 9/777, dev-URL detection
 - [x] Shell: title bar, sidebar, tiles, gutters, pane drag and drop, zoom, archive, overview
 - [x] Agent status from hooks and output; worktree per pane
-- [x] Browser panel: tabs with favicons, address bar, screencast, input; phone view and page resize handles, console, element picker, agent cursor, undock into its own window
+- [x] Browser panel: tabs with favicons, address bar, screencast, input; phone view and page resize handles, console, element picker, agent cursor, downloads, undock into its own window
 - [x] Background transcripts (`ui/transcripts_ui.rs`, `winfer_core::transcripts`): ⇧⌘L (Ctrl+Shift+Alt+K) starts and stops, on-device recognition through the wake listener on macOS and with a downloaded speech model (Parakeet v3, 672 MB, `wake/local.rs`, `wake/speech_model.rs`) on Windows and Linux, summaries, chats and threads from them, Jarvis's `transcripts` and `transcribe` tools, and the phone (`transcripts.call` in docs/mobile/protocol.md), which can record too. `WINFER_NATIVE_VIEW=transcripts:demo` shows made-up ones, `WINFER_NATIVE_SPEECH_MODEL=1` the model's download on macOS
 - [x] Command bus and full keymap (user overrides honored), command palette, shortcut sheet
 - [x] winfer MCP tools for agents: `list_panes`, `read_pane`, `send_to_pane`, `spawn_agent`, `open_url`, `notify_user`,

@@ -699,6 +699,19 @@ html[data-nav="tab"]::view-transition-old(root),html[data-nav="tab"]::view-trans
 .said time {display:block;font:11.5px var(--mono);color:var(--subtle);margin-bottom:2px}
 .said .now {color:var(--subtle)}
 .summary {padding:10px 18px 14px}
+.arrived {animation:fade .24s ease-out}
+/* a summary on its way: the desktop's pulse, travelling down */
+.writing {padding:12px 18px}
+.writing p {display:flex;align-items:center;gap:7px;margin:0 0 12px;font-size:13px;color:var(--muted)}
+.writing p .ico {width:14px;height:14px;color:var(--accent)}
+.writing div {height:22px;display:flex;align-items:center;gap:10px}
+.writing div.h {height:42px;align-items:flex-end;padding-bottom:7px}
+.writing div.li {padding-left:8px}
+.writing i {height:9px;border-radius:5px;background:color-mix(in srgb,var(--muted) 24%,transparent);animation:skel 1.4s ease-in-out infinite;animation-delay:calc(var(--row)*.126s - 3s)}
+.writing div.h i {height:12px;border-radius:6px;background:color-mix(in srgb,var(--muted) 34%,transparent)}
+.writing div.li::before {content:"";width:5px;height:5px;flex:none;border-radius:50%;background:color-mix(in srgb,var(--muted) 34%,transparent);animation:skel 1.4s ease-in-out infinite;animation-delay:calc(var(--row)*.126s - 3s)}
+@keyframes skel {50% {opacity:.4}}
+@media (prefers-reduced-motion:reduce) {.writing i,.writing div.li::before {animation:none}}
 .foot.two {flex-direction:row}.foot.two .btn {flex:1;padding:0 10px}
 .field.txt {height:auto;min-height:50px;padding:12px 14px;font:15px var(--font)}
 .field.txt textarea {flex:1;min-width:0;resize:none;line-height:1.45}

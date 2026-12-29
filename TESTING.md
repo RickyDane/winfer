@@ -83,6 +83,7 @@ Tick what works; note anything that doesn't (what you did, what you expected, wh
 ## 5. Browser
 - [ ] Address bar: `github.com` loads; clicking, scrolling and typing in the page work; back/forward/reload.
 - [ ] The browser's ⋯ menu: bookmarks, console (errors are counted on the ⋯ button), mobile view, invalid certificates. It shows over the page; Escape and a click beside it close it. In mobile view a phone icon in the toolbar goes back.
+- [ ] Downloads button: a ring fills while a file downloads, with a badge from two on; it spins when the size isn't known. A dot stays when one finished (red: failed) until the popover was opened. In the popover: cancel, try again, show in folder, Clear, Open Downloads folder; Escape and a click beside it close it. Ended ones are there after a restart. On a paired machine's browser the rows say "Saved on <machine>" and have no folder buttons.
 - [ ] Run a dev server in a terminal (e.g. `npm run dev`): a `localhost:5173` chip appears in the pane header; clicking it opens the preview.
 - [ ] Crosshair (⌘⇧C): hover highlights elements; click → element details are pasted into the agent's prompt (not sent).
 - [ ] Console icon shows a red count when the page logs errors; "Send errors to agent" pastes them.

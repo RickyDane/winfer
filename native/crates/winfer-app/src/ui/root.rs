@@ -121,7 +121,7 @@ mod settings_plugins;
 #[path = "settings_skills.rs"]
 mod settings_skills;
 #[path = "settings_harness.rs"]
-mod settings_harness;
+pub(in crate::ui) mod settings_harness;
 #[path = "settings_connect.rs"]
 mod settings_connect;
 #[path = "settings_integrations.rs"]
@@ -174,7 +174,7 @@ mod mobile;
 #[path = "mobile_panel.rs"]
 mod mobile_panel;
 #[path = "updates_ui.rs"]
-mod updates_ui;
+pub(in crate::ui) mod updates_ui;
 // Home's tools (Task 1 audits the file on its own branch): what voice used of it alone is unused.
 #[allow(dead_code)]
 #[path = "voice_tools.rs"]

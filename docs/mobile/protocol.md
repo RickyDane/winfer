@@ -202,8 +202,8 @@ several machines the phone says which one it asks. Not for paired machines. winf
 | `thread` | `tid`, `workspaceId`, `text` (a question, or a to-do from `actions`), `provider?` | `ack` + `paneId`: an agent started with the text and the transcript's file |
 | `add` | `key` (16 to 32 of `a-z0-9`, one per recording), `started` (ms epoch), `from`, `segments: {at, text}[]` (`at`: ms since `started`; at most 500), `ended?` (ms epoch, with the last ones) | `{tid, have}`: the segments the desktop has, which is the next `from`. Sending some again adds nothing twice. `gone: true`: deleted on the desktop, stop sending |
 
-`Item`: `{tid, name, started, durationMs, live, making, summarized}` (`live`: the desktop is recording it, `making`: its
-summary is being written).
+`Item`: `{tid, name, started, durationMs, live, making, part, summarized}` (`live`: the desktop is recording it, `making`: its
+summary is being written, `part`: `[n, of]` while a long one's parts are being read for it, else `null`).
 
 The desktop tells its phones `transcripts {tid \| null}` (no `id`) at most once a second when something about them changed
 (`tid`: the one being recorded); a phone showing them asks again.
