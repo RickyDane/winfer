@@ -152,16 +152,14 @@ export class Room extends DurableObject<Env> {
   }
 
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
-    if (typeof message !== "string") {
-      ws.close(1003, "text frames only");
-      return;
-    }
-    if (message.length > MAX_FRAME) {
+    // Sealed bytes as they are, or base64url text from versions before `bin` (see broadcastPresence).
+    const binary = typeof message !== "string";
+    if ((binary ? message.byteLength : message.length) > MAX_FRAME) {
       ws.close(1009, "frame too large");
       return;
     }
     // Control frames are relay → client only.
-    if (message.startsWith("{")) return;
+    if (!binary && message.startsWith("{")) return;
 
     const role = this.roleOf(ws);
     const target: Role = role === "peer" ? "peer" : role === "desktop" ? "phone" : "desktop";
@@ -206,13 +204,15 @@ export class Room extends DurableObject<Env> {
       .getWebSockets()
       .filter((ws) => ws !== leaving && ws.readyState === WebSocket.OPEN);
     const peers = sockets.filter((ws) => this.roleOf(ws) === "peer").length;
+    // `bin`: binary frames are passed on.
     const frame = JSON.stringify(
       peers > 0
-        ? { t: "presence", peers }
+        ? { t: "presence", peers, bin: true }
         : {
             t: "presence",
             desktop: sockets.some((ws) => this.roleOf(ws) === "desktop"),
             phones: sockets.filter((ws) => this.roleOf(ws) === "phone").length,
+            bin: true,
           },
     );
     for (const ws of sockets) {

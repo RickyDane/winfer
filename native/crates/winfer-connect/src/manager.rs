@@ -3,17 +3,19 @@
 //! runtime, so callers never block on the network.
 
 use crate::crypto::now_ms;
-use crate::link::{self, Link, LinkEvent, LinkState};
+use crate::link::{self, LanInfo, Link, LinkEvent, LinkState};
 use crate::pairing::{Kind, Me, PairError, PairLink, Paired, Pairing, Side};
 use crate::peers::{Config, Peer, Persist};
 use crate::keys::{LinkKeys, RoomKeys};
-use crate::lan::{self, Discovery, Incoming, Nearby, Want};
+use crate::lan::{self, Discovery, Incoming, Nearby, Networks, Want};
 use crate::transport::{self, TEvent, Transport};
 use crate::wire::{self, Frame};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 mod intro;
@@ -123,6 +125,22 @@ struct Lan {
     listener: Option<tokio::task::AbortHandle>,
 }
 
+/// How often known addresses are tried: at first, and at the least.
+const REDIAL: (Duration, Duration) = (Duration::from_secs(20), Duration::from_secs(600));
+/// The instance with the larger id leaves dialing to the other for this long.
+const DIAL_SECOND: Duration = Duration::from_secs(45);
+
+/// Reaching a peer directly.
+#[derive(Default)]
+struct Reach {
+    /// Where it said it listens.
+    addrs: Vec<SocketAddr>,
+    fails: u32,
+    /// Not before.
+    next: Option<Instant>,
+    dialing: bool,
+}
+
 pub type OnEvent = Arc<dyn Fn(Event) + Send + Sync>;
 
 struct Inner {
@@ -141,6 +159,7 @@ struct Inner {
     intro: Mutex<intro::Intro>,
     pair_seq: Mutex<u64>,
     lan: Mutex<Lan>,
+    reach: Mutex<HashMap<String, Reach>>,
     /// Held while reading or writing the peers, so saves land in order.
     saving: Mutex<()>,
     on: OnEvent,
@@ -159,7 +178,7 @@ impl Connect {
             config.enabled = true;
         }
         let unread = config.has_peers.then(|| "they weren't read yet".to_string());
-        Connect(Arc::new(Inner { rt, persist, kind, config: Mutex::new(config), peers: Mutex::default(), unread: Mutex::new(unread), links: Mutex::default(), pairing: Mutex::default(), introduced: Mutex::default(), intro: Mutex::default(), pair_seq: Mutex::new(0), lan: Mutex::default(), saving: Mutex::default(), on }))
+        Connect(Arc::new(Inner { rt, persist, kind, config: Mutex::new(config), peers: Mutex::default(), unread: Mutex::new(unread), links: Mutex::default(), pairing: Mutex::default(), introduced: Mutex::default(), intro: Mutex::default(), pair_seq: Mutex::new(0), lan: Mutex::default(), reach: Mutex::default(), saving: Mutex::default(), on }))
     }
 
     pub fn runtime(&self) -> tokio::runtime::Handle {
@@ -255,7 +274,12 @@ impl Connect {
                 Connect(inner).on_link(ev);
             }
         });
-        let link = link::spawn(self.0.rt.handle(), me.id, peer.peer_id.clone(), keys, (relay, rx), on);
+        let this = Arc::downgrade(&self.0);
+        let addrs: link::MyAddrs = Arc::new(move || {
+            let port = this.upgrade().and_then(|inner| inner.lan.lock().unwrap().port);
+            port.map(|p| Networks::read().listening(p)).unwrap_or_default()
+        });
+        let link = link::spawn(self.0.rt.handle(), me.id, peer.peer_id.clone(), keys, (relay, rx), addrs, on);
         self.0.links.lock().unwrap().insert(peer.peer_id.clone(), link);
     }
 
@@ -272,6 +296,7 @@ impl Connect {
                 self.intro_down(&peer);
                 self.changed();
             }
+            LinkEvent::Addrs { peer, addrs } => self.on_addrs(&peer, lan::parse_addrs(&addrs)),
             LinkEvent::Message { peer, msg } if self.on_intro(&peer, &msg) => {}
             LinkEvent::Message { peer, msg } => (self.0.on)(Event::Message { peer, msg }),
             LinkEvent::Revoked { peer } => {
@@ -282,10 +307,14 @@ impl Connect {
     }
 
     fn touch(&self, peer_id: &str) {
+        let addr = self.0.links.lock().unwrap().get(peer_id).and_then(|l| l.state().lan_addr);
         {
             let mut peers = self.0.peers.lock().unwrap();
             let Some(p) = peers.iter_mut().find(|p| p.peer_id == peer_id) else { return };
             p.last_seen = Some(now_ms());
+            if let Some(addr) = addr {
+                p.last_addr = Some(addr.to_string());
+            }
         }
         self.save();
     }
@@ -378,11 +407,11 @@ impl Connect {
         }
     }
 
-    /// Hands a LAN connection to a paired peer's link.
-    pub fn add_lan(&self, peer: &str, transport: Transport, events: mpsc::UnboundedReceiver<TEvent>) -> bool {
+    /// Hands a direct connection to a paired peer's link.
+    pub fn add_lan(&self, peer: &str, transport: Transport, events: mpsc::UnboundedReceiver<TEvent>, info: LanInfo) -> bool {
         match self.0.links.lock().unwrap().get(peer) {
             Some(link) => {
-                link.add_lan(transport, events);
+                link.add_lan(transport, events, info);
                 true
             }
             None => false,
@@ -502,6 +531,7 @@ impl Connect {
         };
         self.save();
         let link = self.0.links.lock().unwrap().remove(peer_id);
+        self.0.reach.lock().unwrap().remove(peer_id);
         let relay_url = peer.relay_url.clone().unwrap_or_else(|| self.0.config.lock().unwrap().relay_url());
         // Give the `bye` a moment on the wire before the link and room go.
         self.0.rt.spawn(async move {
@@ -813,7 +843,7 @@ impl Connect {
                     Connect(inner).on_incoming(inc, generation);
                 }
             });
-            let (port, listener) = match lan::listen(rt, on_incoming).await {
+            let (port, listener) = match lan::listen(rt, this.config().lan_port, on_incoming).await {
                 Ok(l) => l,
                 Err(e) => {
                     this.0.lan.lock().unwrap().error = Some(format!("can't listen: {e}"));
@@ -840,6 +870,10 @@ impl Connect {
                     Ok(d) => lan.discovery = Some(d),
                     Err(e) => lan.error = Some(format!("mDNS: {e}")),
                 }
+            }
+            let moved = this.0.config.lock().unwrap().lan_port.replace(port) != Some(port);
+            if moved {
+                this.save_config();
             }
             this.advertise();
             this.changed();
@@ -874,28 +908,76 @@ impl Connect {
         self.changed();
     }
 
-    /// Opens a LAN connection to a paired instance that's on this network and not on the LAN yet.
-    /// The one with the smaller id dials (or whoever isn't advertising, as nobody can find it).
+    /// A peer said where it listens.
+    fn on_addrs(&self, peer_id: &str, addrs: Vec<SocketAddr>) {
+        {
+            let mut reach = self.0.reach.lock().unwrap();
+            let r = reach.entry(peer_id.to_string()).or_default();
+            if r.addrs == addrs {
+                return;
+            }
+            r.addrs = addrs;
+            r.fails = 0;
+            // Usually one side can reach the other: the one with the smaller id tries first.
+            r.next = (self.me().id.as_str() > peer_id).then(|| Instant::now() + DIAL_SECOND);
+        }
+        self.maybe_dial(peer_id);
+    }
+
+    /// Opens a direct connection to a paired instance that has none on this network yet: one seen here
+    /// over mDNS (the one with the smaller id dials, or whoever isn't advertising, as nobody can find it),
+    /// else at the addresses it gave or where it was last.
     fn maybe_dial(&self, peer_id: &str) {
         let me = self.me();
         let discoverable = self.0.config.lock().unwrap().discoverable;
-        if me.id.as_str() > peer_id && discoverable {
+        let Some(state) = self.0.links.lock().unwrap().get(peer_id).map(Link::state) else { return };
+        if state.lan && state.lan_near {
             return;
         }
-        let Some(target) = self.0.lan.lock().unwrap().discovery.as_ref().and_then(|d| d.get(peer_id)) else { return };
-        let lan_up = self.0.links.lock().unwrap().get(peer_id).map(|l| l.state().lan);
-        if lan_up != Some(false) {
-            return; // not paired, or already on the LAN
-        }
+        let (seen, port) = {
+            let lan = self.0.lan.lock().unwrap();
+            let Some(port) = lan.port else { return };
+            (lan.discovery.as_ref().and_then(|d| d.get(peer_id)).filter(|_| me.id.as_str() < peer_id || !discoverable), port)
+        };
+        let last = self.0.peers.lock().unwrap().iter().find(|p| p.peer_id == peer_id).and_then(|p| p.last_addr.as_ref()?.parse::<SocketAddr>().ok());
+        let nets = Networks::read();
+        let (near, far): (Vec<SocketAddr>, Vec<SocketAddr>) = {
+            let mut reach = self.0.reach.lock().unwrap();
+            // Without a word from it yet, the last address is for the smaller id, too.
+            let r = reach.entry(peer_id.to_string()).or_insert_with(|| Reach { next: (me.id.as_str() > peer_id).then(|| Instant::now() + DIAL_SECOND), ..Reach::default() });
+            if r.dialing {
+                return;
+            }
+            let mut addrs = seen.map(|n| n.addrs).unwrap_or_default();
+            if r.next.is_none_or(|at| Instant::now() >= at) {
+                addrs.extend(r.addrs.iter().copied().chain(last));
+            }
+            addrs.sort();
+            addrs.dedup();
+            // Not itself: two machines can both have a 172.17.0.1.
+            addrs.retain(|a| !(a.port() == port && nets.is_me(a.ip())));
+            let (near, mut far): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| nets.near(a.ip()));
+            if state.lan {
+                far.clear();
+            }
+            if near.is_empty() && far.is_empty() {
+                return;
+            }
+            r.dialing = true;
+            (near, far)
+        };
         let this = self.clone();
         let peer = peer_id.to_string();
         self.0.rt.spawn(async move {
-            for addr in target.addrs {
-                if let Ok((transport, events)) = lan::dial(&this.0.rt.handle().clone(), addr, &me.id, Want::Link).await {
-                    this.add_lan(&peer, transport, events);
-                    this.changed();
-                    return;
-                }
+            let dialed = lan::dial_any(&this.runtime(), near, far, &me.id).await;
+            if let Some(r) = this.0.reach.lock().unwrap().get_mut(&peer) {
+                r.dialing = false;
+                r.fails = if dialed.is_some() { 0 } else { r.fails + 1 };
+                r.next = Some(Instant::now() + REDIAL.0.saturating_mul(1 << r.fails.min(6)).min(REDIAL.1));
+            }
+            if let Some((addr, transport, events)) = dialed {
+                this.add_lan(&peer, transport, events, LanInfo { dialed: true, near: nets.near(addr.ip()), addr: Some(addr) });
+                this.changed();
             }
         });
     }
@@ -907,7 +989,9 @@ impl Connect {
         match inc.want {
             Want::Link => {
                 // Only paired instances get a link; the handshake then proves it.
-                self.add_lan(&inc.from, inc.transport, inc.events);
+                let ip = inc.addr.ip();
+                let addr = self.0.reach.lock().unwrap().get(&inc.from).and_then(|r| r.addrs.iter().find(|a| a.ip() == ip).copied());
+                self.add_lan(&inc.from, inc.transport, inc.events, LanInfo { dialed: false, near: Networks::read().near(ip), addr });
                 self.changed();
             }
             Want::Pair => {

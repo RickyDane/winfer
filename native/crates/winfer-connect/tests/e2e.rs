@@ -13,14 +13,19 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use winfer_connect::pairing::{Kind, Paired};
 use winfer_connect::peers::{Peer, Persist};
 use winfer_connect::store::SecretStore;
-use winfer_connect::{Connect, Event, PairStatus};
+use winfer_connect::keys::PairKeys;
+use winfer_connect::{Connect, Event, PairStatus, link, transport};
 
 type Rooms = Arc<Mutex<HashMap<String, Vec<(u64, mpsc::UnboundedSender<Message>)>>>>;
 
-fn presence(rooms: &Rooms, room: &str) {
+fn presence(rooms: &Rooms, room: &str, binary: bool) {
     let rooms = rooms.lock().unwrap();
     let sockets = rooms.get(room).cloned().unwrap_or_default();
-    let frame = json!({"t": "presence", "peers": sockets.len()}).to_string();
+    let mut frame = json!({"t": "presence", "peers": sockets.len()});
+    if binary {
+        frame["bin"] = json!(true);
+    }
+    let frame = frame.to_string();
     for (_, tx) in sockets {
         let _ = tx.send(Message::text(frame.clone()));
     }
@@ -28,6 +33,12 @@ fn presence(rooms: &Rooms, room: &str) {
 
 /// Starts the fake relay; returns its http:// URL.
 fn fake_relay(rt: &tokio::runtime::Runtime) -> String {
+    relay_seeing(rt, true, Arc::default())
+}
+
+/// The same, taking binary frames or not (`binary`: one from before) and noting what it passes on: how
+/// many text and binary data frames.
+fn relay_seeing(rt: &tokio::runtime::Runtime, binary: bool, seen: Arc<Mutex<(usize, usize)>>) -> String {
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
     let rooms: Rooms = Arc::default();
@@ -38,6 +49,7 @@ fn fake_relay(rt: &tokio::runtime::Runtime) -> String {
             seq += 1;
             let id = seq;
             let rooms = rooms.clone();
+            let seen = seen.clone();
             tokio::spawn(async move {
                 let path = Arc::new(Mutex::new(String::new()));
                 let p = path.clone();
@@ -52,7 +64,7 @@ fn fake_relay(rt: &tokio::runtime::Runtime) -> String {
                 let room = path.lock().unwrap().trim_start_matches("/r/").to_string();
                 let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
                 rooms.lock().unwrap().entry(room.clone()).or_default().push((id, tx));
-                presence(&rooms, &room);
+                presence(&rooms, &room, binary);
                 let (mut sink, mut stream) = ws.split();
                 loop {
                     tokio::select! {
@@ -64,8 +76,15 @@ fn fake_relay(rt: &tokio::runtime::Runtime) -> String {
                             Some(Ok(Message::Text(t))) => {
                                 if t.as_str() == "ping" { let _ = sink.send(Message::text("pong")).await; continue; }
                                 if t.as_str().starts_with('{') { continue; }
+                                if !t.as_str().starts_with("h.") { seen.lock().unwrap().0 += 1; }
                                 let peers = rooms.lock().unwrap().get(&room).cloned().unwrap_or_default();
                                 for (pid, ptx) in peers { if pid != id { let _ = ptx.send(Message::Text(t.clone())); } }
+                            }
+                            Some(Ok(Message::Binary(b))) => {
+                                if !binary { break; }
+                                seen.lock().unwrap().1 += 1;
+                                let peers = rooms.lock().unwrap().get(&room).cloned().unwrap_or_default();
+                                for (pid, ptx) in peers { if pid != id { let _ = ptx.send(Message::Binary(b.clone())); } }
                             }
                             Some(Ok(_)) => {}
                             _ => break,
@@ -75,7 +94,7 @@ fn fake_relay(rt: &tokio::runtime::Runtime) -> String {
                 if let Some(v) = rooms.lock().unwrap().get_mut(&room) {
                     v.retain(|(pid, _)| *pid != id);
                 }
-                presence(&rooms, &room);
+                presence(&rooms, &room, binary);
             });
         }
     });
@@ -196,7 +215,8 @@ fn lan_pairing_and_link_switching() {
     wait("relay link", || (a.connect.is_up(&b_id) && b.connect.is_up(&a_id)).then_some(()));
     let rt2 = rt.handle().clone();
     let (t, ev) = rt.block_on(winfer_connect::lan::dial(&rt2, format!("127.0.0.1:{b_port}").parse().unwrap(), &a_id, winfer_connect::lan::Want::Link)).unwrap();
-    assert!(a.connect.add_lan(&b_id, t, ev));
+    let info = winfer_connect::link::LanInfo { dialed: true, near: true, addr: None };
+    assert!(a.connect.add_lan(&b_id, t, ev, info));
     wait("both on the LAN", || {
         let (sa, sb) = (a.connect.status(), b.connect.status());
         (sa.peers[0].link.via == Some("lan") && sb.peers[0].link.via == Some("lan")).then_some(())
@@ -237,10 +257,72 @@ fn turning_connect_off_closes_the_lan_port() {
     let first = port(&b);
     b.connect.set_enabled(false);
     b.connect.set_enabled(true);
-    let second = port(&b);
-    assert_ne!(first, second);
-    wait("old port closed", || std::net::TcpStream::connect(("127.0.0.1", first)).is_err().then_some(()));
-    assert!(std::net::TcpStream::connect(("127.0.0.1", second)).is_ok());
+    // Peers know the old address: it listens there again.
+    assert_eq!(port(&b), first);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", first)).is_ok());
+    b.connect.set_enabled(false);
+    wait("port closed", || std::net::TcpStream::connect(("127.0.0.1", first)).is_err().then_some(()));
+    // Somebody else has it meanwhile (here or in another test): any other will do.
+    let _taken = std::net::TcpListener::bind(("0.0.0.0", first));
+    b.connect.set_enabled(true);
+    assert_ne!(port(&b), first);
+}
+
+/// Neither advertises, so mDNS finds nobody: over the relay they tell each other where they listen, and
+/// connect there. The address is kept for the next start.
+#[test]
+fn told_addresses_lead_to_a_direct_connection() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let relay = fake_relay(&rt);
+    let (a, b) = (node("told-a", Kind::Desktop, &relay), node("told-b", Kind::Desktop, &relay));
+    for n in [&a, &b] {
+        n.connect.set_discoverable(false);
+        n.connect.start();
+        port(n);
+    }
+    paired(&a, &b);
+    let via = |n: &Node| n.connect.status().peers[0].link.via;
+    wait("direct on both", || (via(&a) == Some("lan") && via(&b) == Some("lan")).then_some(()));
+    let last = wait("address kept", || {
+        let (la, lb) = (a.connect.peers()[0].last_addr.clone(), b.connect.peers()[0].last_addr.clone());
+        // The one that was dialed knows it by what the other said.
+        Some((la?, lb?))
+    });
+    assert!(last.0.ends_with(&format!(":{}", port(&b))) && last.1.ends_with(&format!(":{}", port(&a))), "{last:?}");
+}
+
+/// Small frames where the relay takes them, text through one from before; the messages are the same.
+#[test]
+fn frames_are_binary_only_where_the_relay_takes_them() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    for binary in [true, false] {
+        let seen: Arc<Mutex<(usize, usize)>> = Arc::default();
+        let relay = relay_seeing(&rt, binary, seen.clone());
+        // Bare links: two services on one machine would soon talk directly.
+        let keys = PairKeys::derive(&[5; 32]);
+        let got: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let link = |me: &str, peer: &str| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let transport = transport::relay(rt.handle(), &relay, &keys.room, me, tx);
+            let got = got.clone();
+            let on: link::OnLink = Arc::new(move |e| {
+                if let link::LinkEvent::Message { msg, .. } = e {
+                    got.lock().unwrap().push(msg);
+                }
+            });
+            link::spawn(rt.handle(), me.into(), peer.into(), keys.clone(), (transport, rx), Arc::new(Vec::new), on)
+        };
+        let (ia, ib) = ("A".repeat(22), "B".repeat(22));
+        let (a, b) = (link(&ia, &ib), link(&ib, &ia));
+        // Known one round trip after the link is up, along with what the other reads.
+        wait("round trips measured", || a.state().rtt_ms.and(b.state().rtt_ms));
+        let before = *seen.lock().unwrap();
+        let msg = json!({"t": "term.out", "paneId": "p", "data": "aGVsbG8gaGVsbG8="});
+        a.send(msg.clone());
+        wait("message", || (got.lock().unwrap().first() == Some(&msg)).then_some(()));
+        let after = *seen.lock().unwrap();
+        assert_eq!((after.0 - before.0, after.1 - before.1), if binary { (0, 1) } else { (1, 0) });
+    }
 }
 
 #[test]
@@ -309,6 +391,7 @@ fn a_desktop_introduces_its_machines() {
     // A server: one click. It keeps the name the user knows it by.
     let cloud = linkable(&studio, "my cloud");
     assert_eq!((cloud.id.as_str(), cloud.kind, cloud.via.as_str(), cloud.via_name.as_str()), (cid.as_str(), Kind::Server, bid.as_str(), "book"));
+    linkable(&studio, "pc");
     studio.connect.link_machine(&cid).unwrap();
     assert!(studio.connect.link_machine(&pid).unwrap_err().contains("being linked"));
     wait("studio and server linked", || (studio.connect.is_up(&cid) && server.connect.is_up(&sid)).then_some(()));

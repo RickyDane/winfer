@@ -34,6 +34,9 @@ pub struct Config {
     /// Whether the store has peers; spares reading it (and a keychain prompt) when not.
     #[serde(default)]
     pub has_peers: bool,
+    /// The port it listened on last: kept, so that peers find it at the address they know.
+    #[serde(default)]
+    pub lan_port: Option<u16>,
 }
 
 fn yes() -> bool {
@@ -42,7 +45,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: false, discoverable: true, relay_url: None, instance_id: String::new(), name: None, has_peers: false }
+        Config { enabled: false, discoverable: true, relay_url: None, instance_id: String::new(), name: None, has_peers: false, lan_port: None }
     }
 }
 
@@ -92,7 +95,7 @@ pub struct Peer {
     /// Sync Jarvis's memory with it (desktops only, see [`crate::caps::syncs_memory`]).
     #[serde(default = "yes")]
     pub memory: bool,
-    /// Where it last answered on the LAN (`ip:port`).
+    /// Where it last answered directly (`ip:port`): tried when neither mDNS nor the peer says better.
     #[serde(default)]
     pub last_addr: Option<String>,
     /// The relay both sides meet on: the pair link's. None: this instance's relay setting.

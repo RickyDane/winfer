@@ -42,7 +42,8 @@ export interface ConnectedMachine {
   name: string;
   server: boolean;
   online: boolean;
-  via: "lan" | "relay" | null;
+  /** `direct`: without the relay, but not on the same network (a VPN, say). */
+  via: "lan" | "direct" | "relay" | null;
   rttMs: number | null;
   lastSeen: number | null;
   /** "macOS 26.1 · arm64" */
@@ -692,7 +693,7 @@ export type StreamMsg =
   | { t: "panel.error"; feed: "browser" | "android"; error: string; workspaceId?: string; tab?: string };
 
 export type DesktopMsg =
-  | { t: "welcome"; id?: string; desktop: string; version: string; vapidPublicKey: string; server?: boolean; features?: string[]; pushCategories?: string[]; pushPrefs?: Record<string, boolean> | null }
+  | { t: "welcome"; id?: string; desktop: string; version: string; vapidPublicKey: string; server?: boolean; features?: string[]; caps?: string[]; pushCategories?: string[]; pushPrefs?: Record<string, boolean> | null }
   | { t: "panes"; id?: string; panes: Pane[]; workspaces?: Workspace[]; providers?: Provider[]; defaultProvider?: string; theme?: Theme; compactTools?: boolean; showBgNotes?: boolean }
   | { t: "status"; pane: Pane; silent?: boolean }
   | { t: "thread"; id?: string; paneId: string; messages: Message[]; source: ThreadSource }
@@ -714,6 +715,8 @@ export interface Presence {
   t: "presence";
   desktop: boolean;
   phones: number;
+  /** The relay passes binary frames on. */
+  bin?: boolean;
 }
 
 /** Inbox order: what needs you first. */

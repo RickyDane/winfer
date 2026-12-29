@@ -1,7 +1,7 @@
 // Key derivation + framing per docs/mobile/protocol.md:
 //   authToken = HKDF-SHA256(key, salt "winfer-mobile-v1", info "auth", 32) → base64url
 //   encKey    = HKDF-SHA256(key, salt "winfer-mobile-v1", info "enc", 32) → AES-256-GCM
-//   frame     = base64url(nonce[12] || ciphertext+tag)
+//   frame     = nonce[12] || ciphertext+tag, as base64url text or binary
 import { b64uDecode, b64uEncode, utf8 } from "./b64";
 
 const SALT = utf8("winfer-mobile-v1");
@@ -27,21 +27,33 @@ export async function deriveKeys(keyB64u: string): Promise<Keys> {
 }
 
 export async function seal(encKey: CryptoKey, msg: unknown): Promise<string> {
+  return b64uEncode(await sealBytes(encKey, utf8(JSON.stringify(msg))));
+}
+
+export async function sealBytes(encKey: CryptoKey, plaintext: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
   const nonce = crypto.getRandomValues(new Uint8Array(new ArrayBuffer(12)));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, encKey, utf8(JSON.stringify(msg))));
-  const out = new Uint8Array(12 + ct.length);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, encKey, plaintext));
+  const out = new Uint8Array(new ArrayBuffer(12 + ct.length));
   out.set(nonce);
   out.set(ct, 12);
-  return b64uEncode(out);
+  return out;
 }
 
 /** Decrypt a frame; null when it isn't ours (wrong key, corrupt, not JSON). */
 export async function open<T = unknown>(encKey: CryptoKey, frame: string): Promise<T | null> {
   try {
-    const buf = b64uDecode(frame);
-    if (buf.length < 12 + 16) return null;
-    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.subarray(0, 12) }, encKey, buf.subarray(12));
-    return JSON.parse(new TextDecoder().decode(pt)) as T;
+    const pt = await openBytes(encKey, b64uDecode(frame));
+    return pt && (JSON.parse(new TextDecoder().decode(pt)) as T);
+  } catch {
+    return null;
+  }
+}
+
+/** The plaintext of a frame's bytes; null when it isn't ours. */
+export async function openBytes(encKey: CryptoKey, buf: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (buf.length < 12 + 16) return null;
+  try {
+    return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.subarray(0, 12) }, encKey, buf.subarray(12)));
   } catch {
     return null;
   }

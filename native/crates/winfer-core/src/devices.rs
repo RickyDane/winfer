@@ -255,7 +255,8 @@ pub fn drop_client(client: &str) {
 }
 
 fn peer_link(peer: &str) -> Link {
-    match crate::connect::get().and_then(|c| c.status().peers.into_iter().find(|p| p.peer_id == peer)).map(|p| p.link.via == Some("relay")) {
+    match crate::connect::get().and_then(|c| c.status().peers.into_iter().find(|p| p.peer_id == peer)).map(|p| matches!(p.link.via, Some("relay" | "direct"))) {
+        // Direct, but not on this network: as far away as over the relay.
         Some(true) => Link::Relay,
         _ => Link::Lan,
     }

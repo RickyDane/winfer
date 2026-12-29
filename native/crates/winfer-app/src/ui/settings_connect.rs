@@ -61,7 +61,7 @@ fn now_ms() -> u64 {
 pub(super) fn link_label(peer: &PeerView, now: u64) -> (String, bool) {
     match peer.link.via {
         Some(via) => {
-            let via = if via == "lan" { "LAN" } else { "Relay" };
+            let via = super::machines::via_name(via);
             (peer.link.rtt_ms.map_or(via.to_string(), |ms| format!("{via} · {ms} ms")), true)
         }
         None if peer.link.relay_connected => ("Waiting for it to come online".into(), false),
@@ -596,7 +596,7 @@ impl Root {
         let text = |s: String| div().truncate().child(s).into_any_element();
         let mut link = card(c).flex_1().px(SP_7).py(SP_5)
             .child(div().pb(SP_3).text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("CONNECTION"))
-            .child(kv("Path", text(match m.via { Some("LAN") => "Direct, on this network".into(), Some(_) => "Through the relay".into(), None => "—".into() })))
+            .child(kv("Path", text(match m.via { Some("LAN") => "Direct, on this network".into(), Some("Direct") => "Direct, over a VPN or the internet".into(), Some(_) => "Through the relay".into(), None => "—".into() })))
             .child(kv("Round trip", text(m.rtt.filter(|_| m.up()).map_or("—".into(), |ms| format!("{ms} ms")))))
             .child(kv("Relay", text(if m.relay_connected { "Connected".into() } else { "Not connected".into() })))
             .child(kv("Encryption", text("End-to-end".into())))
@@ -1048,7 +1048,7 @@ fn latency_card(c: Colors, m: &MachineView, rtt: Vec<f32>) -> Div {
     let top = sorted.last().cloned().unwrap_or(1.0).max(4.0) * 1.25;
     let span = (rtt.len().saturating_sub(1) as f32 * 2.5) as u64;
     let start = if span >= 90 { format!("{} min ago", (span + 30) / 60) } else { format!("{span} s ago") };
-    let color = if m.via == Some("LAN") { c.success } else { c.accent };
+    let color = if matches!(m.via, Some("LAN" | "Direct")) { c.success } else { c.accent };
     let legend = |label: &str, value: String| div().flex().items_center().gap(SP_2).child(div().text_color(c.subtle).child(label.to_string())).child(div().text_color(c.fg).child(value));
     let chart = if rtt.len() > 1 {
         let grid = |top_pct: f32| div().absolute().left_0().right_0().top(relative(top_pct)).h(px(1.0)).bg(c.border);

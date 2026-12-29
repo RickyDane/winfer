@@ -329,6 +329,15 @@ fn short_minutes(m: u32) -> String {
     if m >= 60 { format!("{} h {} min", m / 60, m % 60) } else { format!("{m} min") }
 }
 
+/// What a link's path is called: on this network, directly (a VPN, a public address) or by the relay.
+pub(super) fn via_name(via: &str) -> &'static str {
+    match via {
+        "lan" => "LAN",
+        "direct" => "Direct",
+        _ => "Relay",
+    }
+}
+
 /// A paired machine by name from the connection alone (no Root at hand): its icon, link and
 /// the short form of it.
 pub(super) fn peer_glance(name: &str) -> Option<(Icon, Reach, String)> {
@@ -341,7 +350,7 @@ pub(super) fn peer_glance(name: &str) -> Option<(Icon, Reach, String)> {
     };
     let short = match (p.link.via, p.link.rtt_ms) {
         (Some(_), Some(ms)) => format!("{ms} ms"),
-        (Some(via), None) => if via == "lan" { "LAN".into() } else { "Relay".into() },
+        (Some(via), None) => via_name(via).into(),
         (None, _) if reach == Reach::Waiting => "waiting".into(),
         _ => "offline".into(),
     };
@@ -520,7 +529,7 @@ impl Root {
             name: p.name.clone(),
             server: p.kind == Kind::Server,
             reach,
-            via: p.link.via.map(|v| if v == "lan" { "LAN" } else { "Relay" }),
+            via: p.link.via.map(via_name),
             rtt: p.link.rtt_ms,
             last_seen: p.last_seen,
             error: p.link.error.clone(),

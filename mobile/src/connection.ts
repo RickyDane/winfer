@@ -1,5 +1,7 @@
 import { BaseClient } from "./client";
-import { deriveKeys, open, seal, type Keys } from "./crypto";
+import { b64uDecode, b64uEncode } from "./b64";
+import { CAP, pack, readsCompact, unpack } from "./compact";
+import { deriveKeys, openBytes, seal, sealBytes, type Keys } from "./crypto";
 import { markServer, relayOrigin, type Pairing } from "./pairing";
 import type { DesktopMsg, PhoneMsg, Presence } from "./protocol";
 
@@ -11,6 +13,11 @@ const timeoutOf = (msg: PhoneMsg) => (msg.t !== "cloud.call" ? REQUEST_TIMEOUT :
 const MAX_BACKOFF = 30_000;
 /** How often the open app re-reads the desktop's panes, healing anything lost on the way. */
 const RESYNC_EVERY = 20_000;
+/** A socket that said nothing for this long is asked whether it's still there… */
+const PING_AFTER = 15_000;
+/** …and is replaced when it doesn't answer in this time; sooner when the app comes back to the front. */
+const PATIENCE = 15_000;
+const PATIENCE_BACK = 5_000;
 
 interface Pending {
   resolve: (m: DesktopMsg) => void;
@@ -29,7 +36,13 @@ export class RelayClient extends BaseClient {
   private retry: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private keepalive: ReturnType<typeof setInterval> | null = null;
-  private lastPong = 0;
+  private heardAt = 0;
+  /** Waits for the answer to a ping. */
+  private asked: ReturnType<typeof setTimeout> | null = null;
+  /** The relay takes binary frames. */
+  private binary = false;
+  /** The desktop's last message was in the compact form, or it said it reads that. */
+  private compact = false;
   /** Frames are decrypted one after another: in parallel, a later one could land first. */
   private frames: Promise<void> = Promise.resolve();
   private resync: ReturnType<typeof setInterval> | null = null;
@@ -53,8 +66,12 @@ export class RelayClient extends BaseClient {
   private onVisible = () => {
     if (document.visibilityState !== "visible") return;
     if (this.state.socket === "closed") this.reconnect();
-    // Back from background: statuses may have moved while we were frozen.
-    else if (this.state.socket === "open" && this.state.desktopOnline) this.request({ t: "panes.get" }).catch(() => {});
+    else if (this.state.socket === "open") {
+      // Back from background, or on another network: the socket may be dead without knowing it.
+      if (this.ws) this.ask(this.ws, PATIENCE_BACK);
+      // Statuses may have moved while we were frozen.
+      if (this.state.desktopOnline) this.request({ t: "panes.get" }).catch(() => {});
+    }
   };
 
   private async connect() {
@@ -69,7 +86,9 @@ export class RelayClient extends BaseClient {
     }
     const base = relayOrigin(this.pairing).replace(/^http/, "ws").replace(/\/$/, "");
     const ws = new WebSocket(`${base}/r/${this.pairing.roomId}?role=phone&auth=${keys.authToken}`);
+    ws.binaryType = "arraybuffer";
     this.ws = ws;
+    this.binary = this.compact = false;
     ws.onopen = () => {
       if (this.ws !== ws) return;
       this.attempts = 0;
@@ -78,12 +97,10 @@ export class RelayClient extends BaseClient {
       // No hello here: the relay sends presence on connect, and that triggers it.
     };
     ws.onmessage = (ev) => {
-      if (this.ws !== ws || typeof ev.data !== "string") return;
-      if (ev.data === "pong") {
-        this.lastPong = Date.now();
-        return;
-      }
-      const data = ev.data;
+      if (this.ws !== ws) return;
+      this.heard();
+      const data: string | ArrayBuffer = ev.data;
+      if (data === "pong") return;
       this.frames = this.frames.then(() => (this.ws === ws ? this.onFrame(data, keys) : undefined)).catch(() => {});
     };
     ws.onclose = (ev) => {
@@ -101,19 +118,66 @@ export class RelayClient extends BaseClient {
   /** Relay answers `ping` with `pong`; a silent socket (phone slept, NAT dropped) gets recycled. */
   private startKeepalive(ws: WebSocket) {
     this.stopKeepalive();
-    this.lastPong = Date.now();
+    this.heard();
     this.keepalive = setInterval(() => {
-      if (Date.now() - this.lastPong > 75_000) {
-        this.reconnect();
-        return;
-      }
-      if (ws.readyState === WebSocket.OPEN) ws.send("ping");
-    }, 30_000);
+      if (Date.now() - this.heardAt >= PING_AFTER) this.ask(ws, PATIENCE);
+    }, 5_000);
+  }
+
+  private heard() {
+    this.heardAt = Date.now();
+    if (this.asked) clearTimeout(this.asked);
+    this.asked = null;
+  }
+
+  private ask(ws: WebSocket, patience: number) {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    // One ping at a time; a shorter patience counts.
+    if (!this.asked) ws.send("ping");
+    else if (patience >= PATIENCE) return;
+    else clearTimeout(this.asked);
+    this.expectAnswer(ws, patience);
+  }
+
+  private expectAnswer(ws: WebSocket, patience: number) {
+    const waiting = ws.bufferedAmount;
+    this.asked = setTimeout(() => {
+      this.asked = null;
+      if (this.ws !== ws) return;
+      // An upload is still leaving, and the ping behind it.
+      if (ws.bufferedAmount < waiting) this.expectAnswer(ws, patience);
+      else this.reconnect();
+    }, patience);
   }
 
   private stopKeepalive() {
     if (this.keepalive) clearInterval(this.keepalive);
-    this.keepalive = null;
+    if (this.asked) clearTimeout(this.asked);
+    this.keepalive = this.asked = null;
+  }
+
+  /** A message as a frame the desktop and the relay take. */
+  private async frame(msg: object): Promise<string | Uint8Array<ArrayBuffer>> {
+    const { encKey } = await this.keys;
+    // `caps`: what we read. A desktop from before ignores it.
+    if (!this.compact) return seal(encKey, readsCompact ? { ...msg, caps: [CAP] } : msg);
+    const sealed = await sealBytes(encKey, await pack(msg));
+    return this.binary ? sealed : b64uEncode(sealed);
+  }
+
+  /** A desktop's message, noting how it came; null when it isn't ours. */
+  private async open(data: string | ArrayBuffer, keys: Keys): Promise<DesktopMsg | null> {
+    try {
+      const plain = await openBytes(keys.encKey, typeof data === "string" ? b64uDecode(data) : new Uint8Array(data));
+      if (!plain) return null;
+      const json = plain[0] === 0x7b; // "{"
+      const msg = (json ? JSON.parse(new TextDecoder().decode(plain)) : await unpack(plain)) as DesktopMsg;
+      // Each time anew: another version may have taken the desktop's place.
+      this.compact = readsCompact && (!json || (msg.t === "welcome" && !!msg.caps?.includes(CAP)));
+      return msg;
+    } catch {
+      return null;
+    }
   }
 
   private schedule() {
@@ -128,8 +192,8 @@ export class RelayClient extends BaseClient {
     }, delay);
   }
 
-  private async onFrame(data: string, keys: Keys) {
-    if (data.startsWith("{")) {
+  private async onFrame(data: string | ArrayBuffer, keys: Keys) {
+    if (typeof data === "string" && data.startsWith("{")) {
       let ctl: Presence;
       try {
         ctl = JSON.parse(data);
@@ -137,13 +201,15 @@ export class RelayClient extends BaseClient {
         return;
       }
       if (ctl.t !== "presence") return;
+      this.binary = !!ctl.bin;
+      if (!ctl.desktop) this.compact = false;
       const was = this.state.desktopOnline;
       this.set({ desktopOnline: ctl.desktop });
       // Desktop (re)joined: our earlier hello went nowhere.
       if (ctl.desktop && was !== true) void this.hello();
       return;
     }
-    const msg = await open<DesktopMsg>(keys.encKey, data);
+    const msg = await this.open(data, keys);
     if (!msg || typeof msg.t !== "string") return;
     this.apply(msg);
     const id = "id" in msg ? msg.id : undefined;
@@ -170,7 +236,7 @@ export class RelayClient extends BaseClient {
     if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error("Not connected");
     if (this.state.desktopOnline === false) throw new Error("Desktop is offline");
     const id = `${Date.now().toString(36)}-${++this.seq}`;
-    const frame = await seal((await this.keys).encKey, { ...msg, id });
+    const frame = await this.frame({ ...msg, id });
     return new Promise<DesktopMsg>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -189,7 +255,7 @@ export class RelayClient extends BaseClient {
     if (!ws || ws.readyState !== WebSocket.OPEN || this.state.desktopOnline === false) return;
     this.outbox = this.outbox
       .then(async () => {
-        const frame = await seal((await this.keys).encKey, msg);
+        const frame = await this.frame(msg);
         if (ws.readyState === WebSocket.OPEN) ws.send(frame);
       })
       .catch(() => {});

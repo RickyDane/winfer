@@ -25,11 +25,12 @@ async function connect(room: string, role: string, auth = AUTH): Promise<Client>
   });
   const ws = res.webSocket;
   if (!ws) throw new Error(`no websocket: ${res.status}`);
+  ws.binaryType = "arraybuffer";
   ws.accept();
   const frames: string[] = [];
   const waiters: Array<() => void> = [];
   ws.addEventListener("message", (e) => {
-    frames.push(String(e.data));
+    frames.push(typeof e.data === "string" ? e.data : `bytes:${[...new Uint8Array(e.data as ArrayBuffer)]}`);
     waiters.splice(0).forEach((w) => w());
   });
   let cursor = 0;
@@ -85,7 +86,7 @@ describe("relay", () => {
     const phone = await connect(room, "phone");
 
     const presence = JSON.parse(await phone.next(isPresence));
-    expect(presence).toEqual({ t: "presence", desktop: true, phones: 1 });
+    expect(presence).toEqual({ t: "presence", desktop: true, phones: 1, bin: true });
 
     phone.ws.send("cGhvbmU");
     expect(await desktop.next(isData)).toBe("cGhvbmU");
@@ -150,11 +151,35 @@ describe("relay peer rooms (Winfer Connect)", () => {
   const INST_C = b64(16, 0xc3);
   const peer = (room: string, inst: string) => connect(room, `peer&inst=${inst}`);
 
+  it("passes binary frames on between peers, up to 1 MiB", async () => {
+    const room = newRoom();
+    const a = await peer(room, INST_A);
+    const b = await peer(room, INST_B);
+    // 123 is "{": only text can be a control frame.
+    a.ws.send(new Uint8Array([123, 0, 255]));
+    expect(await b.next(isData)).toBe("bytes:123,0,255");
+    expect(a.frames.filter(isData)).toEqual([]);
+    const closed = new Promise<number>((r) => a.ws.addEventListener("close", (e) => r(e.code)));
+    a.ws.send(new Uint8Array((1 << 20) + 1));
+    expect(await closed).toBe(1009);
+  });
+
+  it("passes binary frames on between a desktop and its phones, too", async () => {
+    const room = newRoom();
+    const desktop = await connect(room, "desktop");
+    const phones = [await connect(room, "phone"), await connect(room, "phone")];
+    desktop.ws.send(new Uint8Array([1, 2]));
+    for (const p of phones) expect(await p.next(isData)).toBe("bytes:1,2");
+    phones[0].ws.send(new Uint8Array([3]));
+    expect(await desktop.next(isData)).toBe("bytes:3");
+    expect(phones[1].frames.filter(isData)).toEqual(["bytes:1,2"]);
+  });
+
   it("forwards between the two peers, never echoes", async () => {
     const room = newRoom();
     const a = await peer(room, INST_A);
     const b = await peer(room, INST_B);
-    expect(JSON.parse(await b.next(isPresence))).toEqual({ t: "presence", peers: 2 });
+    expect(JSON.parse(await b.next(isPresence))).toEqual({ t: "presence", peers: 2, bin: true });
     a.ws.send("YQ");
     expect(await b.next(isData)).toBe("YQ");
     b.ws.send("Yg");

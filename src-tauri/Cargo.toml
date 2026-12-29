@@ -39,6 +39,7 @@ keyring = "4.2.0"
 sha2 = "0.11.1"
 hex = "0.4.3"
 ring = "0.17"
+flate2 = "1.1.10"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "underline-color", "layout-cache"] }
 pulldown-cmark = { version = "0.13.4", default-features = false }

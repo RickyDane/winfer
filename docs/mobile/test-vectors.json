@@ -1,11 +1,61 @@
 {
-  "description": "Shared vectors for docs/mobile/protocol.md: HKDF-SHA256(salt='winfer-mobile-v1'), AES-256-GCM frame = base64url(nonce || ciphertext+tag). All binary values base64url without padding. `protocol`: message shapes of the v1 extensions (see 'Features' in protocol.md), checked by the desktop's and the phone's tests.",
+  "description": "Shared vectors for docs/mobile/protocol.md: HKDF-SHA256(salt='winfer-mobile-v1'), AES-256-GCM frame = base64url(nonce || ciphertext+tag). All binary values base64url without padding. `compact`: messages in the compact form (compressed with raw deflate) and the same as JSON. `protocol`: message shapes of the v1 extensions (see 'Features' in protocol.md), checked by the desktop's and the phone's tests.",
   "key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
   "authToken": "jAEmAUiO6YEo7hB8oaZ9AnCFx_KmDiQhO-16GmTzYUs",
   "encKey": "-SEy6dEvvoWpKBGlBBR01En5OmDxdoo07UdsXV4aJMQ",
   "nonce": "AgICAgICAgICAgIC",
   "plaintext": "{\"t\":\"hello\",\"id\":\"1\",\"device\":\"test\",\"ua\":\"vector\"}",
   "frame": "AgICAgICAgICAgICvYR6WpVUMyUkIFbIWnYztab3uXYCBQw4o6fxTJCW4oJHsEHBWqvZYRvjK7K575pvdXriJdmCV3ppLrURiaXZu8mJDas",
+  "compact": [
+    {
+      "about": "plain JSON",
+      "msg": {
+        "t": "ack",
+        "id": "1",
+        "ok": true
+      },
+      "packed": "AHsidCI6ImFjayIsImlkIjoiMSIsIm9rIjp0cnVlfQ"
+    },
+    {
+      "about": "bytes in data",
+      "msg": {
+        "t": "term.out",
+        "paneId": "p",
+        "data": "G1sxbWhpAP8="
+      },
+      "packed": "AgAAAB17InQiOiJ0ZXJtLm91dCIsInBhbmVJZCI6InAifRtbMW1oaQD_"
+    },
+    {
+      "about": "compressed",
+      "msg": {
+        "t": "thread",
+        "paneId": "p",
+        "messages": [
+          {
+            "id": "m1",
+            "role": "assistant",
+            "text": "The agent changed three files and ran the tests. The agent changed three files and ran the tests. The agent changed three files and ran the tests. The agent changed three files and ran the tests. The agent changed three files and ran the tests. The agent changed three files and ran the tests. The agent changed three files and ran the tests. The agent changed three files and ran the tests. The agent changed three files and ran the tests. The agent changed three files and ran the tests. The agent changed three files and ran the tests. The agent changed three files and ran the tests. é👋"
+          }
+        ]
+      },
+      "packed": "AQAAAqPtzLENwkAMheFVLNcIiTYb0NMhCot75E5KTHR2gRRlAiomSM0cLMQI-AZgg3T2J_1vZueOPVdI4h1PojimkCmeEWbSw7g7z1yajofgeh8Qt5gVc1EPcjzazCmDIlCnaxbtkagNg25lgJFooioaBnKY2562YAv-BJ_3d309ebksPw"
+    },
+    {
+      "about": "compressed, bytes in value.data",
+      "msg": {
+        "t": "ack",
+        "id": "2",
+        "ok": true,
+        "value": {
+          "data": "VGhlIGFnZW50IGNoYW5nZWQgdGhyZWUgZmlsZXMgYW5kIHJhbiB0aGUgdGVzdHMuIFRoZSBhZ2VudCBjaGFuZ2VkIHRocmVlIGZpbGVzIGFuZCByYW4gdGhlIHRlc3RzLiBUaGUgYWdlbnQgY2hhbmdlZCB0aHJlZSBmaWxlcyBhbmQgcmFuIHRoZSB0ZXN0cy4gVGhlIGFnZW50IGNoYW5nZWQgdGhyZWUgZmlsZXMgYW5kIHJhbiB0aGUgdGVzdHMuIFRoZSBhZ2VudCBjaGFuZ2VkIHRocmVlIGZpbGVzIGFuZCByYW4gdGhlIHRlc3RzLiBUaGUgYWdlbnQgY2hhbmdlZCB0aHJlZSBmaWxlcyBhbmQgcmFuIHRoZSB0ZXN0cy4gVGhlIGFnZW50IGNoYW5nZWQgdGhyZWUgZmlsZXMgYW5kIHJhbiB0aGUgdGVzdHMuIFRoZSBhZ2VudCBjaGFuZ2VkIHRocmVlIGZpbGVzIGFuZCByYW4gdGhlIHRlc3RzLiBUaGUgYWdlbnQgY2hhbmdlZCB0aHJlZSBmaWxlcyBhbmQgcmFuIHRoZSB0ZXN0cy4gVGhlIGFnZW50IGNoYW5nZWQgdGhyZWUgZmlsZXMgYW5kIHJhbiB0aGUgdGVzdHMuIFRoZSBhZ2VudCBjaGFuZ2VkIHRocmVlIGZpbGVzIGFuZCByYW4gdGhlIHRlc3RzLiBUaGUgYWdlbnQgY2hhbmdlZCB0aHJlZSBmaWxlcyBhbmQgcmFuIHRoZSB0ZXN0cy4g",
+          "offset": 0,
+          "size": 588,
+          "eof": true
+        }
+      },
+      "packed": "BQAAApnti0EKgzAQRXOUYdahlEJBcgP3vcBgfkxQEkjGLire3UDX3sDd4_GeMWbcWdmxTAtbTr7jq0NZ2GndYPkr6wZ2O5cQGnr6tNzSr6v3MFhGCf_yOD4RJDOy0hQlz_CksQIU0opGkj1Vyd2BFE3bg-7hHi6GEw"
+    }
+  ],
   "protocol": {
     "features": [
       "pr",

@@ -32,15 +32,34 @@ HKDF-SHA256, salt = UTF-8 `"winfer-mobile-v1"`, IKM = `key` (32 bytes):
 - One Durable Object per `roomId` (`idFromName(roomId)`).
 - First successful connection stores `sha256(authToken)` in DO storage; later connections must match, else `403`.
 - At most 1 desktop socket (new one replaces old) and 8 phone sockets per room.
-- Frames are WebSocket **text** messages. Max 1 MiB.
+- Frames are WebSocket messages, text or (see "Compact form") binary. Max 1 MiB.
   - Ciphertext frame: `base64url(nonce[12] || AES-GCM ciphertext+tag)` — desktop → all phones; phone → desktop. Never sent back to sender.
-  - Control frame (relay → client only, plaintext JSON, starts with `{`): `{"t":"presence","desktop":bool,"phones":n}` sent on connect and whenever presence changes.
-- Keepalive: clients send the literal text `ping` every 30 s; relay answers `pong` (handled without waking the DO). Neither is forwarded.
+  - Control frame (relay → client only, plaintext JSON, starts with `{`): `{"t":"presence","desktop":bool,"phones":n,"bin":true}` sent on connect and whenever presence changes. `bin`: binary frames are passed on (a relay from before closes the connection over them).
+- Keepalive: clients send the literal text `ping`; relay answers `pong` (handled without waking the DO). Neither is forwarded.
+  The desktop pings every 10 s and connects again when nothing came for 25 s (more while it's still sending, at most 2 min),
+  or for 5 s after it slept. The phone pings after 15 s of silence and connects again without an answer in 15 s; in 5 s when
+  the app comes back to the front or the phone back online.
 - Clients ignore ciphertext they cannot decrypt.
 - `roomId` must be exactly 22 base64url chars, `authToken` exactly 43, else `400`.
 - `DELETE /r/<roomId>?auth=<authToken>` wipes the room (used on revoke).
 - Close codes: `4000` replaced by a newer desktop socket, `4001` room revoked (phone should drop the pairing; desktop should not reconnect).
 - Idle rooms with no sockets are deleted after 30 days (DO alarm).
+
+## Compact form
+
+A side that reads it lists `compact` in `caps`: the phone in every message it sends as JSON, the desktop in `welcome`. The
+other then writes it; without it (older versions) messages stay JSON in text frames.
+
+- **Plaintext:** one byte (bit 0: compressed; bits 1-2: where the message's bytes were, `0` none, `1` `data`, `2`
+  `value.data`; JSON starts with `{`, so the two can't be mixed up), then the body: the JSON's length (u32 BE), the JSON
+  without that field, the field's base64 decoded. Without bytes the body is just the JSON. Compressed, the body is its size
+  (u32 BE) and a raw deflate stream. Bodies under 256 bytes, `panel.frame` and `upload` aren't compressed.
+- **Frame:** `nonce[12] || ciphertext+tag` as a binary message where presence has `bin`, else base64url text as before.
+- Everyone in a room gets the desktop's frames, so it writes JSON as long as one phone (an old tab) sends JSON without
+  `caps`, until the room had no phone. Both sides go by what they last got, so either can be replaced by another version.
+
+`test-vectors.json` (`compact`) has messages in both forms. Code: `src-tauri/src/mobile/{relay,compact}.rs`,
+`mobile/src/{connection,compact}.ts`. Between machines the same form is compressed with zstd (docs/connect/protocol.md).
 
 ## Messages (plaintext inside encryption)
 
@@ -72,7 +91,7 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 
 | t | fields |
 |---|---|
-| `welcome` | `id`, `desktop` (name), `version`, `vapidPublicKey` (base64url, uncompressed P-256), `server?`, `features?: string[]` (see "Features"), `pushCategories?: string[]`, `pushPrefs?: Record<string, boolean>` |
+| `welcome` | `id`, `desktop` (name), `version`, `vapidPublicKey` (base64url, uncompressed P-256), `server?`, `features?: string[]` (see "Features"), `caps?: string[]` (see "Compact form"), `pushCategories?: string[]`, `pushPrefs?: Record<string, boolean>` |
 | `panes` | `id?`, `panes: Pane[]` (every workspace's, in desktop order), `workspaces: {id, name, active}[]`, `providers: {id, name}[]` (installed agents), `defaultProvider`, `theme?: {id, mode, ui}` (the desktop's themes.json entry; the phone wears its colors), `compactTools?: boolean` (desktop's compact tool calls setting, default true) — the whole mirror; sent on `panes.get` and whenever panes come, go or move, or workspaces or agents change |
 | `status` | `pane: Pane`, `silent?` (pushed whenever a pane's status/message/request changes; `silent: true` for other changes such as a new title, which never push a notification) |
 | `thread` | `id?` (absent for live updates), `paneId`, `messages: Message[]`, `source` (`claude`/`codex`/`opencode`/`winfer`/`screen`) |
@@ -135,7 +154,7 @@ behaves as before; an older phone ignores the new fields and never sends the new
 | `stats` | `Pane.stats?: {in, out, cached (% of input from cache), tps \| null, ms \| null, live} \| null`: the running or last turn's tokens and speed (WinferCode chats), sent at most every 3 s while a turn streams |
 | `changes` | `changes.get {paneId}` → `changes {paneId, branch, base, files: {path, kind: "M"\|"A"\|"D", add, del, binary?}[], add, del}` (merge-base with the base branch to the working tree, untracked files included; read off the UI thread); `changes.diff {paneId, path}` → `diff {paneId, path, diff, cut?}` (that file's unified diff, at most 256 KB) |
 | `usage.accounts` | `usage.autoSwitch` (move an agent to its next account at a limit) and `accounts[].active` (the account new sessions use); `usage.set {autoSwitch: bool}` → `ack` |
-| `machines` | `machines.get` → `machines {on, items: {id, name, server, online, via: "lan"\|"relay"\|null, rttMs, lastSeen, system?, version?, update?, cpu? (%), memory? ([used, total] bytes), disk?, threads?, working?, waiting?}[]}`: the machines paired with this one through WinferConnect (`on`: it's switched on), which the phone asks for every 10 s while it shows them. Servers (winferd) list it too, without the fields after `lastSeen`. Not answered to paired machines |
+| `machines` | `machines.get` → `machines {on, items: {id, name, server, online, via: "lan"\|"direct"\|"relay"\|null, rttMs, lastSeen, system?, version?, update?, cpu? (%), memory? ([used, total] bytes), disk?, threads?, working?, waiting?}[]}`: the machines paired with this one through WinferConnect (`on`: it's switched on), which the phone asks for every 10 s while it shows them. Servers (winferd) list it too, without the fields after `lastSeen`. Not answered to paired machines |
 | `cloud` | `cloud.call`: the cloud servers of Settings → Integrations (Hetzner, Vultr, instabox), see "Cloud servers" |
 | `push.prefs` | `welcome.pushCategories` (`needs`: approvals and questions, `ready`: finished, `error`), `welcome.pushPrefs` (this phone's, unset kinds on); `push.prefs {prefs: {needs?, ready?, error?}}` → `ack` with `value` (all of them). The push sender skips a phone for kinds it turned off. Handled by the relay side, so servers (winferd) list it too |
 

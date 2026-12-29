@@ -23,6 +23,7 @@ describe("connected machines", () => {
     expect(about(m("a", { working: 2, waiting: 0, threads: 4 }), ago)).toBe("Desktop · 2 working");
     expect(about(m("a", { server: true, threads: 1 }), ago)).toBe("Server · 1 thread");
     expect(about(m("a", { via: "lan" }), ago)).toBe("Desktop · local network");
+    expect(about(m("a", { via: "direct" }), ago)).toBe("Desktop · direct");
     expect(about(m("a", { online: false, lastSeen: 7 }), ago)).toBe("Desktop · seen 5h ago");
     expect(about(m("a", { online: false }), ago)).toBe("Desktop · seen just now");
     expect(about(m("a", { online: false, lastSeen: null }), ago)).toBe("Desktop");

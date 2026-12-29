@@ -98,7 +98,7 @@ export function ConnectedPage({ client, id }: { client: DesktopClient; id: strin
             }
           />
           {m.online ? (
-            <Row i="link" l="Connection" v={`${m.via === "lan" ? "Local network" : "Relay"}${m.rttMs != null ? ` · ${m.rttMs} ms` : ""}`} />
+            <Row i="link" l="Connection" v={`${m.via === "lan" ? "Local network" : m.via === "direct" ? "Direct" : "Relay"}${m.rttMs != null ? ` · ${m.rttMs} ms` : ""}`} />
           ) : (
             !!m.lastSeen && <Row i="clock" l="Last seen" v={new Date(m.lastSeen).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} />
           )}

@@ -412,7 +412,7 @@ fn peer_relay_rtt(client: &str) -> Option<Option<u32>> {
         c.status()
             .peers
             .into_iter()
-            .find(|p| p.peer_id == client && p.link.via == Some("relay"))
+            .find(|p| p.peer_id == client && matches!(p.link.via, Some("relay" | "direct")))
             .map(|p| p.link.rtt_ms)
     })
 }

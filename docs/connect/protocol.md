@@ -6,19 +6,32 @@ Plan and decisions: `docs/plans/winfer-connect.md`.
 
 ## Identity and storage
 
-- `connect.json` in the data dir: `{enabled, discoverable, relayUrl?, instanceId, name?, hasPeers}`. `instanceId` is
+- `connect.json` in the data dir: `{enabled, discoverable, relayUrl?, instanceId, name?, hasPeers, lanPort?}`. `instanceId` is
   16 random bytes, base64url (22 chars), made on first start.
 - Paired instances in the secret store (OS keychain, service `<identifier>.connect`, account `peers`; a JSON file when
   `WINFER_VAULT_FILE` is set): `[{peerId, name, kind: desktop|server, pairKey, createdAt, lastSeen?, notify,
-  lastAddr?, relayUrl?}]`. `relayUrl` is the relay the pairing met on, when it isn't this instance's own.
+  lastAddr?, relayUrl?}]`. `relayUrl` is the relay the pairing met on, when it isn't this instance's own. `lastAddr` is where the
+  peer last answered directly (`ip:port`).
 
 ## Frames
 
-Every transport carries WebSocket **text** frames:
+Every transport carries WebSocket frames, text unless both sides and the relay do better (below):
 
 - `h.<base64url(JSON)>` — handshake and pairing messages, in the clear (no secrets in them).
 - `<base64url(AES-256-GCM ciphertext+tag)>` — everything after the handshake. Plaintext byte 0 is `1` when more chunks
   of the same message follow, `0` on its last; the rest is a chunk (≤ 512 KiB) of a UTF-8 JSON message (≤ 64 MiB).
+
+### Compact form
+
+A peer whose `_ping` lists `compact` in `caps` reads two more things; without it (older versions) it gets the frames above.
+
+- **Compact messages:** plaintext byte 0 has bit 1 (`2`) set, next to the `1` for more chunks. The message is then not JSON
+  but (`winfer-connect/src/compact.rs`, the form shared with the phones in `src-tauri/src/mobile/compact.rs`): one byte (bit 0: compressed; bits 1-2: where the bytes were, `0` none, `1` `data`,
+  `2` `value.data`), and the body: the JSON's length (u32 BE), the JSON without that field, and the field's base64 decoded.
+  Without bytes the body is just the JSON. Compressed, the body is its size (u32 BE) and one zstd frame. Bodies under 256
+  bytes and pictures and video (`browser.frame`, `device.frame`) aren't compressed. Every message is compressed by itself.
+- **Binary frames:** the ciphertext as it is, without base64. On a direct connection always; on the relay only when its
+  presence has `bin: true` (one from before closes the connection over them), else the same bytes go as base64url text.
 
 Nonces are 4 zero bytes + a 64-bit big-endian counter per direction, starting at 0 for each handshake: a replayed,
 dropped or reordered frame fails to open, and the side that sees that starts over.
@@ -109,23 +122,37 @@ there) and links that aren't the requester's own; V joins only for a desktop it'
 
 `GET /r/<room>?role=peer&inst=<instanceId>&auth=<token>` (WebSocket). Peer rooms hold two instances; a reconnecting
 instance replaces its own old socket (`4000`), a third instance gets `429`, a room is either a mobile room or a peer
-room (`409` otherwise). Presence: `{"t":"presence","peers":n}`. Ping/pong, 1 MiB frames, `DELETE` (revoke, `4001`)
+room (`409` otherwise). Presence: `{"t":"presence","peers":n,"bin":true}`; `bin`: binary frames are passed on, too. Ping/pong, 1 MiB frames, `DELETE` (revoke, `4001`)
 and the 30-day idle cleanup as for mobile rooms.
+
+An instance pings the relay every 10 s and connects again when nothing came for 25 s (more while an upload is under way,
+at most 2 min), or for 5 s after the machine slept.
 
 The TLS to it is post-quantum too (X25519MLKEM768, `winfer-connect/src/tls.rs`): it hides the room and its token.
 
 ## LAN
 
-Each instance listens on an OS-picked TCP port (WebSocket, no TLS: frames are already encrypted) and, when
+Each instance listens on a TCP port, picked by the OS once and then kept (`lanPort`; WebSocket, no TLS: frames are already encrypted) and, when
 discoverable, advertises `_winfer-connect._tcp.local.` with TXT `i` (instance id), `n` (name), `k` (kind), `v=1`.
 A connection opens with `h.{"t":"lan","v":1,"i":<caller>,"want":"link"|"pair"}`. For a paired instance the smaller id
 dials (or whoever isn't advertising); the link prefers the LAN path while its handshake is up, pings every 5 s and
 drops it after 3 missed pongs. The relay stays connected as the fallback (pings every 30 s). Every switch of the path
 carrying traffic is an `Up` for the layers above, which resubscribe.
 
+**Without mDNS** (a VPN such as Tailscale, a server with a public address): `_ping` on a new channel, and every one on the
+relay, has `addrs`, the sender's IPv4 addresses with that port. The peer dials them all at once, as well as `lastAddr`; first
+the side with the smaller id, after 45 s the other, too. Failed tries get rarer, down to one every 10 min. A connection to
+an address outside this machine's own networks is `direct` instead of `lan` in the link's state. It carries traffic only
+if it answers no slower than the relay (5 ms of slack), and video and pictures are sized as on the relay.
+
+**Order:** what was sent over the relay just before a switch can arrive after what follows on the direct connection. So the
+sender's last message on the relay is `_moved {n}`, its first on the new path `_here {n}` (only to peers with `compact`). The
+receiver holds what comes after `_here` until `_moved` is in, the relay is gone, or 2 s have passed.
+
 ## Messages (inside the channel)
 
-JSON, `t` = type. Requests carry `id`; replies echo it. Link internals: `_ping`/`_pong {ts}`, `bye` (unpaired: the
+JSON, `t` = type. Requests carry `id`; replies echo it. Link internals: `_ping {ts, caps, addrs?}` (the first as soon as a
+channel is up), `_pong {ts}`, `_moved`/`_here {n}`, `bye` (unpaired: the
 other side forgets the pairing).
 
 ### Mirror (the mobile protocol)

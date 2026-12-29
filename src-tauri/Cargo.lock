@@ -6878,6 +6878,7 @@ version = "0.1.101"
 dependencies = [
  "base64 0.23.1",
  "dirs",
+ "flate2",
  "futures-util",
  "globset",
  "hex",

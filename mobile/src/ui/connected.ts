@@ -33,7 +33,7 @@ export function about(m: ConnectedMachine, ago: (ts: number) => string): string 
     return [kind, seen === "now" ? "seen just now" : seen && `seen ${seen} ago`].filter(Boolean).join(" · ");
   }
   const busy = m.waiting ? `${m.waiting} waiting for you` : m.working ? `${m.working} working` : m.threads ? count(m.threads) : "";
-  return [kind, busy || (m.via === "lan" ? "local network" : "relay")].join(" · ");
+  return [kind, busy || (m.via === "lan" ? "local network" : m.via === "direct" ? "direct" : "relay")].join(" · ");
 }
 
 /** "38 of 64 GB" */

@@ -62,18 +62,26 @@ impl Keys {
     }
 
     pub fn seal_with(&self, plaintext: &[u8], nonce: [u8; 12]) -> String {
+        b64(&self.seal_bytes(plaintext, nonce))
+    }
+
+    /// The same as bytes, for a relay that takes binary frames.
+    pub fn seal_bytes(&self, plaintext: &[u8], nonce: [u8; 12]) -> Vec<u8> {
         let mut buf = plaintext.to_vec();
         self.enc
             .seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::empty(), &mut buf)
             .expect("AES-GCM seal");
         let mut frame = nonce.to_vec();
         frame.extend(buf);
-        b64(&frame)
+        frame
     }
 
     /// The plaintext of a frame; None when it isn't one sealed with this key.
     pub fn open(&self, frame: &str) -> Option<Vec<u8>> {
-        let bytes = unb64(frame)?;
+        self.open_bytes(&unb64(frame)?)
+    }
+
+    pub fn open_bytes(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         if bytes.len() < 12 + 16 {
             return None;
         }

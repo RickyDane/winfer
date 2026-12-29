@@ -12030,6 +12030,7 @@ version = "0.1.101"
 dependencies = [
  "base64 0.23.1",
  "dirs 7.0.0",
+ "flate2",
  "futures-util",
  "globset",
  "hex",
@@ -12098,6 +12099,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "futures-util",
+ "if-addrs",
  "keyring",
  "mdns-sd",
  "ring",
@@ -12107,6 +12109,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "ureq 3.5.1",
+ "zstd",
 ]
 
 [[package]]

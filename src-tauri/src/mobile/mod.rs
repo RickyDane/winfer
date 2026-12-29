@@ -6,8 +6,10 @@
 //! state lives in the webview (src/features/mobile/): phone requests go there as
 //! `mobile://request`, and it answers and reports status changes with `mobile_send`.
 
+mod compact;
 mod crypto;
 mod devices;
+mod pulse;
 mod push;
 mod relay;
 pub(crate) mod threads;
@@ -278,6 +280,8 @@ impl Mobile {
                     "server": HEADLESS.load(std::sync::atomic::Ordering::Relaxed),
                     // Extensions this machine answers; a phone hides what isn't listed.
                     "features": features(),
+                    // How frames may look (relay.rs), not what can be asked for.
+                    "caps": [compact::CAP],
                     "pushCategories": devices::PUSH_CATEGORIES,
                     "pushPrefs": push_prefs,
                 });
