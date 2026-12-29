@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Browser downloads mockup</title>
+<style>
+:root{--app:#0f0f11;--panel:#161618;--raised:#1e1e21;--hover:#29292c;--active:#323235;--border:#2a2a2d;--strong:#38383b;--fg:#ececee;--muted:#9d9da6;--subtle:#7c7c85;--accent:#4f8cff;--on:#fff;--bad:#f07171;--ok:#5fd38d;--track:#3a3a3f;--shadow:0 10px 30px #0008}
+body.light{--app:#ececf0;--panel:#f5f5f8;--raised:#fff;--hover:#eaeaf0;--active:#e0e0e7;--border:#e6e6ea;--strong:#d7d7dd;--fg:#18181b;--muted:#52525b;--subtle:#73737c;--accent:#2563eb;--bad:#dc2626;--ok:#16a34a;--track:#d3d3da;--shadow:0 10px 30px #0002}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:var(--panel);color:var(--fg);font:12px/1.4 -apple-system,"Segoe UI",Inter,sans-serif}
+main{max-width:960px;margin:auto}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+svg{display:block;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.states{display:flex;flex-wrap:wrap;gap:20px 8px;margin-bottom:24px}
+.state{flex:1 1 120px;display:flex;flex-direction:column;align-items:center;gap:18px;color:var(--muted);font-size:11px;text-align:center}
+.zoom{width:56px;height:56px;display:grid;place-items:center}.zoom .ib{transform:scale(2);pointer-events:none}
+.controls{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.controls button{height:28px;padding:0 10px;border:1px solid var(--strong);border-radius:6px;background:var(--raised)}
+.controls button:hover{background:var(--hover)}
+.controls span{flex:1}
+.win{position:relative;height:500px;border:1px solid var(--strong);border-radius:12px;background:var(--app);max-width:100%;margin:auto}
+.win.narrow{width:380px}
+.bar{display:flex;align-items:center;gap:4px;height:42px;padding:0 8px;background:var(--raised);border-bottom:1px solid var(--border);border-radius:11px 11px 0 0}
+.url{flex:1;min-width:0;height:30px;display:flex;align-items:center;gap:8px;padding:0 12px;border-radius:15px;background:var(--app);font-size:13px;white-space:nowrap;overflow:hidden}
+.url svg{color:var(--ok)}
+.ib{position:relative;width:28px;height:28px;flex:none;display:grid;place-items:center;border-radius:6px;color:var(--muted)}
+.ib:hover{background:var(--hover);color:var(--fg)}
+.ib.open{background:var(--active);color:var(--fg)}
+.ib.busy{color:var(--accent)}
+.ib>*{grid-area:1/1}
+.ring{width:24px;height:24px;transform:rotate(-90deg);stroke-width:2}
+.ring .t{stroke:var(--track)}.ring .p{stroke:var(--accent);transition:stroke-dashoffset .3s linear}
+.ring.spin{animation:s 1s linear infinite}
+@keyframes s{to{transform:rotate(270deg)}}
+.badge{position:absolute;top:-3px;right:-4px;min-width:14px;height:14px;padding:0 3px;border-radius:7px;background:var(--accent);color:var(--on);font-size:9.5px;font-weight:600;line-height:14px;text-align:center;box-shadow:0 0 0 1.5px var(--raised)}
+.dot{position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 1.5px var(--raised)}
+.dot.bad{background:var(--bad)}
+.pop{position:absolute;z-index:2;top:46px;right:8px;width:320px;max-width:calc(100% - 16px);max-height:440px;overflow:auto;scrollbar-width:thin;scrollbar-color:var(--strong) transparent;padding:6px;border:1px solid var(--strong);border-radius:8px;background:var(--raised);box-shadow:var(--shadow)}
+.pop[hidden]{display:none}
+.head{display:flex;justify-content:space-between;padding:6px 6px 4px;font-size:11px;color:var(--muted)}
+.link:hover{color:var(--fg)}
+.row{display:flex;align-items:center;gap:8px;padding:6px;border-radius:6px}
+.row:hover{background:var(--hover)}
+.row>svg{color:var(--muted)}
+.info{flex:1;min-width:0}
+.name{font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sub{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}.sub.bad{color:var(--bad)}
+.track{height:3px;margin:4px 0;border-radius:2px;background:var(--track);overflow:hidden}
+.track i{display:block;height:100%;border-radius:2px;background:var(--accent);transition:width .3s linear}
+.track.un i{width:30%;animation:m 1.2s ease-in-out infinite alternate}
+@keyframes m{to{margin-left:70%}}
+.act{width:24px;height:24px;display:grid;place-items:center;border-radius:6px;color:var(--muted)}
+.act:hover{background:var(--active);color:var(--fg)}
+hr{border:0;border-top:1px solid var(--border);margin:6px}
+.foot{display:block;width:100%;text-align:left;padding:6px;border-radius:6px;color:var(--muted)}.foot:hover{background:var(--hover);color:var(--fg)}
+.empty{padding:24px 6px;text-align:center;color:var(--muted)}
+.note{height:18px;margin:10px 0 0;color:var(--muted);text-align:center}
+@media(prefers-reduced-motion:reduce){*{animation-duration:4s!important;transition:none!important}}
+</style>
+<main>
+<div class="states" id="states"></div>
+<div class="controls">
+  <button data-do="start">Start a download</button><button data-do="unknown">Start one of unknown size</button><button data-do="fail">Fail the newest</button><button data-do="reset">Reset</button><span></span><button data-do="narrow">Narrow panel</button><button data-do="theme">Light / dark</button>
+</div>
+<div class="win" id="win">
+  <div class="bar" id="bar"></div>
+  <div class="pop" id="pop" role="dialog" aria-label="Downloads"></div>
+</div>
+<p class="note" id="note" role="status"></p>
+</main>
+<script>
+const P={
+ back:'<path d="m12 19-7-7 7-7M19 12H5"/>',fwd:'<path d="M5 12h14M12 5l7 7-7 7"/>',
+ reload:'<path d="M21 12a9 9 0 1 1-9-9c2.5 0 4.9 1 6.7 2.7L21 8M21 3v5h-5"/>',
+ retry:'<path d="M3 12a9 9 0 1 0 9-9 9.7 9.7 0 0 0-6.7 2.7L3 8M3 3v5h5"/>',
+ lock:'<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+ pick:'<path d="M4 4l7.1 17 2.5-7.4L21 11.1z"/>',win:'<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20"/>',
+ more:'<path d="M5 12h.01M12 12h.01M19 12h.01"/>',down:'<path d="M12 3v12M7 10l5 5 5-5M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>',
+ arrow:'<path d="M12 4v16M5 13l7 7 7-7"/>',x:'<path d="M18 6 6 18M6 6l12 12"/>',
+ file:'<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7zM14 2v6h6"/>',
+ folder:'<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/>'};
+const ic=(n,s=15)=>`<svg width="${s}" height="${s}" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
+const $=s=>document.querySelector(s), LEN=2*Math.PI*11;
+// count: active downloads; progress: 0..1, or null while no size is known; dot: '', 'ok' or 'bad'
+function face(count,progress,dot){
+  if(!count) return ic('down')+(dot?`<i class="dot ${dot}"></i>`:'');
+  const off=LEN*(1-(progress??.25));
+  return `<svg class="ring ${progress==null?'spin':''}" viewBox="0 0 24 24"><circle class="t" cx="12" cy="12" r="11"/><circle class="p" cx="12" cy="12" r="11" stroke-dasharray="${LEN}" stroke-dashoffset="${off}"/></svg>`+ic('arrow',12)+(count>1?`<b class="badge">${count>99?'99+':count}</b>`:'');
+}
+$('#states').innerHTML=[['Idle',0,0,''],['One active, no badge',1,.4,''],['Several active',3,.65,''],['Size unknown',1,null,''],['Finished, not seen',0,0,'ok'],['Failed, not seen',0,0,'bad']]
+ .map(([t,n,p,d])=>`<div class="state"><div class="zoom"><div class="ib ${n?'busy':''}">${face(n,p,d)}</div></div>${t}</div>`).join('');
+const plain=n=>`<span class="ib">${ic(n)}</span>`;
+$('#bar').innerHTML=plain('back')+plain('fwd')+plain('reload')+`<div class="url">${ic('lock',12)}example.com/releases</div>`+plain('pick')+`<button class="ib" id="dl" aria-haspopup="dialog"></button>`+plain('win')+plain('more');
+
+let items,open,dot,seq;
+const names=['release-notes.pdf','photos-2026.zip','winfer-setup-with-a-really-long-file-name-arm64.dmg','report.xlsx'];
+function reset(){seq=0;open=true;dot='';items=[
+ {id:'a',name:'winfer-demo.mp4',got:57.6,total:96,rate:.5},{id:'b',name:'design-assets.zip',got:203,total:248,rate:.8},
+ {id:'c',name:'invoice-december.pdf',done:1,total:.4,when:'2 min ago'},{id:'d',name:'dataset.csv',error:'connection lost',total:32},{id:'e',name:'icons.svg',done:1,total:.1,when:'Yesterday'}];draw()}
+const active=()=>items.filter(i=>!i.done&&!i.error);
+const pct=i=>Math.floor(i.got/i.total*100);
+const sub=i=>i.error?`Failed: ${i.error}`:i.done?`${i.total.toFixed(1)} MB · ${i.when}`:i.total?`${i.got.toFixed(1)} MB of ${i.total.toFixed(1)} MB · ${pct(i)}%`:`${i.got.toFixed(1)} MB · size unknown`;
+function overall(){const k=active().filter(i=>i.total);return k.length?k.reduce((s,i)=>s+i.got,0)/k.reduce((s,i)=>s+i.total,0):null}
+function row(i){
+  const live=!i.done&&!i.error,[a,icon,label]=live?['cancel','x','Cancel']:i.error?['retry','retry','Try again']:['show','folder','Show in folder'];
+  return `<div class="row" data-id="${i.id}">${ic('file',16)}<div class="info"><div class="name" title="${i.name}">${i.name}</div>${live?`<div class="track ${i.total?'':'un'}"><i ${i.total?`style="width:${pct(i)}%"`:''}></i></div>`:''}<div class="sub ${i.error?'bad':''}">${sub(i)}</div></div><button class="act" data-act="${a}" title="${label}" aria-label="${label} ${i.name}">${ic(icon,14)}</button></div>`}
+function draw(){
+  const on=active(),past=items.filter(i=>i.done||i.error);
+  if(open)dot='';
+  const b=$('#dl');b.className=`ib ${on.length?'busy':''} ${open?'open':''}`;b.innerHTML=face(on.length,overall(),dot);
+  b.setAttribute('aria-expanded',open);label();
+  $('#pop').hidden=!open;
+  $('#pop').innerHTML=(on.length?`<div class="head">Active</div>${on.map(row).join('')}`:'')+(on.length&&past.length?'<hr>':'')
+   +(past.length?`<div class="head">Recent<button class="link" data-act="clear">Clear</button></div>${past.map(row).join('')}`:'')
+   +(items.length?'':'<div class="empty">No downloads yet</div>')+'<hr><button class="foot" data-act="folder">Open Downloads folder</button>';
+}
+function label(){const n=active().length,p=overall(),t=n?`Downloads: ${n} active${p==null?'':`, ${Math.floor(p*100)}%`}`:dot=='bad'?'Downloads: one failed':dot?'Downloads: finished':'Downloads';$('#dl').title=t;$('#dl').setAttribute('aria-label',t)}
+function say(t){$('#note').textContent=t}
+function end(i,error){if(error)i.error=error;else{i.done=1;i.total=i.total||i.got;i.when='Just now'}
+  items=[...active(),i,...items.filter(x=>x!==i&&(x.done||x.error))];if(!open&&dot!='bad')dot=error?'bad':'ok';draw()}
+setInterval(()=>{
+  for(const i of active()){i.got+=i.rate;if(i.got>=(i.total||60))end(i)}
+  // Only numbers change here, so hover and focus in the list survive.
+  for(const i of active()){const r=$(`[data-id="${i.id}"]`);if(!r)continue;r.querySelector('.sub').textContent=sub(i);if(i.total)r.querySelector('.track i').style.width=pct(i)+'%'}
+  const p=overall(),c=$('#dl .p');if(c&&p!=null)c.setAttribute('stroke-dashoffset',LEN*(1-p));label();
+},300);
+function start(total){items.unshift({id:'n'+seq,name:total?names[seq%names.length]:'export-stream.bin',got:0,total,rate:total?total/60:.7});seq++;draw()}
+const does={start:()=>start(40+seq*25),unknown:()=>start(0),fail:()=>{const i=active()[0];i&&end(i,'connection lost')},reset,narrow:()=>$('#win').classList.toggle('narrow'),theme:()=>document.body.classList.toggle('light')};
+document.addEventListener('click',e=>{
+  const d=e.target.closest('[data-do]');if(d)return does[d.dataset.do]();
+  if(e.target.closest('#dl')){open=!open;return draw()}
+  const a=e.target.closest('[data-act]');
+  if(a){const id=a.closest('.row')?.dataset.id,i=items.find(x=>x.id==id);
+    switch(a.dataset.act){
+      case'cancel':items=items.filter(x=>x!==i);break;
+      case'retry':items=items.filter(x=>x!==i);items.unshift({...i,error:'',got:0,rate:i.total/60});break;
+      case'clear':items=active();break;
+      case'show':say(`Would show ${i.name} in its folder`);break;
+      case'folder':say('Would open the Downloads folder')}
+    return draw()}
+  if(open&&!e.target.closest('#pop')){open=false;draw()}
+});
+document.addEventListener('keydown',e=>{if(e.key=='Escape'&&open){open=false;draw();$('#dl').focus()}});
+reset();
+</script>
+</html>

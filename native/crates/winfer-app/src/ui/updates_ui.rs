@@ -285,7 +285,7 @@ pub(super) fn spinning_icon(icon: IconName, size: f32, color: Option<Hsla>, id: 
     i.with_animation(id, Animation::new(Duration::from_millis(900)).repeat().with_max_fps(60.0), |i, t| i.rotate(radians(t * std::f32::consts::TAU)))
 }
 
-fn paint_arc(window: &mut Window, center: Point<Pixels>, radius: Pixels, stroke: f32, from: f32, to: f32, color: Hsla) {
+pub(in crate::ui) fn paint_arc(window: &mut Window, center: Point<Pixels>, radius: Pixels, stroke: f32, from: f32, to: f32, color: Hsla) {
     let steps = (((to - from).abs() * 64.0).ceil() as usize).max(2);
     let mut path = PathBuilder::stroke(px(stroke));
     for i in 0..=steps {

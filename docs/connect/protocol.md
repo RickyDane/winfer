@@ -363,6 +363,7 @@ its sidebar, and never passes on tabs it shows of other machines. One on an olde
 
 Ops: `list` (every open workspace browser: `[{workspaceId, workspace, tabs}]`), `status`, `install`, `open` (tabs,
 starting the browser), `newTab {url}` (tab id), `closeTab`, `navigate {tab, url}`, `history {tab, delta}`,
+`downloadCancel {id}`, `downloadRetry {url}` (downloads it through a tab of its own; the tab's id if a page came instead),
 `attach {tab, viewport, attachId, quality?, maxFps?}`, `stream {attachId, quality?, maxFps?}` (fire-and-forget; `quality: null` returns to adaptive), `frameDone {attachId}`, `detach {attachId}`, `resize {tab, viewport}`,
 `input {tab, method, params}` (applied in order), `certs {allow}`, `consoleClear`, `pickStart`/`pickCancel`/
 `pickHover {tab, x, y}`, `selectProbe {tab, x, y}`, `selectPick {tab, index}`, `selection`, `imageAt {tab, x, y,
