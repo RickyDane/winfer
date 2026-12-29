@@ -2915,6 +2915,8 @@ impl Render for Root {
                 Ok("race") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Race),
                 Ok("abtest") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::AbTest),
                 Ok("broadcast") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Broadcast),
+                #[cfg(debug_assertions)]
+                Ok(l) if l == "add-workspace" || l.starts_with("add-workspace:") => self.open_local_folder_dev(l.strip_prefix("add-workspace:"), window, cx),
                 Ok("recipes") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Recipes),
                 Ok("sessions") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Progress),
                 Ok("model") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Model),

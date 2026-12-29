@@ -73,7 +73,7 @@ pub fn registry_tools(providers: &[(String, String)]) -> Vec<Value> {
         tool("set_layout", "Arrange the panes with a layout preset.", json!({ "preset": { "type": "string", "enum": ["auto", "main-stack", "grid", "columns", "rows"] } }), &["preset"]),
         tool("equalize_panes", "Make all panes the same size.", json!({}), &[]),
         tool("switch_workspace", "Go to another workspace by number or name.", json!({ "workspace": { "type": "string", "description": "Workspace number (1, 2, …) or name" } }), &["workspace"]),
-        tool("create_workspace", "Open a folder picker for a new workspace: it's created only once the user picks a folder.", json!({}), &[]),
+        tool("create_workspace", "Open the Add workspace dialog: the workspace is created only once the user picks a folder or clones a git repository there.", json!({}), &[]),
         tool("change_model", "Switch a pane's agent to another model. A WinferCode pane switches in place and keeps its conversation; a CLI agent switches in place where it can, else restarts on the model and resumes.", json!({ "target": target_param(), "model": { "type": "string", "description": "The model as the user said it (haiku, claude opus, gemini neon, gpt luna) or a spec (claude/haiku); default for a CLI's own default" } }), &["model"]),
         tool("interrupt_agent", "Interrupt (Esc; Ctrl-C in a shell) an agent that is working.", json!({ "target": target_param() }), &[]),
         tool("interrupt_all", "Interrupt every agent in the workspace.", json!({}), &[]),
@@ -698,7 +698,7 @@ mod tests {
             assert!(d(n).contains("No dialog") || d(n).contains("no dialog"), "{n}");
             assert!(d(n).ends_with("Ask the user to confirm first.") && d(n).chars().count() <= 300, "{n}: {}", d(n).chars().count());
         }
-        assert!(d("create_workspace").contains("picker"));
+        assert!(d("create_workspace").contains("only once the user picks"));
     }
 
     #[test]

@@ -243,7 +243,7 @@ pub(super) struct ConnectClient {
     pub bg_tails: HashMap<(String, String, String), super::pane_header::BgTail>,
     /// Workspace removals asked of another machine: request id → what to say once it's done.
     pub removing: HashMap<String, String>,
-    seq: u64,
+    pub(super) seq: u64,
     /// Requests waiting for an answer: id → what to say if it fails.
     pending: HashMap<String, String>,
     /// Terminals asked for and not yet answered (request ids): their tile opens here.
@@ -765,7 +765,7 @@ impl Root {
             self.on_mobile_request(&request, window, cx);
             return;
         }
-        if matches!(kind, "fs" | "ack" | "server.key") && self.on_folder_reply(&peer, msg, window, cx) {
+        if matches!(kind, "fs" | "ack" | "server.key") && self.on_folder_reply(Some(&peer), msg, window, cx) {
             return;
         }
         // Another machine's "New workspace on ‹this machine›" (as a server answers it).
@@ -1578,7 +1578,7 @@ impl Root {
     #[allow(clippy::too_many_arguments)]
     /// The workspace for a folder on this machine (made, not switched to, when there's none):
     /// `(id, name)`.
-    fn workspace_for_dir(&mut self, dir: &std::path::Path, name: Option<&str>, cx: &mut Context<Self>) -> (String, String) {
+    pub(super) fn workspace_for_dir(&mut self, dir: &std::path::Path, name: Option<&str>, cx: &mut Context<Self>) -> (String, String) {
         let root = dir.display().to_string();
         let name = name.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| dir.file_name().map_or(root.clone(), |n| n.to_string_lossy().to_string()));
         let mut made = (String::new(), String::new());
@@ -2302,7 +2302,7 @@ impl Root {
             let opened_for = if self.sidebar.new_thread.is_some() { super::connect_folder::FolderFor::NewThread } else { super::connect_folder::FolderFor::Workspace };
             self.open_remote_folder(&server.peer_id, opened_for, window, cx);
             if what.contains("://") || what.starts_with("git@") {
-                self.folder_clone_dev(&what, cx);
+                self.folder_clone_dev(&what, window, cx);
             }
         }
         // Development aid: open a folder on the first server as a workspace and start an agent there

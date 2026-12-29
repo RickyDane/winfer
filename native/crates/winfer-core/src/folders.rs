@@ -85,10 +85,25 @@ pub fn display(path: &Path) -> String {
     }
 }
 
+/// Windows' canonical `\\?\C:\x` as `C:\x`: the long form takes no `/` and never starts with home.
+fn without_verbatim(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// What went wrong, from git's stderr: its first line that says so (ssh's reason comes before
+/// git's generic "Could not read from remote repository" and advice).
+fn clone_error(stderr: &str) -> String {
+    let noise = |l: &str| l.is_empty() || l.starts_with("Cloning into") || l.starts_with("Warning:") || l.starts_with("warning:") || l.starts_with("**");
+    stderr.lines().map(str::trim).find(|l| !noise(l)).unwrap_or("git clone failed").to_string()
+}
+
 /// The folders in a folder (hidden ones last), and whether each is a git repository.
 pub fn list(path: &str) -> Value {
     let dir = expand(path);
-    let dir = dir.canonicalize().unwrap_or(dir);
+    let dir = dir.canonicalize().map(without_verbatim).unwrap_or(dir);
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
         Err(e) => return json!({"t": "fs", "path": display(&dir), "error": e.to_string()}),
@@ -152,7 +167,7 @@ pub fn clone(url: &str, branch: Option<&str>, parent: &str) -> Result<PathBuf, S
         Ok(dest)
     } else {
         let _ = std::fs::remove_dir_all(&dest);
-        Err(String::from_utf8_lossy(&out.stderr).lines().rfind(|l| !l.trim().is_empty()).unwrap_or("git clone failed").to_string())
+        Err(clone_error(&String::from_utf8_lossy(&out.stderr)))
     }
 }
 
@@ -216,6 +231,20 @@ mod tests {
         }
         assert!(["/x", "~/x", "C:\\a", "C:/a"].iter().all(|p| is_absolute_anywhere(p)));
         assert!(!is_absolute_anywhere("src/x.rs"));
+    }
+
+    #[test]
+    fn a_failed_clone_says_why() {
+        let ssh = "Cloning into '/x'...\nWarning: Permanently added 'github.com' to the list of known hosts.\ngit@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n";
+        assert_eq!(clone_error(ssh), "git@github.com: Permission denied (publickey).");
+        assert_eq!(clone_error("Cloning into '/x'...\n"), "git clone failed");
+    }
+
+    #[test]
+    fn windows_long_paths_are_shortened() {
+        assert_eq!(without_verbatim(PathBuf::from(r"\\?\C:\Users\a")), PathBuf::from(r"C:\Users\a"));
+        assert_eq!(without_verbatim(PathBuf::from(r"\\?\UNC\srv\a")), PathBuf::from(r"\\?\UNC\srv\a"));
+        assert_eq!(without_verbatim(PathBuf::from("/a")), PathBuf::from("/a"));
     }
 
     #[test]

@@ -7,7 +7,8 @@ Tick what works; note anything that doesn't (what you did, what you expected, wh
 
 ## 1. Basics
 - [ ] App opens; window has the sidebar, a `home` workspace and the browser panel.
-- [ ] Sidebar **+** → pick a git repo folder → a new workspace appears and is selected.
+- [ ] Sidebar folder button → "Add workspace" opens in winfer: browse or type a path, "Open as workspace" → a new workspace appears and is selected.
+- [ ] Its "Clone repository" tab (or a git URL pasted in the Folder tab): pick the folder to clone into, Clone → the repo's workspace opens. A bad URL's error shows in the dialog; closing the dialog while it clones still adds the workspace, with a toast.
 - [ ] Right-click a workspace → Open, New <default agent> here, Reveal, Copy path, Remove workspace… (asks first).
 - [ ] Right-click an agent in the sidebar → Focus, Zoom, Show in overview, Approve (when waiting), Interrupt, Restart agent, Change model…, Show changes / Open its review / Merge…, Reveal, Copy path/branch, Discard worktree…, Close; each works.
 - [ ] Right-click a worktree in the sidebar → Open <any installed agent> here / Open a shell here, Reveal, Copy path/branch, Remove worktree….

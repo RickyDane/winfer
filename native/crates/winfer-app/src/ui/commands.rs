@@ -1159,22 +1159,7 @@ impl Root {
                 });
                 self.focused_view = None;
             }
-            C::WorkspaceCreate => {
-                let paths = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Choose".into()) });
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Ok(Some(paths))) = paths.await {
-                        if let Some(dir) = paths.first() {
-                            let path = dir.display().to_string();
-                            // A folder that's already a workspace is shown, not added again.
-                            let _ = this.update(cx, |this, cx| this.update_state(cx, |s| {
-                                let (id, _) = super::new_thread::find_or_create_workspace_for_folder(s, &path);
-                                s.set_active_workspace(&id);
-                            }));
-                        }
-                    }
-                })
-                .detach();
-            }
+            C::WorkspaceCreate => self.open_local_folder(window, cx),
             C::NewThread { workspace_id } => self.open_new_thread(workspace_id, window, cx),
             C::WorkspaceRemove(id) => {
                 let s = self.state.read(cx);

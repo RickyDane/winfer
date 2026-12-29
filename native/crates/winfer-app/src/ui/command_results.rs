@@ -572,7 +572,7 @@ impl Root {
             }
             C::WorkspaceCreate => {
                 self.execute(C::WorkspaceCreate, window, cx);
-                Ok("Not created yet: winfer opened a folder picker, and the workspace is created once the user picks a folder.".into())
+                Ok("Not created yet: winfer opened the Add workspace dialog, and the workspace is created once the user picks a folder or clones a repository there.".into())
             }
             C::NewThread { workspace_id } => {
                 self.execute(C::NewThread { workspace_id }, window, cx);
