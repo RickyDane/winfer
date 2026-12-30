@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Workspace } from "../protocol";
 import { modelBackends, modelsOn } from "./models";
-import { defaultWorkspace, projectGroups, startEffort, startProvider } from "./start";
+import { byLastUse, defaultWorkspace, projectGroups, projectUse, startEffort, startProvider } from "./start";
 
 const ws = (id: string, o: Partial<Workspace> = {}): Workspace => ({ id, name: id, active: false, ...o });
 
@@ -19,6 +19,17 @@ describe("Start", () => {
     const list = [ws("winfer"), ws("api"), ws("infra", { machine: "s", machineName: "build-server" })];
     expect(projectGroups(list, "", "MacBook Pro").map((g) => [g.machine, g.items.length])).toEqual([["MacBook Pro", 2], ["build-server", 1]]);
     expect(projectGroups(list, "build", "MacBook Pro").map((g) => g.machine)).toEqual(["build-server"]);
+  });
+  it("keeps two machines of the same name apart", () => {
+    const list = [ws("a", { machine: "m1", machineName: "Mac" }), ws("b", { machine: "m2", machineName: "Mac" })];
+    expect(projectGroups(list, "", "").map((g) => g.id)).toEqual(["m1", "m2"]);
+  });
+  it("puts the projects used last first, leaving archived threads out", () => {
+    const pane = (workspaceId: string | undefined, updatedAt: number, archived = false) => ({ workspaceId, updatedAt, archived });
+    const use = projectUse([pane("b", 5), pane("c", 9), pane("b", 7), pane("a", 20, true), pane(undefined, 30)]);
+    expect(use.get("b")).toEqual({ n: 2, at: 7 });
+    expect(use.has("a")).toBe(false);
+    expect(byLastUse([ws("a"), ws("b"), ws("c"), ws("d")], use).map((w) => w.id)).toEqual(["c", "b", "a", "d"]);
   });
   it("starts WinferCode wherever it's installed, whatever the default agent is", () => {
     const claude = { id: "claude", name: "Claude Code" };

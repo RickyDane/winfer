@@ -212,7 +212,7 @@ export function ConnStrip({ client, onMachine }: { client: DesktopClient; onMach
  * A bottom sheet (`.sheet`) over a scrim: grab handle, header with title and close, content. Drag the
  * header down, tap the scrim or press Escape to close.
  */
-export function Sheet({ title, sub, right, onClose, children, label, head }: { title?: ReactNode; sub?: ReactNode; right?: ReactNode; onClose: () => void; children: ReactNode; label: string; head?: ReactNode }) {
+export function Sheet({ title, sub, right, onClose, children, label, head, cls }: { cls?: string; title?: ReactNode; sub?: ReactNode; right?: ReactNode; onClose: () => void; children: ReactNode; label: string; head?: ReactNode }) {
   const [closing, setClosing] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const drag = useRef<{ y: number; t: number; dy: number } | null>(null);
@@ -249,7 +249,7 @@ export function Sheet({ title, sub, right, onClose, children, label, head }: { t
   return createPortal(
     <>
       <div className={`scrim${closing ? " closing" : ""}`} onClick={close} />
-      <div className={`sheet${closing ? " closing" : ""}`} ref={ref} role="dialog" aria-label={label}>
+      <div className={`sheet${cls ? ` ${cls}` : ""}${closing ? " closing" : ""}`} ref={ref} role="dialog" aria-label={label}>
         <div onPointerDown={start} onPointerMove={move} onPointerUp={end} onPointerCancel={end} style={{ touchAction: "none" }}>
           <span className="grab" style={{ display: "block" }} />
           {head ?? (

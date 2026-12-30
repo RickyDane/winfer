@@ -7,14 +7,14 @@ import type { ModelOption, Workspace } from "../protocol";
 import { shownText } from "../upload";
 import { AttachList, AttachSheet, useAttachments } from "../ui/Attach";
 import { Chip, Composer } from "../ui/Composer";
-import { I, PMark } from "../ui/icons";
+import { I, PMark, type IconId } from "../ui/icons";
 import { ConnStrip, Empty, Row, Sec, Sheet } from "../ui/kit";
 import { useMarks } from "../ui/marks";
 import { DESKTOP_MODES, ModeSheet, ModelSheet, modeIcon } from "../ui/ModelSheet";
 import { has } from "../features";
 import { useSheets } from "../ui/sheets";
 import { UsageSheet } from "../ui/UsageSheet";
-import { defaultWorkspace, projectGroups, startEffort, startProvider } from "../ui/start";
+import { byLastUse, defaultWorkspace, projectGroups, projectUse, startEffort, startProvider } from "../ui/start";
 import { threadItems } from "../ui/threadList";
 import { shortWindow, usageFor, useUsage } from "../ui/usage";
 import { linkState } from "./common";
@@ -34,7 +34,7 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
   const all = useClient(client);
   const marks = useMarks();
   const usage = useUsage(client).providers;
-  const { sheet, open, close } = useSheets<"project" | "model" | "usage" | "mode" | "attach">();
+  const { sheet, open, close } = useSheets<"project" | "worktree" | "model" | "usage" | "mode" | "attach">();
   // Feature `start.worktree`: null leaves it to the project's setting.
   const [worktree, setWorktree] = useState<boolean | null>(null);
   const [mode, setMode] = useState<string | null>(null);
@@ -227,9 +227,9 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
                   <I n="chev" s="xs" className="cx" />
                 </Chip>
                 {canWorktree && (
-                  <Chip label="Work in" onClick={() => open("project")}>
-                    <I n={worktree === false ? "branch" : "wt"} s="s" />
-                    {worktree === null ? "Project default" : worktree ? "New worktree" : "Current branch"}
+                  <Chip label="Work in" onClick={() => open("worktree")}>
+                    <I n={workIn(worktree).icon} s="s" />
+                    {workIn(worktree).name}
                   </Chip>
                 )}
               </div>
@@ -264,6 +264,7 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
       {sheet === "attach" && <AttachSheet attach={attach} onPaste={(t) => setText((d) => (d ? `${d}\n${t}` : t))} onError={setErr} onClose={close} />}
       {sheet === "usage" && <UsageSheet client={client} onClose={close} />}
       {sheet === "mode" && <ModeSheet modes={DESKTOP_MODES} current={mode ?? undefined} onPick={(m) => (setMode(m), close())} onClose={close} />}
+      {sheet === "worktree" && <WorktreeSheet on={worktree} set={setWorktree} onClose={close} />}
       {sheet === "project" && (
         <ProjectSheet
           worktree={canWorktree ? { on: worktree, set: setWorktree } : null}
@@ -314,65 +315,137 @@ export function Start({ client, workspaceId }: { client: DesktopClient; workspac
   );
 }
 
-/** Projects by machine; an offline machine's are shown but can't be picked. */
+/** Where a new thread works; null leaves it to the project's setting. */
+const WORK_IN: { v: boolean | null; icon: IconId; name: string; short: string; d: string }[] = [
+  { v: null, icon: "gear", name: "Project default", short: "Default", d: "The project's own setting decides" },
+  { v: true, icon: "wt", name: "New worktree", short: "New worktree", d: "A branch and folder of its own" },
+  { v: false, icon: "branch", name: "Current branch", short: "Current branch", d: "Works on the branch checked out in the project" },
+];
+const workIn = (v: boolean | null) => WORK_IN.find((w) => w.v === v) ?? WORK_IN[0];
+
+/** The composer's "Work in" chip: the same choice as the bar under the projects, on its own. */
+function WorktreeSheet({ on, set, onClose }: { on: boolean | null; set: (v: boolean | null) => void; onClose: () => void }) {
+  return (
+    <Sheet label="Work in" title="Work in" onClose={onClose}>
+      <div className="rows">
+        {WORK_IN.map((w) => (
+          <Row key={w.name} i={w.icon} l={w.name} d={w.d} c={w.v === on ? <I n="check" className="acc" /> : undefined} chev={false} onClick={() => (haptic(5), set(w.v), onClose())} />
+        ))}
+      </div>
+    </Sheet>
+  );
+}
+
+const RECENT = "recent";
+const RECENT_MAX = 8;
+
+/**
+ * The project to start in: the ones used last across machines, or one machine's by its tab. A search
+ * covers every machine. An offline machine's projects are shown but can't be picked.
+ */
 function ProjectSheet({ client, selected, onPick, onClose, worktree }: { client: DesktopClient; selected: string | null; onPick: (w: Workspace) => void; onClose: () => void; worktree?: { on: boolean | null; set: (v: boolean | null) => void } | null }) {
   const all = useClient(client);
   const [q, setQ] = useState("");
+  const [picked, setPicked] = useState<string | null>(null);
   const here = all.welcome?.desktop ?? (activeIsServer() ? "Server" : "This computer");
-  const groups = projectGroups(all.workspaces, q, here);
+  const use = useMemo(() => projectUse(all.panes), [all.panes]);
+  const isUp = (w: Workspace) => linkState(forMachine(all, w.machine)) === "online";
+  const groups = projectGroups(all.workspaces, "", here);
+  const tabbed = groups.length > 1;
+  const recent = byLastUse(all.workspaces.filter((w) => use.has(w.id) && isUp(w)), use).slice(0, RECENT_MAX);
+  // Nothing used yet: the machine of the project that's chosen now.
+  const first = recent.length > 0 ? RECENT : (all.workspaces.find((w) => w.id === selected)?.machine ?? groups[0]?.id);
+  const tab = picked ?? first;
+  const group = groups.find((g) => g.id === tab) ?? groups[0];
+  const searching = q.trim() !== "";
+  const mixed = tabbed && (searching || tab === RECENT);
+  const found = searching ? byLastUse(projectGroups(all.workspaces, q, here).flatMap((g) => g.items), use) : [];
+  const list = searching ? [...found.filter(isUp), ...found.filter((w) => !isUp(w))] : mixed ? recent : byLastUse(group?.items ?? [], use);
+  const groupOff = !mixed && !!group && linkState(forMachine(all, group.id)) !== "online";
+  // The chosen tab in full, also when the tabs come back after a search.
+  const tabs = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const bar = tabs.current;
+    const on = bar?.querySelector<HTMLElement>(".on");
+    if (bar && on) bar.scrollLeft = on.offsetLeft - (bar.clientWidth - on.offsetWidth) / 2;
+  }, [tab, searching]);
+  const show = (id: string | undefined) => {
+    haptic(5);
+    setPicked(id ?? null);
+  };
+
   return (
-    <Sheet label="Project" title="Project" onClose={onClose}>
+    <Sheet label="Project" title="Project" onClose={onClose} cls={tabbed ? "tall" : undefined}>
       {all.workspaces.length > 1 && (
         <label className="search">
           <I n="search" />
-          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search projects" enterKeyHint="search" />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={tabbed ? "Search all projects and machines" : "Search projects"} enterKeyHint="search" />
         </label>
       )}
-      <div className="scroll">
-        {groups.length === 0 && <div className="load">No project matches.</div>}
-        {groups.map((g) => {
-          const s = forMachine(all, g.id);
-          const off = linkState(s) !== "online";
-          return (
-            <div key={g.machine}>
-              <Sec t={off ? `${g.machine} · offline` : g.machine} />
-              <div className="rows">
-                {g.items.map((w) => {
-                  const n = s.panes.filter((p) => p.workspaceId === w.id && !p.archived).length;
-                  return (
-                    <Row
-                      key={w.id}
-                      icon={<span className="wsav" style={{ width: 22, height: 22, fontSize: 11, borderRadius: 7 }}>{w.name[0]?.toUpperCase()}</span>}
-                      l={w.name}
-                      d={off ? "Starts once it's back online" : [n === 0 ? "No threads" : n === 1 ? "1 thread" : `${n} threads`, w.active && !s.welcome?.server ? "open" : null].filter(Boolean).join(" · ")}
-                      c={w.id === selected ? <I n="check" className="acc" /> : undefined}
-                      chev={false}
-                      disabled={off}
-                      onClick={() => onPick(w)}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-          );
-        })}
-        {worktree && (
-          <>
-            <Sec t="Work in" />
-            <div className="seg2" role="radiogroup" aria-label="Work in">
-              {([true, false] as const).map((v) => (
-                <button key={String(v)} role="radio" aria-checked={worktree.on === v} className={worktree.on === v ? "on" : undefined} onClick={() => (haptic(5), worktree.set(worktree.on === v ? null : v))}>
-                  {v ? "New worktree" : "Current branch"}
-                </button>
-              ))}
-            </div>
-            <div className="note" style={{ padding: "0 18px" }}>
-              {worktree.on === null ? "Neither picked: the project's own setting decides." : worktree.on ? "The thread gets a branch and folder of its own." : "The thread works on the branch checked out in the project."}
-            </div>
-          </>
-        )}
-        <div style={{ height: 6 }} />
+      {tabbed && !searching && (
+        <div className="mtabs" ref={tabs} role="tablist" aria-label="Machine">
+          {recent.length > 0 && (
+            <button role="tab" aria-selected={tab === RECENT} className={`chip${tab === RECENT ? " on" : ""}`} onClick={() => show(RECENT)}>
+              <I n="clock" />
+              Recent
+            </button>
+          )}
+          {groups.map((g) => {
+            const s = forMachine(all, g.id);
+            const off = linkState(s) !== "online";
+            return (
+              <button
+                key={g.id ?? ""}
+                role="tab"
+                aria-selected={tab === g.id}
+                aria-label={off ? `${g.machine}, offline` : g.machine}
+                className={`chip${tab === g.id ? " on" : ""}${off ? " off" : ""}`}
+                onClick={() => show(g.id)}
+              >
+                <I n={off ? "wifioff" : s.welcome?.server ? "server" : "laptop"} />
+                <span className="ell">{g.machine}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <div className="scroll" key={searching ? "search" : tab}>
+        {searching && list.length === 0 && <div className="load">No project matches.</div>}
+        {groupOff && <div className="note">{group.machine} is offline. Its projects can be picked once it's back.</div>}
+        <div className="rows prows">
+          {list.map((w) => {
+            const off = !isUp(w);
+            const u = use.get(w.id);
+            const threads = !u ? "No threads" : u.n === 1 ? "1 thread" : `${u.n} threads`;
+            return (
+              <Row
+                key={w.id}
+                icon={<span className="wsav">{w.name[0]?.toUpperCase()}</span>}
+                l={w.name}
+                d={[mixed ? w.machineName ?? here : null, off ? "offline" : threads, !off && u ? ago(u.at) : null].filter(Boolean).join(" · ")}
+                c={w.id === selected ? <I n="check" className="acc" /> : undefined}
+                cls={w.id === selected ? "on" : undefined}
+                chev={false}
+                disabled={off}
+                onClick={() => onPick(w)}
+              />
+            );
+          })}
+        </div>
       </div>
+      {worktree && (
+        <div className="workin">
+          <div className="lab">Work in</div>
+          <div className="seg2" role="radiogroup" aria-label="Work in">
+            {WORK_IN.map((w) => (
+              <button key={w.name} role="radio" aria-checked={worktree.on === w.v} className={worktree.on === w.v ? "on" : undefined} onClick={() => (haptic(5), worktree.set(w.v))}>
+                <I n={w.icon} />
+                {w.short}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </Sheet>
   );
 }

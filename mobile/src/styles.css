@@ -724,3 +724,21 @@ html[data-nav="tab"]::view-transition-old(root),html[data-nav="tab"]::view-trans
 .pdf-page small {display:block;padding:12px}
 .pdf-at {position:absolute;left:50%;bottom:calc(var(--sb) + 12px);transform:translateX(-50%);padding:4px 10px;border-radius:999px;background:var(--glass-bg);border:1px solid var(--glass-edge);backdrop-filter:blur(16px);font-size:12px;font-variant-numeric:tabular-nums;color:var(--fg);pointer-events:none}
 .pdf-track {display:block;width:180px;margin:10px auto 0}
+
+/* project sheet: machine tabs, projects, and where the thread works pinned below them */
+.sheet.tall {height:min(640px,calc(100% - var(--sat) - 10px))}
+.sheet>.search {flex:none}
+.mtabs {flex:none;display:flex;gap:6px;padding:2px 16px 8px;overflow-x:auto;scrollbar-width:none;touch-action:pan-x}
+.mtabs::-webkit-scrollbar {display:none}
+.mtabs .chip {background:var(--active);padding:0 12px;max-width:200px}
+.mtabs .chip.off {opacity:.55}
+.mtabs .chip.on {background:var(--fg);color:var(--sheet);opacity:1}
+.prows .wsav {width:30px;height:30px;font-size:13px;border-radius:9px}
+.prows .row+.row::before {left:62px}
+.prows .row.on {background:var(--accent-soft)}
+.prows .row.on::before,.prows .row.on+.row::before {display:none}
+.workin {flex:none;border-top:1px solid var(--line);padding-top:10px}
+.workin .lab {padding:0 18px;font-size:12px;font-weight:600;color:var(--subtle)}
+.workin .seg2 {margin:6px 16px 4px;border-radius:14px}
+.workin .seg2>button {height:54px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;border-radius:12px;font-size:12px}
+.workin .seg2>button.on .ico {color:var(--accent)}

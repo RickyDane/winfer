@@ -1,4 +1,4 @@
-import type { Provider, Workspace } from "../protocol";
+import type { Pane, Provider, Workspace } from "../protocol";
 
 /**
  * The agent a new thread starts: always WinferCode where it's installed, whatever the machine's
@@ -33,12 +33,27 @@ export function projectGroups(workspaces: Workspace[], q: string, fallbackName: 
   const groups: { machine: string; id: string | undefined; items: Workspace[] }[] = [];
   for (const w of workspaces.filter(hit)) {
     const name = w.machineName ?? fallbackName;
-    let g = groups.find((x) => x.machine === name);
+    let g = groups.find((x) => x.id === w.machine);
     if (!g) groups.push((g = { machine: name, id: w.machine, items: [] }));
     g.items.push(w);
   }
   return groups;
 }
+
+/** Each project's threads that aren't archived: how many, and when one last did something. */
+export function projectUse(panes: Pick<Pane, "workspaceId" | "archived" | "updatedAt">[]): Map<string, { n: number; at: number }> {
+  const use = new Map<string, { n: number; at: number }>();
+  for (const p of panes) {
+    if (!p.workspaceId || p.archived) continue;
+    const u = use.get(p.workspaceId);
+    use.set(p.workspaceId, { n: (u?.n ?? 0) + 1, at: Math.max(u?.at ?? 0, p.updatedAt) });
+  }
+  return use;
+}
+
+/** Projects by when a thread last ran there, newest first; those without threads keep their order after them. */
+export const byLastUse = (list: Workspace[], use: Map<string, { at: number }>): Workspace[] =>
+  [...list].sort((a, b) => (use.get(b.id)?.at ?? 0) - (use.get(a.id)?.at ?? 0));
 
 /** The effort a new thread starts with: the one picked if the model takes it, else the default. */
 export function startEffort(picked: string | null, efforts: string[], fallback: string | null): string {
