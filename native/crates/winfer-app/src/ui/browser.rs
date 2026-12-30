@@ -463,6 +463,11 @@ pub(crate) mod ops {
         browser::browser_resize(app.clone(), app.state::<BrowserManager>(), ws, tab, viewport).await
     }
 
+    /// This machine's panel takes back the size of a page that another machine watches.
+    pub async fn take_size_back(ws: String, tab: String) -> Res<()> {
+        browser::browser_take_size_back(app().state::<BrowserManager>().inner(), &ws, &tab).await
+    }
+
     /// Starts the tab's screencast; its frames go to `on_frame` (JPEG bytes).
     pub async fn attach(
         ws: String,
@@ -1365,6 +1370,8 @@ pub struct BrowserPanel {
     mobile: HashSet<String>,
     /// Page sizes set by dragging the page's edges or by an agent, per tab id.
     sizes: HashMap<String, (u32, u32)>,
+    /// Pages that have another machine's size, per tab id: shown fitted, from a stream.
+    held: HashMap<String, Held>,
     find: Option<find::FindBar>,
     ime: ime::Ime,
     /// Where the page was last clicked, for the input method's candidate window.
@@ -1398,6 +1405,18 @@ pub struct BrowserPanel {
     /// A paired server whose browser was asked for (its row's menu), shown in any workspace.
     shown_server: Option<String>,
 }
+
+/// The size another machine gave a page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Held {
+    size: (u32, u32),
+    /// The panel's own size then. A page of another machine gets the panel's again once that
+    /// changes: its user is resizing it. One of this machine keeps to those who watch it.
+    room: Option<Size<Pixels>>,
+}
+
+/// Resizes of another machine's page: the first at once, then no more often than this.
+const REMOTE_RESIZE_EVERY: Duration = Duration::from_millis(120);
 
 /// A size for a page: of its picture's stream, or (shown natively) its own, if it has one.
 enum PageSize {
@@ -1525,6 +1544,7 @@ impl BrowserPanel {
             notice: None,
             mobile: HashSet::new(),
             sizes: HashMap::new(),
+            held: HashMap::new(),
             find: None,
             ime: Default::default(),
             ime_anchor: None,
@@ -1601,11 +1621,9 @@ impl BrowserPanel {
             }
             "browser://viewport" => {
                 let (Some(tab), Some(w), Some(h)) = (payload["targetId"].as_str(), payload["width"].as_u64(), payload["height"].as_u64()) else { return };
-                if (w, h) == (0, 0) {
-                    self.sizes.remove(tab);
-                } else {
-                    self.sizes.insert(tab.to_string(), (w as u32, h as u32));
-                }
+                let size = ((w, h) != (0, 0)).then_some((w as u32, h as u32));
+                let remote = payload["workspaceId"].as_str().is_some_and(ops::is_remote);
+                self.size_told(tab, size, payload["held"] == true, remote);
                 cx.notify();
             }
             "browser://picked" => {
@@ -1789,6 +1807,7 @@ impl BrowserPanel {
     fn set_tabs(&mut self, workspace: String, mut tabs: Vec<Tab>, cx: &mut Context<Self>) {
         for gone in self.tabs.get(&workspace).into_iter().flatten().filter(|old| !tabs.iter().any(|t| t.id == old.id)) {
             self.page_sizes.remove(&gone.id);
+            self.held.remove(&gone.id);
             self.page_zooms.remove(&gone.id);
         }
         self.dialogs.retain(|(ws, tab), _| *ws != workspace || tabs.iter().any(|t| t.id == *tab));
@@ -2066,13 +2085,69 @@ impl BrowserPanel {
         self.workspace.as_ref().is_some_and(|w| self.mobile.contains(w))
     }
 
-    /// The page's own size, if it has one: a drag's or an agent's, else the phone's.
+    /// A page has a size this panel didn't give it, or (None) no more. This machine's browser says
+    /// so apart for agents' and other machines' (`held`), another machine only what holds now.
+    fn size_told(&mut self, tab: &str, size: Option<(u32, u32)>, held: bool, remote: bool) {
+        if held || remote {
+            let before = self.held.remove(tab);
+            if let Some(size) = size.filter(|_| held) {
+                self.held.insert(tab.to_string(), Held { size, room: before.and_then(|h| h.room) });
+            }
+            // This machine's page changes between its own view and a stream.
+            if !remote && native::active() && before.is_some() != self.held.contains_key(tab) {
+                self.page_sizes.remove(tab);
+                if self.attachment.as_ref().is_some_and(|a| a.tab == tab) {
+                    self.detach();
+                    self.latest = Arc::default();
+                    self.clear_shown = true;
+                }
+            }
+        }
+        if !held || remote {
+            match size.filter(|_| !held) {
+                Some(size) => _ = self.sizes.insert(tab.to_string(), size),
+                None => _ = self.sizes.remove(tab),
+            }
+        }
+    }
+
+    /// The user sizes the shown page here: another machine doesn't have its size any more. For one
+    /// of this machine's, the browser says when that's so (`size_told`).
+    fn take_size_back(&mut self) {
+        let Some((ws, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        if !self.held.contains_key(&tab) {
+            return;
+        }
+        if ops::is_remote(&ws) {
+            self.held.remove(&tab);
+        } else {
+            tauri::async_runtime::spawn(async move { _ = ops::take_size_back(ws, tab).await });
+        }
+    }
+
+    /// Whether this panel, with `room` for the page, may go on showing another machine's page at
+    /// the size a third gave it: until its user resizes it, or comes back to the tab.
+    fn keep_held(&mut self, tab: &str, attached: bool, room: Size<Pixels>) {
+        let Some(held) = self.held.get_mut(tab) else { return };
+        if !attached || held.room.is_some_and(|r| r != room) {
+            self.held.remove(tab);
+        } else {
+            held.room = Some(room);
+        }
+    }
+
+    /// The page's own size, if it has one: another machine's, a drag's or an agent's, else the
+    /// phone's.
     fn own_size(&self) -> Option<(u32, u32)> {
         let (_, tab) = self.active()?;
+        if let Some(held) = self.held.get(&tab.id) {
+            return Some(held.size);
+        }
         self.sizes.get(&tab.id).copied().or_else(|| self.is_mobile().then_some(MOBILE))
     }
 
     fn set_device(&mut self, mobile: bool, cx: &mut Context<Self>) {
+        self.take_size_back();
         if let Some((_, tab)) = self.active() {
             let id = tab.id.clone();
             self.sizes.remove(&id);
@@ -2101,6 +2176,7 @@ impl BrowserPanel {
             return;
         }
         let Some(origin) = self.zoom_origin() else { return };
+        self.take_size_back();
         if let Some((_, tab)) = self.active() {
             let id = tab.id.clone();
             self.sizes.remove(&id);
@@ -2114,6 +2190,7 @@ impl BrowserPanel {
     }
 
     fn fit_page(&mut self, cx: &mut Context<Self>) {
+        self.take_size_back();
         if let Some((_, tab)) = self.active() {
             let id = tab.id.clone();
             self.sizes.remove(&id);
@@ -2357,7 +2434,10 @@ impl BrowserPanel {
             self.page_sizes.insert(tab.clone(), *own);
         }
         self.resize_busy = true;
+        // Another machine's page lays out again at each, and its panel follows.
+        let rest = ops::is_remote(&ws).then_some(REMOTE_RESIZE_EVERY);
         cx.spawn(async move |this, cx| {
+            let began = Instant::now();
             let _ = tauri::async_runtime::spawn(async move {
                 let _ = match size {
                     PageSize::Stream(viewport) => ops::resize(ws, tab, viewport).await,
@@ -2365,6 +2445,9 @@ impl BrowserPanel {
                 };
             })
             .await;
+            if let Some(rest) = rest.and_then(|r| r.checked_sub(began.elapsed())) {
+                cx.background_executor().timer(rest).await;
+            }
             let _ = this.update(cx, |this, cx| {
                 this.resize_busy = false;
                 this.flush_resize(cx);
@@ -2434,6 +2517,12 @@ impl BrowserPanel {
 
     /// Keeps the screencast on the tab and at the size that's showing.
     fn sync(&mut self, bounds: Bounds<Pixels>, scale: f64, cx: &mut Context<Self>) {
+        if let Some((ws, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone()))
+            && ops::is_remote(&ws)
+        {
+            let attached = self.attachment.as_ref().is_some_and(|a| a.workspace == ws && a.tab == tab);
+            self.keep_held(&tab, attached, bounds.size);
+        }
         let own = self.own_size();
         let mobile = self.is_mobile();
         let settings = self.state.read(cx).browser_settings();
@@ -2482,9 +2571,11 @@ impl BrowserPanel {
         }
     }
 
-    /// Whether the shown page is a native view: this machine's, where the engine runs.
+    /// Whether the shown page is a native view: this machine's, where the engine runs, unless
+    /// another machine has its size. It's streamed then: scaled natively it would be drawn into a
+    /// corner of its view, for pictures of it too, and take agents' clicks at the wrong places.
     fn is_native(&self) -> bool {
-        native::active() && self.workspace.as_ref().is_some_and(|w| !ops::is_remote(w))
+        native::active() && self.workspace.as_ref().is_some_and(|w| !ops::is_remote(w)) && !self.active().is_some_and(|(_, t)| self.held.contains_key(&t.id))
     }
 
     /// Whether the page's own view gets the mouse: GPUI only hears of it.
@@ -4332,6 +4423,7 @@ impl Render for BrowserPanel {
                         let (dx, dy) = (delta.x / px(1.0) / d.scale, delta.y / px(1.0) / d.scale);
                         let w = if d.x { (d.from.0 as f32 + dx).round().clamp(MIN_PAGE as f32, MAX_PAGE as f32) as u32 } else { d.from.0 };
                         let h = if d.y { (d.from.1 as f32 + dy).round().clamp(MIN_PAGE as f32, MAX_PAGE as f32) as u32 } else { d.from.1 };
+                        this.take_size_back();
                         if let Some((_, tab)) = this.active() {
                             let id = tab.id.clone();
                             this.sizes.insert(id, (w, h));
@@ -4846,6 +4938,72 @@ mod tests {
         vcx.update(|window, cx| {
             panel.update(cx, |p, cx| p.set_visible(false, window, cx));
             assert!(!window.has_image_atlas_entry(&f2), "hidden panel must drop shown frame from atlas");
+        });
+    }
+
+    /// A panel of `ws` with one tab in front, "t".
+    fn panel_with_tab(ws: &str, cx: &mut gpui_kit::TestAppContext) -> gpui_kit::Entity<super::BrowserPanel> {
+        use gpui_kit::AppContext;
+        cx.update(gpui_kit::init);
+        let state = cx.new(|_| crate::model::AppState::default());
+        let (panel, vcx) = cx.add_window_view(move |window, cx| super::BrowserPanel::new(state, window, cx));
+        let tabs = serde_json::from_value(serde_json::json!([{"id": "t", "url": "https://a.dev/", "title": "A"}])).unwrap();
+        panel.update(vcx, |p, _| {
+            p.workspace = Some(ws.to_string());
+            p.tabs.insert(ws.to_string(), tabs);
+            p.active_tab.insert(ws.to_string(), "t".to_string());
+        });
+        panel
+    }
+
+    #[gpui_kit::test]
+    fn a_page_of_this_machine_is_fitted_while_another_has_its_size(cx: &mut gpui_kit::TestAppContext) {
+        let panel = panel_with_tab("w", cx);
+        panel.update(cx, |p, _| {
+            // An agent's size, then a watching machine's over it, which moves on and leaves.
+            p.size_told("t", Some((1280, 720)), false, false);
+            p.size_told("t", Some((500, 900)), true, false);
+            assert_eq!(p.own_size(), Some((500, 900)));
+            p.size_told("t", Some((520, 900)), true, false);
+            assert_eq!(p.own_size(), Some((520, 900)));
+            p.size_told("t", None, false, false);
+            assert_eq!(p.own_size(), Some((520, 900)), "the agent let go of its own");
+            p.size_told("t", None, true, false);
+            assert_eq!(p.own_size(), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn another_machines_page_is_this_panels_again_once_it_is_resized(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        let panel = panel_with_tab("peer|w", cx);
+        let (room, wider) = (size(px(600.0), px(800.0)), size(px(640.0), px(800.0)));
+        panel.update(cx, |p, _| {
+            // A third machine has it: fitted here, while that one resizes too.
+            p.size_told("t", Some((1300, 800)), true, true);
+            p.keep_held("t", true, room);
+            p.size_told("t", Some((1310, 800)), true, true);
+            p.keep_held("t", true, room);
+            assert_eq!(p.own_size(), Some((1310, 800)));
+            p.keep_held("t", true, wider);
+            assert_eq!(p.own_size(), None);
+            // It leaves, or this panel comes back to the tab, or its user sizes the page.
+            p.size_told("t", Some((1300, 800)), true, true);
+            p.size_told("t", None, false, true);
+            assert_eq!(p.own_size(), None);
+            p.size_told("t", Some((1300, 800)), true, true);
+            p.keep_held("t", false, room);
+            assert_eq!(p.own_size(), None);
+            p.size_told("t", Some((1300, 800)), true, true);
+            p.take_size_back();
+            assert_eq!(p.own_size(), None);
+            // An agent's stays, as before, and one tells from the other.
+            p.size_told("t", Some((375, 812)), false, true);
+            p.keep_held("t", true, wider);
+            assert_eq!(p.own_size(), Some((375, 812)));
+            p.size_told("t", Some((1300, 800)), true, true);
+            p.size_told("t", None, false, true);
+            assert_eq!(p.own_size(), None);
         });
     }
 

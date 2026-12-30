@@ -23,6 +23,8 @@ pub mod upload;
 pub mod inspect;
 pub mod log;
 mod proxy;
+#[allow(dead_code)] // used by the native app, not the Tauri app
+mod watched;
 
 pub use agent_target::{AgentTarget, browser_agent_target};
 pub use clipboard::{browser_paste_image, browser_paste_text, browser_selection, browser_selection_info};
@@ -32,6 +34,8 @@ pub use dialogs::browser_handle_dialog;
 pub use find::browser_find;
 #[allow(unused_imports)] // the desktop's panel only
 pub use upload::browser_set_files;
+#[allow(unused_imports)] // the native app only
+pub use watched::{Who, browser_size_again, browser_size_holder, browser_take_size_back, browser_unwatched, browser_watched};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -294,6 +298,9 @@ struct ViewportEvent {
     /// 0 × 0: the page fills the panel again.
     width: u32,
     height: u32,
+    /// The size is another machine's, or its panel's (`watched`): not this one's to keep.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
 }
 
 /// How long frames may still show a size we replaced (frames lag behind a resize).
@@ -308,6 +315,9 @@ struct Sizing {
     /// Sizes recently replaced, whose in-flight frames mustn't count as a resize.
     replaced: Vec<(u32, u32, std::time::Instant)>,
     last_check: Option<std::time::Instant>,
+    /// Frames of another size are no agent's doing: a page of the app's own browser has its view's
+    /// as it moves in and out of a window, and `Activity::Resized` tells of agents.
+    fixed: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -317,6 +327,8 @@ enum FrameAction {
     Adopt(u32, u32),
     /// Time to check our emulation is still applied.
     Check,
+    /// The page lost its size.
+    Restore,
 }
 
 impl Sizing {
@@ -325,6 +337,7 @@ impl Sizing {
             viewport,
             replaced: Vec::new(),
             last_check: None,
+            fixed: false,
         }
     }
 
@@ -369,6 +382,13 @@ impl Sizing {
         });
         if stale || in_device_pixels(self.viewport.width, self.viewport.height) || w == 0 || h == 0 {
             return FrameAction::None;
+        }
+        if self.fixed {
+            if self.last_check.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
+                return FrameAction::None;
+            }
+            self.last_check = Some(std::time::Instant::now());
+            return FrameAction::Restore;
         }
         self.set(Viewport {
             width: w,
@@ -417,6 +437,10 @@ struct Instance {
     agent_opened: Mutex<HashSet<String>>,
     /// The JavaScript dialog open on each tab, as sent to the panel.
     dialogs: Mutex<HashMap<String, Value>>,
+    /// The tabs other machines watch, or agents sized.
+    watched: Mutex<HashMap<String, watched::Watched>>,
+    /// Held while a tab gets its size, by the panel or another machine that watches it.
+    size_lock: tokio::sync::Mutex<()>,
     /// Downloads under way.
     downloads: Mutex<downloads::Downloads>,
     /// The file input (backend node) waiting for the user's files, by tab.
@@ -672,6 +696,7 @@ impl Instance {
                 self.agent_seen.lock().unwrap().remove(id);
                 self.agent_opened.lock().unwrap().remove(id);
                 self.dialogs.lock().unwrap().remove(id);
+                self.watched.lock().unwrap().remove(id);
                 self.choosers.lock().unwrap().remove(id);
                 self.emit_tabs();
             }
@@ -1013,15 +1038,9 @@ impl Instance {
                 );
                 return;
             }
-            // The screencast's frames tell of it otherwise (`Sizing`).
-            proxy::Activity::Resized(target, size) => {
-                if embedded::active() && self.has_tab(target) {
-                    let (width, height) = size.unwrap_or_default();
-                    let event = ViewportEvent { workspace_id: self.workspace_id.clone(), target_id: target.to_string(), width, height };
-                    let _ = crate::diagnostics::emit_logged(&self.app, "browser://viewport", event);
-                }
-                return;
-            }
+            // The panel isn't told: a screencast's frames do that (`Sizing`), and a native view that
+            // is scaled to fit takes the agent's clicks at the wrong places.
+            proxy::Activity::Resized(target, size) => return self.agent_sized(target, size),
             // Not throttled: the cursor follows every move and click.
             proxy::Activity::Pointer(target, pointer) => {
                 if self.tabs.lock().unwrap().iter().any(|t| t.id == target) {
@@ -1065,12 +1084,16 @@ impl Instance {
 
     /// Follows up on a frame: re-applies our scale and mobile flags at an agent's new size and
     /// tells the panel, or restores emulation that a disconnecting agent cleared.
-    async fn on_resized(&self, action: FrameAction, target: String, session: String, v: Viewport) {
+    async fn on_resized(self: &Arc<Self>, action: FrameAction, target: String, session: String, v: Viewport) {
         let Some(cdp) = self.live_cdp() else {
             return;
         };
         match action {
             FrameAction::None => {}
+            FrameAction::Restore => _ = self.settle_size(&target, true).await,
+            // Whose size it is, is known (`watched`).
+            FrameAction::Adopt(..) if self.is_watched(&target) => _ = self.settle_size(&target, true).await,
+            FrameAction::Check if self.held_size(&target).is_some() => {}
             FrameAction::Adopt(width, height) => {
                 let _ = self.apply_viewport(&cdp, &target, &session, &v, true).await;
                 let _ = crate::diagnostics::emit_logged(
@@ -1081,6 +1104,7 @@ impl Instance {
                         target_id: target,
                         width,
                         height,
+                        held: false,
                     },
                 );
             }
@@ -1172,6 +1196,7 @@ impl Instance {
             self.console.lock().unwrap().clear();
             self.agent_seen.lock().unwrap().clear();
             self.agent_opened.lock().unwrap().clear();
+            self.watched.lock().unwrap().clear();
             self.emit_tabs();
         }
         let id = cdp
@@ -1692,6 +1717,8 @@ impl BrowserManager {
             agent_seen: Mutex::default(),
             agent_opened: Mutex::default(),
             dialogs: Mutex::default(),
+            watched: Mutex::default(),
+            size_lock: tokio::sync::Mutex::new(()),
             downloads: Mutex::default(),
             choosers: Mutex::default(),
         });
@@ -2315,7 +2342,7 @@ pub async fn set_live_quality(manager: &BrowserManager, workspace_id: &str, atta
     set_live_stream(manager, workspace_id, attach_id, Some(quality), None).await
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Viewport {
     width: u32,
@@ -2325,6 +2352,20 @@ pub struct Viewport {
     /// The page keeps the size it has: it's shown natively, and this is only to see it elsewhere.
     #[serde(default)]
     keep: bool,
+}
+
+impl Viewport {
+    /// One that another machine asked for, within what a page can have.
+    fn sane(self) -> Self {
+        let scale = self.device_scale_factor;
+        Self {
+            width: self.width.clamp(50, 8192),
+            height: self.height.clamp(50, 8192),
+            device_scale_factor: if scale > 0.0 { scale.clamp(0.5, 4.0) } else { 1.0 },
+            mobile: self.mobile,
+            keep: false,
+        }
+    }
 }
 
 async fn apply_viewport_inner(
@@ -2401,6 +2442,23 @@ impl Instance {
     }
 }
 
+impl Instance {
+    /// [`browser_size_page`].
+    async fn size_page(self: &Arc<Self>, target_id: &str, own: Option<OwnSize>) -> Res<()> {
+        match own {
+            Some(o) => {
+                let metrics = json!({ "width": o.width, "height": o.height, "deviceScaleFactor": 0, "mobile": o.mobile, "scale": o.scale });
+                self.call_target(target_id, "Emulation.setDeviceMetricsOverride", metrics).await?;
+            }
+            None => _ = self.call_target(target_id, "Emulation.clearDeviceMetricsOverride", json!({})).await?,
+        }
+        self.call_target(target_id, "Emulation.setTouchEmulationEnabled", json!({ "enabled": own.is_some_and(|o| o.mobile) })).await?;
+        // Set for pictures of it (`front`) and by those who type in it from another machine; the
+        // view has the real focus.
+        self.call_target(target_id, "Emulation.setFocusEmulationEnabled", json!({ "enabled": self.is_watched(target_id) })).await.map(drop)
+    }
+}
+
 /// A page size of its own for a tab shown natively, drawn at `scale`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OwnSize {
@@ -2414,16 +2472,12 @@ pub struct OwnSize {
 #[allow(dead_code)] // used by the native app
 pub async fn browser_size_page(app: &AppHandle, manager: &BrowserManager, workspace_id: &str, target_id: &str, own: Option<OwnSize>) -> Res<()> {
     let instance = instance(app, manager, workspace_id).await?;
-    match own {
-        Some(o) => {
-            let metrics = json!({ "width": o.width, "height": o.height, "deviceScaleFactor": 0, "mobile": o.mobile, "scale": o.scale });
-            instance.call_target(target_id, "Emulation.setDeviceMetricsOverride", metrics).await?;
-        }
-        None => _ = instance.call_target(target_id, "Emulation.clearDeviceMetricsOverride", json!({})).await?,
+    let _guard = instance.size_lock.lock().await;
+    // Another machine has its size meanwhile; the panel asks again once it's its own.
+    if instance.held_size(target_id).is_some() {
+        return Ok(());
     }
-    instance.call_target(target_id, "Emulation.setTouchEmulationEnabled", json!({ "enabled": own.is_some_and(|o| o.mobile) })).await?;
-    // Set for pictures of it (`front`); the view has the real focus.
-    instance.call_target(target_id, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false })).await.map(drop)
+    instance.size_page(target_id, own).await
 }
 
 async fn attach_with_sink(
@@ -2456,6 +2510,9 @@ async fn attach_with_sink(
     // Whichever tab an agent last drove may be in front; a tab behind it shows nothing and
     // ignores typing.
     front(&cdp, &target_id, &session, &workspace_id).await;
+    // Watched from another machine, it keeps the size it has there.
+    let sizing = instance.size_lock.lock().await;
+    let viewport = instance.held_size(&target_id).unwrap_or(viewport);
     log::check(&what, instance.apply_viewport(&cdp, &target_id, &session, &viewport, true).await)?;
     let opts = SCREENCAST_OPTIONS.lock().unwrap().remove(&attach_id).unwrap_or_default();
     let watchdog = Arc::new(tokio::sync::Notify::new());
@@ -2464,7 +2521,7 @@ async fn attach_with_sink(
         target_id,
         session_id: session.clone(),
         sink: sink.clone(),
-        sizing: Sizing::new(viewport),
+        sizing: Sizing { fixed: embedded::active(), ..Sizing::new(viewport) },
         got_frame: false,
         frames: 0,
         acked: 0,
@@ -2479,6 +2536,7 @@ async fn attach_with_sink(
         scroll_streak: 0,
         scroll_restore_gen: 0,
     });
+    drop(sizing);
     instance.spawn_ack_watchdog(attach_id.clone(), watchdog);
     let result = cdp
         .call(
@@ -2618,27 +2676,43 @@ pub async fn browser_resize(
     let instance = instance(&app, &manager, &workspace_id).await?;
     let session = instance.session(&target_id).await?;
     let cdp = instance.cdp().await?;
-    let (touch_changed, resize_watch) = {
-        let mut guard = instance.screencast.lock().unwrap();
-        if let Some(sc) = guard.as_mut().filter(|sc| sc.session_id == session) {
-            let touch_changed = sc.sizing.viewport.mobile != viewport.mobile;
-            sc.sizing.set(viewport.clone());
-            (touch_changed, Some((sc.attach_id.clone(), sc.frames, sc.quality)))
-        } else {
-            (true, None)
-        }
-    };
+    let _guard = instance.size_lock.lock().await;
+    // Its size is another machine's: the panel shows it fitted.
+    if instance.held_size(&target_id).is_some() {
+        return Ok(());
+    }
+    let (touch_changed, resize_watch) = instance.resize_screencast(&session, &viewport).map_or((true, None), |(touch, watch)| (touch, Some(watch)));
     let result = log::check(
         &format!("[{workspace_id}] resize tab {} to {}x{}", short(&target_id), viewport.width, viewport.height),
         instance.apply_viewport(&cdp, &target_id, &session, &viewport, touch_changed).await,
     );
-    // Headless Chromium doesn't always emit a screencast frame after resizing a static page,
-    // which would leave the panel stretching the old frame until the user interacts. If no frame
-    // arrives shortly after the resize, capture one at the new dimensions.
     if result.is_ok()
-        && let Some((attach_id, before_frames, quality)) = resize_watch
+        && let Some(watch) = resize_watch
     {
-        let instance = instance.clone();
+        instance.picture_after_resize(cdp, session, watch);
+    }
+    result
+}
+
+/// A screencast as it was when its page got another size: its attach id, frames and quality.
+type ResizeWatch = (String, u64, u8);
+
+impl Instance {
+    /// Has the screencast on `session`, if there's one, expect frames at `viewport`. Returns
+    /// whether that turns touch on or off, and what [`Self::picture_after_resize`] takes.
+    fn resize_screencast(&self, session: &str, viewport: &Viewport) -> Option<(bool, ResizeWatch)> {
+        let mut guard = self.screencast.lock().unwrap();
+        let sc = guard.as_mut().filter(|sc| sc.session_id == session)?;
+        let touch_changed = sc.sizing.viewport.mobile != viewport.mobile;
+        sc.sizing.set(viewport.clone());
+        Some((touch_changed, (sc.attach_id.clone(), sc.frames, sc.quality)))
+    }
+
+    /// Headless Chromium doesn't always emit a screencast frame after resizing a static page,
+    /// which would leave the panel stretching the old frame until the user interacts. If no frame
+    /// arrives shortly after the resize, capture one at the new dimensions.
+    fn picture_after_resize(self: &Arc<Self>, cdp: Arc<Cdp>, session: String, (attach_id, before_frames, quality): ResizeWatch) {
+        let instance = self.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(45)).await;
             let still_waiting = {
@@ -2675,7 +2749,6 @@ pub async fn browser_resize(
             }
         });
     }
-    result
 }
 
 /// Enqueues one CDP `Input.*` event onto the browser WebSocket in strict FIFO order and returns
@@ -2746,50 +2819,19 @@ pub async fn browser_front(app: &AppHandle, manager: &BrowserManager, workspace_
     Ok(())
 }
 
-/// Another machine starts watching a tab: it takes typing, and goes in front unless that would
-/// hide the one this machine's panel shows (pictures of a tab behind it come out all the same).
-/// Answers as [`browser_watched_size`].
-#[allow(dead_code)] // used by the native app, not the Tauri app
-pub async fn browser_watched(app: &AppHandle, manager: &BrowserManager, workspace_id: &str, target_id: &str, viewport: Viewport) -> Res<bool> {
-    let instance = instance(app, manager, workspace_id).await?;
-    instance.resend_dialog(target_id);
-    {
-        let _guard = instance.attach_lock.lock().await;
-        let shows_another = instance.screencast.lock().unwrap().as_ref().is_some_and(|sc| sc.target_id != target_id);
-        if embedded::active() || shows_another {
-            instance.call_target(target_id, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })).await?;
-        } else {
-            let session = instance.session(target_id).await?;
-            front(&*instance.cdp().await?, target_id, &session, workspace_id).await;
-        }
-    }
-    browser_watched_size(app, manager, workspace_id, target_id, viewport).await
-}
-
-/// Sizes a tab another machine watches as it's shown there. False: this machine's own panel has
-/// it, at its size, which it keeps.
-#[allow(dead_code)] // used by the native app, not the Tauri app
-pub async fn browser_watched_size(app: &AppHandle, manager: &BrowserManager, workspace_id: &str, target_id: &str, viewport: Viewport) -> Res<bool> {
-    if embedded::active() {
-        return Ok(false);
-    }
-    let instance = instance(app, manager, workspace_id).await?;
-    let session = instance.session(target_id).await?;
-    let cdp = instance.cdp().await?;
-    let _guard = instance.attach_lock.lock().await;
-    if instance.screencast.lock().unwrap().as_ref().is_some_and(|sc| sc.target_id == target_id) {
-        return Ok(false);
-    }
-    instance.apply_viewport(&cdp, target_id, &session, &viewport, true).await?;
-    Ok(true)
-}
-
 /// A phone's picture of a tab: what its viewport shows, as JPEG at most `max_width` pixels wide,
 /// with the viewport's size in CSS pixels (where the phone's taps land). A native view's comes at
 /// its own pixels, which the caller makes smaller: a clip would show there (`TabPictures::shoot`).
 #[allow(dead_code)] // used by the native app's phone bridge, not the Tauri app
 pub async fn browser_capture(app: &AppHandle, manager: &BrowserManager, workspace_id: &str, target_id: &str, max_width: u32, quality: u8) -> Res<(Vec<u8>, f64, f64)> {
     let instance = instance(app, manager, workspace_id).await?;
+    if embedded::active() && instance.held_size(target_id).is_some() {
+        let mut pictures = TabPictures { instance, target_id: target_id.to_string(), session: None };
+        let shot = pictures.take(quality).await;
+        pictures.end().await;
+        let (data, width, height) = shot?;
+        return Ok((base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())?, width, height));
+    }
     let metrics = instance.call_target(target_id, "Page.getLayoutMetrics", json!({})).await?;
     let view = &metrics["cssVisualViewport"];
     let (width, height) = (view["clientWidth"].as_f64().unwrap_or(0.0), view["clientHeight"].as_f64().unwrap_or(0.0));
@@ -2814,7 +2856,10 @@ pub async fn browser_capture(app: &AppHandle, manager: &BrowserManager, workspac
 
 /// Takes pictures of a tab for another desktop, leaving the page as it is. A picture taken in a
 /// DevTools session that sized the page puts that size back afterwards, over an agent's, and shows
-/// in that session's screencast at another scale: these are taken in a session of their own.
+/// in that session's screencast at another scale: these are taken in a session of their own. So
+/// they are as sharp as this machine's screen, at most. In the session that sized a watched page
+/// they would be as sharp as was asked, but input that comes while one is taken, an agent's too,
+/// lands elsewhere on the page.
 #[allow(dead_code)] // used by the native app, not the Tauri app
 pub struct TabPictures {
     instance: Arc<Instance>,
@@ -3133,6 +3178,16 @@ mod tests {
         assert_eq!(sizing.on_frame(&frame(1600, 1400)), FrameAction::None);
         let mut one_x = Sizing::new(Viewport { device_scale_factor: 1.0, ..v.clone() });
         assert_eq!(one_x.on_frame(&frame(2000, 1400)), FrameAction::Adopt(2000, 1400), "at 1x there's no such mix-up");
+    }
+
+    #[test]
+    fn a_page_of_the_apps_own_browser_is_put_right_instead_of_followed() {
+        let v = Viewport { width: 1000, height: 700, device_scale_factor: 1.0, mobile: false, keep: false };
+        let mut sizing = Sizing { fixed: true, ..Sizing::new(v.clone()) };
+        let frame = json!({ "deviceWidth": 1280, "deviceHeight": 800 });
+        assert_eq!(sizing.on_frame(&frame), FrameAction::Restore);
+        assert_eq!(sizing.on_frame(&frame), FrameAction::None, "not at every frame");
+        assert_eq!(sizing.viewport, v);
     }
 
     /// Real Chrome: a review screenshot loads the page in a throwaway context and returns a JPEG.
