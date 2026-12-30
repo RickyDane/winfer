@@ -2477,7 +2477,7 @@ pub(super) fn enter(env: &Env, key: &str, el: Div) -> AnyElement {
 impl CodeView {
     pub(super) fn show_preview(&mut self, image: Arc<Image>, cx: &mut Context<Self>) {
         let app = self.app.clone();
-        let preview = cx.new(|_| ZoomImage::new(app, zoom_image::Source::Data(image), 24.0, false).closable());
+        let preview = cx.new(|cx| ZoomImage::new(app, zoom_image::Source::Data(image), 24.0, false, cx).closable());
         cx.subscribe(&preview, |this, _, _: &zoom_image::Dismiss, cx| {
             this.preview = None;
             cx.notify();

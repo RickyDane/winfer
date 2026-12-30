@@ -533,7 +533,7 @@ enum Content {
     Text { text: SharedString, modified: u64, line_count: usize, comments: Vec<DocComment> },
     Image(Entity<ZoomImage>),
     Video { modified: u64 },
-    Pdf { bytes: Arc<Vec<u8>>, pages: usize },
+    Pdf(PdfView),
 }
 
 #[derive(Clone, Hash, Eq, PartialEq)]
@@ -559,8 +559,8 @@ enum MermaidState {
 
 pub struct ViewerPanel {
     state: Entity<AppState>,
-    /// The file of the picture shown, so reloading it keeps its zoom.
-    image_path: Option<String>,
+    /// The file of the picture or PDF shown, so reloading it keeps its zoom (and page).
+    zoom_path: Option<String>,
     shown: Option<String>,
     content: Content,
     source: bool,
@@ -575,7 +575,6 @@ pub struct ViewerPanel {
     jump: Option<(String, usize)>,
     send_open: bool,
     poll: Option<Task<()>>,
-    pdf: PdfView,
     mermaid_cache: HashMap<MermaidKey, MermaidState>,
     mermaid_source: HashSet<usize>,
     mermaid_zoom: HashMap<usize, f32>,
@@ -603,36 +602,27 @@ pub struct DockViewer;
 
 impl EventEmitter<DockViewer> for ViewerPanel {}
 
-/// Which page of a PDF shows, how far in, and the rendered result.
-struct PdfView {
-    page: usize,
-    zoom: f32,
-    /// Last observed window DPI scale factor.
-    scale_factor: f32,
-    /// Last observed PDF scroll container logical width (bucketed).
-    container_width: Option<f32>,
-    /// `(page, zoom_bits, scale_factor_bits, container_width_bits)` of the active/last render.
-    rendered_key: Option<(usize, u32, u32, Option<u32>)>,
-    image: Option<(Arc<Image>, f32)>,
-    busy: bool,
-    error: Option<String>,
-    modified: u64,
-}
+/// Space around a picture or PDF page at 100%.
+const ZOOM_INSET: f32 = 8.0;
+/// How long a PDF page's size has to stay the same before it's drawn anew in it.
+const PDF_SETTLE: Duration = Duration::from_millis(150);
 
-impl Default for PdfView {
-    fn default() -> Self {
-        Self {
-            page: 1,
-            zoom: 1.0,
-            scale_factor: 1.0,
-            container_width: None,
-            rendered_key: None,
-            image: None,
-            busy: false,
-            error: None,
-            modified: 0,
-        }
-    }
+/// A PDF and which page of it shows.
+struct PdfView {
+    bytes: Arc<Vec<u8>>,
+    /// The size of each page.
+    pages: Vec<(f32, f32)>,
+    modified: u64,
+    /// 1-based.
+    page: usize,
+    /// Fits, zooms and scrolls the page.
+    view: Entity<ZoomImage>,
+    /// The page `view` has.
+    drawn: Option<usize>,
+    /// The page and size in pixels last drawn or being drawn.
+    wanted: Option<(usize, (u32, u32))>,
+    render: Option<Task<()>>,
+    error: Option<String>,
 }
 
 impl ViewerPanel {
@@ -644,7 +634,7 @@ impl ViewerPanel {
             diff.on = true;
             diff.split = mode == "split";
         }
-        Self { state, image_path: None, shown: None, content: Content::Loading, source: false, editor: None, editor_synced: None, editing: false, edit_base: 0, conflict: false, composing: None, comment_line: 0, jump: None, send_open: false, poll: None, pdf: PdfView::default(), mermaid_cache: HashMap::new(), mermaid_source: HashSet::new(), mermaid_zoom: HashMap::new(), html: Default::default(), diff, remote_browser: None, browser_opts: Default::default(), downloads: Vec::new(), download_seq: 0, tree: tree_view::TreeUi::new(), popped: false, more: false, more_closed: None, tabs_scroll: ScrollHandle::new(), tabs_at: None }
+        Self { state, zoom_path: None, shown: None, content: Content::Loading, source: false, editor: None, editor_synced: None, editing: false, edit_base: 0, conflict: false, composing: None, comment_line: 0, jump: None, send_open: false, poll: None, mermaid_cache: HashMap::new(), mermaid_source: HashSet::new(), mermaid_zoom: HashMap::new(), html: Default::default(), diff, remote_browser: None, browser_opts: Default::default(), downloads: Vec::new(), download_seq: 0, tree: tree_view::TreeUi::new(), popped: false, more: false, more_closed: None, tabs_scroll: ScrollHandle::new(), tabs_at: None }
     }
 
     /// Shows `path` (absolute local path or `remote:<peer>:<path>`), opening its tab;
@@ -745,7 +735,7 @@ impl ViewerPanel {
                 };
                 let stale = this.update(cx, |this, _| match &this.content {
                     Content::Text { modified: known, .. } => !this.editing && modified.is_some_and(|m| m != *known),
-                    Content::Pdf { .. } => modified.is_some_and(|m| m != this.pdf.modified),
+                    Content::Pdf(pdf) => modified.is_some_and(|m| m != pdf.modified),
                     Content::Video { modified: known } => modified.is_some_and(|m| m != *known),
                     _ => false,
                 });
@@ -762,11 +752,11 @@ impl ViewerPanel {
 
     fn show_image(&mut self, source: zoom_image::Source, cx: &mut Context<Self>) {
         match &self.content {
-            Content::Image(image) if self.image_path == self.shown => image.update(cx, |image, cx| image.set_source(source, cx)),
+            Content::Image(image) if self.zoom_path == self.shown => image.update(cx, |image, cx| image.set_source(source, cx)),
             _ => {
                 let app = self.state.clone();
-                self.content = Content::Image(cx.new(|_| ZoomImage::new(app, source, 8.0, true)));
-                self.image_path = self.shown.clone();
+                self.content = Content::Image(cx.new(|cx| ZoomImage::new(app, source, ZOOM_INSET, true, cx)));
+                self.zoom_path = self.shown.clone();
             }
         }
         cx.notify();
@@ -891,7 +881,7 @@ impl ViewerPanel {
     }
 
     fn load_pdf(&mut self, path: String, cx: &mut Context<Self>) {
-        if !matches!(self.content, Content::Pdf { .. }) {
+        if !matches!(self.content, Content::Pdf(_)) || self.zoom_path != self.shown {
             self.content = Content::Loading;
         }
         let remote = connect_files::split_doc(&path).0.map(|p| (p.to_string(), connect_files::split_doc(&path).1.to_string()));
@@ -905,7 +895,7 @@ impl ViewerPanel {
                             Some(bytes) => {
                                 let bytes = Arc::new(bytes);
                                 let b = bytes.clone();
-                                backend::background(move || crate::pdf::page_count(&b))
+                                backend::background(move || crate::pdf::page_sizes(&b))
                                     .await
                                     .map_err(|e| e.to_string())
                                     .and_then(|r| r)
@@ -925,7 +915,7 @@ impl ViewerPanel {
                             return Err(format!("{target} is too big"));
                         }
                         let bytes = Arc::new(std::fs::read(expand(&target)).map_err(|e| e.to_string())?);
-                        let pages = crate::pdf::page_count(&bytes)?;
+                        let pages = crate::pdf::page_sizes(&bytes)?;
                         Ok::<_, String>((bytes, pages, modified))
                     })
                     .await
@@ -938,13 +928,7 @@ impl ViewerPanel {
                     return;
                 }
                 match read {
-                    Ok((bytes, pages, modified)) => {
-                        this.pdf.modified = modified;
-                        this.pdf.page = this.pdf.page.clamp(1, pages.max(1));
-                        this.pdf.rendered_key = None;
-                        this.content = Content::Pdf { bytes, pages };
-                        this.render_pdf(cx);
-                    }
+                    Ok((bytes, pages, modified)) => this.show_pdf(bytes, pages, modified, cx),
                     Err(err) => this.content = Content::Failed(format!("Couldn't display PDF: {err}")),
                 }
                 cx.notify();
@@ -953,106 +937,117 @@ impl ViewerPanel {
         .detach();
     }
 
-    /// Renders the current page at the current zoom, display scale, and container width.
+    /// Shows a PDF with pages of the sizes `pages` (at least one).
+    fn show_pdf(&mut self, bytes: Arc<Vec<u8>>, pages: Vec<(f32, f32)>, modified: u64, cx: &mut Context<Self>) {
+        match &mut self.content {
+            Content::Pdf(pdf) if self.zoom_path == self.shown => {
+                pdf.page = pdf.page.clamp(1, pages.len());
+                (pdf.bytes, pdf.pages, pdf.modified, pdf.wanted) = (bytes, pages, modified, None);
+            }
+            _ => {
+                let app = self.state.clone();
+                let blank = zoom_image::Source::Page { size: pages[0], raster: None };
+                let view = cx.new(|cx| ZoomImage::new(app, blank, ZOOM_INSET, true, cx));
+                cx.subscribe(&view, |this, _, _: &zoom_image::Rescaled, cx| this.render_pdf(cx)).detach();
+                self.content = Content::Pdf(PdfView { bytes, pages, modified, page: 1, view, drawn: None, wanted: None, render: None, error: None });
+                self.zoom_path = self.shown.clone();
+            }
+        }
+        self.render_pdf(cx);
+        cx.notify();
+    }
+
+    /// Draws the current page in the size it's shown at, unless it has it. While that size keeps
+    /// changing (a panel being dragged) the page is only scaled, and drawn once it's settled.
     fn render_pdf(&mut self, cx: &mut Context<Self>) {
-        let Content::Pdf { bytes, .. } = &self.content else { return };
-        let (bytes, page, zoom, path) = (bytes.clone(), self.pdf.page, self.pdf.zoom, self.shown.clone());
-        let (scale_factor, container_width) = (self.pdf.scale_factor, self.pdf.container_width);
-        let key = (page, zoom.to_bits(), scale_factor.to_bits(), container_width.map(f32::to_bits));
-        if self.pdf.rendered_key == Some(key) {
+        let Content::Pdf(pdf) = &mut self.content else { return };
+        let (page, size) = (pdf.page, pdf.pages[pdf.page - 1]);
+        let Some(pixels) = pdf.view.read(cx).device_size(size) else { return };
+        if pdf.wanted == Some((page, pixels)) {
             return;
         }
-        self.pdf.rendered_key = Some(key);
-        let render_scale = crate::pdf::render_scale(zoom, scale_factor, container_width);
-        self.pdf.busy = true;
-        self.pdf.error = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = backend::background(move || crate::pdf::render_page(&bytes, page - 1, render_scale))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
+        let settle = pdf.wanted.is_some_and(|(p, _)| p == page);
+        pdf.wanted = Some((page, pixels));
+        pdf.error = None;
+        let bytes = pdf.bytes.clone();
+        pdf.render = Some(cx.spawn(async move |this, cx| {
+            if settle {
+                cx.background_executor().timer(PDF_SETTLE).await;
+            }
+            let drawn = cx.background_spawn(async move {
+                crate::pdf::render_page(&bytes, page - 1, pixels).map(|bgra| Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(bgra)])))
+            });
+            let drawn = drawn.await;
             let _ = this.update(cx, |this, cx| {
-                if this.shown != path || this.pdf.rendered_key != Some(key) {
-                    return;
-                }
-                this.pdf.busy = false;
-                match result {
-                    Ok(p) => this.pdf.image = Some((Arc::new(Image::from_bytes(ImageFormat::Png, p.png)), p.width as f32 / p.height.max(1) as f32)),
-                    Err(err) => this.pdf.error = Some(err),
+                let Content::Pdf(pdf) = &mut this.content else { return };
+                match drawn {
+                    Ok(raster) => {
+                        pdf.drawn = Some(page);
+                        pdf.view.update(cx, |view, cx| view.set_source(zoom_image::Source::Page { size, raster: Some(raster) }, cx));
+                    }
+                    Err(err) => pdf.error = Some(err),
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
+        cx.notify();
     }
 
-    fn pdf_go(&mut self, page: usize, zoom: f32, cx: &mut Context<Self>) {
-        let Content::Pdf { pages, .. } = &self.content else { return };
-        let (page, zoom) = (page.clamp(1, (*pages).max(1)), zoom.clamp(0.25, 3.0));
-        if page == self.pdf.page && zoom == self.pdf.zoom {
-            return;
-        }
-        self.pdf.page = page;
-        self.pdf.zoom = zoom;
+    fn pdf_go(&mut self, page: usize, cx: &mut Context<Self>) {
+        let Content::Pdf(pdf) = &mut self.content else { return };
+        pdf.page = page.clamp(1, pdf.pages.len());
         self.render_pdf(cx);
     }
 
-    fn render_pdf_view(&mut self, pages: usize, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let scale_factor = window.scale_factor();
-        if self.pdf.scale_factor.to_bits() != scale_factor.to_bits() {
-            self.pdf.scale_factor = scale_factor;
-            self.render_pdf(cx);
-        }
-        let (page, zoom) = (self.pdf.page, self.pdf.zoom);
-        let button = |id: &'static str, icon: IconName, enabled: bool| {
-            div().id(id).p_1().rounded_md().text_color(if enabled { c.muted } else { c.subtle }).when(enabled, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover))).child(Icon::new(icon).size(px(14.0)))
+    /// The row over a picture or PDF page.
+    fn zoom_bar(c: Colors) -> Div {
+        div().flex().flex_shrink_0().items_center().justify_center().gap_2().px_2().py_1().overflow_hidden().whitespace_nowrap().text_xs().text_color(c.muted)
+    }
+
+    fn zoom_bar_button(c: Colors, id: &'static str, icon: IconName, enabled: bool) -> Stateful<Div> {
+        div().id(id).flex_shrink_0().p_1().rounded_md().text_color(if enabled { c.muted } else { c.subtle }).when(enabled, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover))).child(Icon::new(icon).size(px(14.0)))
+    }
+
+    /// Zoom out, back to 100% (all of it in view) and in.
+    fn zoom_buttons(view: &Entity<ZoomImage>, c: Colors, cx: &App) -> [Stateful<Div>; 3] {
+        let (percent, out, further) = { let v = view.read(cx); (v.percent(), v.can_zoom_out(), v.can_zoom_in()) };
+        let zoom = |by: f32| {
+            let view = view.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| view.update(cx, |v, cx| v.zoom_by(by, None, cx))
         };
-        let controls = div().flex().items_center().justify_center().gap_2().px_2().py_1().text_xs().text_color(c.muted)
-            .child(button("pdf-prev", IconName::ChevronLeft, page > 1).on_click(cx.listener(move |this, _, _, cx| this.pdf_go(page.saturating_sub(1), zoom, cx))))
-            .child(format!("Page {page} of {pages}"))
-            .child(button("pdf-next", IconName::ChevronRight, page < pages).on_click(cx.listener(move |this, _, _, cx| this.pdf_go(page + 1, zoom, cx))))
-            .child(div().h(px(12.0)).w(px(1.0)).bg(c.border))
-            .child(button("pdf-out", IconName::Minus, zoom > 0.25).on_click(cx.listener(move |this, _, _, cx| this.pdf_go(page, zoom - 0.25, cx))))
-            .child(div().id("pdf-fit").px_1().rounded_sm().cursor_pointer().hover(move |d| d.bg(c.hover)).on_click(cx.listener(move |this, _, _, cx| this.pdf_go(page, 1.0, cx))).child(format!("{}%", (zoom * 100.0).round())))
-            .child(button("pdf-in", IconName::Plus, zoom < 3.0).on_click(cx.listener(move |this, _, _, cx| this.pdf_go(page, zoom + 0.25, cx))))
-            .when(self.pdf.busy, |d| d.child(div().text_color(c.subtle).child("Rendering…")));
-        let surface: AnyElement = match (&self.pdf.error, &self.pdf.image) {
-            (Some(err), _) => div().p_4().text_xs().text_color(c.danger).child(format!("Couldn't display PDF: {err}")).into_any_element(),
-            (None, Some((image, aspect))) => div().w(relative(zoom)).min_w(px(120.0)).aspect_ratio(*aspect).bg(white()).shadow_md().child(img(image.clone()).size_full()).into_any_element(),
-            (None, None) => div().p_4().text_xs().text_color(c.subtle).child("Loading…").into_any_element(),
-        };
-        let measure = cx.entity();
-        div().size_full().flex().flex_col().child(controls)
-            .child(
-                div().relative().flex_1().min_h_0()
-                    .child(
-                        canvas(
-                            move |bounds, window, cx| {
-                                let width = crate::pdf::bucket_container_width(bounds.size.width / px(1.0));
-                                let scale = window.scale_factor();
-                                measure.update(cx, |this, cx| {
-                                    let width_changed = width.is_some() && this.pdf.container_width.map(f32::to_bits) != width.map(f32::to_bits);
-                                    let scale_changed = this.pdf.scale_factor.to_bits() != scale.to_bits();
-                                    if width_changed {
-                                        this.pdf.container_width = width;
-                                    }
-                                    if scale_changed {
-                                        this.pdf.scale_factor = scale;
-                                    }
-                                    if (width_changed || scale_changed) && matches!(this.content, Content::Pdf { .. }) {
-                                        this.render_pdf(cx);
-                                    }
-                                });
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .child(div().id("pdf-scroll").size_full().overflow_scroll().p_3().child(surface)),
-            )
+        let fit = view.clone();
+        [
+            Self::zoom_bar_button(c, "zoom-out", IconName::Minus, out).on_click(zoom(1.0 / zoom_image::STEP)),
+            div().id("zoom-fit").flex_shrink_0().min_w(px(36.0)).px_1().text_center().rounded_sm().cursor_pointer().hover(move |d| d.bg(c.hover))
+                .tooltip(kit::tip("Show all of it (100%)"))
+                .on_click(move |_, _, cx| fit.update(cx, |v, cx| v.reset(cx)))
+                .child(format!("{percent}%")),
+            Self::zoom_bar_button(c, "zoom-in", IconName::Plus, further).on_click(zoom(zoom_image::STEP)),
+        ]
+    }
+
+    fn render_image(view: &Entity<ZoomImage>, c: Colors, cx: &App) -> AnyElement {
+        div().size_full().flex().flex_col()
+            .child(Self::zoom_bar(c).children(Self::zoom_buttons(view, c, cx)))
+            .child(div().flex_1().min_h_0().child(view.clone()))
             .into_any_element()
+    }
+
+    fn render_pdf_view(pdf: &PdfView, c: Colors, cx: &Context<Self>) -> AnyElement {
+        let (page, pages) = (pdf.page, pdf.pages.len());
+        let bar = Self::zoom_bar(c)
+            .child(Self::zoom_bar_button(c, "pdf-prev", IconName::ChevronLeft, page > 1).on_click(cx.listener(move |this, _, _, cx| this.pdf_go(page - 1, cx))))
+            .child(format!("Page {page} of {pages}"))
+            .child(Self::zoom_bar_button(c, "pdf-next", IconName::ChevronRight, page < pages).on_click(cx.listener(move |this, _, _, cx| this.pdf_go(page + 1, cx))))
+            .child(div().flex_shrink_0().h(px(12.0)).w(px(1.0)).bg(c.border))
+            .children(Self::zoom_buttons(&pdf.view, c, cx))
+            // Not while a page that shows is drawn sharper: it would flicker as the panel is resized.
+            .when(pdf.drawn != Some(page) && pdf.error.is_none(), |d| d.child(div().text_color(c.subtle).child("Rendering…")));
+        let body = match &pdf.error {
+            Some(err) => div().p_4().text_xs().text_color(c.danger).child(format!("Couldn't display PDF: {err}")).into_any_element(),
+            None => pdf.view.clone().into_any_element(),
+        };
+        div().size_full().flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(body)).into_any_element()
     }
 
     pub fn close(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -1935,9 +1930,9 @@ impl ViewerPanel {
         let body: AnyElement = match &self.content {
             Content::Loading => div().p_4().text_xs().text_color(c.subtle).child("Loading…").into_any_element(),
             Content::Failed(err) => div().p_4().text_xs().text_color(c.danger).child(err.clone()).into_any_element(),
-            Content::Pdf { pages, .. } => self.render_pdf_view(*pages, c, window, cx),
+            Content::Pdf(pdf) => Self::render_pdf_view(pdf, c, cx),
             Content::Video { .. } => self.render_html(c, cx),
-            Content::Image(image) => image.clone().into_any_element(),
+            Content::Image(image) => Self::render_image(image, c, cx),
             Content::Text { .. } if self.diff_shown() => self.render_diff(font.clone(), c, cx),
             Content::Text { text, .. } if !self.editing && is_markdown && !self.source => {
                 let text = text.clone();
@@ -2017,6 +2012,76 @@ impl ViewerPanel {
 
 #[cfg(test)]
 mod tests {
+    /// A page is drawn in exactly the pixels it takes up, once per settled size.
+    #[gpui_kit::test]
+    fn pdf_pages_stay_sharp_without_drawing_every_step_of_a_resize(cx: &mut gpui_kit::TestAppContext) {
+        use super::{Content, PDF_SETTLE, ViewerPanel};
+        use crate::ui::zoom_image::Source;
+        use gpui_kit::{AppContext, px, size};
+
+        cx.update(gpui_kit::init);
+        let (panel, vcx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| crate::model::AppState::new());
+            ViewerPanel::new(state, cx)
+        });
+        let bytes = std::sync::Arc::new(crate::pdf::tests::sample());
+        let pages = crate::pdf::page_sizes(&bytes).unwrap();
+        panel.update(vcx, |p, cx| {
+            p.state.update(cx, |s, _| s.viewer.active = Some("/a/x.pdf".into()));
+            p.shown = Some("/a/x.pdf".into());
+            p.show_pdf(bytes.clone(), pages.clone(), 1, cx);
+        });
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.update(|window, cx| drop(window.draw(cx)));
+            vcx.run_until_parked();
+        };
+        let settle = |vcx: &mut gpui_kit::VisualTestContext| {
+            draw(vcx);
+            vcx.executor().advance_clock(PDF_SETTLE);
+            vcx.run_until_parked();
+            draw(vcx);
+        };
+        // The raster's id and size, and the size in device pixels the page is shown at.
+        let raster = |vcx: &mut gpui_kit::VisualTestContext| {
+            panel.read_with(vcx, |p, cx| {
+                let Content::Pdf(pdf) = &p.content else { panic!("no PDF") };
+                let view = pdf.view.read(cx);
+                let Source::Page { raster: Some(raster), .. } = view.source() else { panic!("not drawn") };
+                let drawn = raster.size(0);
+                ((raster.id, (drawn.width.0 as u32, drawn.height.0 as u32)), view.device_size(pages[0]).unwrap())
+            })
+        };
+        vcx.simulate_resize(size(px(800.0), px(600.0)));
+        settle(vcx);
+        let ((first, drawn), shown) = raster(vcx);
+        assert_eq!(drawn, shown);
+
+        for w in [780.0, 740.0, 690.0, 650.0] {
+            vcx.simulate_resize(size(px(w), px(600.0)));
+            draw(vcx);
+            let ((id, _), now) = raster(vcx);
+            assert_eq!(id, first, "scaled while it's resized");
+            assert_ne!(now, shown);
+        }
+        settle(vcx);
+        let ((second, drawn), shown) = raster(vcx);
+        assert_ne!(second, first);
+        assert_eq!(drawn, shown);
+        settle(vcx);
+        assert_eq!(raster(vcx).0.0, second, "drawn once");
+
+        // A reload of the same file keeps the zoom.
+        panel.update(vcx, |p, cx| {
+            let Content::Pdf(pdf) = &p.content else { panic!("no PDF") };
+            pdf.view.clone().update(cx, |v, cx| v.zoom_by(2.0, None, cx));
+            p.show_pdf(bytes.clone(), pages.clone(), 2, cx);
+        });
+        settle(vcx);
+        let ((_, drawn), zoomed) = raster(vcx);
+        assert_eq!(drawn, zoomed);
+        assert!(zoomed.0 >= shown.0 * 2 - 2, "{zoomed:?} {shown:?}");
+    }
+
     use super::{AlertBlock, AlertKind, find_comments, format_comment, insert_comment, parse_alert, parse_mermaid_fence, remove_comment, tab_label};
 
     #[test]

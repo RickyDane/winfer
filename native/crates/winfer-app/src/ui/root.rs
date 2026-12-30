@@ -3095,7 +3095,9 @@ impl Render for Root {
                 Ok(other) if other.starts_with("page:") => self.update_state(cx, |s| s.set_view(View::Page(other["page:".len()..].to_string()))),
                 Ok(other) if other.starts_with("file:") => {
                     let path = other["file:".len()..].to_string();
-                    self.viewer.update(cx, |v, cx| v.open(path, None, false, cx));
+                    // Once drawn: the viewer isn't told of a file opened while this renders.
+                    let viewer = self.viewer.clone();
+                    cx.defer(move |cx| viewer.update(cx, |v, cx| v.open(path, None, false, cx)));
                 }
                 _ => {}
             }
