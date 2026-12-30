@@ -73,7 +73,7 @@ export function Composer({
           className="in"
           rows={1}
           value={value}
-          enterKeyHint="send"
+          enterKeyHint="enter"
           placeholder={placeholder}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={(e) => {

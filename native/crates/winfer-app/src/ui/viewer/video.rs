@@ -33,7 +33,7 @@ pub(super) fn player_page(src: &str) -> String {
 <meta charset="utf-8">
 <style>
 html, body {{ margin: 0; height: 100%; overflow: hidden; background: #000; }}
-video {{ width: 100%; height: 100%; object-fit: contain; outline: none; }}
+video {{ display: block; width: 100%; height: 100%; object-fit: contain; outline: none; }}
 p {{ display: none; height: 100%; margin: 0; padding: 0 24px; align-items: center; justify-content: center; text-align: center; color: #aaa; font: 12px system-ui, sans-serif; }}
 </style>
 <video src="{src}#t=0.001" controls playsinline preload="metadata"></video>
