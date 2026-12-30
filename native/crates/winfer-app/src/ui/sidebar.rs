@@ -8,13 +8,13 @@
 //!   with paired remote machines when present.
 //! - Dock: the collapsible `Settled` and `Archived` sections, at the bottom in both groupings.
 //! - Footer: quiet Sessions / Review / History / Add workspace utility strip above the brand row.
-//! Collapsed, it is a 60 px icon rail.
+//! Toggled off, it slides out past the left edge (`sidebar_slide.rs`).
 
 use crate::theme::{H_BTN, H_BTN_SM, H_NAV, ICON, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, T_MD, T_SM, T_XS};
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Stage, TaskMode};
 use super::menu::{Badge, MenuChoice, MenuItem, arrange, with_icons};
-use super::model_badge::{ModelBadge, model_badge, pane_mark};
+use super::model_badge::{ModelBadge, model_badge};
 use super::review::ReviewStatus;
 use super::threads::{self, LifecycleBucket, ThreadItem, ThreadKind, ThreadModel, ThreadStatus};
 use super::*;
@@ -47,6 +47,10 @@ impl Render for DraggedRow {
 /// New Thread dialog, and lazily probed `git worktree list` per folder (for tooltips).
 #[derive(Default)]
 pub(super) struct SidebarUi {
+    /// Its way in and out at the left edge.
+    pub slide: super::sidebar_slide::SidebarSlide,
+    /// The thread list's scroll position, kept while the sidebar is hidden.
+    scroll: ScrollHandle,
     pub renaming: Option<(String, Entity<InputState>)>,
     /// True while `renaming` targets a workspace id instead of a pane id.
     pub renaming_workspace: bool,
@@ -1855,11 +1859,6 @@ impl Root {
         div().min_w(px(15.0)).h(px(15.0)).px(SP_1).flex().items_center().justify_center().rounded_full().bg(c.accent).border_2().border_color(c.app).text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.on_accent).child(n.to_string())
     }
 
-    /// Agents waiting for you, in every workspace (used by collapsed rail).
-    fn waiting_panes(&self, cx: &App) -> Vec<Pane> {
-        self.state.read(cx).all_panes().filter(|p| !p.archived && p.provider != "shell" && p.status == AgentStatus::NeedsInput).cloned().collect()
-    }
-
     fn open_reviews(&self, cx: &App) -> usize {
         let s = self.state.read(cx);
         let everywhere = matches!(s.view(), View::Overview | View::Home);
@@ -1873,7 +1872,7 @@ impl Root {
         let searching = !query.trim().is_empty();
         let needs_you = threads.needs_you_count();
         let review_count = self.open_reviews(cx);
-        let teams_row = self.render_teams_nav(false, c, cx);
+        let teams_row = self.render_teams_nav(c, cx);
 
         let s = self.state.read(cx);
         let keys = |cmd: Command| commands::keys_for(&cmd, s);
@@ -2397,7 +2396,7 @@ impl Root {
             dock.push(DockSection { id: "sidebar-archived-rows", header, rows });
         }
 
-        let footer = self.render_sidebar_footer(false, review_count, &settings_tip, c, cx);
+        let footer = self.render_sidebar_footer(review_count, &settings_tip, c, cx);
         let ungroup_zone = self.render_ungroup_zone(c, cx);
         let width = px(self.state.read(cx).sidebar_width as f32);
         div()
@@ -2414,6 +2413,7 @@ impl Root {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.sidebar.scroll)
                     .pt(px(SIDEBAR_LIST_INSET))
                     .pb_3()
                     // A grouped thread dropped on empty space leaves its group.
@@ -2427,7 +2427,7 @@ impl Root {
 
     /// Quiet utility strip (Sessions · Review · History · Add workspace) above logo, version,
     /// update button, theme toggle, WinferConnect and settings.
-    fn render_sidebar_footer(&self, rail: bool, review_count: usize, settings_tip: &str, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn render_sidebar_footer(&self, review_count: usize, settings_tip: &str, c: Colors, cx: &mut Context<Self>) -> Div {
         let s = self.state.read(cx);
         let keys = |cmd: Command| commands::keys_for(&cmd, s);
         let overlay = |o: Overlay| Command::Overlay { overlay: o, provider: None };
@@ -2498,10 +2498,6 @@ impl Root {
                 .child(Icon::new(IconName::Network).size(ICON_SM))
         });
         let logo = img(LOGO.clone()).size(H_BTN).flex_shrink_0().rounded(R_MD).object_fit(ObjectFit::Cover);
-        if rail {
-            return div().flex().flex_col().items_center().gap_1().py_2()
-                .child(logo).children(update_button).children(connect_button).child(settings_button);
-        }
         // Three equal-width icon buttons (mockup `.foot .icons`).
         let strip_button = move |id: &'static str| icon_button(id).flex_1().w_auto();
         let quiet_strip = div()
@@ -2550,120 +2546,6 @@ impl Root {
                     .children(connect_button)
                     .child(settings_button),
             )
-    }
-
-    /// The collapsed sidebar: a 60 px icon rail with Home, new thread, quiet views and workspaces.
-    pub(super) fn render_sidebar_rail(&mut self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let c = *c;
-        let s = self.state.read(cx);
-        let settings_tip = commands::keys_for(&Command::Settings(None), s).map_or("Settings".to_string(), |k| format!("Settings ({k})"));
-        let review_count = self.open_reviews(cx);
-        let rail_button = move |id: SharedString, icon: IconName, tip: String| div().id(id).relative().size(px(36.0)).flex().items_center().justify_center().rounded_md().text_color(c.muted).cursor_pointer()
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(Icon::new(icon).size(px(15.0)));
-        let home_nav = self.render_home_nav(true, c, cx);
-        let mut top = div().flex().flex_col().items_center().gap_1().pt_2p5().pb_2()
-            .child(home_nav)
-            .children(self.render_teams_nav(true, c, cx))
-            .child(rail_button("rail-new-thread".into(), IconName::Plus, "New thread".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::NewThread { workspace_id: None }, window, cx))))
-            .child(rail_button("rail-search".into(), IconName::Search, "Search or jump to…".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Palette(None), window, cx))))
-            .child(rail_button("rail-sessions".into(), IconName::Activity, "Sessions".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Progress, provider: None }, window, cx))));
-        top = top.child(rail_button("rail-review".into(), IconName::Inbox, "Review".into())
-            .when(review_count > 0, |d| d.child(div().absolute().top(px(2.0)).right(px(0.0)).child(Self::count_badge(review_count, c))))
-            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Review, provider: None }, window, cx))));
-        top = top.child(rail_button("rail-history".into(), IconName::Clock, "History".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::History, provider: None }, window, cx))));
-
-        let tile_button = |this: &Self, p: &Pane, needs_you: bool, cx: &mut Context<Self>| {
-            let focus = p.id.clone();
-            let tip = this.pane_tooltip(p, cx);
-            let hover_dir = p.cwd.clone();
-            let close = p.id.clone();
-            div().id(SharedString::from(format!("rail-{}", p.id))).p(px(5.0)).rounded_md().cursor_pointer().hover(move |d| d.bg(c.hover))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.refresh_listing(hover_dir.clone(), cx);
-                    }
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| if needs_you { this.open_waiting_pane(&focus, window, cx) } else { this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx) }))
-                .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
-                .child(Self::agent_tile(&p.id, pane_mark(p), p.status, c))
-        };
-        let mut body = div().flex().flex_col().items_center().gap_1p5().py_2();
-        let waiting = self.waiting_panes(cx);
-        if !waiting.is_empty() {
-            let mut sec = div().flex().flex_col().items_center().w(px(44.0)).py_1().rounded_lg().bg(Hsla { a: 0.06, ..c.warning }).border_1().border_color(Hsla { a: 0.16, ..c.warning });
-            for p in &waiting {
-                sec = sec.child(tile_button(self, p, true, cx));
-            }
-            body = body.child(sec);
-        }
-        let mono = crate::fonts::mono(cx);
-        let s = self.state.read(cx);
-        let workspaces: Vec<Workspace> = s.workspaces.iter().filter(|w| w.is_user_workspace()).cloned().collect();
-        let expanded_ids = s.expanded_workspaces.clone();
-        let active_ws = s.active_workspace_id.clone();
-        let focused = s.focused_pane_id.clone();
-        let card_bg = mix_color(c.panel, c.app, 0.68);
-        for ws in &workspaces {
-            let active = ws.id == active_ws;
-            let expanded = expanded_ids.contains(&ws.id);
-            let color = hsla(name_hue(&ws.name) / 360.0, 0.65, 0.62, 1.0);
-            let (toggle, menu_ws, hover_dir) = (ws.id.clone(), ws.clone(), ws.root_dir.clone());
-            let ws_agents: Vec<&Pane> = ws.panes.iter().filter(|p| !p.archived && p.provider != "shell").collect();
-            let agent_statuses: Vec<AgentStatus> = ws_agents.iter().map(|p| p.status).collect();
-            let urgent = (!expanded).then(|| most_urgent_status(agent_statuses.iter().copied())).flatten();
-            let hint = if expanded { "Click to collapse · double-click to open" } else { "Click to expand · double-click to open" };
-            let tip = workspace_tooltip(ws, self.sidebar.listings.get(&ws.root_dir), expanded, &agent_statuses, hint);
-            let badge = div().id(SharedString::from(format!("rail-ws-{}", ws.id))).relative().w(px(34.0)).flex().flex_col().items_center().justify_center().rounded(px(7.0)).cursor_pointer().hover(move |d| d.bg(c.hover))
-                .when(urgent.is_some(), |d| d.py(px(5.0)).gap_1())
-                .when(urgent.is_none(), |d| d.h(px(34.0)))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.refresh_listing(hover_dir.clone(), cx);
-                    }
-                }))
-                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                    if e.click_count() == 2 {
-                        this.execute(Command::WorkspaceSwitch(toggle.clone()), window, cx);
-                    } else {
-                        let id = toggle.clone();
-                        this.update_state(cx, |s| s.toggle_workspace_expanded(&id));
-                    }
-                }))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    let items = with_icons(this.workspace_menu(&menu_ws, cx));
-                    this.open_menu(e.position, Some(menu_ws.root_dir.clone()), items, cx);
-                }))
-                .child(monogram_tile(&ws.name))
-                .when(active, |d| d.child(div().absolute().top(px(3.0)).right(px(3.0)).size(px(5.0)).rounded_full().bg(color)))
-                .when_some(urgent, |d, status| {
-                    d.child(
-                        div().flex().items_center().justify_center().gap_1()
-                            .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(status_color(status, &c)))
-                            .child(div().text_size(px(10.0)).line_height(px(10.0)).font_family(mono.clone()).text_color(c.muted).child(ws_agents.len().to_string())),
-                    )
-                });
-            let mut pill = div().w(px(44.0)).flex().flex_col().items_center().gap_0p5().py_1().rounded(px(10.0)).border_1()
-                .border_color(if expanded || active { c.edge } else { gpui_kit::transparent_black() })
-                .when(expanded || active, |d| d.bg(card_bg))
-                .child(badge);
-            if expanded && !ws_agents.is_empty() {
-                pill = pill.child(div().w(px(24.0)));
-                for p in ws_agents {
-                    let on = focused.as_deref() == Some(&p.id);
-                    pill = pill.child(tile_button(self, p, false, cx).when(on, |d| d.bg(c.active)));
-                }
-            }
-            body = body.child(pill);
-        }
-        let footer = self.render_sidebar_footer(true, review_count, &settings_tip, c, cx);
-        div().w(px(60.0)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel)
-            .child(top)
-            .child(div().id("sidebar-rail-list").flex_1().min_h_0().overflow_y_scroll().child(body))
-            .child(footer)
     }
 }
 

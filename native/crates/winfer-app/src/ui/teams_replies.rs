@@ -482,13 +482,13 @@ impl Root {
         }
     }
 
-    /// The Teams row under Home in the sidebar (`rail`: collapsed, only the logo), seen from every
+    /// The Teams row under Home in the sidebar seen from every
     /// view while a message is looked at or a reply waits. A click shows them on Home.
-    pub(super) fn render_teams_nav(&self, rail: bool, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_teams_nav(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (waiting, busy, words) = nav_words(&self.teams_items(None))?;
         let tip = SharedString::from(format!("Microsoft Teams: {words}"));
         let row = div()
-            .id(if rail { "rail-teams" } else { "nav-teams" })
+            .id("nav-teams")
             .relative()
             .flex()
             .items_center()
@@ -499,10 +499,6 @@ impl Root {
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| this.open_home_chat(window, cx)));
         let count = || div().min_w(px(16.0)).h(px(16.0)).px_1().flex().items_center().justify_center().rounded_full().bg(c.warning).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.app).child(waiting.to_string());
-        if rail {
-            let mark = if waiting > 0 { Some(count().into_any_element()) } else { busy.then(|| spinner(c.muted, 11.0, "rail-teams-busy").into_any_element()) };
-            return Some(row.size(px(36.0)).justify_center().child(logo(&TEAMS, 17.0)).children(mark.map(|m| div().absolute().top(px(1.0)).right(px(1.0)).child(m))).into_any_element());
-        }
         Some(
             row.gap(crate::theme::SP_5)
                 .px(crate::theme::SP_5)
