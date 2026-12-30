@@ -9,6 +9,8 @@ Tick what works; note anything that doesn't (what you did, what you expected, wh
 - [ ] App opens; window has the sidebar, a `home` workspace and the browser panel.
 - [ ] Sidebar folder button → "Add workspace" opens in winfer: browse or type a path, "Open as workspace" → a new workspace appears and is selected.
 - [ ] Its "Clone repository" tab (or a git URL pasted in the Folder tab): pick the folder to clone into, Clone → the repo's workspace opens. A bad URL's error shows in the dialog; closing the dialog while it clones still adds the workspace, with a toast.
+- [ ] ⌘B or the title bar's sidebar button: the sidebar slides out past the left edge as the content widens (180 ms), nothing stays behind; again brings it back with its width and scroll position. Toggling midway turns around without a jump. Hidden, the button has an amber dot while a thread needs you. Try it with a terminal and with the browser panel open.
+- [ ] A chat with more than 25 messages: the lines at its left edge show 25 at a time and scroll with the wheel (the chat stays put); scrolling the chat keeps the current line in sight. In a narrow pane the text keeps clear of the lines.
 - [ ] Right-click a workspace → Open, New <default agent> here, Reveal, Copy path, Remove workspace… (asks first).
 - [ ] Right-click an agent in the sidebar → Focus, Zoom, Show in overview, Approve (when waiting), Interrupt, Restart agent, Change model…, Show changes / Open its review / Merge…, Reveal, Copy path/branch, Discard worktree…, Close; each works.
 - [ ] Right-click a worktree in the sidebar → Open <any installed agent> here / Open a shell here, Reveal, Copy path/branch, Remove worktree….

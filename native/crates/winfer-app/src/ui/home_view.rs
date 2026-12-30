@@ -2,7 +2,7 @@
 //! what needs the user, the tasks, the reviews, every machine's workspaces and usage left.
 //! The rail is built from app state; no model is involved.
 
-use crate::theme::{ICON, ICON_SM, R_MD, SP_4, T_MD, T_SM, T_XS};
+use crate::theme::{ICON, ICON_SM, SP_4, T_MD, T_SM, T_XS};
 use crate::ui::code_view::spinner;
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Shown, Stage, TaskMode};
@@ -984,7 +984,7 @@ impl Root {
     }
 
     /// Switches to Home's main orchestrator chat (clearing any open focused thread).
-    /// Shared by the sidebar Home row, collapsed icon rail Home button, and Home `Chat | Overview` switch.
+    /// Shared by the sidebar Home row and Home `Chat | Overview` switch.
     pub(super) fn open_home_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.home_back(cx);
         self.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
@@ -1319,38 +1319,6 @@ impl Root {
     /// A task card (or a link to it) was clicked: its chat opens inside Home.
     fn open_task_card(&mut self, t: &HomeTask, _window: &mut Window, cx: &mut Context<Self>) {
         self.home_drill(&t.id, None, cx);
-    }
-
-    /// Home's entry in the sidebar.
-    pub(super) fn render_home_nav(&mut self, rail: bool, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
-        let on = self.state.read(cx).view() == View::Home;
-        let waiting = self.home.tasks.iter().filter(|t| t.stage == Stage::NeedsYou).count();
-        let busy = self.orchestrator_step(cx).is_some();
-        let keys = super::commands::keys_for(&Command::View(ViewTarget::Set(View::Home)), self.state.read(cx));
-        let tip = keys.map_or("Home: your orchestrator for every workspace".to_string(), |k| format!("Home: your orchestrator for every workspace ({k})"));
-        let base = div()
-            .id(if rail { "rail-home" } else { "nav-home" })
-            .relative()
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .rounded(R_MD)
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(|this, _, window, cx| this.open_home_chat(window, cx)))
-            .when(on, |d| d.bg(c.active).text_color(c.fg))
-            .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)));
-        let dot = (busy || waiting > 0).then(|| div().size(px(6.0)).rounded_full().bg(if waiting > 0 { c.warning } else { c.success }));
-        if rail {
-            return base.size(px(36.0)).justify_center().child(Icon::new(IconName::LayoutDashboard).size(px(15.0))).children(dot.map(|d| d.absolute().top(px(5.0)).right(px(5.0))));
-        }
-        base.gap_2()
-            .h(px(32.0))
-            .px_2p5()
-            .text_size(T_MD)
-            .font_weight(FontWeight::MEDIUM)
-            .child(Icon::new(IconName::LayoutDashboard).size(px(14.0)))
-            .child(div().flex_1().child("Home"))
-            .children(dot)
     }
 
     /// Development aid (`WINFER_NATIVE_HOME_DEMO=1`, with `WINFER_NATIVE_CODE_DEMO=home`): Home with

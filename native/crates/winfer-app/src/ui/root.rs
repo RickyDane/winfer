@@ -86,6 +86,8 @@ mod title_swap;
 pub(super) mod model_badge;
 #[path = "sidebar.rs"]
 mod sidebar;
+#[path = "sidebar_slide.rs"]
+mod sidebar_slide;
 #[path = "thread_groups.rs"]
 mod thread_groups;
 #[path = "pane_header.rs"]
@@ -2258,7 +2260,7 @@ impl Root {
             )
     }
 
-    fn render_title_bar(&mut self, live_count: usize, c: &Colors, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&mut self, live_count: usize, needs_you: usize, c: &Colors, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::theme::{H_TITLEBAR, ICON, ICON_SM, R_MD, R_SM, SP_1, SP_3, SP_5, SP_7};
         // Room for macOS's traffic lights; elsewhere the window controls sit at the right edge.
         let mac = cfg!(target_os = "macos");
@@ -2271,6 +2273,17 @@ impl Root {
         let name: SharedString = workspace_tab::tab_label(s).into();
         let no_workspace = workspace_tab::workspace_tab_entries(s).is_empty();
         let view = s.view();
+        let sidebar_open = s.sidebar_open;
+        let sidebar_tip = {
+            let tip = if sidebar_open { "Hide sidebar" } else { "Show sidebar" };
+            let tip = commands::keys_for(&Command::ToggleSidebar, s).map_or(tip.to_string(), |k| format!("{tip} ({k})"));
+            match needs_you {
+                0 => tip,
+                _ if sidebar_open => tip,
+                1 => format!("{tip} · 1 thread needs you"),
+                n => format!("{tip} · {n} threads need you"),
+            }
+        };
         let group_size = s.group_view().map(|g| g.members.len());
         let in_group = group_size.is_some();
         let live_on = self.voice_on();
@@ -2321,7 +2334,12 @@ impl Root {
                 div().flex_1().h_full().flex().items_center().pl(px(if mac { 68.0 } else { 0.0 }))
                     .child(
                         icon_btn("toggle-sidebar", IconName::PanelLeft)
-                            .tooltip(crate::ui::code_view::tip("Toggle sidebar"))
+                            .relative()
+                            .tooltip(crate::ui::code_view::tip(sidebar_tip))
+                            // With the sidebar hidden, this is where a waiting thread shows.
+                            .when(!sidebar_open && needs_you > 0, |d| {
+                                d.child(div().absolute().top(px(3.0)).right(px(3.0)).size(px(7.0)).rounded_full().bg(c.warning))
+                            })
                             .on_click(cx.listener(|this, _, window, cx| this.execute(Command::ToggleSidebar, window, cx))),
                     )
                     .child(drag()),
@@ -3301,19 +3319,26 @@ impl Render for Root {
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_released))
         });
         let measure = cx.entity();
-        // Full sidebar with its resize handle, or the collapsed icon rail.
-        let sidebar = if sidebar_open {
-            div().flex().h_full().child(self.render_sidebar(&threads, &c, window, cx)).child(
-                div().id("sidebar-resize").w(px(8.0)).flex_shrink_0().cursor(CursorStyle::ResizeLeftRight)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        gpui_kit::base::GlobalState::suppress_text_selection(cx);
-                        this.drag = Some(Drag::Sidebar);
-                        cx.notify();
-                    })),
-            ).into_any_element()
-        } else {
-            div().flex().h_full().child(self.render_sidebar_rail(&c, cx)).child(div().w(px(8.0)).flex_shrink_0()).into_any_element()
-        };
+        // The sidebar with its resize handle. Toggled, it slides past the window's left edge while the
+        // space it takes goes with it; hidden, nothing of it is drawn.
+        let hydrated = self.state.read(cx).hydrated;
+        let (shown, sliding) = self.sidebar.slide.step(sidebar_open, hydrated, std::time::Instant::now());
+        if sliding {
+            window.request_animation_frame();
+        }
+        let sidebar = (sliding || sidebar_open).then(|| {
+            let width = self.state.read(cx).sidebar_width as f32 + 8.0;
+            div().relative().h_full().w(px((width * shown).round())).flex_shrink_0().child(
+                div().absolute().top_0().right_0().h_full().flex().child(self.render_sidebar(&threads, &c, window, cx)).child(
+                    div().id("sidebar-resize").w(px(8.0)).flex_shrink_0().cursor(CursorStyle::ResizeLeftRight)
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            gpui_kit::base::GlobalState::suppress_text_selection(cx);
+                            this.drag = Some(Drag::Sidebar);
+                            cx.notify();
+                        })),
+                ),
+            )
+        });
         div()
             .relative()
             .size_full()
@@ -3354,7 +3379,7 @@ impl Render for Root {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidePanel, window, cx| this.execute(Command::ToggleBrowser, window, cx)))
-            .child(self.render_title_bar(live_count, &c, window, cx))
+            .child(self.render_title_bar(live_count, threads.needs_you_count(), &c, window, cx))
             .child(
                 div()
                     .track_focus(&self.workspace_focus)
@@ -3363,7 +3388,7 @@ impl Render for Root {
                     .flex()
                     .px_2()
                     .pb_2()
-                    .child(sidebar)
+                    .children(sidebar)
                     .child(
                         div().flex_1().min_w_0().when(side_open, |d| d.min_w(px(MIN_PANE_COLUMN))).min_h_0().flex().flex_col().children(agent_bar).child(div().flex_1().min_w_0().min_h_0().flex().flex_col()
                             .when(carded, |d| d.p(px(7.0)).rounded(theme::R_LG).bg(c.panel).border_1().border_color(c.edge))

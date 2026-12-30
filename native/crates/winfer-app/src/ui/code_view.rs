@@ -111,6 +111,41 @@ struct Dictating {
     _wake: crate::wake::Pause,
 }
 
+/// The most lines the step rail shows at once; it scrolls to the others.
+const STEPS_SHOWN: usize = 25;
+/// The height of a line's click area on the step rail.
+const STEP_H: f32 = 14.0;
+/// Space above and below the step rail's lines, inside its hover background.
+const STEP_RAIL_PAD: f32 = 6.0;
+
+/// The height of the step rail's lines in a transcript this tall.
+fn step_rail_height(count: usize, transcript: f32) -> f32 {
+    let room = (transcript - 48.0 - 2.0 * STEP_RAIL_PAD).max(STEP_H);
+    (count.min(STEPS_SHOWN) as f32 * STEP_H).min(room)
+}
+
+/// Where the step rail scrolls to so line `n` shows, with two more lines around it: no further
+/// than needed from `top`.
+fn step_rail_top(n: usize, count: usize, height: f32, top: f32) -> f32 {
+    let margin = (2.0 * STEP_H).min((height - STEP_H).max(0.0) / 2.0);
+    let (start, end) = (n as f32 * STEP_H - margin, (n + 1) as f32 * STEP_H + margin);
+    let top = if start < top { start } else { top.max(end - height) };
+    top.clamp(0.0, (count as f32 * STEP_H - height).max(0.0))
+}
+
+/// The opacity of the step rail's line `n`: dimmer in the last two lines before an end that has more.
+fn step_fade(n: usize, top: f32, height: f32, hidden: f32) -> f32 {
+    let mid = (n as f32 + 0.5) * STEP_H - top;
+    let edge = |distance: f32| (distance / (2.5 * STEP_H)).clamp(0.2, 1.0);
+    let above = if top > 0.5 { edge(mid) } else { 1.0 };
+    let below = if top < hidden - 0.5 { edge(height - mid) } else { 1.0 };
+    above.min(below)
+}
+
+/// The padding beside the transcript's rows, and with the step rail, whose lines end 22 px in.
+const ROW_PAD: f32 = 16.0;
+const ROW_PAD_STEPS: f32 = 28.0;
+
 /// A user message on the step rail.
 #[derive(Clone)]
 struct Step {
@@ -206,6 +241,11 @@ pub struct CodeView {
     /// A clicked step stays current, even where it can't reach the top (near the end), until the
     /// reader scrolls.
     step_pin: Option<String>,
+    /// The step rail's scroll position, and the step it last scrolled to.
+    step_scroll: ScrollHandle,
+    step_followed: Option<String>,
+    /// The padding beside the transcript's rows as last drawn (`row_pad`).
+    row_pad: f32,
     /// The parsed markdown of the messages shown (`code_md`), kept while their rows are in the list.
     md: super::code_md::MdStates,
     /// The composer hint set by `set_placeholder` (None: the default one).
@@ -1194,7 +1234,7 @@ impl CodeView {
         list.set_follow_mode(FollowMode::Tail);
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, swarm_folds: HashSet::new(), swarm_dismissed: None, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, tail: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None, steps: Vec::new(), step_jump: None, step_pin: None, md: Default::default() }
+        Self { step_scroll: ScrollHandle::new(), step_followed: None, row_pad: ROW_PAD, dictation: None, voice: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, swarm_folds: HashSet::new(), swarm_dismissed: None, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, tail: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None, steps: Vec::new(), step_jump: None, step_pin: None, md: Default::default() }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -1644,10 +1684,32 @@ impl CodeView {
         cx.notify();
     }
 
+    /// Scrolls the step rail so the current step is in sight, when another one became current: in
+    /// between, the reader can scroll the rail freely.
+    fn follow_step(&mut self, active: Option<usize>) {
+        let height = self.list.viewport_bounds().size.height / px(1.0);
+        let key = active.and_then(|n| self.steps.get(n)).map(|s| s.key.clone());
+        if key == self.step_followed || height <= 0.0 {
+            return;
+        }
+        self.step_followed = key;
+        if let Some(n) = active {
+            let top = -self.step_scroll.offset().y / px(1.0);
+            let top = step_rail_top(n, self.steps.len(), step_rail_height(self.steps.len(), height), top);
+            self.step_scroll.set_offset(point(px(0.0), px(-top)));
+        }
+    }
+
     /// The step rail on the transcript's left edge: a short line per user message, the current one
     /// longer and brighter; a click jumps to the start of that message, hovering shows its text.
-    fn render_steps(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    /// It shows up to [`STEPS_SHOWN`] lines and scrolls to the others.
+    fn render_steps(&mut self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let active = self.active_step();
+        self.follow_step(active);
+        let count = self.steps.len();
+        let height = step_rail_height(count, self.list.viewport_bounds().size.height / px(1.0));
+        let hidden = (count as f32 * STEP_H - height).max(0.0);
+        let top = (-self.step_scroll.offset().y / px(1.0)).clamp(0.0, hidden);
         let ticks = self.steps.iter().enumerate().map(|(n, s)| {
             let on = active == Some(n);
             let key = s.key.clone();
@@ -1655,13 +1717,12 @@ impl CodeView {
             div()
                 .id(("cw-step", n))
                 .group(group.clone())
-                .w(px(22.0))
-                .h(px(10.0))
-                .min_h(px(3.0))
-                .flex_shrink(1.0)
+                .w_full()
+                .h(px(STEP_H))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .pl(px(4.0))
+                .pl(px(8.0))
                 .cursor_pointer()
                 .tooltip(tip(s.label.clone()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1672,6 +1733,8 @@ impl CodeView {
                         .rounded(px(1.0))
                         .w(px(if on { 10.0 } else { 6.0 }))
                         .bg(if on { c.fg } else { alpha(c.subtle, 0.55) })
+                        // Lines fade out toward an end with more behind it.
+                        .opacity(if on { 1.0 } else { step_fade(n, top, height, hidden) })
                         .when(!on, |d| d.group_hover(group, move |d| d.w(px(9.0)).bg(c.muted))),
                 )
         });
@@ -1679,11 +1742,25 @@ impl CodeView {
             .absolute()
             .top(px(24.0))
             .bottom(px(24.0))
-            .left_0()
+            .left(px(4.0))
             .flex()
             .flex_col()
             .justify_center()
-            .child(div().flex().flex_col().max_h_full().py_1().children(ticks))
+            .child(
+                div().w(px(30.0)).flex_shrink_0().py(px(STEP_RAIL_PAD)).rounded(R_MD).hover(move |d| d.bg(c.hover)).child(
+                    div()
+                        .id("cw-steps")
+                        .debug_selector(|| "cw-steps".into())
+                        .h(px(height))
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.step_scroll)
+                        // The wheel scrolls the lines here, not the transcript behind them.
+                        .when(hidden > 0.0, |d| d.occlude())
+                        .children(ticks),
+                ),
+            )
             .into_any_element()
     }
 
@@ -4595,6 +4672,16 @@ impl Render for CodeView {
                 None => self.step_pin = None,
             }
         }
+        // Beside the step rail the text keeps clear of its lines. Only a pane too narrow for the column's
+        // own margins gets narrower rows, which are measured again.
+        let row_pad = if self.steps.len() > 1 { ROW_PAD_STEPS } else { ROW_PAD };
+        if row_pad != self.row_pad {
+            let pane = self.pane_size.width / px(1.0);
+            if view_width.content_width(pane, 2.0 * row_pad) != view_width.content_width(pane, 2.0 * self.row_pad) {
+                self.list.remeasure();
+            }
+            self.row_pad = row_pad;
+        }
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
         let remote = self.app.read(cx).pane(&pane_id).and_then(|p| p.remote.as_ref()).map(|r| r.peer.clone());
         // The machines a user message mentions (only looked up when some message has an `@`).
@@ -4603,7 +4690,7 @@ impl Render for CodeView {
         } else {
             Vec::new()
         };
-        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 32.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()), md: Some(self.md.clone()), machines: Rc::new(machines) };
+        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 2.0 * row_pad), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()), md: Some(self.md.clone()), machines: Rc::new(machines) };
         self.sync_markdown(&items, &env, cx);
         if let Some(peer) = env.remote.clone() {
             self.request_remote_media(&items, &peer, env.cwd.clone().as_deref(), cx);
@@ -4657,7 +4744,7 @@ impl Render for CodeView {
                         .into_any_element(),
                     row => render_row(&list_env, items, row, ix == 0 && lm == 0),
                 };
-                div().w_full().flex().justify_center().px_4().debug_selector(move || format!("cw-row-{ix}")).child(div().w_full().when_some(max_w, |d, m| d.max_w(px(m))).pt(px(if ix == 0 && lm == 0 { 16.0 } else { 0.0 })).pb(px(if ix + lm + 1 == count { 12.0 } else { 0.0 })).child(inner)).into_any_element()
+                div().w_full().flex().justify_center().px(px(row_pad)).debug_selector(move || format!("cw-row-{ix}")).child(div().w_full().when_some(max_w, |d, m| d.max_w(px(m))).pt(px(if ix == 0 && lm == 0 { 16.0 } else { 0.0 })).pb(px(if ix + lm + 1 == count { 12.0 } else { 0.0 })).child(inner)).into_any_element()
             }).size_full().into_any_element()
         };
         let jump = away.then(|| {
@@ -7167,6 +7254,61 @@ mod tests {
         let top = vcx.read(|cx| view.read(cx).list.logical_scroll_top());
         assert_eq!(top.item_ix, prompt_ix - 1, "the earlier message fills the viewport, not what's above it: {top:?}");
         assert!(top.offset_in_item > px(1000.0), "near the end of the earlier message, not its start: {top:?}");
+    }
+
+    #[test]
+    fn the_step_rail_shows_25_lines_and_keeps_the_current_one_in_sight() {
+        use super::{STEP_H, step_fade, step_rail_height, step_rail_top};
+        assert_eq!(step_rail_height(8, 900.0), 8.0 * STEP_H);
+        assert_eq!(step_rail_height(90, 900.0), 25.0 * STEP_H);
+        assert_eq!(step_rail_height(90, 260.0), 200.0, "a short pane shows fewer");
+        let h = step_rail_height(90, 900.0);
+        assert_eq!(step_rail_top(0, 90, h, 300.0), 0.0);
+        assert_eq!(step_rail_top(89, 90, h, 0.0), 65.0 * STEP_H, "the last line ends the rail");
+        assert_eq!(step_rail_top(40, 90, h, 30.0 * STEP_H), 30.0 * STEP_H, "a line in sight doesn't move the rail");
+        assert_eq!(step_rail_top(40, 90, h, 0.0), 18.0 * STEP_H, "two more lines show below it");
+        assert_eq!(step_rail_top(5, 8, step_rail_height(8, 900.0), 0.0), 0.0);
+        assert_eq!(step_fade(0, 0.0, h, 65.0 * STEP_H), 1.0, "nothing above the first line");
+        assert!(step_fade(24, 0.0, h, 65.0 * STEP_H) < 0.5, "more below");
+    }
+
+    /// The wheel over a long rail scrolls its lines, not the transcript.
+    #[gpui_kit::test]
+    fn a_long_step_rail_scrolls_by_itself(cx: &mut gpui_kit::TestAppContext) {
+        use super::{CodeView, STEP_H};
+        use crate::code::session::CodeModel;
+        use crate::code::state::Item;
+        use crate::model::AppState;
+        use gpui_kit::{AppContext, ScrollDelta, ScrollEvent, point, px, size};
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let m = cx.new(|_| {
+                let mut m = CodeModel::for_test(app.clone());
+                m.state.items = (0..90).map(|n| Item::User { key: format!("u{n}"), text: format!("question {n}"), at: n + 1, images: vec![] }).collect();
+                m
+            });
+            CodeView::new(m, app, window, cx)
+        });
+        vcx.simulate_resize(size(px(900.0), px(800.0)));
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..4 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        draw(vcx);
+        let rail = vcx.debug_bounds("cw-steps").expect("the step rail");
+        assert_eq!(rail.size.height, px(25.0 * STEP_H));
+        let at = |vcx: &mut gpui_kit::VisualTestContext| vcx.read(|cx| (view.read(cx).step_scroll.offset().y, view.read(cx).list.logical_scroll_top().item_ix));
+        let (end, chat) = at(vcx);
+        assert_eq!(end, px(-65.0 * STEP_H), "at the chat's end the rail shows its last lines");
+        vcx.simulate_event(ScrollEvent { position: rail.center(), delta: ScrollDelta::Pixels(point(px(0.0), px(140.0))), ..Default::default() });
+        draw(vcx);
+        assert_eq!(at(vcx), (end + px(140.0), chat), "the rail moved and stays there, the chat didn't");
     }
 
     /// A message's parsed markdown follows its item: streamed text extends it, and it's let go once
