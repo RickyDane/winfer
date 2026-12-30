@@ -470,6 +470,11 @@ async fn websocket(
                         let sent = rewritten.as_deref().unwrap_or(text);
                         let target = c.tracker.command(sent);
                         let downloads = c.scope.as_ref().and_then(|s| download_behavior(sent, &s.context));
+                        // Not an action on the tab (`acts`): libraries do it as they set one up.
+                        let sized = page_size(sent).and_then(|size| Some((c.tracker.tab_for_session(&session_of(sent).unwrap_or_default())?, size)));
+                        if let Some((target, size)) = &sized {
+                            if size.is_some() { c.resized.insert(target.clone()) } else { c.resized.remove(target) };
+                        }
                         drop(c);
                         if let Some(dir) = downloads {
                             set_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -483,12 +488,9 @@ async fn websocket(
                             if let Some(pointer) = Pointer::of(sent) {
                                 on_activity(Activity::Pointer(&target, pointer));
                             }
-                            if let Some(size) = page_size(sent) {
-                                let mut c = conn.lock().unwrap();
-                                if size.is_some() { c.resized.insert(target.clone()) } else { c.resized.remove(&target) };
-                                drop(c);
-                                on_activity(Activity::Resized(&target, size));
-                            }
+                        }
+                        if let Some((target, size)) = sized {
+                            on_activity(Activity::Resized(&target, size));
                         }
                         rewritten.map_or(msg, Message::text)
                     }
@@ -1449,6 +1451,13 @@ const tool = async (name, args) => {
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), format!("{:?}", Activity::Acted(&target, None)));
             let pointer = Pointer { x: 5.0, y: 5.0, kind: "mouseMoved".into(), ..Default::default() };
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), format!("{:?}", Activity::Pointer(&target, pointer)));
+            for (method, params, size) in [
+                ("Emulation.setDeviceMetricsOverride", serde_json::json!({ "width": 700, "height": 500, "deviceScaleFactor": 1, "mobile": false }), Some((700, 500))),
+                ("Emulation.clearDeviceMetricsOverride", serde_json::json!({}), None),
+            ] {
+                agent.call(method, params, Some(&session)).await.unwrap();
+                assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), format!("{:?}", Activity::Resized(&target, size)));
+            }
         });
     }
 

@@ -10,8 +10,8 @@
 //!
 //! A server streams its tabs as the panel does, at the size the desktop asks for. A desktop has
 //! someone in front of it, whose panel has the workspace's one screencast: there the tab is
-//! mirrored instead ([`Mirror`]), from pictures of it, at the size it has in that panel if it
-//! shows there.
+//! mirrored instead ([`Mirror`]), from pictures of it. It has the size that was asked for last
+//! (`browser::browser_watched`), and those who watch it and asked for another are told.
 
 use crate::{backend, connect, input_queue};
 use parking_lot::Mutex;
@@ -22,7 +22,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::Manager;
-use winfer_backend::browser::{self, BrowserManager, TabPictures};
+use winfer_backend::browser::{self, BrowserManager, TabPictures, Who};
 use winfer_connect::pairing::Kind;
 
 /// This machine's workspaces that paired desktops may see, as (id, name).
@@ -247,13 +247,15 @@ struct Mirror {
     max_width: u32,
     /// 0: as many as the link carries.
     max_fps: u32,
-    /// The size the desktop shows the page at, since when, and whether the page was given it
-    /// (not while this machine's own panel shows it, at its size).
-    asked: (u32, u32),
+    /// The size the desktop asked for, and when.
+    asked: Value,
     asked_at: Instant,
-    given: bool,
     /// The page's size the desktop was told, for it isn't the one it asked for.
     told: Option<(u32, u32)>,
+    /// What it was told lately: it answers each with a `resize` to that size.
+    told_before: Vec<((u32, u32), Instant)>,
+    /// The size the page had instead of the one it was given, and was given again.
+    corrected: Option<(u32, u32)>,
     /// When the picture went out that the desktop hasn't drawn yet.
     sent: Option<Instant>,
     /// The desktop drew the picture, or did something on the page.
@@ -269,14 +271,68 @@ const IDLE: (Duration, Duration) = (Duration::from_millis(30), Duration::from_mi
 
 /// How long a page may take to have the size it was given.
 const SIZED_BY: Duration = Duration::from_millis(400);
+/// How long an answer to a size that was told may take.
+const ANSWERED_BY: Duration = Duration::from_secs(3);
+
+/// What a page's size means for a desktop that watches it.
+#[derive(Debug, PartialEq)]
+enum News {
+    Nothing,
+    /// It lost the size this desktop gave it.
+    Correct,
+    /// It has one this desktop didn't ask for.
+    Tell,
+    /// It has the one this desktop asked for again.
+    Back,
+}
+
+fn near(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0.abs_diff(b.0) <= 1 && a.1.abs_diff(b.1) <= 1
+}
 
 impl Mirror {
-    /// Whether the desktop has to hear that the page is `size`.
-    fn must_tell(&self, size: (u32, u32)) -> bool {
-        let near = |a: u32, b: u32| a.abs_diff(b) <= 1;
-        let as_asked = near(size.0, self.asked.0) && near(size.1, self.asked.1);
-        !as_asked && self.told != Some(size) && (!self.given || self.asked_at.elapsed() > SIZED_BY)
+    /// What to do about the page being `size`; `given`: this desktop asked last.
+    fn news(&self, size: (u32, u32), given: bool) -> News {
+        if near(size, size_of(&self.asked)) {
+            return if self.told.is_some() { News::Back } else { News::Nothing };
+        }
+        if self.told == Some(size) || (given && self.asked_at.elapsed() <= SIZED_BY) {
+            return News::Nothing;
+        }
+        if given && self.corrected != Some(size) { News::Correct } else { News::Tell }
     }
+
+    fn tell(&mut self, size: Option<(u32, u32)>) {
+        self.told_before.retain(|(_, at)| at.elapsed() < ANSWERED_BY);
+        if let Some(old) = std::mem::replace(&mut self.told, size) {
+            self.told_before.push((old, Instant::now()));
+        }
+    }
+
+    /// Whether a `resize` to `viewport` only follows what the desktop was told, or repeats what it
+    /// asked for: it's nobody's wish then, and mustn't take the size from who has it (two desktops
+    /// would go on taking it from each other).
+    fn follows(&self, viewport: &Value) -> bool {
+        let size = size_of(viewport);
+        self.told.is_some_and(|t| near(t, size))
+            || self.told_before.iter().any(|(t, at)| at.elapsed() < ANSWERED_BY && near(*t, size) && !near(*t, size_of(&self.asked)))
+            || (self.told.is_none() && *viewport == self.asked)
+    }
+
+    fn ask(&mut self, viewport: &Value) {
+        self.asked = viewport.clone();
+        self.asked_at = Instant::now();
+        self.corrected = None;
+        self.tell(None);
+    }
+}
+
+/// Tells `client` the size of a tab, or (None) that it's as it asked. `held`: another machine has
+/// it that way, so it's not to be kept.
+fn tell_size(client: &str, workspace: &str, tab: &str, size: Option<(u32, u32)>, held: bool) {
+    let (width, height) = size.unwrap_or_default();
+    let payload = json!({"workspaceId": workspace, "targetId": tab, "width": width, "height": height, "held": held});
+    connect::send(client, json!({"t": "browser.event", "event": "browser://viewport", "payload": payload}));
 }
 
 fn size_of(viewport: &Value) -> (u32, u32) {
@@ -300,7 +356,13 @@ fn mirror(attach: String, m: Mirror) {
 fn unmirror(attach: &str) -> bool {
     let Some(m) = MIRRORS.lock().as_mut().and_then(|m| m.remove(attach)) else { return false };
     m.wake.notify_one();
+    unwatch(m.workspace, m.tab, attach.to_string());
     true
+}
+
+/// The desktop that watched `tab` under `attach` doesn't any more.
+fn unwatch(workspace: String, tab: String, attach: String) {
+    tauri::async_runtime::spawn(async move { browser::browser_unwatched(&backend::app().state::<BrowserManager>(), &workspace, &tab, &attach).await });
 }
 
 /// The desktop drew a mirror's picture (false: `attach` is no mirror).
@@ -364,19 +426,28 @@ async fn send_pictures(attach: &str, manager: &BrowserManager, pictures: &mut Ta
             }
         };
         let size = (w.round() as u32, h.round() as u32);
-        let tell = {
+        let holder = browser::browser_size_holder(manager, &ws, &tab);
+        let news = {
             let mut mirrors = MIRRORS.lock();
             let Some(m) = mirrors.as_mut().and_then(|m| m.get_mut(attach)) else { return };
             // Asked for another size meanwhile: this one says nothing.
-            let tell = m.asked_at == asked_at && m.must_tell(size);
-            if tell {
-                m.told = Some(size);
+            let news = if m.asked_at == asked_at { m.news(size, holder == Some(Who::Watcher(attach.to_string()))) } else { News::Nothing };
+            match news {
+                News::Nothing => {}
+                News::Correct => (m.corrected, m.asked_at) = (Some(size), Instant::now()),
+                News::Tell => m.tell(Some(size)),
+                News::Back => m.tell(None),
             }
-            tell
+            news
         };
-        if tell {
-            let payload = json!({"workspaceId": ws, "targetId": tab, "width": size.0, "height": size.1});
-            connect::send(&client, json!({"t": "browser.event", "event": "browser://viewport", "payload": payload}));
+        match news {
+            News::Nothing => {}
+            News::Correct => {
+                let _ = browser::browser_size_again(manager, &ws, &tab).await;
+                continue;
+            }
+            News::Tell => tell_size(&client, &ws, &tab, Some(size), matches!(holder, Some(Who::Host)) || matches!(&holder, Some(Who::Watcher(id)) if id != attach)),
+            News::Back => tell_size(&client, &ws, &tab, None, false),
         }
         let mut hasher = DefaultHasher::new();
         shot.hash(&mut hasher);
@@ -577,21 +648,22 @@ async fn call(host: &Host, client: &str, msg: &Value) -> Result<Value, String> {
                 let (quality, fps) = parse_stream_request(msg);
                 ADAPT.lock().get_or_insert_with(HashMap::new).insert(attach.clone(), init_adapt(peer_relay_rtt(client), quality).1);
                 ATTACHED.lock().get_or_insert_with(HashMap::new).insert(attach.clone(), (client.to_string(), ws.clone()));
-                let viewport = serde_json::from_value(msg["viewport"].clone()).map_err(|e| e.to_string())?;
-                let given = browser::browser_watched(app, &manager(), &ws, &tab, viewport).await;
-                let mut attached = ATTACHED.lock();
-                let given = match given {
-                    Ok(given) => given,
-                    Err(e) => {
-                        if let Some(a) = attached.as_mut() {
-                            a.remove(&attach);
-                        }
-                        return Err(e.to_string());
-                    }
+                let watched = match serde_json::from_value(msg["viewport"].clone()) {
+                    Ok(viewport) => browser::browser_watched(app, &manager(), &ws, &tab, &attach, viewport).await,
+                    Err(e) => Err(e.to_string()),
                 };
+                let mut attached = ATTACHED.lock();
+                if let Err(e) = watched {
+                    if let Some(a) = attached.as_mut() {
+                        a.remove(&attach);
+                    }
+                    unwatch(ws, tab, attach);
+                    return Err(e);
+                }
                 // Detached, or the link went, while that took (the lock keeps one from slipping
                 // in before the mirror is there to end).
                 if !attached.as_ref().is_some_and(|a| a.contains_key(&attach)) {
+                    unwatch(ws, tab, attach);
                     return Ok(Value::Null);
                 }
                 mirror(attach, Mirror {
@@ -600,29 +672,46 @@ async fn call(host: &Host, client: &str, msg: &Value) -> Result<Value, String> {
                     tab,
                     max_width: picture_width(&msg["viewport"], peer_relay_rtt(client).is_some()),
                     max_fps: fps.unwrap_or(0),
-                    asked: size_of(&msg["viewport"]),
+                    asked: msg["viewport"].clone(),
                     asked_at: Instant::now(),
-                    given,
                     told: None,
+                    told_before: Vec::new(),
+                    corrected: None,
                     sent: None,
                     wake: Arc::default(),
                 });
                 return Ok(Value::Null);
             }
             "resize" => {
-                let viewport = serde_json::from_value(msg["viewport"].clone()).map_err(|e| e.to_string())?;
+                let viewport: browser::Viewport = serde_json::from_value(msg["viewport"].clone()).map_err(|e| e.to_string())?;
                 let relay = peer_relay_rtt(client).is_some();
-                // Before and after: a picture taken in between has neither size for sure.
-                let ask = |given: bool| {
-                    for m in MIRRORS.lock().iter_mut().flat_map(|m| m.values_mut()).filter(|m| m.client == client && m.workspace == ws && m.tab == tab) {
-                        m.max_width = picture_width(&msg["viewport"], relay);
-                        (m.asked, m.asked_at, m.given, m.told) = (size_of(&msg["viewport"]), Instant::now(), given, None);
-                        m.wake.notify_one();
+                let mut asking = Vec::new();
+                for (attach, m) in MIRRORS.lock().iter_mut().flatten().filter(|(_, m)| m.client == client && m.workspace == ws && m.tab == tab) {
+                    if m.follows(&msg["viewport"]) {
+                        // It got to know of a size it has replaced since.
+                        if m.told.is_none() && !near(size_of(&msg["viewport"]), size_of(&m.asked)) {
+                            tell_size(client, &ws, &tab, None, false);
+                        }
+                        continue;
                     }
-                };
-                ask(true);
-                let given = browser::browser_watched_size(app, &manager(), &ws, &tab, viewport).await.map_err(|e| e.to_string())?;
-                ask(given);
+                    m.max_width = picture_width(&msg["viewport"], relay);
+                    m.ask(&msg["viewport"]);
+                    asking.push(attach.clone());
+                }
+                for attach in asking {
+                    browser::browser_watched(app, &manager(), &ws, &tab, &attach, viewport.clone()).await?;
+                    let mut mirrors = MIRRORS.lock();
+                    match mirrors.as_mut().and_then(|m| m.get_mut(&attach)) {
+                        // From now on: a picture taken in between has neither size for sure.
+                        Some(m) if m.asked == msg["viewport"] => {
+                            m.asked_at = Instant::now();
+                            m.wake.notify_one();
+                        }
+                        Some(_) => {}
+                        // It left while that took.
+                        None => unwatch(ws.clone(), tab.clone(), attach),
+                    }
+                }
                 return Ok(Value::Null);
             }
             "stream" => {
@@ -767,34 +856,75 @@ mod tests {
         assert_eq!(of("browser://console", json!({"workspaceId": "w1"}), true), Audience::Watchers);
     }
 
-    #[test]
-    fn tells_a_page_size_the_desktop_did_not_ask_for() {
-        let mut m = Mirror {
+    fn viewport(width: u32, height: u32) -> Value {
+        json!({"width": width, "height": height, "deviceScaleFactor": 2.0, "mobile": false})
+    }
+
+    fn mirror_at(width: u32, height: u32) -> Mirror {
+        Mirror {
             client: String::new(),
             workspace: String::new(),
             tab: String::new(),
             max_width: 800,
             max_fps: 0,
-            asked: (600, 900),
+            asked: viewport(width, height),
             asked_at: Instant::now(),
-            given: false,
             told: None,
+            told_before: Vec::new(),
+            corrected: None,
             sent: None,
             wake: Arc::default(),
-        };
-        assert!(!m.must_tell((600, 901)));
-        // This machine's panel has the page: said at once, and once.
-        assert!(m.must_tell((800, 600)));
-        m.told = Some((800, 600));
-        assert!(!m.must_tell((800, 600)));
-        assert!(m.must_tell((820, 600)));
-        // Just given its size: an older one is on its way out.
-        (m.given, m.told) = (true, None);
-        assert!(!m.must_tell((800, 600)));
-        if let Some(earlier) = Instant::now().checked_sub(SIZED_BY * 2) {
-            m.asked_at = earlier;
-            assert!(m.must_tell((800, 600)));
         }
+    }
+
+    fn earlier(by: Duration) -> Instant {
+        Instant::now().checked_sub(by).expect("this machine runs for a while")
+    }
+
+    #[test]
+    fn tells_a_page_size_the_desktop_did_not_ask_for() {
+        let mut m = mirror_at(600, 900);
+        assert_eq!(m.news((600, 901), false), News::Nothing);
+        // Another machine has the page: said at once, and once.
+        assert_eq!(m.news((800, 600), false), News::Tell);
+        m.tell(Some((800, 600)));
+        assert_eq!(m.news((800, 600), false), News::Nothing);
+        assert_eq!(m.news((820, 600), false), News::Tell);
+        // That one left.
+        assert_eq!(m.news((600, 900), true), News::Back);
+        m.tell(None);
+        assert_eq!(m.news((600, 900), true), News::Nothing);
+    }
+
+    #[test]
+    fn a_page_that_loses_the_size_it_was_given_gets_it_again_once() {
+        let mut m = mirror_at(600, 900);
+        assert_eq!(m.news((800, 600), true), News::Nothing, "an older size is on its way out");
+        m.asked_at = earlier(SIZED_BY * 2);
+        assert_eq!(m.news((800, 600), true), News::Correct);
+        m.corrected = Some((800, 600));
+        assert_eq!(m.news((800, 600), true), News::Tell, "it won't have it");
+    }
+
+    #[test]
+    fn following_a_told_size_is_not_asking_for_it() {
+        let mut m = mirror_at(600, 900);
+        assert!(m.follows(&viewport(600, 900)), "asked for already");
+        assert!(!m.follows(&viewport(610, 900)));
+        m.tell(Some((800, 600)));
+        m.tell(Some((820, 600)));
+        // The other machine resizes on: answers to its last sizes come late.
+        assert!(m.follows(&viewport(820, 600)) && m.follows(&viewport(800, 600)));
+        // Its own size again, or a new one: it wants the page.
+        assert!(!m.follows(&viewport(600, 900)) && !m.follows(&viewport(610, 900)));
+        m.ask(&viewport(610, 900));
+        assert_eq!((m.told, m.corrected), (None, None));
+        assert!(m.follows(&viewport(820, 600)), "an answer that crossed its asking");
+        for (_, at) in &mut m.told_before {
+            *at = earlier(ANSWERED_BY * 2);
+        }
+        assert!(!m.follows(&viewport(820, 600)), "by now it's a wish");
+        assert!(!m.follows(&json!({"width": 610, "height": 900, "deviceScaleFactor": 1.0, "mobile": false})), "same size, another density");
     }
 
     #[test]

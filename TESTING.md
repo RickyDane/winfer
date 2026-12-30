@@ -210,13 +210,18 @@ Settings → Connect → Relay URL to `http://127.0.0.1:8799` on both. `WINFER_C
   machine" offers the same; a machine on an older winfer offers only the plain close.
 - [ ] Browser tabs of the other desktop: open a page in its browser panel; here right-click the machine (or its
   workspace) → "Show its browser" → the panel shows that tab with the machine's icon on its favicon ("‹machine› · ‹workspace›" on hover); Overview lists its tabs too.
-  Click, type, go back, open and close a tab. The other machine's own panel keeps showing the page, at its size, all
-  the while (narrow its window: the page here follows); with that panel closed the page fills this one (headless) or
-  keeps its size (native). An agent there resizing the page: both show the new size. Quit the other: its tabs leave.
+  Click, type, go back, open and close a tab. The page fills this panel and lays out again as you resize it; the other
+  machine's own panel shows it fitted meanwhile, and clicks and typing work there too, also with the page zoomed or that
+  window covered. Switch to another tab here, close the panel or quit: it has its own size (and zoom) there again at once.
+  Double-click a handle at the page's edge there: it has its size back, until you resize the panel here. An agent there
+  resizing the page: both show the new size, and its clicks land where they should. Quit the other: its tabs leave.
   With a remote tab in front, click a link in a chat or terminal of this machine: it opens here. Click one in a tile (or
   the PR number or dev server link) of a remote thread: it opens in that machine's browser, whichever tab was in front.
-  Watch the same tab from two more machines, one at a smaller window or on the relay: the page on the machine it runs on
-  doesn't flicker or change scale, and neither watching panel jumps between sizes.
+  Watch the same tab from two more machines, one at a smaller window or on the relay: the one that was resized last has
+  its size, the other shows the page fitted until you resize it; nothing flickers or jumps between sizes once you stop.
+  Quit the one that has it: the other's size comes back. With one of the machines on an older winfer it still works, but
+  a page on that one keeps its size.
+  `CHROME=…/chrome-headless-shell cargo test -p winfer-core --test browser_watched -- --ignored` checks whose size it has.
   Dev aid: `WINFER_NATIVE_CONNECT_BROWSER=1`, and `WINFER_NATIVE_LAYER=browser` on the other.
 - [ ] Unpair on one side: the other side drops the pairing too.
 - [ ] Encryption: `winferd`'s `control/status.json` says `"postQuantum": true` for a machine on this version, `false`

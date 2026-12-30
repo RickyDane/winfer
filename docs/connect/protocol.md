@@ -358,11 +358,23 @@ or the downloaded headless shell; run as root it gets `--no-sandbox`). Servers a
 before the next is sent, so the frame rate follows the link (LAN or relay).
 
 A server streams a tab's screencast at the size the desktop asks for. A desktop has its own panel, which has the
-workspace's one screencast: it sends pictures of the tab instead, taken in a DevTools session of their own so neither
-that panel nor an agent's page size changes. A headless tab that panel isn't showing gets the size asked for; any other
-keeps its own, which the watching desktop is told with `browser://viewport`. Pictures are made smaller (to the width
-the watching panel shows) by winfer, never by Chromium: its scaled screenshot gives the page another size and scale
-until it's taken, which a native view shows as flicker. A desktop tells only of the workspaces in
+workspace's one screencast: it sends pictures of the tab instead, taken in a DevTools session of their own so that
+taking one doesn't touch the page. Pictures are made smaller (to the width the watching panel shows) by winfer, never by
+Chromium: its scaled screenshot gives the page another size and scale until it's taken, which a native view shows as
+flicker and which puts clicks in the wrong place. They are as sharp as the screen of the machine the tab is on, at most.
+
+**Whose size a watched tab has** (`src-tauri/src/browser/watched.rs`): that of whoever asked last. Asking is an `attach`,
+a `resize`, or an agent sizing the page. When the one who has it leaves (`detach`, another tab, the link going down; an
+agent letting go), it goes to the one who asked before, and with the last watcher gone back to the machine's own panel.
+That panel shows a watched page fitted, from a stream (also where its pages are native views otherwise), and works as
+ever; its own resizing doesn't take the size, but sizing the page there does (dragging its edge handles or
+double-clicking them, zooming, the phone view), until a watcher asks again. A watcher whose size the page doesn't have is
+told with `browser://viewport`, with `held: true` when another machine has it (it asks again once its user resizes the
+panel; an agent's size it keeps), and with 0 × 0 when it has its own again. A `resize` to a size a desktop was just told
+isn't asking: older ones answer that way, and two watchers would go on taking the size from each other. A desktop sends
+a `resize` at most every 120 ms. A desktop on an older winfer keeps its own panel's size and tells that one.
+
+A desktop tells only of the workspaces in
 its sidebar, and never passes on tabs it shows of other machines. One on an older winfer doesn't answer.
 
 | t | from | fields |
