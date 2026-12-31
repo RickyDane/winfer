@@ -774,7 +774,7 @@ impl Root {
                 let memory = account.memory.map(|on| {
                     let id = account.id.clone();
                     div().id(SharedString::from(format!("memory-{}", account.id))).flex_shrink_0().flex().items_center().gap(SP_3).cursor_pointer()
-                        .tooltip(move |window, cx| Tooltip::new(if on { "Keeps notes from its sessions and reads them in later ones. Turning it off applies to new sessions; the notes stay." } else { "Neither keeps notes from its sessions nor reads earlier ones. Turning it on applies to new sessions." }).build(window, cx))
+                        .tooltip(|window, cx| Tooltip::new("The agent's own notes from its sessions, read again in later ones. Switching applies to new sessions; notes it has stay.").build(window, cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let id = id.clone();
                             this.account_call(move || backend_accounts::set_memory(&id, !on), cx);

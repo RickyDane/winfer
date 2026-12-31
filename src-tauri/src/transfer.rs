@@ -208,8 +208,12 @@ fn export(
             }
         }
         if let Some(file) = read_json(&data_dir.join("accounts.json")) {
-            // The list only: which accounts are out of usage is this machine's business.
-            add_file(&mut zip, "accounts.json", &serde_json::to_vec_pretty(&json!({ "accounts": file["accounts"] })).map_err(err)?)?;
+            // The list and the choices about it: which accounts are out of usage is this machine's business.
+            let mut kept = json!({ "accounts": file["accounts"] });
+            if file["memory"].is_object() {
+                kept["memory"] = file["memory"].clone();
+            }
+            add_file(&mut zip, "accounts.json", &serde_json::to_vec_pretty(&kept).map_err(err)?)?;
         }
         if let Some(url) = read_json(&data_dir.join("mobile.json")).and_then(|m| m["relayUrl"].as_str().map(String::from)) {
             add_file(&mut zip, "mobile.json", &serde_json::to_vec(&json!({ "relayUrl": url })).map_err(err)?)?;
@@ -501,7 +505,7 @@ mod tests {
         std::fs::create_dir_all(from.join("plugin-data/demo")).unwrap();
         std::fs::write(from.join("plugin-data/demo/vault.json"), r#"{"secrets":{"TOKEN":{"key":"TOKEN"}}}"#).unwrap();
         vault::values::set(&vault::service("demo"), "TOKEN", "s3cret").unwrap();
-        std::fs::write(from.join("accounts.json"), r#"{"accounts":[{"id":"claude:default","provider":"claude","label":"Default"}],"exhausted":{"claude:default":5}}"#).unwrap();
+        std::fs::write(from.join("accounts.json"), r#"{"accounts":[{"id":"claude:default","provider":"claude","label":"Default"}],"exhausted":{"claude:default":5},"memory":{"claude:default":false}}"#).unwrap();
 
         let old_home = "/Users/olduser";
         let dbs = |tmp: &Path| {
@@ -555,6 +559,7 @@ mod tests {
         assert!(to.join(LOCAL_STORAGE).exists());
         let accounts = read_json(&to.join("accounts.json")).unwrap();
         assert!(accounts.get("exhausted").is_none());
+        assert_eq!(accounts["memory"]["claude:default"], false);
         let conn = Connection::open(to.join("winfer.db")).unwrap();
         let root: String = conn.query_row("SELECT root_dir FROM workspaces", [], |r| r.get(0)).unwrap();
         assert_eq!(root, format!("{}/proj", home()));
