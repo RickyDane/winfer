@@ -1,5 +1,5 @@
 // What runs in the background (subagents, shells, watchers): the grouped list, each with its
-// output and Stop, the sheet around it and the bar above a thread's composer.
+// output and Stop, the sheet around it and the chip above a thread's composer.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DesktopClient } from "../client";
 import { haptic, useTick } from "../hooks";
@@ -20,11 +20,13 @@ const KINDS: [Kind, string, string][] = [
   ["watch", "Watchers", "watcher"],
 ];
 
+const ICONS = { agent: "agent", shell: "term", watch: "eye" } as const;
+
 /** "2 agents", "1 shell", … for the kinds that run. */
 function counts(items: BgItem[]) {
   return KINDS.flatMap(([kind, , word]) => {
     const n = items.filter((t) => kindOf(t) === kind).length;
-    return n ? [{ kind, text: `${n} ${word}${n === 1 ? "" : "s"}` }] : [];
+    return n ? [{ kind, n, text: `${n} ${word}${n === 1 ? "" : "s"}` }] : [];
   });
 }
 
@@ -201,21 +203,20 @@ export function BgSheet({ client, paneId, items, ready, onClose }: { client: Des
   );
 }
 
-/** Above a thread's composer: what runs, and the newest step. Opens the sheet. */
-export function BgBar({ items, onClick }: { items: BgItem[]; onClick: () => void }) {
-  const newest = items.filter((t) => t.detail).sort((a, b) => b.startedAt - a.startedAt)[0];
+/** On the line above a thread's composer: a dot and a count per kind, as the desktop's pane header has it. Opens the sheet. */
+export function BgChip({ items, onClick }: { items: BgItem[]; onClick: () => void }) {
+  const all = counts(items);
+  // Amber when only watchers run: they outlive the thread.
+  const warn = all.every((c) => c.kind === "watch");
   return (
-    <div className="bg-barw">
-      <button className="bg-bar" aria-label={`In the background: ${counts(items).map((c) => c.text).join(", ")}`} onClick={() => (haptic(5), onClick())}>
-        {counts(items).map((c) => (
-          <span key={c.kind} className="g">
-            <Live kind={c.kind} />
-            {c.text}
-          </span>
-        ))}
-        <span className="last">{newest?.detail}</span>
-        <I n="chev" s="s" />
-      </button>
-    </div>
+    <button className="bg-chip" aria-label={`In the background: ${all.map((c) => c.text).join(", ")}`} onClick={() => (haptic(5), onClick())}>
+      <span className={`bg-dot${warn ? " warn" : ""}`} />
+      {all.map((c) => (
+        <span key={c.kind} className="g">
+          <I n={ICONS[c.kind]} s="xs" />
+          {c.n}
+        </span>
+      ))}
+    </button>
   );
 }

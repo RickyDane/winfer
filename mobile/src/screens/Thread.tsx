@@ -25,7 +25,7 @@ import { useShowBgNotes } from "./bgNotes";
 import { Markdown } from "./Markdown";
 import { backendOf, effortLabel, modelBackends, modelsOn } from "../ui/models";
 import { hasPanel, paneWorkspace } from "./Overview";
-import { BgBar, BgSheet } from "./Background";
+import { BgChip, BgSheet } from "./Background";
 import { findTaskOrchestratorPane } from "./tasks";
 import { VizReport } from "./Viz";
 import { MediaRow } from "./Media";
@@ -1009,12 +1009,12 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
           </button>
         )}
       </div>
-      {statsLeft && !req && (
+      {((statsLeft && !req) || background.length > 0) && (
         <div className="stats">
-          <span>{statsLeft}</span>
+          <span className="st">{!req && statsLeft}</span>
+          {background.length > 0 && <BgChip items={background} onClick={() => openSheet("bg")} />}
         </div>
       )}
-      {background.length > 0 && <BgBar items={background} onClick={() => openSheet("bg")} />}
       {dock}
       {attach.inputs}
 
