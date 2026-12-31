@@ -1208,7 +1208,7 @@ impl Root {
         self.usage.snapshots.insert("codex".into(), Snapshot { provider: "codex".into(), windows: vec![window("session", "5-hour", 22.0, 3.0), window("week", "Weekly", 91.0, 30.0)], at: now, reset_credits: Some(2), resets: vec![reset("demo-1", 4.0), reset("demo-2", 21.0)] });
         self.usage.samples.insert(format!("claude:session:{}", (now + 2.5 * 3_600_000.0) as i64), vec![(now - 3_600_000.0, 50.0), (now, 78.0)]);
         // Three Claude Code accounts with their own readings.
-        let account = |id: &str, label: &str, email: Option<&str>| Account { id: id.into(), provider: "claude".into(), label: label.into(), enabled: true, signed_in: true, email: email.map(str::to_string), exhausted_until: None, dir: String::new() };
+        let account = |id: &str, label: &str, email: Option<&str>| Account { id: id.into(), provider: "claude".into(), label: label.into(), enabled: true, signed_in: true, email: email.map(str::to_string), exhausted_until: None, dir: String::new(), memory: None };
         self.usage.accounts = vec![account("a1", "Default", Some("dane@example.com")), account("a2", "Account 2", Some("work@example.org")), account("a3", "Account 3", None)];
         for (id, session, week) in [("a1", 100.0, 41.0), ("a2", 99.0, 12.0), ("a3", 35.0, 60.0)] {
             self.usage.snapshots.insert(usage_key(id), Snapshot { provider: "claude".into(), windows: vec![window("session", "5-hour", session, 6.3), window("week", "Weekly", week, 70.0)], at: now, reset_credits: None, resets: Vec::new() });            let snapshot = Snapshot { provider: "claude".into(), windows: vec![window("session", "5-hour", session, 6.3), window("week", "Weekly", week, 70.0)], at: now, reset_credits: None, resets: Vec::new() };
@@ -1254,7 +1254,7 @@ mod tests {
 
     #[test]
     fn pooled_averages_counted_accounts_resetting_with_the_first() {
-        let acc = |id: &str, enabled: bool| Account { id: id.into(), provider: "claude".into(), label: id.into(), enabled, signed_in: true, email: None, exhausted_until: None, dir: String::new() };
+        let acc = |id: &str, enabled: bool| Account { id: id.into(), provider: "claude".into(), label: id.into(), enabled, signed_in: true, email: None, exhausted_until: None, dir: String::new(), memory: None };
         let snap = |used: [f64; 2], resets: f64, at: f64| Snapshot { provider: "claude".into(), windows: vec![window("session", used[0], Some(resets)), window("week", used[1], None)], at, reset_credits: None, resets: Vec::new() };
         let snapshots: HashMap<String, Snapshot> = [
             ("claude".to_string(), snap([100.0, 0.0], 5000.0, 10.0)),
@@ -1307,8 +1307,8 @@ mod tests {
     #[test]
     fn accounts_in_order() {
         let list = vec![
-            Account { id: "claude:default".into(), provider: "claude".into(), label: "d".into(), enabled: true, signed_in: true, email: None, exhausted_until: Some(0.0), dir: String::new() },
-            Account { id: "claude:a2".into(), provider: "claude".into(), label: "b".into(), enabled: true, signed_in: true, email: None, exhausted_until: None, dir: String::new() },
+            Account { id: "claude:default".into(), provider: "claude".into(), label: "d".into(), enabled: true, signed_in: true, email: None, exhausted_until: Some(0.0), dir: String::new(), memory: None },
+            Account { id: "claude:a2".into(), provider: "claude".into(), label: "b".into(), enabled: true, signed_in: true, email: None, exhausted_until: None, dir: String::new(), memory: None },
         ];
         assert_eq!(start_account("claude", &list, 5.0).as_deref(), Some("claude:a2"));
         assert_eq!(usage_key("claude:default"), "claude");
@@ -1507,7 +1507,7 @@ mod tests {
         let mut store = UsageStore::default();
 
         // Unsigned-in provider with a poll error stays hidden from the title bar.
-        store.accounts.push(Account { id: "claude:default".into(), provider: "claude".into(), label: "Default".into(), enabled: true, signed_in: false, email: None, exhausted_until: None, dir: String::new() });
+        store.accounts.push(Account { id: "claude:default".into(), provider: "claude".into(), label: "Default".into(), enabled: true, signed_in: false, email: None, exhausted_until: None, dir: String::new(), memory: None });
         apply_poll_error(store.poll.entry("claude".into()).or_default(), UsageErrorKind::AuthExpired, "Claude sign-in unavailable or expired.".into(), None, false, now);
         assert_eq!(store.provider_meter_state("claude", now), None);
 

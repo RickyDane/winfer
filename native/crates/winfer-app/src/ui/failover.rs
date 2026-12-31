@@ -384,7 +384,7 @@ mod tests {
     const HOUR: f64 = 3_600_000.0;
 
     fn account(id: &str, exhausted_until: Option<f64>) -> Account {
-        Account { id: id.into(), provider: "claude".into(), label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until, dir: String::new() }
+        Account { id: id.into(), provider: "claude".into(), label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until, dir: String::new(), memory: None }
     }
 
     fn window(kind: &str, used: f64) -> UsageWindow {

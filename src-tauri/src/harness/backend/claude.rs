@@ -507,6 +507,7 @@ fn env(opts: &Opts) -> Vec<(String, String)> {
         env.push((key.into(), value.into()));
     }
     env.extend(opts.account_env());
+    env.extend(crate::accounts::memory_env("claude", opts.account.as_deref()));
     let (key, value) = crate::env::claude_entrypoint();
     env.retain(|(k, _)| k != key);
     env.push((key.into(), value));

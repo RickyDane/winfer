@@ -513,6 +513,7 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
             let mut cmd = CommandBuilder::new(&launcher.program);
             cmd.args(&launcher.args);
             cmd.args(crate::accounts::args_for(account));
+            cmd.args(crate::accounts::memory_args(&provider.id, account));
             // `--continue` takes the conversation the account itself had last, not one that moved here.
             if provider.id == "agy" && req.resume && crate::accounts::has_alternatives("agy") {
                 if let Some(id) = crate::harness::convert::agy_latest(&resolve_cwd(req.cwd.as_deref()).to_string_lossy()) {
@@ -550,6 +551,7 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
             if !req.plain {
                 agent_env.extend(token_savers(&provider.id, login_env()));
             }
+            agent_env.extend(crate::accounts::memory_env(&provider.id, account));
             // OpenCode 2 runs sessions in a shared background server that never sees this
             // process's environment (so our MCP servers and plugin); its own private server does.
             if opencode_v2 && !agent_env.is_empty() {

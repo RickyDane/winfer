@@ -57,6 +57,10 @@ struct File {
     /// files change (signed in again).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     signed_out: BTreeMap<String, i64>,
+    /// Account id → the agent's own memory, where the user chose otherwise than its settings say
+    /// ([`set_memory`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    memory: BTreeMap<String, bool>,
 }
 
 /// An account as the app shows it.
@@ -71,6 +75,8 @@ pub struct Entry {
     pub email: Option<String>,
     /// Out of usage until (unix ms; 0 = unknown), if so.
     pub exhausted_until: Option<i64>,
+    /// Whether the agent keeps a memory of its own on this account; None when it can't be switched.
+    pub memory: Option<bool>,
 }
 
 pub const PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
@@ -331,6 +337,128 @@ pub fn env_for(id: Option<&str>) -> Vec<(String, String)> {
 pub fn args_for(id: Option<&str>) -> Vec<String> {
     let Some(id) = id.filter(|id| !is_default(id) && provider_of(id) == "agy") else { return Vec::new() };
     dir(id).map(|d| vec![format!("--gemini_dir={}", d.to_string_lossy())]).unwrap_or_default()
+}
+
+// Memory -----------------------------------------------------------------------------------------
+//
+// What Claude Code (auto memory) and Codex (memories) note down by themselves and read again in later
+// sessions. Their settings files are shared by all accounts, so one account's choice is given to the
+// agent as it starts, and only where it differs from those files. Antigravity only has a memory for
+// some sign-ins and doesn't say for which, so there's nothing to show for it.
+
+const CLAUDE_NO_MEMORY: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+
+/// What an agent's own settings say about its memory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OwnMemory {
+    on: bool,
+    /// Set in a place that outranks what winfer starts the agent with.
+    fixed: bool,
+}
+
+/// Claude Code's: on by default. Its variable outranks `autoMemoryEnabled` both ways, and the one in
+/// the settings' `env` outranks the one it's started with.
+fn claude_memory(settings: &Value, var: Option<&str>) -> OwnMemory {
+    let on = |v: &str| match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(false),
+        "0" | "false" | "no" | "off" => Some(true),
+        _ => None,
+    };
+    if let Some(on) = settings["env"][CLAUDE_NO_MEMORY].as_str().and_then(on) {
+        return OwnMemory { on, fixed: true };
+    }
+    OwnMemory { on: var.and_then(on).unwrap_or(settings["autoMemoryEnabled"] != false), fixed: false }
+}
+
+/// Whether Codex's config has it neither write nor read memories, whatever the feature says.
+fn codex_memory_unused(config: &toml::Table) -> bool {
+    let off = |key: &str| config.get("memories").and_then(|m| m.get(key)).and_then(toml::Value::as_bool) == Some(false);
+    off("generate_memories") && off("use_memories")
+}
+
+/// Codex's: a feature that's off by default.
+fn codex_memory(config: &toml::Table) -> OwnMemory {
+    let feature = config.get("features").and_then(|f| f.get("memories")).and_then(toml::Value::as_bool).unwrap_or(false);
+    OwnMemory { on: feature && !codex_memory_unused(config), fixed: false }
+}
+
+/// A settings file as the account's agent reads it: the default dir's when it isn't linked yet.
+fn settings_text(id: &str, name: &str) -> String {
+    let dirs = [dir(id), default_dir(provider_of(id))];
+    let text = dirs.into_iter().flatten().find_map(|d| std::fs::read_to_string(d.join(name)).ok()).unwrap_or_default();
+    text.trim_start_matches('\u{feff}').to_string()
+}
+
+fn codex_config(id: &str) -> toml::Table {
+    settings_text(id, "config.toml").parse().unwrap_or_default()
+}
+
+fn own_memory(id: &str) -> Option<OwnMemory> {
+    match provider_of(id) {
+        "claude" => {
+            let settings = serde_json::from_str(&settings_text(id, "settings.json")).unwrap_or_default();
+            Some(claude_memory(&settings, crate::env::env_var(CLAUDE_NO_MEMORY).as_deref()))
+        }
+        "codex" => Some(codex_memory(&codex_config(id))),
+        _ => None,
+    }
+}
+
+fn memory_in(file: &File, id: &str, own: OwnMemory) -> bool {
+    file.memory.get(id).copied().filter(|_| !own.fixed).unwrap_or(own.on)
+}
+
+/// Records the user's choice; none is kept where it's what the agent's settings say, so that a later
+/// change there (Claude Code's `/memory`) counts.
+fn choose_memory(file: &mut File, id: &str, own: OwnMemory, on: bool) -> Result<(), String> {
+    if own.on == on {
+        file.memory.remove(id);
+    } else if own.fixed {
+        return Err(format!("Claude Code's settings.json sets {CLAUDE_NO_MEMORY} under \"env\", which decides this for every account. Remove it there first."));
+    } else {
+        file.memory.insert(id.to_string(), on);
+    }
+    Ok(())
+}
+
+/// Turns the agent's own memory on or off for one account, for the sessions started from now on. What
+/// it has noted down so far stays.
+pub fn set_memory(id: &str, on: bool) -> Result<(), String> {
+    let own = own_memory(id).ok_or("This agent's memory can't be switched from here.")?;
+    let mut file = load();
+    if !file.accounts.iter().any(|a| a.id == id) {
+        return Err("Unknown account".into());
+    }
+    choose_memory(&mut file, id, own, on)?;
+    save(&file)
+}
+
+/// The user's choice for the account `provider` runs on (None: its default sign-in).
+fn chosen_memory(provider: &str, account: Option<&str>) -> Option<(String, bool)> {
+    let id = account.map_or_else(|| default_id(provider), String::from);
+    let on = *load().memory.get(&id)?;
+    Some((id, on))
+}
+
+/// The environment that gives Claude Code the account's choice of memory. Unlike [`env_for`], the
+/// default sign-in can have one too.
+pub fn memory_env(provider: &str, account: Option<&str>) -> Option<(String, String)> {
+    let (_, on) = chosen_memory(provider, account).filter(|_| provider == "claude")?;
+    Some((CLAUDE_NO_MEMORY.into(), if on { "0" } else { "1" }.into()))
+}
+
+/// The same for Codex, which takes it as arguments.
+pub fn memory_args(provider: &str, account: Option<&str>) -> Vec<String> {
+    let Some((id, on)) = chosen_memory(provider, account).filter(|_| provider == "codex") else { return Vec::new() };
+    codex_memory_args(on, on && codex_memory_unused(&codex_config(&id)))
+}
+
+fn codex_memory_args(on: bool, unused: bool) -> Vec<String> {
+    let mut args = vec![if on { "--enable" } else { "--disable" }, "memories"];
+    if unused {
+        args.extend(["-c", "memories.generate_memories=true", "-c", "memories.use_memories=true"]);
+    }
+    args.into_iter().map(String::from).collect()
 }
 
 /// The oldest Antigravity CLI seen to keep sign-ins apart (see the top of this file).
@@ -703,6 +831,7 @@ pub fn list() -> Vec<Entry> {
             signed_in: signed_in_with(&file, &a.id, now),
             email: email(&a.id),
             exhausted_until: exhausted_until(&file, &a.id, now),
+            memory: own_memory(&a.id).map(|own| memory_in(&file, &a.id, own)),
         })
         .collect()
 }
@@ -748,6 +877,7 @@ pub fn accounts_remove(id: String) -> Result<(), String> {
     file.accounts.retain(|a| a.id != id);
     forget_exhausted(&mut file, &id);
     file.signed_out.remove(&id);
+    file.memory.remove(&id);
     save(&file)?;
     if let Some(dir) = dir(&id) {
         remove_account_dir(&dir);
@@ -857,6 +987,53 @@ mod tests {
         assert_eq!(crate::harness::backend::resume_account("claude", None), None);
         set_auto_switch(true).unwrap();
         assert!(auto_switch());
+    }
+
+    #[test]
+    fn memory_starts_as_the_agents_settings_have_it() {
+        let claude = |settings: &str, var| {
+            let own = claude_memory(&serde_json::from_str(settings).unwrap(), var);
+            (own.on, own.fixed)
+        };
+        assert_eq!(claude("{}", None), (true, false));
+        assert_eq!(claude(r#"{"autoMemoryEnabled":false}"#, None), (false, false));
+        assert_eq!(claude(r#"{"autoMemoryEnabled":false}"#, Some("0")), (true, false));
+        assert_eq!(claude("{}", Some("1")), (false, false));
+        assert_eq!(claude(r#"{"env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"1"}}"#, Some("0")), (false, true));
+        assert_eq!(claude_memory(&Value::Null, None), OwnMemory { on: true, fixed: false });
+
+        let codex = |config: &str| codex_memory(&config.parse().unwrap()).on;
+        assert!(!codex(""));
+        assert!(!codex("[features]\nmemories = false"));
+        assert!(codex("[features]\nmemories = true # on"));
+        assert!(codex("features.memories = true\n[memories]\nuse_memories = false"));
+        assert!(!codex("features.memories = true\n[memories]\nuse_memories = false\ngenerate_memories = false"));
+        assert_eq!(own_memory("agy:default"), None);
+    }
+
+    #[test]
+    fn memory_is_chosen_per_account() {
+        let mut file = File::default();
+        let own = OwnMemory { on: true, fixed: false };
+        choose_memory(&mut file, "claude:account-2", own, false).unwrap();
+        assert!(!memory_in(&file, "claude:account-2", own));
+        assert!(memory_in(&file, "claude:default", own));
+        // Back to what the settings say: they decide again.
+        choose_memory(&mut file, "claude:account-2", own, true).unwrap();
+        assert!(file.memory.is_empty());
+        assert!(!memory_in(&file, "claude:account-2", OwnMemory { on: false, fixed: false }));
+        // Where the settings outrank winfer, the switch shows what they say and can't be moved.
+        let fixed = OwnMemory { on: false, fixed: true };
+        assert!(choose_memory(&mut file, "claude:default", fixed, true).is_err());
+        file.memory.insert("claude:default".into(), true);
+        assert!(!memory_in(&file, "claude:default", fixed));
+    }
+
+    #[test]
+    fn codex_gets_its_memory_as_arguments() {
+        assert_eq!(codex_memory_args(false, false), ["--disable", "memories"]);
+        assert_eq!(codex_memory_args(true, false), ["--enable", "memories"]);
+        assert_eq!(codex_memory_args(true, true).len(), 6);
     }
 
     #[test]

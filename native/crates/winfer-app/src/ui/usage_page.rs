@@ -1637,7 +1637,7 @@ mod tests {
         snaps.insert("claude:account-2".into(), snap("claude:account-2"));
         snaps.insert("claude:account-3".into(), snap("claude:account-3"));
         snaps.insert("codex".into(), snap("codex"));
-        let acc = |id: &str, label: &str| Account { id: id.into(), provider: "claude".into(), label: label.into(), enabled: true, signed_in: true, email: None, exhausted_until: None, dir: String::new() };
+        let acc = |id: &str, label: &str| Account { id: id.into(), provider: "claude".into(), label: label.into(), enabled: true, signed_in: true, email: None, exhausted_until: None, dir: String::new(), memory: None };
         let accounts = vec![acc("claude:account-2", "Work"), acc("claude:default", "Personal"), acc("claude:account-3", "Backup")];
         let grouped = group_limit_keys(&snaps, &accounts);
         assert_eq!(grouped.len(), 2);

@@ -280,6 +280,13 @@ fn server_args(opts: &Opts) -> Vec<String> {
     args
 }
 
+/// Starts Codex on the account it's to run on now, which may not be the one `args` were made for.
+fn spawn_codex(args: &[String], opts: &Opts, me: &Sender<In>) -> Result<LineProcess, String> {
+    let mut args = args.to_vec();
+    args.extend(crate::accounts::memory_args("codex", opts.account.as_deref()));
+    LineProcess::spawn("codex", &args, &super::env_pairs(&opts.account_env()), &opts.cwd, me.clone())
+}
+
 /// `-c` flags for the model (and effort) Codex's subagents get when a spawn doesn't pick one.
 fn subagent_args(opts: &Opts) -> Vec<String> {
     let mut args = Vec::new();
@@ -417,7 +424,7 @@ fn wake_codex(
     if b.proc.is_some() {
         return Ok(());
     }
-    let proc = LineProcess::spawn("codex", args, &super::env_pairs(&opts.account_env()), &opts.cwd, me.clone())?;
+    let proc = spawn_codex(args, opts, me)?;
     attach_woken(b, proc, resume);
     idle.on_wake();
     Ok(())
@@ -438,7 +445,7 @@ fn attach_woken(b: &mut Bridge, proc: LineProcess, resume: &mut Option<String>) 
 pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     let mut opts = opts;
     let mut args = server_args(&opts);
-    let proc = match LineProcess::spawn("codex", &args, &super::env_pairs(&opts.account_env()), &opts.cwd, me.clone()) {
+    let proc = match spawn_codex(&args, &opts, &me) {
         Ok(p) => p,
         Err(e) => {
             let _ = events.send(Ev::Exited(e));
@@ -861,7 +868,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                 held.extend(cmds);
             }
             let saved = path.map_or(0, |p| microcompact::trim_file(&p, Format::Codex, 1, true).unwrap_or(0));
-            b.proc = match LineProcess::spawn("codex", &args, &super::env_pairs(&opts.account_env()), &opts.cwd, me.clone()) {
+            b.proc = match spawn_codex(&args, &opts, &me) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     b.emit(Ev::Exited(format!("Codex didn't restart: {e}")));

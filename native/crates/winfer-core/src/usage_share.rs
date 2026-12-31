@@ -163,6 +163,7 @@ pub fn foreign(own: &[SharedAccount], peers: &[(Machine, &SharedLimits)], now: f
             email: f.account.email.clone(),
             exhausted_until: None,
             dir: String::new(),
+            memory: None,
         });
         out.machines.insert(f.key, f.machines);
     }
@@ -210,7 +211,7 @@ mod tests {
     const NOW: f64 = 1_000_000_000.0;
 
     fn account(id: &str, email: Option<&str>, signed_in: bool) -> Account {
-        Account { id: id.into(), provider: id.split(':').next().unwrap().into(), label: "Default".into(), enabled: true, signed_in, email: email.map(Into::into), exhausted_until: None, dir: String::new() }
+        Account { id: id.into(), provider: id.split(':').next().unwrap().into(), label: "Default".into(), enabled: true, signed_in, email: email.map(Into::into), exhausted_until: None, dir: String::new(), memory: None }
     }
 
     fn snap(key: &str, used: f64, at: f64) -> (String, Snapshot) {

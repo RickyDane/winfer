@@ -770,12 +770,25 @@ impl Root {
                         this.account_call(move || backend_accounts::accounts_update(id, None, Some(!enabled)), cx);
                     }))
                     .child(mini_switch(c, enabled));
+                // Its own memory; labelled, as the switch beside it is about the rotation.
+                let memory = account.memory.map(|on| {
+                    let id = account.id.clone();
+                    div().id(SharedString::from(format!("memory-{}", account.id))).flex_shrink_0().flex().items_center().gap(SP_3).cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new(if on { "Keeps notes from its sessions and reads them in later ones. Turning it off applies to new sessions; the notes stay." } else { "Neither keeps notes from its sessions nor reads earlier ones. Turning it on applies to new sessions." }).build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let id = id.clone();
+                            this.account_call(move || backend_accounts::set_memory(&id, !on), cx);
+                        }))
+                        .child(div().text_size(T_XS).text_color(c.subtle).child("Memory"))
+                        .child(mini_switch(c, on))
+                });
                 rows = rows.child(
                     div().flex().items_center().gap(SP_6).min_h(px(62.0)).py(SP_4).border_b_1().border_color(c.border)
                         .when(!account.enabled, |d| d.opacity(0.6))
                         .child(num)
                         .child(who)
                         .child(div().flex_1().min_w_0().child(usage))
+                        .children(memory)
                         .child(div().flex_shrink_0().flex().items_center().gap(SP_2).pl(SP_4).child(up).child(more).child(div().w(SP_3)).child(rotation)),
                 );
             }

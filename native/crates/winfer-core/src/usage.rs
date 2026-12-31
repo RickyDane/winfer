@@ -102,6 +102,9 @@ pub struct Account {
     pub exhausted_until: Option<f64>,
     #[serde(default)]
     pub dir: String,
+    /// Whether the agent keeps a memory of its own on this account; None when it can't be switched.
+    #[serde(default)]
+    pub memory: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1445,7 +1448,7 @@ mod stale_snapshot_tests {
 
     #[test]
     fn pooled_skips_expired_stale_snapshots() {
-        let acc = |id: &str| Account { id: id.into(), provider: "claude".into(), label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until: None, dir: String::new() };
+        let acc = |id: &str| Account { id: id.into(), provider: "claude".into(), label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until: None, dir: String::new(), memory: None };
         let expired_stale = snap(vec![win("session", 80.0, Some(NOW - 2.0 * HOUR)), win("week", 60.0, Some(NOW - HOUR))], NOW - 3.0 * HOUR);
         let live = snap(vec![win("session", 60.0, Some(NOW + 2.0 * HOUR)), win("week", 20.0, Some(NOW + 48.0 * HOUR))], NOW - 60_000.0);
 
@@ -1462,7 +1465,7 @@ mod stale_snapshot_tests {
 
     fn account(id: &str, exhausted_until: Option<f64>) -> Account {
         let provider = id.split(':').next().unwrap().to_string();
-        Account { id: id.into(), provider, label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until, dir: String::new() }
+        Account { id: id.into(), provider, label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until, dir: String::new(), memory: None }
     }
 
     fn reading(used: f64) -> Snapshot {
@@ -1504,7 +1507,7 @@ mod stale_snapshot_tests {
     }
 
     fn agy(id: &str) -> Account {
-        Account { id: id.into(), provider: "agy".into(), label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until: None, dir: String::new() }
+        Account { id: id.into(), provider: "agy".into(), label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until: None, dir: String::new(), memory: None }
     }
 
     fn group(kind: &str, label: &str, used: f64) -> UsageWindow {

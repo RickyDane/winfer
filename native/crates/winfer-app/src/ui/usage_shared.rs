@@ -189,7 +189,7 @@ impl Root {
     pub(super) fn demo_shared_usage(&mut self) {
         let now = now_ms();
         let claude: Vec<_> = self.usage.snapshots.extract_if(|k, _| !k.starts_with("codex")).collect();
-        let account = |id: &str, email: &str| winfer_core::usage::Account { id: id.into(), provider: id.split(':').next().unwrap_or_default().into(), label: "Default".into(), enabled: true, signed_in: true, email: Some(email.into()), exhausted_until: None, dir: String::new() };
+        let account = |id: &str, email: &str| winfer_core::usage::Account { id: id.into(), provider: id.split(':').next().unwrap_or_default().into(), label: "Default".into(), enabled: true, signed_in: true, email: Some(email.into()), exhausted_until: None, dir: String::new(), memory: None };
         self.usage.accounts = vec![account("codex:default", "dane@work.example.com")];
         let mut snapshots: HashMap<_, _> = self.usage.snapshots.clone();
         if let Some((_, s)) = claude.into_iter().find(|(k, _)| k == "a3") {
