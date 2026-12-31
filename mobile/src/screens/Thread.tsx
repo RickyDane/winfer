@@ -1,7 +1,7 @@
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DesktopClient } from "../client";
 import { ago, firstMessages, go, goBack, haptic, useClient, useTick } from "../hooks";
-import type { BgItem, Changes, Message, ModelOption, Pane } from "../protocol";
+import type { Changes, Message, ModelOption, Pane } from "../protocol";
 import { forMachine } from "../multi";
 import { activeIsServer } from "../pairing";
 import { FileLinks, fileRoute, type OpenFiles } from "../ui/fileLinks";
@@ -25,6 +25,7 @@ import { useShowBgNotes } from "./bgNotes";
 import { Markdown } from "./Markdown";
 import { backendOf, effortLabel, modelBackends, modelsOn } from "../ui/models";
 import { hasPanel, paneWorkspace } from "./Overview";
+import { BgBar, BgSheet } from "./Background";
 import { findTaskOrchestratorPane } from "./tasks";
 import { VizReport } from "./Viz";
 import { MediaRow } from "./Media";
@@ -153,58 +154,6 @@ function EventRow({ msg }: { msg: Message }) {
         )
       ) : undefined}
     </X>
-  );
-}
-
-/** Background tasks still running: the subagents and shells of the pane, with Stop. */
-/** What runs in the background (one thread's, or every thread's with `paneId` on each item), each with Stop. */
-export function BgSheet({ client, paneId, items, ready, onClose }: { client: DesktopClient; paneId: string; items: (BgItem & { paneId?: string })[]; ready: boolean; onClose: () => void }) {
-  useTick(1000);
-  const [stopping, setStopping] = useState<Set<string>>(new Set());
-  const [err, setErr] = useState<string | null>(null);
-  useEffect(() => {
-    if (!items.length) onClose();
-  }, [items.length, onClose]);
-  const stop = async (t: BgItem & { paneId?: string }) => {
-    if (stopping.has(t.id)) return;
-    haptic([6, 30, 6]);
-    setErr(null);
-    setStopping((s) => new Set(s).add(t.id));
-    try {
-      await client.request({ t: "bg.stop", paneId: t.paneId ?? paneId, taskId: t.id });
-    } catch (e) {
-      setErr((e as Error).message);
-      setStopping((s) => {
-        const next = new Set(s);
-        next.delete(t.id);
-        return next;
-      });
-    }
-  };
-  return (
-    <Sheet label="In the background" title="In the background" sub={`${items.length} running`} onClose={onClose}>
-      <div className="rows scroll">
-        {items.map((t) => (
-          <div key={t.id} className="row">
-            <I n={t.kind === "agent" ? "agent" : "term"} />
-            <div className="tx">
-              <div className="l mono" style={{ fontSize: 13 }}>
-                {t.title}
-              </div>
-              <div className="d">
-                {t.kind === "agent" ? `Sub-agent · ${t.label}` : "Shell"} · {clock(Date.now() - t.startedAt)}
-                {t.detail ? ` · ${t.detail}` : ""}
-              </div>
-            </div>
-            <button className="btn sm line" disabled={!ready || stopping.has(t.id)} aria-label={`Stop ${t.title}`} onClick={() => void stop(t)}>
-              {stopping.has(t.id) ? <span className="spin" /> : "Stop"}
-            </button>
-          </div>
-        ))}
-      </div>
-      {err && <div className="err-line">{err}</div>}
-      <div style={{ height: 6 }} />
-    </Sheet>
   );
 }
 
@@ -1060,17 +1009,12 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
           </button>
         )}
       </div>
-      {(statsLeft || background.length > 0) && !req && (
+      {statsLeft && !req && (
         <div className="stats">
           <span>{statsLeft}</span>
-          <span className="sp" />
-          {background.length > 0 && (
-            <button onClick={() => (haptic(5), openSheet("bg"))} style={{ font: "inherit", color: "inherit", display: "flex", alignItems: "center", gap: 4 }}>
-              <I n="term" s="xs" /> {background.length} running
-            </button>
-          )}
         </div>
       )}
+      {background.length > 0 && <BgBar items={background} onClick={() => openSheet("bg")} />}
       {dock}
       {attach.inputs}
 

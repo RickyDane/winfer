@@ -5,7 +5,7 @@ import type { ClientState, DesktopClient } from "../client";
 import { go, useClient } from "../hooks";
 import { forMachine } from "../multi";
 import { activeIsServer } from "../pairing";
-import type { BgItem, Pane, PanelInfo, PullRequest, Workspace, WorkspaceTabs } from "../protocol";
+import type { Pane, PanelInfo, PullRequest, Workspace, WorkspaceTabs } from "../protocol";
 import { prLook } from "../ui/extras";
 import { I, PMark, Spin } from "../ui/icons";
 import { ConnStrip, Empty, Hdr, LT, Row, Sec } from "../ui/kit";
@@ -16,7 +16,7 @@ import { UsageButton, UsageSheet } from "../ui/UsageSheet";
 import { shortWindow, useUsage, windowName } from "../ui/usage";
 import { linkState } from "./common";
 import { call, usePoll } from "./panelKit";
-import { BgSheet } from "./Thread";
+import { BgRows, type BgTask } from "./Background";
 import { transcriptMachines } from "./Transcripts";
 import { ThreadRows } from "./Threads";
 
@@ -71,7 +71,6 @@ export function Overview({ client }: { client: DesktopClient }) {
   const all = useClient(client);
   const marks = useMarks();
   const usage = useUsage(client).providers;
-  const [bgOpen, setBgOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const items = useMemo(() => threadItems(all.panes, marks.pinned), [all.panes, marks]);
   const count = (s: ThreadItem["section"]) => items.filter((t) => t.section === s && !t.home).length;
@@ -83,9 +82,14 @@ export function Overview({ client }: { client: DesktopClient }) {
     ? all.machines.map((m) => ({ id: m.id, name: m.name, server: !!m.welcome?.server, up: linkState(forMachine(all, m.id)) === "online", n: all.panes.filter((p) => p.machine === m.id && !p.archived).length }))
     : [{ id: "", name: all.welcome?.desktop ?? (server ? "Server" : "Your computer"), server, up: linkState(all) === "online", n: all.panes.filter((p) => !p.archived).length }];
 
-  const bg: (BgItem & { paneId: string })[] = all.panes.flatMap((p) => (p.background ?? []).map((b) => ({ ...b, paneId: p.id })));
-  const shells = bg.filter((b) => b.kind === "shell").length;
-  const agents = bg.length - shells;
+  // What runs in the background, under the thread it belongs to.
+  const running = items.flatMap((t) => {
+    const mine: BgTask[] = all.panes
+      .filter((p) => p.id === t.pane?.id || t.agents.includes(p.id))
+      .flatMap((p) => (p.background ?? []).map((b) => ({ ...b, paneId: p.id })));
+    return mine.length ? [{ thread: t, mine }] : [];
+  });
+  const total = running.reduce((n, g) => n + g.mine.length, 0);
 
   return (
     <>
@@ -103,6 +107,20 @@ export function Overview({ client }: { client: DesktopClient }) {
             </button>
           ))}
         </div>
+        {total > 0 && (
+          <>
+            <Sec t="Running in the background" n={total} />
+            {running.map(({ thread, mine }) => (
+              <section key={thread.key}>
+                <button className="bg-from" onClick={() => go(thread.path)}>
+                  <span>{[thread.title, thread.home ? null : thread.ws, several ? thread.machine : null].filter(Boolean).join(" · ")}</span>
+                  <I n="right" />
+                </button>
+                <BgRows client={client} paneId="" items={mine} ready={linkState(all) === "online"} onThread={() => go(thread.path)} />
+              </section>
+            ))}
+          </>
+        )}
         <Sec t="Projects" n={all.workspaces.length} />
         {all.workspaces.length === 0 ? (
           <div className="note">{linkState(all) === "online" ? "No projects open yet." : "Projects show once your computer is back online."}</div>
@@ -179,23 +197,9 @@ export function Overview({ client }: { client: DesktopClient }) {
             </div>
           </>
         )}
-        {bg.length > 0 && (
-          <>
-            <Sec t="In the background" />
-            <div className="rows">
-              <Row
-                i="term"
-                l={[shells ? `${shells} ${shells === 1 ? "shell" : "shells"}` : null, agents ? `${agents} ${agents === 1 ? "sub-agent" : "sub-agents"}` : null].filter(Boolean).join(", ")}
-                d={bg.map((b) => b.title).join(" · ")}
-                onClick={() => setBgOpen(true)}
-              />
-            </div>
-          </>
-        )}
         <div style={{ height: 14 }} />
       </div>
       {usageOpen && <UsageSheet client={client} onClose={() => setUsageOpen(false)} />}
-      {bgOpen && <BgSheet client={client} paneId="" items={bg} ready={linkState(all) === "online"} onClose={() => setBgOpen(false)} />}
     </>
   );
 }

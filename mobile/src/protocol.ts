@@ -575,6 +575,8 @@ export type PhoneMsg =
   | { t: "thread.settle"; key: string; settled: boolean }
   | { t: "pane.close"; paneId: string }
   | { t: "bg.stop"; paneId: string; taskId: string }
+  /** The end of a running task's output, in the ack's `tail`. */
+  | { t: "bg.tail"; paneId: string; taskId: string }
   | { t: "push.subscribe"; subscription: PushSubscriptionJSON }
   | { t: "push.unsubscribe" }
   // The side panel (see "Side panel" in docs/mobile/protocol.md).
@@ -712,7 +714,7 @@ export type DesktopMsg =
   | { t: "machines"; id?: string; on: boolean; items: ConnectedMachine[] }
   | ({ t: "media"; id?: string } & MediaData)
   | { t: "diff"; id?: string; paneId: string; path: string; diff: string; cut?: boolean }
-  | { t: "ack"; id: string; ok: boolean; error?: string; paneId?: string; value?: unknown; received?: number }
+  | { t: "ack"; id: string; ok: boolean; error?: string; paneId?: string; value?: unknown; received?: number; tail?: string }
   | { t: "error"; id?: string; error: string }
   // Something about the transcripts changed (`tid`: the one being recorded).
   | { t: "transcripts"; tid: string | null }

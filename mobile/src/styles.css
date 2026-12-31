@@ -742,3 +742,51 @@ html[data-nav="tab"]::view-transition-old(root),html[data-nav="tab"]::view-trans
 .workin .seg2 {margin:6px 16px 4px;border-radius:14px}
 .workin .seg2>button {height:54px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;border-radius:12px;font-size:12px}
 .workin .seg2>button.on .ico {color:var(--accent)}
+
+/* Background shells, subagents and watchers (screens/Background.tsx) */
+.accc {color:var(--accent)}
+.bg-sub {display:block;font-weight:400;margin-top:1px}
+.bg-dot {width:8px;height:8px;border-radius:50%;background:var(--ok);flex:none;animation:bg-pulse 2s infinite}
+.bg-dot.warn {background:var(--warn);animation:none}
+@keyframes bg-pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ok) 55%,transparent)}70%,100%{box-shadow:0 0 0 6px transparent}}
+.bg-it+.bg-it {position:relative}
+.bg-it+.bg-it::before {content:"";position:absolute;top:0;left:48px;right:0;border-top:1px solid var(--line)}
+.bg-hd {display:flex;align-items:flex-start;padding-right:10px}
+.bg-tap {flex:1;min-width:0;display:flex;gap:12px;padding:10px 4px 10px 18px;text-align:left;font:inherit;color:inherit}
+.bg-tap:active {background:var(--press)}
+.bg-st {width:18px;height:21px;display:grid;place-items:center;flex:none}
+.bg-tx {flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.bg-t {display:flex;gap:8px;align-items:baseline}
+.bg-t b {flex:1;min-width:0;font-weight:500;font-size:15px;line-height:21px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bg-t b.mono {font-size:13.5px}
+.bg-t time {font-size:12.5px;color:var(--subtle);font-variant-numeric:tabular-nums;white-space:nowrap}
+.bg-chips {display:flex;flex-wrap:wrap;gap:6px}
+.bg-chips span {font-size:11px;font-weight:500;padding:1px 7px;border-radius:5px;background:var(--active);color:var(--muted)}
+.bg-now {font:11.5px var(--mono);color:var(--subtle);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bg-it.open .bg-hd {padding-right:18px}
+.bg-it.open .bg-tap {padding-right:0}
+.bg-it.open .bg-t b {white-space:normal;word-break:break-word}
+.bg-stop {width:44px;height:44px;border-radius:50%;display:grid;place-items:center;flex:none}
+.bg-stop i {width:28px;height:28px;border-radius:50%;box-shadow:inset 0 0 0 1.5px var(--line-2);display:grid;place-items:center}
+.bg-stop i::after {content:"";width:9px;height:9px;border-radius:2px;background:var(--muted)}
+.bg-stop:active i {background:var(--press)}
+.bg-stop:disabled {opacity:.45}
+.bg-stop.busy {opacity:1}
+.bg-stop.busy i {box-shadow:none;border:2px solid var(--line-2);border-top-color:var(--bad);animation:spin .8s linear infinite}
+.bg-stop.busy i::after {display:none}
+.bg-more {display:flex;flex-wrap:wrap;gap:8px;padding:0 18px 12px 48px}
+.bg-out {width:100%;margin:0;max-height:180px;overflow:auto;overscroll-behavior:contain;padding:9px 11px;border-radius:10px;background:var(--code);box-shadow:inset 0 0 0 1px var(--line);font:11.5px/1.6 var(--mono);color:var(--muted);white-space:pre-wrap;word-break:break-word;user-select:text;-webkit-user-select:text}
+.bg-acts {display:flex;flex:1;gap:8px;justify-content:flex-end}
+.bg-acts .btn {flex:1}
+.bg-end {color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent)}
+.bg-end:disabled {opacity:.45}
+.bg-barw {flex:none;padding:4px 8px 0}
+.bg-bar {width:100%;display:flex;align-items:center;gap:12px;height:40px;padding:0 10px 0 14px;border-radius:12px;background:var(--raised);box-shadow:inset 0 0 0 1px var(--line);font:13px var(--font);color:var(--fg);text-align:left}
+.bg-bar:active {filter:brightness(.94)}
+.bg-bar .g {display:flex;align-items:center;gap:7px;white-space:nowrap}
+.bg-bar .last {flex:1;min-width:0;font:11.5px var(--mono);color:var(--subtle);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bg-bar .ico {color:var(--subtle);transform:rotate(180deg);flex:none}
+/* Overview: whose rows follow */
+.bg-from {display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:6px 18px 0;font:12.5px var(--font);color:var(--muted);text-align:left}
+.bg-from span {flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bg-from .ico {width:13px;height:13px;color:var(--faint)}

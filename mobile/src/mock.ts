@@ -231,7 +231,8 @@ const PANES: Pane[] = [
     background: [
       { id: "t-explore", kind: "agent", title: "Find the relay's auth checks", label: "Explore · Haiku 4.5", detail: "Grep \"verifyToken\" in src/", startedAt: now - 74_000 },
       { id: "t-review", kind: "agent", title: "Review the worker diff", label: "general-purpose", detail: "Read src/worker.ts", startedAt: now - 31_000 },
-      { id: "t-dev", kind: "shell", title: "wrangler dev", label: "shell", detail: "Ready on http://localhost:8787", startedAt: now - 5 * min },
+      { id: "t-dev", kind: "shell", title: "wrangler dev", label: "shell", detail: "Local worker for testing the relay", startedAt: now - 5 * min },
+      { id: "t-ci", kind: "shell", title: "CI run #1284", label: "persistent", detail: "Waits for the release build", startedAt: now - 21 * min },
     ],
   },
   {
@@ -812,6 +813,15 @@ export class MockClient extends BaseClient {
       case "interrupt":
         this.update(msg.paneId, { status: "idle", message: "Interrupted", request: null });
         return { t: "ack", id, ok: true };
+      case "bg.tail": {
+        const tails: Record<string, string> = {
+          "t-explore": "Read relay/src/index.ts\nGlob relay/**/*.ts\nGrep \"verifyToken\" in src/",
+          "t-review": "Bash git diff --stat\nRead src/worker.ts",
+          "t-dev": "⛅️ wrangler 4.40.0\nStarting local server...\n[wrangler] Ready on http://localhost:8787",
+          "t-ci": "build (macos)  ✓\nbuild (linux)  ✓\nbuild (windows) running…",
+        };
+        return { t: "ack", id, ok: true, tail: tails[msg.taskId] ?? "" };
+      }
       case "bg.stop": {
         const pane = this.panes.find((p) => p.id === msg.paneId);
         const bg = pane?.background ?? this.findOrchTask(msg.paneId)?.task.orchestratorState?.background;
