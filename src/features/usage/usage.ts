@@ -460,6 +460,14 @@ export function refreshAgy() {
   });
 }
 
+export function refreshGrok() {
+  return refresh("grok", async () => {
+    const snapshot = await invoke<Snapshot | null>("usage_grok");
+    if (!snapshot?.windows.length) throw new Error("Grok returned no plan limits.");
+    record(snapshot);
+  });
+}
+
 export function refreshClaude() {
   return refresh("claude", async () => {
     const snapshot = await invoke<Snapshot>("usage_claude");
@@ -504,6 +512,7 @@ export async function refreshUsage() {
     installed("codex") ? refreshCodex() : undefined,
     installed("claude") ? refreshClaude() : undefined,
     installed("agy") ? refreshAgy() : undefined,
+    installed("grok") ? refreshGrok() : undefined,
     installed("opencode") ? refreshOpencode() : undefined,
     refreshOtherAccounts(true),
   ]);
@@ -595,6 +604,7 @@ export function startUsageTracking() {
   // the provider list.
   let claudePolledAt = 0;
   let agyPolledAt = 0;
+  let grokPolledAt = 0;
   const poll = () => {
     void loadAccounts().then(() => refreshOtherAccounts());
     void refreshCodex();
@@ -605,6 +615,10 @@ export function startUsageTracking() {
     if (installed("agy") && Date.now() - agyPolledAt >= 5 * 60_000) {
       agyPolledAt = Date.now();
       void refreshAgy();
+    }
+    if (installed("grok") && Date.now() - grokPolledAt >= 5 * 60_000) {
+      grokPolledAt = Date.now();
+      void refreshGrok();
     }
   };
   poll();

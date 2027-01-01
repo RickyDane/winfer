@@ -64,6 +64,7 @@ pub fn vendor(model: &str) -> &'static str {
         "codex" | "chatgpt" => "Codex",
         "agy" if model.contains("gemini") || model == "agy" => "Gemini",
         "agy" => "Antigravity",
+        "grok" => "Grok",
         _ if model.contains("gemini") => "Gemini",
         _ if model.starts_with("gpt") => "Codex",
         _ => "Provider",
@@ -130,6 +131,7 @@ mod tests {
     fn vendors() {
         assert_eq!(vendor("agy/gemini-4-neon"), "Gemini");
         assert_eq!(vendor("agy"), "Gemini");
+        assert_eq!(vendor("grok/gemini-4-neon"), "Grok");
         assert_eq!(vendor("agy/claude-sonnet"), "Antigravity");
         assert_eq!(vendor("claude/opus"), "Claude");
         assert_eq!(vendor("codex/gpt-6"), "Codex");

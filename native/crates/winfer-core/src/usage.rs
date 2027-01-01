@@ -3,6 +3,7 @@
 //! the desktop's Usage page and the server (`winferd`).
 
 use serde::{Deserialize, Serialize};
+pub use winfer_backend::usage::PLANS;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -138,6 +139,7 @@ pub struct PollState {
 
 pub const CLAUDE_POLL_INTERVAL_MS: f64 = 5.0 * 60_000.0;
 pub const AGY_POLL_INTERVAL_MS: f64 = 5.0 * 60_000.0;
+pub const GROK_POLL_INTERVAL_MS: f64 = 5.0 * 60_000.0;
 pub const CODEX_POLL_INTERVAL_MS: f64 = 60_000.0;
 pub const RATE_LIMIT_BASE_MS: f64 = 2.0 * 60_000.0;
 pub const RATE_LIMIT_MAX_MS: f64 = 15.0 * 60_000.0;
@@ -175,6 +177,7 @@ pub fn poll_interval_ms(provider: &str) -> f64 {
     match provider {
         "claude" => CLAUDE_POLL_INTERVAL_MS,
         "agy" => AGY_POLL_INTERVAL_MS,
+        "grok" => GROK_POLL_INTERVAL_MS,
         _ => CODEX_POLL_INTERVAL_MS,
     }
 }
@@ -182,6 +185,10 @@ pub fn poll_interval_ms(provider: &str) -> f64 {
 pub fn should_auto_poll(provider: &str, state: Option<&PollState>, now: f64) -> bool {
     let Some(state) = state else { return true };
     if now < state.next_allowed_at {
+        return false;
+    }
+    // Asking starts its CLI, so one without a plan to report isn't asked more often either.
+    if provider == "grok" && now - state.last_attempt_at < GROK_POLL_INTERVAL_MS {
         return false;
     }
     now - state.last_ok_at >= poll_interval_ms(provider)
@@ -479,6 +486,26 @@ pub fn window_pool(w: &UsageWindow) -> Option<&'static str> {
 /// The provider whose accounts a WinferCode model runs on ("claude/opus"): None for the others.
 pub fn model_provider(model: &str) -> Option<&'static str> {
     winfer_backend::accounts::PROVIDERS.into_iter().find(|p| model.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+}
+
+/// Where the limits of an agent on Grok's sign-in are kept (`provider`: its own id, or the backend
+/// of its WinferCode model). Other vendors' models run there too, outside the plan: those get a
+/// key without readings. None: the agent isn't on Grok's sign-in.
+pub fn grok_limits_key(provider: &str, model: Option<&str>) -> Option<&'static str> {
+    winfer_backend::usage::on_grok_plan(provider).then(|| if model.is_none_or(winfer_backend::usage::grok_plan_covers) { "grok" } else { GROK_OFF_PLAN })
+}
+
+pub const GROK_OFF_PLAN: &str = "grok:off-plan";
+
+/// An agent's name next to its limits, where there's little room.
+pub fn plan_name(provider: &str) -> &'static str {
+    match provider {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "agy" => "Gemini",
+        "grok" => "Grok",
+        _ => "Agent",
+    }
 }
 
 /// The account new agents start on: the first with usage left (`None` = the default sign-in).
@@ -879,6 +906,7 @@ pub fn window_span(kind: &str) -> Option<f64> {
         "month-credit" => Some(30.0 * 86_400_000.0),
         k if k == "session" || k.starts_with("session-") => Some(5.0 * 3_600_000.0),
         k if k == "week" || k.starts_with("week-") => Some(7.0 * 86_400_000.0),
+        "month" => Some(30.0 * 86_400_000.0),
         _ => None,
     }
 }
@@ -1200,7 +1228,7 @@ pub fn load_accounts() -> (Vec<Account>, Vec<(String, Snapshot)>) {
 pub fn due_targets(accounts: &[Account], poll: &HashMap<String, PollState>, manual: bool, now: f64) -> Vec<(String, Option<String>)> {
     let off = |id: &str| accounts.iter().any(|a| a.id == id && !a.enabled);
     let mut targets: Vec<(String, Option<String>)> = Vec::new();
-    for p in winfer_backend::accounts::PROVIDERS {
+    for p in PLANS {
         if !off(&default_account_id(p)) {
             targets.push((p.to_string(), None));
         }
@@ -1504,6 +1532,23 @@ mod stale_snapshot_tests {
         assert_eq!(model_provider("agy"), Some("agy"));
         assert_eq!(model_provider("opencode/x"), None);
         assert_eq!(model_provider("gpt-6"), None);
+        assert_eq!(model_provider("grok/grok-4.7"), None, "no accounts to switch between");
+    }
+
+    #[test]
+    fn grok_has_limits_without_accounts() {
+        let all = due_targets(&[], &HashMap::new(), false, NOW);
+        assert!(all.contains(&("grok".to_string(), None)));
+        // Not asked again right after an answer without numbers (signed out, no plan).
+        let asked = HashMap::from([("grok".to_string(), PollState { last_attempt_at: NOW - 60_000.0, ..Default::default() })]);
+        assert!(!due_targets(&[], &asked, false, NOW).iter().any(|t| t.0 == "grok"));
+        assert!(due_targets(&[], &asked, true, NOW).iter().any(|t| t.0 == "grok"), "but when the user refreshes");
+        assert!(due_targets(&[], &asked, false, NOW + GROK_POLL_INTERVAL_MS).iter().any(|t| t.0 == "grok"));
+
+        assert_eq!(grok_limits_key("grok", Some("grok/grok-4.7-fast")), Some("grok"));
+        assert_eq!(grok_limits_key("grok", None), Some("grok"));
+        assert_eq!(grok_limits_key("grok", Some("grok/claude-opus-5-5")), Some(GROK_OFF_PLAN));
+        assert_eq!(grok_limits_key("claude", Some("claude/opus")), None);
     }
 
     fn agy(id: &str) -> Account {

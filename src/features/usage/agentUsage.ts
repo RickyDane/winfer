@@ -8,7 +8,7 @@ import { pasteText, sendText } from "@/features/terminal/xtermRegistry";
 import { logActivity } from "@/stores/activity";
 import { providerName, useWorkspaces, type Pane } from "@/stores/workspaces";
 import { accountLabel, accountsOf, paneAccount, usageKey } from "@/features/accounts/accounts";
-import { activeKey, duration, leftNow, refreshAgy, refreshClaude, refreshCodex, runsOutAt, tightest, useUsage, usedNow, type UsageWindow } from "./usage";
+import { activeKey, duration, leftNow, refreshAgy, refreshClaude, refreshCodex, refreshGrok, runsOutAt, tightest, useUsage, usedNow, type UsageWindow } from "./usage";
 
 /** OpenCode's model providers whose account sign-in shares the limits of a plan winfer tracks. */
 const PLAN_OF: Record<string, string> = { openai: "codex", anthropic: "claude" };
@@ -45,6 +45,7 @@ export async function refreshLimits(provider: string) {
   if (provider === "codex") await refreshCodex();
   if (provider === "claude") await refreshClaude();
   if (provider === "agy") await refreshAgy();
+  if (provider === "grok") await refreshGrok();
 }
 
 const round = (n: number) => Math.round(n * 10) / 10;

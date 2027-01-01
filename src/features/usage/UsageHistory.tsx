@@ -14,6 +14,7 @@ const COLORS: Record<string, string> = {
   claude: "var(--color-series-claude)",
   codex: "var(--color-series-codex)",
   agy: "var(--color-series-agy)",
+  grok: "var(--color-series-grok)",
   opencode: "var(--color-series-opencode)",
   pi: "var(--color-series-pi)",
 };

@@ -28,7 +28,7 @@ export const RANGES: { id: Range; label: string; days: number; stepHours: number
 ];
 
 /** Agents in chart order (fixed, so a filter never repaints a series). */
-export const SERIES = ["claude", "codex", "agy", "opencode", "pi"] as const;
+export const SERIES = ["claude", "codex", "agy", "grok", "opencode", "pi"] as const;
 
 export const fetchUsageHistory = (days: number) => invoke<UsageBucket[]>("usage_history", { days });
 

@@ -67,6 +67,6 @@ describe("usage history", () => {
         expect(new Date(b.start).getMinutes()).toBe(0);
       }
     }
-    expect(SERIES).toEqual(["claude", "codex", "agy", "opencode", "pi"]);
+    expect(SERIES).toEqual(["claude", "codex", "agy", "grok", "opencode", "pi"]);
   });
 });

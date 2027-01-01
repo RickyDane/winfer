@@ -214,6 +214,44 @@ fn node_shim_script(text: &str) -> Option<String> {
         .map(|rel| rel.replace('\\', std::path::MAIN_SEPARATOR_STR))
 }
 
+/// Runs an installed command to its end and returns whether it succeeded, its output and its
+/// errors; None when it isn't installed, doesn't start or takes longer than `timeout`.
+pub fn run_with_timeout(command: &str, args: &[&str], cwd: Option<&std::path::Path>, timeout: std::time::Duration) -> Option<(bool, String, String)> {
+    use std::process::Stdio;
+    fn read(mut from: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = from.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        })
+    }
+    let launcher = launcher(command)?;
+    let mut child = no_window(&mut std::process::Command::new(&launcher.program))
+        .args(&launcher.args)
+        .args(args)
+        .current_dir(cwd.unwrap_or(std::path::Path::new(".")))
+        .envs(login_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let (stdout, stderr) = (read(child.stdout.take()?), read(child.stderr.take()?));
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    Some((status.success(), stdout.join().ok()?, stderr.join().ok()?))
+}
+
 /// Console programs started from the GUI app (curl, git, the headless browser…) would each
 /// open a console window on Windows; closing one kills the program.
 pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {

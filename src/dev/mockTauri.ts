@@ -566,6 +566,8 @@ mockIPC(
             { kind: "session-1", label: "5-hour (Claude and GPT models)", usedPercent: 0, resetsAt: Date.now() + 5 * 3600_000 },
           ],
         };
+      case "usage_grok":
+        return { provider: "grok", at: Date.now(), windows: [{ kind: "week", label: "Weekly", usedPercent: 9, resetsAt: Date.now() + 6 * 86400_000 }] };
       case "accounts_list":
         return [
           { id: "claude:default", provider: "claude", label: "Default", enabled: true, dir: "~/.claude", signedIn: true, email: "you@example.com", exhaustedUntil: RESETS.claude.session },

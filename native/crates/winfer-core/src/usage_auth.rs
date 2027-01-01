@@ -846,6 +846,13 @@ pub fn fetch_with_meta(provider: &str, account: Option<String>) -> FetchResult {
                 FetchResult { outcome: Fetch::Err(kind, msg, None), credentials_refreshed: false }
             }
         },
+        "grok" => {
+            let outcome = match tauri::async_runtime::block_on(usage::usage_grok()) {
+                Ok(s) => s.and_then(|s| parse(serde_json::to_value(s).ok())).map_or(Fetch::None, Fetch::Ok),
+                Err(msg) => Fetch::Err(if msg.contains("sign-in") { UsageErrorKind::AuthExpired } else { UsageErrorKind::Transient }, msg, None),
+            };
+            FetchResult { outcome, credentials_refreshed: false }
+        }
         _ => FetchResult {
             outcome: parse(tauri::async_runtime::block_on(usage::usage_codex(account)).and_then(|s| serde_json::to_value(s).ok()))
                 .map_or(Fetch::None, Fetch::Ok),

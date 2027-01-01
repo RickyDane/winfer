@@ -98,34 +98,7 @@ fn listed() -> Vec<(String, String)> {
 }
 
 pub(super) fn run_with_timeout(args: &[&str], cwd: Option<&std::path::Path>, timeout: std::time::Duration) -> Option<String> {
-    use std::io::Read;
-    let launcher = crate::env::launcher("cursor-agent")?;
-    let mut child = crate::env::no_window(&mut std::process::Command::new(&launcher.program))
-        .args(&launcher.args)
-        .args(args)
-        .current_dir(cwd.unwrap_or(std::path::Path::new(".")))
-        .envs(crate::env::login_env())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        let _ = stdout.read_to_string(&mut out);
-        out
-    });
-    let deadline = std::time::Instant::now() + timeout;
-    while child.try_wait().ok()?.is_none() {
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    reader.join().ok()
+    crate::env::run_with_timeout("cursor-agent", args, cwd, timeout).map(|(_, stdout, _)| stdout)
 }
 
 /// Effort levels as they appear in Cursor's model ids (`gpt-5.5-low`, `claude-opus-5-5-xhigh-fast`).

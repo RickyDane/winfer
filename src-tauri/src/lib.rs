@@ -271,6 +271,7 @@ pub fn run() {
             usage::usage_codex_redeem_reset,
             usage::usage_claude,
             usage::usage_agy,
+            usage::usage_grok,
             usage::usage_codex_context,
             context_breakdown::usage_context_breakdown,
             usage::usage_opencode,

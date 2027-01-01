@@ -2262,7 +2262,8 @@ impl Root {
             }
         }
         for (provider, list) in groups {
-            let usage = left.get(&provider).map(|l| format!(" · {:.0}% usage left", l.round())).unwrap_or_default();
+            let only = if winfer_core::usage::grok_limits_key(&provider, None).is_some() { " of the plan, which is for Grok and Composer models only" } else { "" };
+            let usage = left.get(&provider).map(|l| format!(" · {:.0}% usage left{only}", l.round())).unwrap_or_default();
             out.push(format!("\n{}{usage}:", s.provider_name(&provider)));
             for m in list {
                 let name = if m.label.is_empty() { crate::code::names::model_name(&m.spec, None) } else { m.label.clone() };

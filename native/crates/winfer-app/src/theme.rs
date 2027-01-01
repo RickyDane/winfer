@@ -105,6 +105,8 @@ pub mod brand {
     pub const MUSE: &str = "#fb7185";
     pub const CURSOR: &str = "#a0a0ff";
     pub const OPENCODE: &str = "#f5b544";
+    /// Its mark is black or white: a tint of its own, for charts.
+    pub const GROK: &str = "#b794f6";
     pub const LOCAL: &str = "#7ee787";
     /// Ultracode / Nebula effect hues (glows, gradients, sparkles).
     pub const FX_VIOLET: &str = "#a855f7";

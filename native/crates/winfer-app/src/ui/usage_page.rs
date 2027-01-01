@@ -15,12 +15,13 @@ use serde_json::Value;
 use winfer_backend::{tool_stats, usage_history};
 
 /// Agents in chart order.
-pub const SERIES: [&str; 5] = ["claude", "codex", "agy", "opencode", "pi"];
+pub const SERIES: [&str; 6] = ["claude", "codex", "agy", "grok", "opencode", "pi"];
 fn series_name(p: &str) -> &str {
     match p {
         "claude" => "Claude Code",
         "codex" => "Codex",
         "agy" => "Antigravity",
+        "grok" => "Grok Build",
         "opencode" => "OpenCode",
         "pi" => "Pi",
         other => other,
@@ -31,6 +32,7 @@ fn series_color(p: &str, c: &Colors) -> Hsla {
     match p {
         "claude" => theme::hex(theme::brand::CLAUDE),
         "agy" => theme::hex(theme::brand::GEMINI),
+        "grok" => theme::hex(theme::brand::GROK),
         "opencode" => theme::hex(theme::brand::OPENCODE),
         "pi" => theme::hex(theme::brand::LOCAL),
         "codex" => theme::alpha(c.fg, 0.75),
@@ -882,6 +884,7 @@ impl Root {
         match provider {
             "claude" => theme::hex(theme::brand::CLAUDE),
             "agy" => theme::hex(theme::brand::GEMINI),
+            "grok" => theme::hex(theme::brand::GROK),
             "opencode" => theme::hex(theme::brand::OPENCODE),
             _ => c.fg,
         }
@@ -1617,7 +1620,7 @@ mod tests {
         let models = model_totals(&rows, 0.0);
         assert_eq!((models[0].model.as_str(), models[0].priced), ("b", false));
         assert_eq!(models[1].cost, 1.5);
-        assert_eq!(super::SERIES, ["claude", "codex", "agy", "opencode", "pi"]);
+        assert_eq!(super::SERIES, ["claude", "codex", "agy", "grok", "opencode", "pi"]);
     }
 
     #[test]

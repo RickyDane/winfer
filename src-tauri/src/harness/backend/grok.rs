@@ -105,7 +105,7 @@ fn cursor_path() -> Option<PathBuf> {
 
 /// Whether the installed `cursor-agent` is the one that is Grok Build too. Asks it for its
 /// version the first time, which takes a moment.
-pub(super) fn unified() -> bool {
+pub(crate) fn unified() -> bool {
     let Some(path) = cursor_path() else { return false };
     if let Some(known) = UNIFIED.lock().unwrap().get(&path) {
         return *known;

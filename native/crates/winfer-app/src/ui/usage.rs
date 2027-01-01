@@ -403,7 +403,7 @@ impl Root {
                 }
 
                 let off = |p: &str| this.usage.accounts.iter().any(|a| a.id == default_account_id(p) && !a.enabled);
-                let mut targets: Vec<(String, Option<String>)> = accounts::PROVIDERS.into_iter().filter(|p| !off(p)).map(|p| (p.to_string(), None)).collect();
+                let mut targets: Vec<(String, Option<String>)> = PLANS.into_iter().filter(|p| !off(p)).map(|p| (p.to_string(), None)).collect();
                 let extras: Vec<(String, Option<String>)> = this
                     .usage
                     .accounts
@@ -611,6 +611,11 @@ impl Root {
             let id = pane.account_id.clone().unwrap_or_else(|| default_account_id(&pane.provider));
             return (pane.provider.clone(), usage_key(&id));
         }
+        let model = self.agent_model(&pane.id, cx);
+        let backend = if pane.provider == "winfer" { model.as_deref().and_then(|m| m.split('/').next()).unwrap_or_default() } else { &pane.provider };
+        if let Some(key) = grok_limits_key(backend, model.as_deref()) {
+            return ("grok".to_string(), key.to_string());
+        }
         (pane.provider.clone(), pane.provider.clone())
     }
 
@@ -651,6 +656,8 @@ impl Root {
             }
             return match provider {
                 "agy" => format!("winfer has no usage numbers for {name} yet. Sign in to Antigravity (run agy once), then ask again."),
+                "grok" if key == GROK_OFF_PLAN => "The model you run on isn't part of Grok's plan limit, which is for Grok and Composer models only. Other models are billed apart, and winfer can't read how much of that is left.".to_string(),
+                "grok" => format!("winfer has no usage numbers for {name} yet. Sign in to it (run grok login once), then ask again."),
                 "claude" | "codex" => format!("winfer has no usage numbers for {name} yet. They are reported after the agent's first answer in winfer; ask again after your next reply."),
                 _ => format!("winfer can't read usage limits for {name}."),
             };
@@ -706,7 +713,18 @@ impl Root {
                 *best = best.max(left);
             }
         }
+        if let Some(left) = self.grok_left(now) {
+            for id in ["grok", "cursor"].into_iter().filter(|p| grok_limits_key(p, None).is_some()) {
+                out.insert(id.to_string(), left);
+            }
+        }
         out
+    }
+
+    /// What's left of Grok's plan (it has no account list).
+    fn grok_left(&self, now: f64) -> Option<f64> {
+        let snap = self.usage.snapshots.get("grok").filter(|s| !is_snapshot_unusable(s, self.usage.poll.get("grok"), now));
+        overall_left(snap, now)
     }
 
     /// Each signed-in account's overall usage left, for Home: (label, percent).
@@ -725,6 +743,7 @@ impl Root {
                 let name = s.provider_name(&a.provider);
                 Some((if several(&a.provider) { format!("{name} · {}", a.label) } else { name }, left))
             })
+            .chain(self.grok_left(now).map(|left| (s.provider_name("grok"), left)))
             .chain(self.shared_left_rows(cx))
             .collect()
     }
@@ -802,16 +821,12 @@ impl Root {
         let prefs = RingPrefs::read(self.state.read(cx));
         let mut row = div().h(H_BTN).flex().items_center().gap(SP_2).px(SP_3).rounded(R_SM).when(open, |d| d.bg(c.hover)).hover(move |d| d.bg(c.hover));
         let mut any = false;
-        for provider in ["claude", "codex", "agy"] {
+        for provider in PLANS {
             let Some(meter) = self.usage.provider_meter_state(provider, now) else { continue };
             any = true;
             let accounts = self.usage.accounts.iter().filter(|a| a.provider == provider && a.signed_in).count();
             let toggle = provider.to_string();
-            let name = match provider {
-                "claude" => "Claude",
-                "codex" => "Codex",
-                _ => "Gemini",
-            };
+            let name = plan_name(provider);
             let on = self.shared_note(&pool_keys(provider, &self.usage.accounts));
             let several = (accounts > 1).then(|| format!(" · {accounts} accounts")).unwrap_or_default() + &on;
             let (reading, alert, tip) = match meter {
@@ -1070,11 +1085,7 @@ impl Root {
     /// One agent's block in the popup: its logo, name and state, then its limits (numbered per
     /// account when it has several).
     fn popup_provider(&self, provider: &str, now: f64, c: Colors, cx: &mut Context<Self>) -> Div {
-        let name = match provider {
-            "claude" => "Claude",
-            "codex" => "Codex",
-            _ => "Gemini",
-        };
+        let name = plan_name(provider);
         let accounts: Vec<&Account> = self.usage.accounts.iter().filter(|a| a.provider == provider).collect();
         let keys = pool_keys(provider, &self.usage.accounts);
         let several = accounts.len() > 1;
@@ -1128,7 +1139,7 @@ impl Root {
         let c = *c;
         let now = now_ms();
         // The agents with a ring in the title bar.
-        let providers: Vec<&str> = ["claude", "codex", "agy"].into_iter().filter(|p| self.usage.provider_meter_state(p, now).is_some()).collect();
+        let providers: Vec<&str> = PLANS.into_iter().filter(|p| self.usage.provider_meter_state(p, now).is_some()).collect();
         let mut body = div().flex().flex_col();
         for (i, p) in providers.iter().enumerate() {
             body = body.child(self.popup_provider(p, now, c, cx).when(i > 0, |d| d.border_t_1().border_color(c.border)));

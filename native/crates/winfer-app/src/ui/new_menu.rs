@@ -31,6 +31,7 @@ impl Root {
     /// "86%", or "0% · resets Mo. 21:16" once it's nearly out.
     fn usage_hint(&self, provider: &str) -> Option<(String, bool)> {
         let now = crate::code::state::now_ms() as f64;
+        let provider = usage::grok_limits_key(provider, None).unwrap_or(provider);
         let pooled = usage::pooled(provider, &self.usage.snapshots, &self.usage.accounts, now);
         let (left, resets_at) = usage::overall_summary(pooled.as_ref().map(|p| &p.0), now)?;
         let left = left.round();

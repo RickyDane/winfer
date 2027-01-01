@@ -1,8 +1,8 @@
 //! Token use over the last 90 days and what it would cost at API prices.
 //!
 //! The agents' own logs are the source: Claude Code's transcripts (`~/.claude/projects`),
-//! Codex's session logs (`~/.codex/sessions`), Pi's (`~/.pi/agent/sessions`) and OpenCode's
-//! database. They're read
+//! Codex's session logs (`~/.codex/sessions`), Pi's (`~/.pi/agent/sessions`), Grok
+//! Build's per-session totals (`~/.grok/agent-host/sessions`) and OpenCode's database. They're read
 //! incrementally into `usage.db` (one row per model call), so the history survives the
 //! agents cleaning up their logs (Claude Code deletes transcripts after 30 days). Rows older
 //! than 90 days are dropped.
@@ -226,6 +226,9 @@ impl UsageHistory {
         }
         for file in agy_transcripts(cutoff) {
             let _ = scan_file(&mut conn, &file, cutoff, agy_events);
+        }
+        if let Some(root) = grok_sessions() {
+            let _ = scan_grok(&mut conn, &root, cutoff);
         }
         let _ = scan_opencode(&mut conn, cutoff);
         let _ = conn.execute("DELETE FROM events WHERE at < ?1", [cutoff]);
@@ -839,6 +842,71 @@ fn opencode_event(id: &str, at: i64, data: &Value) -> Option<Event> {
     (e.input + e.output + e.cache_read + e.cache_write > 0).then_some(e)
 }
 
+// Grok Build ------------------------------------------------------------------------------------
+
+fn grok_sessions() -> Option<PathBuf> {
+    Some(crate::usage::grok_home()?.join("agent-host").join("sessions"))
+}
+
+/// Grok keeps a `usage.json` in each session's folder and rewrites it after every turn. It's read
+/// again when it changed (`files` holds its modification time instead of an offset).
+fn scan_grok(conn: &mut Connection, root: &Path, cutoff: i64) -> rusqlite::Result<()> {
+    for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()) {
+        let file = dir.join("usage.json");
+        let Some(changed) = std::fs::metadata(&file).ok().and_then(|m| m.modified().ok()).and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64) else { continue };
+        let key = file.to_string_lossy().to_string();
+        let seen: Option<i64> = conn.query_row("SELECT offset FROM files WHERE path = ?1", [&key], |r| r.get(0)).optional()?;
+        if changed < cutoff || seen == Some(changed) {
+            continue;
+        }
+        let read = |p: &Path| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        // Being written right now: next time.
+        let Some(usage) = read(&file) else { continue };
+        let meta = read(&dir.join("meta.json")).unwrap_or_default();
+        let events: Vec<Event> = grok_events(&usage, meta["workspacePaths"][0].as_str()).into_iter().filter(|e| e.at >= cutoff).collect();
+        let tx = conn.transaction()?;
+        UsageHistory::insert(&tx, &events)?;
+        tx.execute("INSERT OR REPLACE INTO files (path, offset, state) VALUES (?1, ?2, NULL)", params![key, changed])?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// A session's turns, one event per model used in each. Its subagents' calls are turns of their
+/// own here. A fork repeats the turns it inherited, so they're told apart by their own id.
+/// Whether a turn ran in fast mode (which costs more) isn't recorded.
+fn grok_events(usage: &Value, cwd: Option<&str>) -> Vec<Event> {
+    let session = usage["sessionId"].as_str().unwrap_or_default();
+    let mut out = Vec::new();
+    for (i, turn) in usage["turns"].as_array().into_iter().flatten().enumerate() {
+        let Some(at) = turn["endedAt"].as_str().and_then(crate::usage::parse_rfc3339) else { continue };
+        let id = turn["turnId"].as_str().map_or_else(|| format!("{session}:{i}"), String::from);
+        for (model, u) in turn["modelUsage"].as_object().into_iter().flatten() {
+            let (cache_read, cache_write) = (n(&u["cachedReadTokens"]), n(&u["cacheCreationTokens"]));
+            let e = Event {
+                id: format!("grok:{id}:{model}"),
+                at,
+                provider: "grok".into(),
+                model: model.clone(),
+                // Cached input is part of the input, and reasoning part of the output.
+                input: n(&u["inputTokens"]).saturating_sub(cache_read + cache_write),
+                output: n(&u["outputTokens"]),
+                cache_read,
+                cache_write,
+                cache_write_1h: 0,
+                // 10^10 ticks to the dollar.
+                cost: u["costUsdTicks"].as_f64().filter(|c| *c > 0.0).map(|c| c / 1e10),
+                cwd: cwd.map(norm_dir),
+                session: (!session.is_empty()).then(|| session.to_string()),
+            };
+            if e.input + e.output + e.cache_read + e.cache_write > 0 {
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
 // Prices ----------------------------------------------------------------------------------------
 
 /// US dollars per million tokens.
@@ -902,6 +970,12 @@ const PRICES: &[(&str, Price)] = &[
     ("gpt-5-mini", Price::new(0.25, 2.0, 0.025, 0.25)),
     ("gpt-5-nano", Price::new(0.05, 0.4, 0.005, 0.05)),
     ("gpt-5", Price::new(1.25, 10.0, 0.125, 1.25)),
+    // docs.grok.com/build/agents-window/models-and-pricing, standard speed and context.
+    ("grok-5-beta", Price::new(1.0, 3.0, 0.1, 1.0)),
+    ("grok-4.7", Price::new(2.0, 6.0, 0.5, 2.0)),
+    ("grok-4.6", Price::new(2.0, 6.0, 0.5, 2.0)),
+    ("grok-4.5", Price::new(2.0, 6.0, 0.5, 2.0)),
+    ("composer-2.5", Price::new(0.5, 2.5, 0.2, 0.5)),
     ("gemini-4-carbon", Price::new(4.0, 20.0, 0.2, 4.0)),
     ("gemini-4-argon", Price::new(4.0, 20.0, 0.2, 4.0)),
     ("gemini-4-neon", Price::new(3.0, 15.0, 0.15, 3.0)),
@@ -1145,6 +1219,42 @@ mod tests {
         assert!((b[0].cost - (10.0 * 4.0 + 50.0 * 20.0 + 1000.0 * 0.2 + 100.0 * 5.0) / 1e6).abs() < 1e-12);
         assert_eq!(b[0].hour, crate::usage::parse_rfc3339(at).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_grok_sessions_again_when_they_change() {
+        let root = std::env::temp_dir().join(format!("winfer-grok-usage-{}", std::process::id()));
+        let dir = root.join("s1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("meta.json"), r#"{"workspacePaths":["/w/app/"]}"#).unwrap();
+        // No usage yet (a subagent's own folder never gets one).
+        std::fs::create_dir_all(root.join("s2")).unwrap();
+        let used = |input: u64, cached: u64, output: u64| serde_json::json!({ "inputTokens": input, "outputTokens": output, "cachedReadTokens": cached, "cacheCreationTokens": 0, "reasoningTokens": 5 });
+        let turn = |id: &str, models: Value| serde_json::json!({ "turnNumber": 1, "endedAt": "2027-01-01T22:01:56.675705+00:00", "turnId": id, "modelUsage": models });
+        let sub = turn("usage:sub:1", serde_json::json!({ "composer-2.5": used(100, 0, 10) }));
+        let first = turn("t1", serde_json::json!({ "grok-4.6": used(40_823, 21_888, 89) }));
+        let write = |turns: Vec<Value>, at: u64| {
+            let file = dir.join("usage.json");
+            std::fs::write(&file, serde_json::json!({ "sessionId": "s1", "turns": turns }).to_string()).unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at)).unwrap();
+        };
+        let h = UsageHistory::in_memory();
+        let rows = || {
+            let mut conn = h.conn.lock().unwrap();
+            scan_grok(&mut conn, &root, 0).unwrap();
+            conn.prepare("SELECT model, input, cache_read, output, cwd, session FROM events ORDER BY id").unwrap()
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?))).unwrap().flatten().collect::<Vec<_>>()
+        };
+        let row = |m: &str, i, c, o| (m.to_string(), i, c, o, "/w/app".to_string(), "s1".to_string());
+        write(vec![first.clone()], 1000);
+        assert_eq!(rows(), [row("grok-4.6", 18_935, 21_888, 89)]);
+        write(vec![sub, first], 2000);
+        assert_eq!(rows(), [row("grok-4.6", 18_935, 21_888, 89), row("composer-2.5", 100, 0, 10)], "the first turn counts once");
+        let b = h.buckets(0, &Prices { catalog: HashMap::new() }).unwrap();
+        let cost: f64 = b.iter().map(|b| b.cost).sum();
+        assert!(b.iter().all(|b| b.priced && b.provider == "grok"));
+        assert!((cost - (18_935.0 * 2.0 + 21_888.0 * 0.5 + 89.0 * 6.0 + 100.0 * 0.5 + 10.0 * 2.5) / 1e6).abs() < 1e-12);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

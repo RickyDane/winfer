@@ -12,6 +12,8 @@
 //! - Antigravity: asked live from Google's Code Assist quota endpoints with Antigravity's own
 //!   sign-in (the system keyring) and CLI `User-Agent`, the 5-hour and weekly limits its
 //!   `/usage` shows.
+//! - Grok Build: its own `grok usage --json`, the weekly (or monthly) limit its `/usage` shows.
+//!   Cursor's CLI is the same program since the two merged, on the same sign-in and plan.
 //! - OpenCode has no plan limits of its own (it uses whatever model providers are set up), so
 //!   it reports today's tokens and cost.
 
@@ -1254,6 +1256,79 @@ pub async fn usage_agy(account: Option<String>) -> Result<Snapshot, String> {
     }).await.map_err(|_| "Antigravity usage refresh failed.".to_string())?
 }
 
+// Grok Build ------------------------------------------------------------------------------------
+
+/// The agents whose plan limits winfer reads, in the order they're shown. Grok's has no accounts
+/// to switch between (see [`crate::accounts::PROVIDERS`]), just the one it's signed in to.
+pub const PLANS: [&str; 4] = ["claude", "codex", "agy", "grok"];
+
+/// Whether the installed `cursor-agent` is Grok Build, found out when the limits are read.
+static CURSOR_IS_GROK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an agent (or WinferCode backend) is signed in to Grok's plan.
+pub fn on_grok_plan(provider: &str) -> bool {
+    provider == "grok" || (provider == "cursor" && CURSOR_IS_GROK.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether Grok's plan limit counts `model` ("grok/grok-4.7", "composer-2.5"): it's for xAI's own
+/// models, the other vendors' are billed apart.
+pub fn grok_plan_covers(model: &str) -> bool {
+    let model = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    matches!(model.as_str(), "" | "default" | "auto") || model.starts_with("grok") || model.starts_with("composer")
+}
+
+pub(crate) fn grok_home() -> Option<PathBuf> {
+    std::env::var_os("GROK_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".grok")))
+}
+
+/// What `grok usage --json` printed.
+pub fn grok_snapshot(body: &Value, at: i64) -> Result<Snapshot, String> {
+    match body["status"].as_str() {
+        Some("ok") => {}
+        Some("managedByTeam") => return Err("Grok's usage limits are managed by your team.".into()),
+        Some("apiKey") => return Err("Grok runs on an API key, which has no plan limits.".into()),
+        Some("modelEndpoint" | "selfMetered") => return Err("Grok runs on your own endpoint, which has no plan limits.".into()),
+        _ => return Err("Grok has no plan usage to report.".into()),
+    }
+    let used = body["usedPercent"].as_f64().ok_or("Grok didn't say how much of its plan is used.")?;
+    let (kind, label) = match body["period"].as_str() {
+        Some("monthly") => ("month", "Monthly"),
+        _ => ("week", "Weekly"),
+    };
+    let window = Window { kind: kind.into(), label: label.into(), used_percent: used.clamp(0.0, 100.0), resets_at: body["resetsAt"].as_str().and_then(parse_rfc3339) };
+    Ok(Snapshot { provider: "grok".into(), windows: vec![window], at, reset_credits: None, resets: Vec::new() })
+}
+
+const GROK_SIGN_IN: &str = "Grok isn't signed in, or its sign-in expired. Run grok login, then refresh.";
+
+/// Grok's plan limits, as its `/usage` shows them. None: it isn't installed.
+#[tauri::command]
+pub async fn usage_grok() -> Result<Option<Snapshot>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cursor = crate::harness::backend::grok::unified();
+        CURSOR_IS_GROK.store(cursor, std::sync::atomic::Ordering::Relaxed);
+        let program = match crate::env::find_command("grok") {
+            Some(_) => "grok",
+            None if cursor => "cursor-agent",
+            None => return Ok(None),
+        };
+        crate::net_lock::check_cloud("the usage meters")?;
+        // Spares starting it just to hear that it's signed out.
+        if !grok_home().is_some_and(|h| h.join("auth.json").is_file()) {
+            return Err(GROK_SIGN_IN.to_string());
+        }
+        let (ok, out, err) = crate::env::run_with_timeout(program, &["usage", "--json"], Some(&std::env::temp_dir()), std::time::Duration::from_secs(20))
+            .ok_or("Grok took too long to report its usage.")?;
+        match parse_json(&out).filter(|_| ok) {
+            Some(body) => grok_snapshot(&body, now_ms()).map(Some),
+            None if err.to_ascii_lowercase().contains("not signed in") => Err(GROK_SIGN_IN.to_string()),
+            None => Err("Couldn't refresh Grok's limits. Update Grok Build (grok update) if this keeps happening.".to_string()),
+        }
+    })
+    .await
+    .map_err(|_| "Grok usage refresh failed.".to_string())?
+}
+
 // OpenCode --------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
@@ -1828,6 +1903,42 @@ mod tests {
     #[ignore]
     fn codex_live_on_this_machine() {
         println!("{:#?}", codex_live(None));
+    }
+
+    #[test]
+    fn reads_grok_limits() {
+        let body = json!({ "status": "ok", "plan": "Premium", "period": "weekly", "usedPercent": 8.754062838569881, "resetsAt": "2027-01-07T22:48:07Z",
+            "payAsYouGo": { "mode": "unlimited", "usedCents": 0 }, "partialFailure": null });
+        let s = grok_snapshot(&body, 5).unwrap();
+        assert_eq!((s.provider.as_str(), s.at), ("grok", 5));
+        assert_eq!(s.windows, [Window { kind: "week".into(), label: "Weekly".into(), used_percent: 8.754062838569881, resets_at: parse_rfc3339("2027-01-07T22:48:07Z") }]);
+        let monthly = grok_snapshot(&json!({ "status": "ok", "period": "monthly", "usedPercent": 100, "resetsAt": null }), 0).unwrap();
+        assert_eq!((monthly.windows[0].kind.as_str(), monthly.windows[0].resets_at), ("month", None));
+        // Nothing to show isn't "0% used".
+        assert!(grok_snapshot(&json!({ "status": "ok", "period": "weekly", "usedPercent": null }), 0).is_err());
+        for status in ["managedByTeam", "apiKey", "modelEndpoint", "selfMetered", "noBillingData", "new"] {
+            assert!(grok_snapshot(&json!({ "status": status }), 0).is_err(), "{status}");
+        }
+    }
+
+    #[test]
+    fn groks_plan_is_for_its_own_models() {
+        for m in ["grok/grok-4.7-fast", "cursor/composer-2.5", "grok/default", "grok-4.6"] {
+            assert!(grok_plan_covers(m), "{m}");
+        }
+        for m in ["grok/claude-opus-5-5", "cursor/gpt-6.2-sol", "gemini-4-neon"] {
+            assert!(!grok_plan_covers(m), "{m}");
+        }
+        assert!(on_grok_plan("grok") && !on_grok_plan("claude"));
+    }
+
+    /// The installed CLI's answer: `cargo test -p winfer-backend live_grok_limits -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_grok_limits() {
+        let s = tauri::async_runtime::block_on(usage_grok()).unwrap().expect("installed");
+        println!("{s:#?} cursor is grok: {}", on_grok_plan("cursor"));
+        assert_eq!(s.windows.len(), 1);
     }
 
     #[test]

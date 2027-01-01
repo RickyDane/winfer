@@ -26,6 +26,7 @@
   --color-series-claude: #cf6e4e;
   --color-series-codex: #6d7cff;
   --color-series-agy: #38bdf8;
+  --color-series-grok: #b794f6;
   --color-series-opencode: #25a28f;
   --color-series-pi: #eab308;
 
@@ -40,6 +41,7 @@
   --color-series-claude: #c2603f;
   --color-series-codex: #4f5ff0;
   --color-series-agy: #0284c7;
+  --color-series-grok: #8b5cf6;
   --color-series-opencode: #138a78;
   --color-series-pi: #ca8a04;
 }
