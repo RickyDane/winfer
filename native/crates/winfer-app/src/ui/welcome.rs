@@ -76,7 +76,13 @@ pub(super) struct WelcomeUi {
     picker: crate::ui::code_pickers::PickerState,
 }
 
-pub(super) const HARNESS_BACKENDS: [&str; 7] = ["claude", "codex", "agy", "cursor", "opencode", "pi", "muse"];
+pub(super) const HARNESS_BACKENDS: [&str; 8] = ["claude", "codex", "agy", "grok", "cursor", "opencode", "pi", "muse"];
+
+/// A model only WinferCode can start: Grok Build and Cursor have speed as a session option, so the
+/// fast twins it lists for them aren't models their own `--model` takes in a terminal pane.
+pub(super) fn chat_only(provider: &str, spec: &str) -> bool {
+    matches!(provider, "grok" | "cursor") && crate::code::names::is_fast(spec)
+}
 
 /// The model a new pane of `provider` starts with when none is picked: the agent's saved model
 /// (what `AppState::add_pane` passes as `--model`), else for winfer code its own config default.
@@ -399,6 +405,7 @@ impl Root {
             if let Some(hm) = &self.welcome.harness_models {
                 let matched: Vec<WelcomeModel> = hm
                     .iter()
+                    .filter(|m| !chat_only(provider, &m.spec))
                     .filter_map(|m| {
                         let slug = m.spec.strip_prefix(&prefix)?;
                         Some(WelcomeModel { id: slug.to_string(), label: m.label.clone(), backend: None, efforts: m.efforts.clone() })
@@ -1225,7 +1232,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, MenuKey, Mode, RemoteTarget, TargetChoice, add_folder_keeping_view, kept_effort, menu_key, other_harnesses_label, others_open, welcome_heading, welcome_mode_for, welcome_target_of};
+    use super::{AppState, MenuKey, Mode, RemoteTarget, TargetChoice, add_folder_keeping_view, chat_only, kept_effort, menu_key, other_harnesses_label, others_open, welcome_heading, welcome_mode_for, welcome_target_of};
     use crate::model::{NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID};
 
     fn two_workspaces() -> (AppState, String, String) {
@@ -1237,6 +1244,12 @@ mod tests {
         let b = s.create_workspace("web", "/tmp/winfer-welcome-web");
         s.active_workspace_id = a.clone();
         (s, a, b)
+    }
+
+    #[test]
+    fn terminal_panes_leave_out_fast_twins_their_cli_rejects() {
+        assert!(chat_only("grok", "grok/grok-4.7-fast") && chat_only("cursor", "cursor/composer-2.5-fast"));
+        assert!(!chat_only("grok", "grok/grok-4.7") && !chat_only("codex", "codex/gpt-6.2-sol-fast"));
     }
 
     #[test]

@@ -6,6 +6,7 @@ const BACKENDS: Record<string, string> = {
   claude: "Claude Code",
   codex: "Codex",
   agy: "Antigravity",
+  grok: "Grok Build",
   cursor: "Cursor",
   opencode: "OpenCode",
   pi: "Pi",

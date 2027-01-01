@@ -4,7 +4,8 @@
 //! One process holds the session: prompts stream back as `session/update`s, permission prompts
 //! come as `session/request_permission` requests and questions as `elicitation/create` forms,
 //! answered by the TUI (or by the client itself, per mode), and `session/cancel` interrupts.
-//! Model, effort and mode are the session's config options, so changing them needs no restart.
+//! Model, effort and mode are the session's config options, so changing them needs no restart
+//! (an agent without a `mode` option has ACP's session modes instead: `session/set_mode`).
 //! A process left idle is put to sleep and woken with `session/resume` when the agent offers it.
 //!
 //! What differs between agents (the command that starts them, the names of their tools, how they
@@ -57,6 +58,56 @@ pub trait Agent {
     /// `_meta` for `session/new` and `session/resume` that hands the agent winfer's system prompt;
     /// None puts it in front of the first message instead (ACP itself has no system prompt).
     fn system_meta(&self, _system: &str) -> Option<Value> {
+        None
+    }
+    /// An error of the agent's as the user reads it.
+    fn explain(&self, error: &str) -> String {
+        error.to_string()
+    }
+    /// `_meta` that goes with every session request, whether or not there's a system prompt.
+    fn session_meta(&self) -> Option<Value> {
+        None
+    }
+    /// Further config options a model spec asks for (id, value), set where the model has them.
+    fn extra_options(&self, _spec: &str) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    /// How winfer names the session's model, from the `model` option's value and all options.
+    fn shown_model(&self, current: &str, _config: &Value) -> String {
+        current.to_string()
+    }
+    /// The agent's answer to `initialize`.
+    fn on_init(&mut self, _result: &Value) {}
+    /// The tool a `tool_call` names, for agents that don't send it as `name`.
+    fn call_name<'v>(&self, _call: &'v Value) -> Option<&'v str> {
+        None
+    }
+    /// The output a `tool_call_update` carries (all of it so far).
+    fn output(&self, update: &Value) -> String {
+        content_text(&update["content"])
+    }
+    /// A finished prompt's usage, in ACP's `usage` shape (its `inputTokens` leave out the cache).
+    fn turn_usage(&self, result: &Value) -> Value {
+        result["usage"].clone()
+    }
+    /// The context's tokens and window after a prompt, for agents without `usage_update`.
+    fn context(&self, _result: &Value, _model: &str) -> Option<(u64, u64)> {
+        None
+    }
+    /// A request of the agent's own (an extension method) that the user is to decide or answer.
+    fn ask(&mut self, _method: &str, _params: &Value) -> Option<Approval> {
+        None
+    }
+    /// The answer to a request [`Agent::ask`] took.
+    fn reply(&self, _method: &str, _params: &Value, _reply: Reply) -> Value {
+        Value::Null
+    }
+    /// A notification of the agent's own (an extension method).
+    fn on_notification(&mut self, _cx: &Ctx, _method: &str, _params: &Value) {}
+    /// A `session/update` of another session: a subagent's, if the agent runs them as such.
+    fn on_child_update(&mut self, _cx: &Ctx, _session: &str, _update: &Value) {}
+    /// The task of the subagent a permission request comes from (None: the main agent).
+    fn asking_task(&self, _params: &Value) -> Option<String> {
         None
     }
     /// The name a tool's card shows.
@@ -130,6 +181,16 @@ pub trait Agent {
     }
 }
 
+/// What the user said to a request an [`Agent::ask`] took.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    Allow,
+    /// Declined, or the turn ended first.
+    Deny,
+    /// One per question.
+    Answers(Vec<String>),
+}
+
 /// Why a session leaves its account.
 #[derive(Debug, Clone, PartialEq)]
 enum Leave {
@@ -149,6 +210,8 @@ enum Pending {
     /// Switching the model; the effort is set after it (its levels are the model's).
     Model,
     Config,
+    /// `session/set_mode`.
+    Mode,
     Effort,
     Prompt,
 }
@@ -173,6 +236,8 @@ pub struct Call {
     before: Option<(String, String)>,
     /// The diff its permission prompt showed.
     diff: Option<String>,
+    /// The last diff the agent sent with the call.
+    proposed: Option<String>,
 }
 
 /// A field of a question form (`elicitation/create`).
@@ -202,6 +267,8 @@ const SKIP: &str = "Skip";
 enum Ask {
     Permission { rpc: Value, options: Vec<Value> },
     Form { rpc: Value, fields: Vec<Field> },
+    /// A request of the agent's own ([`Agent::ask`]).
+    Own { rpc: Value, method: String, params: Value },
 }
 
 pub struct Client<A: Agent> {
@@ -221,8 +288,14 @@ pub struct Client<A: Agent> {
     /// The process is asleep: settings wait for the wake.
     asleep: bool,
     mode: Mode,
+    /// The mode to go back to once a plan is approved.
+    before_plan: Mode,
+    /// The session modes the agent offers, and the one it's in.
+    session_modes: Vec<String>,
+    session_mode: String,
     bg_owner: String,
-    /// The model and effort asked for.
+    /// The model spec asked for, and the model and effort in it.
+    spec: String,
     model: String,
     effort: Option<String>,
     /// The session's config options (model, effort, mode), as the agent last sent them.
@@ -242,6 +315,8 @@ pub struct Client<A: Agent> {
     asks: HashMap<String, Ask>,
     usage: Usage,
     turn_tokens: TurnTokens,
+    /// Number of the current message, for agents that give theirs no id.
+    block: u64,
     /// Output tokens of the turn's prompts that already ended (steered into the next one).
     turn_base: u64,
     /// A turn the agent started on its own (a background wake-up), and its latest activity.
@@ -389,9 +464,16 @@ impl<A: Agent> Client<A> {
     pub fn new(agent: A, opts: &Opts, events: Events) -> Self {
         let (model, variant) = agent.model(&opts.model);
         let system = opts.system.clone().filter(|s| !s.trim().is_empty());
-        let meta = system.as_deref().and_then(|s| agent.system_meta(s));
+        let mut meta = system.as_deref().and_then(|s| agent.system_meta(s));
+        let prefix = system.filter(|_| meta.is_none() && opts.resume.is_none());
+        if let Some(Value::Object(always)) = agent.session_meta() {
+            let meta = meta.get_or_insert_with(|| json!({}));
+            for (k, v) in always {
+                meta[k.as_str()] = v;
+            }
+        }
         Client {
-            prefix: system.filter(|_| meta.is_none() && opts.resume.is_none()),
+            prefix,
             meta,
             agent,
             events,
@@ -406,7 +488,11 @@ impl<A: Agent> Client<A> {
             resumable: false,
             asleep: false,
             mode: opts.mode,
+            before_plan: Mode::Ask,
+            session_modes: Vec::new(),
+            session_mode: String::new(),
             bg_owner: opts.bg_owner.clone(),
+            spec: opts.model.clone(),
             model,
             effort: opts.effort.clone().or(variant),
             config: Value::Null,
@@ -419,6 +505,7 @@ impl<A: Agent> Client<A> {
             asks: HashMap::new(),
             usage: Usage::default(),
             turn_tokens: TurnTokens::default(),
+            block: 0,
             turn_base: 0,
             unprompted: None,
             leaving: None,
@@ -511,7 +598,7 @@ impl<A: Agent> Client<A> {
     }
 
     /// Opens the connection: `initialize`, then the session.
-    fn start(&mut self) {
+    pub(super) fn start(&mut self) {
         let caps = json!({
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
@@ -552,6 +639,57 @@ impl<A: Agent> Client<A> {
         self.request("session/set_config_option", json!({ "sessionId": session, "configId": id, "value": value }), kind);
     }
 
+    /// Puts the session in winfer's mode: its `mode` option, else ACP's session modes.
+    fn set_mode(&mut self, value: &str) {
+        if self.option("mode").is_some() || !self.session_modes.iter().any(|m| m == value) {
+            self.set_option("mode", value, Pending::Config);
+            return;
+        }
+        if self.asleep {
+            return;
+        }
+        let Some(session) = self.session.clone() else { return };
+        self.session_mode = value.to_string();
+        self.request("session/set_mode", json!({ "sessionId": session, "modeId": value }), Pending::Mode);
+    }
+
+    /// The agent changed its session mode itself: an approved plan leaves plan mode (and it may
+    /// go into it on its own). Not ours to follow while a switch of ours is on its way.
+    fn mode_changed(&mut self, now: &str) {
+        if self.option("mode").is_some() || self.pending.values().any(|p| *p == Pending::Mode) || self.session_mode == now {
+            return;
+        }
+        self.session_mode = now.to_string();
+        if now == self.agent.mode_value(self.mode) {
+            return;
+        }
+        let to = match self.mode {
+            Mode::Plan => self.before_plan,
+            Mode::YoloPlan => Mode::Yolo,
+            Mode::Yolo => Mode::YoloPlan,
+            Mode::Ask | Mode::AutoEdit => Mode::Plan,
+        };
+        if now != self.agent.mode_value(to) {
+            return;
+        }
+        if !self.mode.plans() {
+            self.before_plan = self.mode;
+        }
+        self.mode = to;
+        crate::harness::bg::set_mode(&self.bg_owner, to);
+        self.emit(Ev::Mode(to));
+    }
+
+    /// Sets what else the model spec asks for, where the session has such options.
+    fn set_extras(&mut self) {
+        for (id, value) in self.agent.extra_options(&self.spec) {
+            let differs = self.option(id).and_then(|o| o["currentValue"].as_str()).is_some_and(|now| now != value);
+            if differs {
+                self.set_option(id, &value, Pending::Config);
+            }
+        }
+    }
+
     /// The session's config option (`model`, `mode`, the effort).
     fn option(&self, id: &str) -> Option<&Value> {
         self.config.as_array()?.iter().find(|o| o["id"] == id)
@@ -559,7 +697,7 @@ impl<A: Agent> Client<A> {
 
     /// Ready for prompts: the session is there and its settings applied.
     fn ready(&self) -> bool {
-        self.session.is_some() && !self.asleep && self.leaving.is_none() && !self.pending.values().any(|p| matches!(p, Pending::Init | Pending::Session | Pending::Model | Pending::Config | Pending::Effort))
+        self.session.is_some() && !self.asleep && self.leaving.is_none() && !self.pending.values().any(|p| matches!(p, Pending::Init | Pending::Session | Pending::Model | Pending::Config | Pending::Mode | Pending::Effort))
     }
 
     fn can_sleep(&self) -> bool {
@@ -666,7 +804,9 @@ impl<A: Agent> Client<A> {
                 }
             }
             Cmd::Approve(id, decision) => {
-                if let Some(Ask::Form { .. }) = self.asks.get(&id) {
+                if let Some(Ask::Own { .. }) = self.asks.get(&id) {
+                    self.answer_own(&id, if decision == Decision::Deny { Reply::Deny } else { Reply::Allow });
+                } else if let Some(Ask::Form { .. }) = self.asks.get(&id) {
                     let answers = if decision == Decision::Deny { None } else { Some(Vec::new()) };
                     self.answer_form(&id, answers);
                 } else {
@@ -680,15 +820,22 @@ impl<A: Agent> Client<A> {
             }
             Cmd::Answer(id, answers) => match self.asks.get(&id) {
                 Some(Ask::Form { .. }) => self.answer_form(&id, Some(answers)),
+                Some(Ask::Own { .. }) => self.answer_own(&id, Reply::Answers(answers)),
                 _ => self.answer(&id, "allow_once"),
             },
             Cmd::SetModel(spec) => {
                 let (model, variant) = self.agent.model(&spec);
+                let same = self.model == model;
                 self.model = model.clone();
+                self.spec = spec;
                 if variant.is_some() {
                     self.effort = variant;
                 }
-                if !model.is_empty() {
+                // Only what goes with the model changed (its fast twin).
+                if same && self.option("model").is_some_and(|o| o["currentValue"] == model.as_str()) && !self.agent.extra_options(&self.spec).is_empty() {
+                    self.set_extras();
+                    self.set_effort();
+                } else if !model.is_empty() {
                     self.set_option("model", &model, Pending::Model);
                 }
             }
@@ -698,11 +845,14 @@ impl<A: Agent> Client<A> {
             }
             Cmd::SetMode(mode) => {
                 let was = self.agent.mode_value(self.mode);
+                if !self.mode.plans() {
+                    self.before_plan = self.mode;
+                }
                 self.mode = mode;
                 crate::harness::bg::set_mode(&self.bg_owner, mode);
                 let value = self.agent.mode_value(mode);
                 if value != was {
-                    self.set_option("mode", value, Pending::Config);
+                    self.set_mode(value);
                 }
             }
             Cmd::Compact => self.send(UserMsg { text: "/compact".into(), images: Vec::new(), skill: None }, false),
@@ -735,6 +885,7 @@ impl<A: Agent> Client<A> {
     fn start_turn(&mut self) {
         self.busy = true;
         self.unprompted = None;
+        self.block += 1;
         self.turn_base = 0;
         (self.usage.turn, self.usage.turn_input, self.usage.turn_cached, self.usage.turn_streamed, self.usage.turn_active_ms) = (0, 0, 0, 0, 0);
         self.turn_tokens = TurnTokens::default();
@@ -801,7 +952,19 @@ impl<A: Agent> Client<A> {
         match ask {
             Ask::Permission { rpc, .. } => self.respond(rpc, json!({ "outcome": { "outcome": "cancelled" } })),
             Ask::Form { rpc, .. } => self.respond(rpc, json!({ "action": "cancel" })),
+            Ask::Own { rpc, method, params } => {
+                let reply = self.agent.reply(&method, &params, Reply::Deny);
+                self.respond(rpc, reply);
+            }
         }
+    }
+
+    /// Answers a request of the agent's own.
+    fn answer_own(&mut self, id: &str, reply: Reply) {
+        let Some(Ask::Own { rpc, method, params }) = self.asks.remove(id) else { return };
+        let reply = self.agent.reply(&method, &params, reply);
+        self.respond(rpc, reply);
+        self.resume_window();
     }
 
     /// Answers a permission prompt with the option of that kind.
@@ -842,7 +1005,10 @@ impl<A: Agent> Client<A> {
         match (v.get("method").and_then(Value::as_str), v.get("id")) {
             (Some(method), Some(id)) => self.on_request(method, id.clone(), &v["params"]),
             (Some("session/update"), None) => self.on_update(&v["params"]),
-            (Some(_), None) => {}
+            (Some(method), None) => {
+                let cx = Ctx { events: &self.events, session: self.session.as_deref(), model: &self.shown_model };
+                self.agent.on_notification(&cx, method, &v["params"]);
+            }
             (None, Some(id)) => {
                 let Some(kind) = id.as_u64().and_then(|id| self.pending.remove(&id)) else { return };
                 self.on_response(kind, id.as_u64().unwrap_or(0), v);
@@ -868,6 +1034,7 @@ impl<A: Agent> Client<A> {
                     self.emit(Ev::Exited(format!("{name} didn't start: {e}")));
                     return;
                 }
+                self.agent.on_init(result);
                 let caps = &result["agentCapabilities"];
                 self.resumable = caps["sessionCapabilities"]["resume"].is_object() || caps["session_capabilities"]["resume"].is_object();
                 match self.resume.clone() {
@@ -897,6 +1064,7 @@ impl<A: Agent> Client<A> {
                         self.emit(Ev::Notice(format!("Couldn't continue the {name} session ({e}); starting a new one.")));
                         self.request("session/new", self.session_params(), Pending::Session);
                     } else {
+                        let e = self.agent.explain(&e);
                         self.emit(Ev::Exited(format!("{name} couldn't start a session: {e}")));
                     }
                     return;
@@ -912,22 +1080,36 @@ impl<A: Agent> Client<A> {
                 if result["configOptions"].is_array() {
                     self.config = result["configOptions"].clone();
                 }
+                self.session_modes = result["modes"]["availableModes"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+                self.session_mode = result["modes"]["currentModeId"].as_str().unwrap_or("").to_string();
                 let current = self.option("model").and_then(|o| o["currentValue"].as_str()).unwrap_or("").to_string();
                 if !self.model.is_empty() && self.model != current {
                     let model = self.model.clone();
                     self.set_option("model", &model, Pending::Model);
-                } else if self.effort.is_some() {
-                    self.set_effort();
+                } else {
+                    self.set_extras();
+                    if self.effort.is_some() {
+                        self.set_effort();
+                    }
                 }
                 let mode = self.agent.mode_value(self.mode);
-                if self.option("mode").and_then(|o| o["currentValue"].as_str()).is_some_and(|m| m != mode) {
-                    self.set_option("mode", mode, Pending::Config);
+                let differs = match self.option("mode") {
+                    Some(o) => o["currentValue"].as_str().is_some_and(|m| m != mode),
+                    None => self.session_mode != mode && self.session_modes.iter().any(|m| m == mode),
+                };
+                if differs {
+                    self.set_mode(mode);
                 }
-                if !self.pending.values().any(|p| *p == Pending::Model) {
+                if !self.switching() {
                     self.show_model();
                 }
                 let cx = Ctx { events: &self.events, session: self.session.as_deref(), model: &self.shown_model };
                 self.agent.on_session(&cx);
+            }
+            Pending::Mode => {
+                if let Some(e) = error {
+                    self.emit(Ev::Error(format!("{name} didn't change its mode: {e}")));
+                }
             }
             Pending::Model | Pending::Config | Pending::Effort => {
                 match error {
@@ -939,11 +1121,14 @@ impl<A: Agent> Client<A> {
                         }
                     }
                 }
-                if kind == Pending::Model && self.effort.is_some() {
-                    self.set_effort();
+                if kind == Pending::Model {
+                    self.set_extras();
+                    if self.effort.is_some() {
+                        self.set_effort();
+                    }
                 }
                 // Another option's answer can still carry the model we're switching away from.
-                if !self.pending.values().any(|p| *p == Pending::Model) {
+                if !self.switching() {
                     self.show_model();
                 }
             }
@@ -960,11 +1145,14 @@ impl<A: Agent> Client<A> {
             // Reported (or worked around) once the next account is picked.
             self.leaving = self.why_leave(&e);
             if self.leaving.is_none() {
-                self.emit(Ev::Error(e));
+                self.emit(Ev::Error(self.agent.explain(&e)));
             }
         }
         let now = Instant::now();
-        let u = &result["usage"];
+        if let Some((used, window)) = self.agent.context(result, self.option("model").and_then(|o| o["currentValue"].as_str()).unwrap_or("")) {
+            (self.usage.context, self.usage.window) = (used, window);
+        }
+        let u = &self.agent.turn_usage(result);
         if u.is_object() {
             let (input, cached, output) = usage_of(u);
             self.usage.input += input;
@@ -1023,8 +1211,14 @@ impl<A: Agent> Client<A> {
         self.emit(Ev::TurnDone);
     }
 
+    /// A switch of the model, or of an option that's part of its name, is on its way.
+    fn switching(&self) -> bool {
+        self.pending.values().any(|p| matches!(p, Pending::Model | Pending::Config))
+    }
+
     fn show_model(&mut self) {
         let current = self.option("model").and_then(|o| o["currentValue"].as_str()).unwrap_or("").to_string();
+        let current = if current.is_empty() { current } else { self.agent.shown_model(&current, &self.config) };
         if !current.is_empty() && current != self.shown_model {
             self.shown_model = current.clone();
             self.emit(Ev::Model(current));
@@ -1043,7 +1237,15 @@ impl<A: Agent> Client<A> {
         match method {
             "session/request_permission" => self.on_permission(id, p),
             "elicitation/create" | "session/elicitation" => self.on_form(id, p),
-            _ => self.outbox.push(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("winfer code doesn't support {method}") } })),
+            _ => match self.agent.ask(method, p) {
+                Some(ask) => {
+                    self.turn_tokens.window_pause(Instant::now());
+                    let key = Self::ask_key(&id);
+                    self.asks.insert(key.clone(), Ask::Own { rpc: id, method: method.to_string(), params: p.clone() });
+                    self.emit(Ev::Approval(Approval { id: key, ..ask }));
+                }
+                None => self.outbox.push(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("winfer code doesn't support {method}") } })),
+            },
         }
     }
 
@@ -1055,11 +1257,15 @@ impl<A: Agent> Client<A> {
         self.turn_tokens.window_pause(Instant::now());
         let tool = &p["toolCall"];
         let call_id = tool["toolCallId"].as_str().unwrap_or("").to_string();
-        self.track(tool);
-        let call = self.calls.get(&call_id);
-        let name = call.map(|c| c.name.clone()).unwrap_or_default();
-        let kind = call.map(|c| c.kind.clone()).unwrap_or_default();
-        let input = call.map(|c| c.input.clone()).unwrap_or(Value::Null);
+        // A subagent's call has its card in the subagent's own log.
+        let task = self.agent.asking_task(p);
+        let (name, kind, input) = if task.is_some() {
+            let name = self.agent.call_name(tool).or(tool["name"].as_str()).or(tool["title"].as_str()).unwrap_or("tool");
+            (name.to_string(), tool["kind"].as_str().unwrap_or("").to_string(), tool["rawInput"].clone())
+        } else {
+            self.track(tool);
+            self.calls.get(&call_id).map(|c| (c.name.clone(), c.kind.clone(), c.input.clone())).unwrap_or_default()
+        };
         let key = Self::ask_key(&id);
         self.asks.insert(key.clone(), Ask::Permission { rpc: id, options: p["options"].as_array().cloned().unwrap_or_default() });
         let command = ["command", "CommandLine", "Command", "cmd"].iter().find_map(|k| input[*k].as_str()).unwrap_or("").to_string();
@@ -1079,15 +1285,17 @@ impl<A: Agent> Client<A> {
             self.answer(&key, "allow_once");
             return;
         }
-        let diff = content_diff(&tool["content"]);
+        let mut diff = content_diff(&tool["content"]);
         if let Some(c) = self.calls.get_mut(&call_id) {
+            // The prompt may leave out the diff the call already showed.
+            diff = diff.or_else(|| c.proposed.clone());
             c.diff = diff.clone();
         }
         let title = self.agent.tool_title(&name, &input);
         let title = if title.is_empty() { tool["title"].as_str().filter(|t| !self.agent.hides_title(t)).unwrap_or(&name).to_string() } else { title };
         let detail = if command.is_empty() { path.or_else(|| input["url"].as_str().map(String::from)).unwrap_or_default() } else { command };
         let shown = self.agent.tool_name(&name, &input);
-        self.emit(Ev::Approval(Approval { id: key, tool: shown, title, detail, diff, input: Some(input), ..Default::default() }));
+        self.emit(Ev::Approval(Approval { id: key, tool: shown, title, detail, diff, input: Some(input), task, ..Default::default() }));
     }
 
     fn in_workspace(&self, path: &str) -> bool {
@@ -1125,7 +1333,7 @@ impl<A: Agent> Client<A> {
     fn track(&mut self, t: &Value) {
         let Some(id) = t["toolCallId"].as_str() else { return };
         let call = self.calls.entry(id.to_string()).or_default();
-        if let Some(name) = t["name"].as_str() {
+        if let Some(name) = self.agent.call_name(t).or(t["name"].as_str()) {
             call.name = name.to_string();
         } else if call.name.is_empty() {
             call.name = t["title"].as_str().unwrap_or("tool").to_string();
@@ -1135,6 +1343,9 @@ impl<A: Agent> Client<A> {
         }
         if t["rawInput"].as_object().is_some_and(|o| !o.is_empty()) {
             call.input = t["rawInput"].clone();
+        }
+        if let Some(diff) = content_diff(&t["content"]) {
+            call.proposed = Some(diff);
         }
         let path = self.agent.path_of(&call.input).map(String::from).or_else(|| t["locations"][0]["path"].as_str().map(String::from));
         if call.kind == "edit" && call.before.is_none() {
@@ -1193,8 +1404,10 @@ impl<A: Agent> Client<A> {
     }
 
     fn on_update(&mut self, p: &Value) {
-        // Other sessions' updates (an agent's child sessions) aren't shown.
-        if p["sessionId"].as_str().is_some_and(|s| Some(s) != self.session.as_deref()) {
+        // Other sessions' updates are an agent's child sessions.
+        if let Some(other) = p["sessionId"].as_str().filter(|s| Some(*s) != self.session.as_deref()) {
+            let cx = Ctx { events: &self.events, session: self.session.as_deref(), model: &self.shown_model };
+            self.agent.on_child_update(&cx, other, &p["update"]);
             return;
         }
         let u = &p["update"];
@@ -1204,7 +1417,12 @@ impl<A: Agent> Client<A> {
             return;
         }
         let text = || u["content"]["text"].as_str().unwrap_or("").to_string();
-        let id = || u["messageId"].as_str().unwrap_or("msg").to_string();
+        // Without ids of the agent's, a tool call ends a message: what follows is a new one.
+        if u["sessionUpdate"] == "tool_call" {
+            self.block += 1;
+        }
+        let block = self.block;
+        let id = || u["messageId"].as_str().map_or_else(|| format!("msg{block}"), String::from);
         match u["sessionUpdate"].as_str().unwrap_or("") {
             "agent_message_chunk" => {
                 self.agent_activity();
@@ -1258,11 +1476,16 @@ impl<A: Agent> Client<A> {
                     .collect();
                 self.emit(Ev::Skills(skills));
             }
+            "current_mode_update" => {
+                if let Some(now) = u["currentModeId"].as_str() {
+                    self.mode_changed(now);
+                }
+            }
             "config_option_update" => {
                 if u["configOptions"].is_array() {
                     self.config = u["configOptions"].clone();
                     // A model switch of ours shows once it's done.
-                    if !self.pending.values().any(|p| *p == Pending::Model) {
+                    if !self.switching() {
                         self.show_model();
                     }
                 }
@@ -1289,7 +1512,7 @@ impl<A: Agent> Client<A> {
         self.track(u);
         let Some(id) = u["toolCallId"].as_str() else { return };
         let Some(call) = self.calls.get_mut(id) else { return };
-        let output = content_text(&u["content"]);
+        let output = self.agent.output(u);
         let status = u["status"].as_str().unwrap_or("");
         // `pending` arrives while the model is still streaming tool-call arguments; pause only once
         // the tool actually starts executing (`in_progress`) or asks for permission.

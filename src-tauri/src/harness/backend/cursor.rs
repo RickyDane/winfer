@@ -2,6 +2,9 @@
 //! stream-json mode, continuing the chat with `--resume <chatId>`; interrupting kills the run.
 //! Print mode can't ask for approval: what runs is decided by the flags (`--force`, `--mode
 //! plan`) and Cursor's own permission settings.
+//!
+//! That's for the CLI Cursor shipped on its own. Today's `cursor-agent` is Grok Build under
+//! another name and runs over ACP, with approvals, in [`super::grok`].
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -68,6 +71,9 @@ pub fn models() -> Vec<ModelInfo> {
     if crate::env::find_command("cursor-agent").is_none() {
         return Vec::new();
     }
+    if super::grok::unified() {
+        return super::grok::list(super::Kind::Cursor);
+    }
     consolidate(&listed())
 }
 
@@ -91,7 +97,7 @@ fn listed() -> Vec<(String, String)> {
     list.clone()
 }
 
-fn run_with_timeout(args: &[&str], cwd: Option<&std::path::Path>, timeout: std::time::Duration) -> Option<String> {
+pub(super) fn run_with_timeout(args: &[&str], cwd: Option<&std::path::Path>, timeout: std::time::Duration) -> Option<String> {
     use std::io::Read;
     let launcher = crate::env::launcher("cursor-agent")?;
     let mut child = crate::env::no_window(&mut std::process::Command::new(&launcher.program))
@@ -222,6 +228,9 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     if crate::env::find_command("cursor-agent").is_none() {
         let _ = events.send(Ev::Exited("`cursor-agent` isn't installed (not on PATH)".into()));
         return;
+    }
+    if super::grok::unified() {
+        return super::grok::run(super::Kind::Cursor, opts, rx, me, events);
     }
     let mut b = Bridge {
         events,

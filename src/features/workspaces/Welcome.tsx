@@ -4,7 +4,7 @@ import type { Attachment } from "@/features/code/store";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { execute } from "@/commands/bus";
 import { EffortIcon, EFFORT_HINTS, EFFORT_LABELS } from "@/features/code/EffortIcon";
-import { backendOf, modelName } from "@/features/code/names";
+import { backendOf, isFast, modelName } from "@/features/code/names";
 import { ProviderIcon } from "@/features/providers/ProviderIcon";
 import { fetchModels, type ProviderId } from "@/features/providers/providers";
 import { cn } from "@/lib/cn";
@@ -24,7 +24,7 @@ interface WelcomeModel {
   efforts?: string[];
 }
 
-const HARNESS_BACKENDS = new Set(["claude", "codex", "agy", "cursor", "opencode", "pi", "muse"]);
+const HARNESS_BACKENDS = new Set(["claude", "codex", "agy", "grok", "cursor", "opencode", "pi", "muse"]);
 
 const BACKEND_DEFAULT_EFFORTS: Record<string, string[]> = {
   winfer: ["low", "medium", "high", "xhigh", "max"],
@@ -124,7 +124,8 @@ export function Welcome() {
     if (HARNESS_BACKENDS.has(activeProvider) && harnessModels) {
       const prefix = `${activeProvider}/`;
       const matched = harnessModels
-        .filter((m) => m.spec.startsWith(prefix))
+        // Grok Build and Cursor have speed as a session option: their fast twins aren't models `--model` takes.
+        .filter((m) => m.spec.startsWith(prefix) && !(isFast(m.spec) && (activeProvider === "grok" || activeProvider === "cursor")))
         .map((m) => ({ id: m.spec.slice(prefix.length), label: m.label, efforts: m.efforts }));
       if (matched.length > 0) return matched;
     }

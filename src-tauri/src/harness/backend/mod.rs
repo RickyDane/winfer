@@ -7,6 +7,7 @@ pub mod chatgpt;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
+pub mod grok;
 pub mod local;
 pub mod microcompact;
 pub mod muse;
@@ -33,7 +34,9 @@ pub enum Kind {
     Codex,
     /// Google Antigravity's CLI, over ACP (`agy acp`).
     Agy,
-    /// Cursor's CLI (`cursor-agent`).
+    /// Grok Build, over ACP (`grok agent stdio`).
+    Grok,
+    /// Cursor's CLI (`cursor-agent`), over ACP since it's Grok Build too.
     Cursor,
     /// OpenCode, over ACP (`opencode acp`).
     OpenCode,
@@ -52,6 +55,7 @@ impl Kind {
             Kind::Claude => "claude",
             Kind::Codex => "codex",
             Kind::Agy => "agy",
+            Kind::Grok => "grok",
             Kind::Cursor => "cursor",
             Kind::OpenCode => "opencode",
             Kind::Pi => "pi",
@@ -65,6 +69,7 @@ impl Kind {
             Kind::Claude => "Claude Code",
             Kind::Codex => "Codex",
             Kind::Agy => "Antigravity",
+            Kind::Grok => "Grok Build",
             Kind::Cursor => "Cursor",
             Kind::OpenCode => "OpenCode",
             Kind::Pi => "Pi",
@@ -78,7 +83,11 @@ impl Kind {
     }
     /// Can be told to compact its context (the others only do it on their own).
     pub fn compacts(self) -> bool {
-        !matches!(self, Kind::Agy | Kind::Cursor | Kind::Muse)
+        match self {
+            Kind::Agy | Kind::Muse => false,
+            Kind::Cursor => grok::known_unified(),
+            _ => true,
+        }
     }
     pub fn from_id(id: &str) -> Option<Kind> {
         match id {
@@ -86,6 +95,7 @@ impl Kind {
             "claude" | "anthropic" => Some(Kind::Claude),
             "codex" => Some(Kind::Codex),
             "agy" | "antigravity" => Some(Kind::Agy),
+            "grok" => Some(Kind::Grok),
             "cursor" | "cursor-agent" => Some(Kind::Cursor),
             "opencode" => Some(Kind::OpenCode),
             "pi" => Some(Kind::Pi),
@@ -110,6 +120,13 @@ pub fn parse_spec(spec: &str) -> (Kind, String) {
     }
     if lower.starts_with("muse-") || lower == "muse" {
         return (Kind::Muse, spec.to_string());
+    }
+    // `grok` alone: its default model.
+    if lower == "grok" {
+        return (Kind::Grok, String::new());
+    }
+    if lower.starts_with("grok-") {
+        return (Kind::Grok, spec.to_string());
     }
     let claude = ["claude", "opus", "sonnet", "haiku", "fable"].iter().any(|m| lower.contains(m));
     if claude {
@@ -574,9 +591,11 @@ fn preloaded_skills(kind: Kind, home: &std::path::Path, cwd: &std::path::Path) -
                 }
             }
         }
-        Kind::Agy | Kind::Cursor | Kind::OpenCode | Kind::Pi => {
+        Kind::Agy | Kind::Grok | Kind::Cursor | Kind::OpenCode | Kind::Pi => {
             let targets: &[&str] = match kind {
                 Kind::Agy => &["gemini", "agents"],
+                // It reads the others' folders too.
+                Kind::Grok => &["claude", "cursor", "agents"],
                 Kind::Cursor => &["cursor", "agents"],
                 Kind::OpenCode => &["opencode", "agents"],
                 _ => &["pi", "agents"],
@@ -640,6 +659,7 @@ pub fn start(kind: Kind, mut opts: Opts, events: Events) -> Handle {
             match kind {
                 Kind::Claude => claude::run(opts, rx, me, events),
                 Kind::Agy => agy::run(opts, rx, me, events),
+                Kind::Grok => grok::run(kind, opts, rx, me, events),
                 Kind::Cursor => cursor::run(opts, rx, me, events),
                 Kind::OpenCode => opencode::run(opts, rx, me, events),
                 Kind::Pi => pi::run(opts, rx, me, events),
@@ -895,7 +915,7 @@ pub(crate) fn kill_pids(pids: &[u32]) {
 pub fn all_models() -> Vec<ModelInfo> {
     // Each backend lists its own (asking its CLI, so some take seconds); one that isn't
     // installed lists nothing, so it doesn't show in the picker.
-    let listers: [fn() -> Vec<ModelInfo>; 9] = [chatgpt::models, local::models, claude::models, codex::models, agy::models, cursor::models, opencode::models, pi::models, muse::models];
+    let listers: [fn() -> Vec<ModelInfo>; 10] = [chatgpt::models, local::models, claude::models, codex::models, agy::models, grok::models, cursor::models, opencode::models, pi::models, muse::models];
     let (tx, rx) = channel::<Vec<ModelInfo>>();
     for list in listers {
         let tx = tx.clone();
@@ -910,11 +930,12 @@ pub fn all_models() -> Vec<ModelInfo> {
         Some("claude") => 1,
         Some("codex") => 2,
         Some("agy") => 3,
-        Some("cursor") => 4,
-        Some("opencode") => 5,
-        Some("muse") => 6,
-        Some("local") => 7,
-        _ => 8,
+        Some("grok") => 4,
+        Some("cursor") => 5,
+        Some("opencode") => 6,
+        Some("muse") => 7,
+        Some("local") => 8,
+        _ => 9,
     };
     all.sort_by_key(order);
     all

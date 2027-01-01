@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// winfer code's backends: their spec prefix and name (see `harness::backend::Kind`).
-pub const BACKENDS: [(&str, &str); 9] = [
+pub const BACKENDS: [(&str, &str); 10] = [
     ("chatgpt", "ChatGPT"),
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("agy", "Antigravity"),
+    ("grok", "Grok Build"),
     ("cursor", "Cursor"),
     ("opencode", "OpenCode"),
     ("pi", "Pi"),

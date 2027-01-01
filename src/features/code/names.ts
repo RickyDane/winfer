@@ -8,6 +8,7 @@ export const BACKENDS: { id: string; label: string; logo: string }[] = [
   { id: "claude", label: "Claude Code", logo: "claude" },
   { id: "codex", label: "Codex", logo: "codex" },
   { id: "agy", label: "Antigravity", logo: "agy" },
+  { id: "grok", label: "Grok Build", logo: "grok" },
   { id: "cursor", label: "Cursor", logo: "cursor" },
   { id: "opencode", label: "OpenCode", logo: "opencode" },
   { id: "pi", label: "Pi", logo: "pi" },

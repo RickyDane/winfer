@@ -164,6 +164,7 @@ pub fn backend(kind: Kind) -> Color {
         Kind::Claude => p.claude,
         Kind::Codex => p.blue,
         Kind::Agy => p.blue,
+        Kind::Grok => p.chatgpt,
         Kind::Cursor => p.violet,
         Kind::OpenCode => p.yellow,
         Kind::Pi => p.green,

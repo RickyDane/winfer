@@ -72,7 +72,7 @@ you posted. Tasks that need you jump to the top of the sidebar.
 
 ### 💬 WinferCode, and every agent CLI you already use
 
-winfer's own chat pane runs Claude, Codex, local and other models with markdown, tool rows and
+winfer's own chat pane runs Claude, Codex, Grok Build, Cursor, local and other models with markdown, tool rows and
 diffs, plans, approvals and questions you answer inline, a live sub-agent tree, `@` files,
 attachments and dictation. Prefer a terminal? Claude Code, Codex, OpenCode, Antigravity, Grok Build,
 Cursor, Pi and Muse Code run in GPU-rendered terminal panes right next to it. 🌌 A Claude Code, Codex or

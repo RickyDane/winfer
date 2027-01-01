@@ -5,7 +5,7 @@
 use super::commands::{Command, PaneRef};
 use super::dialogs::ModelInfo as ProviderModelInfo;
 use super::home::HomeTask;
-use super::welcome::{HARNESS_BACKENDS, backend_default_efforts};
+use super::welcome::{HARNESS_BACKENDS, backend_default_efforts, chat_only};
 use crate::code::protocol::{Cmd, Decision, Mode};
 use crate::code::session::CodeModel;
 use std::collections::HashSet;
@@ -286,6 +286,7 @@ fn provider_models_json(
         if let Some(hm) = harness_models {
             let matched: Vec<Value> = hm
                 .iter()
+                .filter(|m| !chat_only(provider, &m.spec))
                 .filter_map(|m| {
                     let slug = m.spec.strip_prefix(&prefix)?;
                     Some(json!({
