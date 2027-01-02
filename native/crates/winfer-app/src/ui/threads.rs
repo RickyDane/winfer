@@ -199,6 +199,16 @@ impl ThreadItem {
         self.summary = ThreadSummary { elapsed: std::mem::take(&mut self.summary.elapsed), ..summary_of(&states) };
     }
 
+    /// Its agents still work, or it waits for another thread: its turn ending doesn't make it
+    /// ready (or settled). A question or failure still shows, and a merged thread stays closed.
+    pub fn keep_working(&mut self) {
+        let closed = self.bucket == LifecycleBucket::Settled && self.settled.is_none();
+        if closed || !matches!(self.status, ThreadStatus::Ready | ThreadStatus::Idle) {
+            return;
+        }
+        (self.status, self.status_label, self.bucket, self.settled) = (ThreadStatus::Working, "running", LifecycleBucket::Working, None);
+    }
+
     pub fn is_live(&self) -> bool {
         self.bucket != LifecycleBucket::Settled
     }
@@ -986,6 +996,11 @@ impl Root {
                 })
                 .collect();
             item.add_subagents(subagents);
+            let busy = chats.iter().any(|(_, m)| m.read(cx).state.has_active_agents());
+            let mut owners = chats.iter().map(|(p, _)| p.as_str()).chain(item.id.pane_id()).chain(item.sub_threads.iter().map(|s| s.pane_id.as_str()));
+            if busy || owners.any(|p| self.awaits_thread(p)) {
+                item.keep_working();
+            }
             let mut asking = chats.iter().map(|(p, _)| p.as_str()).chain(item.id.pane_id()).chain(item.sub_threads.iter().map(|s| s.pane_id.as_str()));
             if asking.any(|p| self.pane_has_question(p, cx)) {
                 item.question = true;
@@ -1115,6 +1130,22 @@ mod tests {
         assert_eq!((item.summary.total, item.summary.working, item.summary.asks), (2, 1, 1));
         assert_eq!((item.summary.text.as_str(), item.summary.elapsed.as_str()), ("1 working · 1 asks", "live"));
         assert!(item.sub_threads.is_empty(), "no pane, so no row or tile of its own");
+
+        // The chat's turn ended while a subagent still works.
+        (item.status, item.bucket) = (ThreadStatus::Ready, LifecycleBucket::Ready);
+        item.keep_working();
+        assert_eq!((item.status, item.bucket), (ThreadStatus::Working, LifecycleBucket::Working));
+        item.status = ThreadStatus::NeedsYou;
+        item.keep_working();
+        assert_eq!(item.status, ThreadStatus::NeedsYou);
+        // Merged or cancelled: closed for good.
+        (item.status, item.bucket) = (ThreadStatus::Ready, LifecycleBucket::Settled);
+        item.keep_working();
+        assert_eq!(item.bucket, LifecycleBucket::Settled);
+        // Settled by a mark: live again.
+        item.settled = Some(winfer_core::settle::Settled { auto: true });
+        item.keep_working();
+        assert_eq!((item.bucket, item.settled), (LifecycleBucket::Working, None));
     }
 
     #[test]

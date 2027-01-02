@@ -150,6 +150,11 @@ impl CodeTask {
         self.ev.agent.as_deref() == Some("swarm-board")
     }
 
+    /// Agents at work for the chat: a subagent, workflow or swarm, not a shell or monitor.
+    pub fn is_agent_work(&self) -> bool {
+        self.ev.agent.as_deref().is_some_and(|a| a != "monitor")
+    }
+
     /// How long it ran, or has been running so far.
     pub fn elapsed_ms(&self, now: u64) -> u64 {
         self.ended_at.unwrap_or(now).saturating_sub(self.started_at)
@@ -669,6 +674,11 @@ impl CodeState {
         })
     }
 
+    /// Whether subagents (or a workflow or swarm) are still at it, whatever the chat's own turn does.
+    pub fn has_active_agents(&self) -> bool {
+        self.tasks.iter().any(|t| t.is_agent_work() && t.active())
+    }
+
     /// The subagents a thread's counts include: those of the latest turn, and earlier ones still
     /// running or asking.
     pub fn current_subagents(&self) -> Vec<(&CodeTask, usize)> {
@@ -1084,6 +1094,12 @@ impl CodeState {
                 (self.speed, self.speed_armed) = (None, false);
                 self.busy = false;
                 self.exited = Some(text);
+                // Its agents ended with the process, and won't say so anymore.
+                let now = now_ms();
+                for task in self.tasks.iter_mut().filter(|t| t.is_agent_work() && t.active()) {
+                    task.ev.status = Some("stopped".into());
+                    task.ended_at.get_or_insert(now);
+                }
                 (self.paused_until, self.queued) = (None, 0);
             }
             Ev::LimitWait { until, queued } => {
@@ -1737,6 +1753,10 @@ mod tests {
         assert_eq!(s.turn_times.values().collect::<Vec<_>>(), [&Some(8_000)]);
         assert_eq!(s.turn_times.get(s.items[0].key()), Some(&Some(8_000)));
 
+        s.apply(parse_line(r#"{"type":"task","id":"live","agent":"Explore","status":"running"}"#).expect("an event"));
+        assert!(s.has_active_agents());
+        s.apply(parse_line(r#"{"type":"exited","text":"gone"}"#).expect("an event"));
+        assert!(!s.has_active_agents(), "its process took them with it");
         s.apply(parse_line(r#"{"type":"restore","transcript":[],"subagents":[{"id":"cut","agent":"Explore","status":"stopped","started":100,"turn":0}]}"#).expect("an event"));
         s.apply(parse_line(r#"{"type":"sub_log","id":"cut","entries":[{"role":"user","text":"p"}]}"#).expect("an event"));
         assert_eq!(s.sub_turn_times("cut").values().collect::<Vec<_>>(), [&None], "one cut off by a restart has no known end");

@@ -83,6 +83,12 @@ impl Wait {
         Self { owner: owner.into(), pane: pane.into(), title: title.into(), open: true, failed: false, news: None, live: Live::armed(AgentStatus::Idle) }
     }
 
+    /// Whether its owner still has something to come from it: a result being worked on, or news
+    /// on the way.
+    fn pending(&self) -> bool {
+        self.news.is_some() || (self.open && !self.failed)
+    }
+
     /// One tick with its thread at `status` (None: it's gone).
     fn tick(&mut self, status: Option<AgentStatus>) -> Option<Event> {
         let Some(status) = status else {
@@ -217,6 +223,11 @@ impl Root {
     /// of Home's orchestrators (they hear of their agents anyway).
     pub(super) fn can_wait(&self, pane_id: &str, cx: &App) -> bool {
         self.state.read(cx).pane(pane_id).is_some_and(|p| p.remote.is_none() && p.provider != "shell")
+    }
+
+    /// Whether `owner` waits for a thread: it goes on once that one is done.
+    pub(super) fn awaits_thread(&self, owner: &str) -> bool {
+        self.home.waits.iter().any(|w| w.owner == owner && w.pending())
     }
 
     /// `owner` waits for the just started `pane`. The caller saves Home.
@@ -406,6 +417,20 @@ mod tests {
         assert_eq!(turn_error(&[user(), note(true), text()]), None, "it recovered");
         assert_eq!(turn_error(&[user(), text(), note(false)]), None);
         assert_eq!(turn_error(&[user(), note(true), user()]), None);
+    }
+
+    #[test]
+    fn an_owner_is_waiting_until_it_has_heard() {
+        let mut w = Wait::new("a", "b", "B");
+        assert!(w.pending(), "started, not yet working");
+        ticks(&mut w, AgentStatus::Working, 1);
+        ticks(&mut w, AgentStatus::NeedsInput, 5);
+        assert!(w.pending(), "its question is still to be answered");
+        ticks(&mut w, AgentStatus::Error, 5);
+        assert!(!w.pending(), "nothing comes from a failed one");
+        ticks(&mut w, AgentStatus::Working, 1);
+        ticks(&mut w, AgentStatus::Done, 5);
+        assert!(!w.pending(), "finished, and no news left");
     }
 
     #[test]
