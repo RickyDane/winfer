@@ -374,6 +374,11 @@ panel; an agent's size it keeps), and with 0 × 0 when it has its own again. A `
 isn't asking: older ones answer that way, and two watchers would go on taking the size from each other. A desktop sends
 a `resize` at most every 120 ms. A desktop on an older winfer keeps its own panel's size and tells that one.
 
+Where pages are native views, an agent's size counts the same way while nobody watches: the panel shows the page fitted,
+with its handles, until the agent lets go or the user takes the size back. A page the user sized (dragged, the phone view)
+that the panel shows scaled down is held at that size too once an agent has used the tab: on a scaled native view its
+clicks would miss, and its pictures show the page in a corner.
+
 A desktop tells only of the workspaces in
 its sidebar, and never passes on tabs it shows of other machines. One on an older winfer doesn't answer.
 

@@ -106,7 +106,7 @@ async fn a_watched_tab_has_the_size_asked_for_last_and_goes_back() {
     assert_eq!(size(&mut pictures, (620, 900)).await, (620, 900));
 
     // This machine takes it back: its panel is told, and sizes the page as it likes.
-    browser::browser_take_size_back(&manager, &ws, &tab).await.unwrap();
+    browser::browser_take_size_back(&manager, &ws, &tab, None).await.unwrap();
     assert_eq!(told.lock().unwrap().last(), Some(&(0, 0, true)));
     browser::browser_resize(app.clone(), manager.clone(), ws.clone(), tab.clone(), viewport(1000, 700)).await.unwrap();
     assert_eq!(size(&mut pictures, (1000, 700)).await, (1000, 700));

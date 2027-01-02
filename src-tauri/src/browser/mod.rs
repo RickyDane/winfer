@@ -298,9 +298,12 @@ struct ViewportEvent {
     /// 0 × 0: the page fills the panel again.
     width: u32,
     height: u32,
-    /// The size is another machine's, or its panel's (`watched`): not this one's to keep.
+    /// The size is another machine's, its panel's or an agent's (`watched`): not this one's to keep.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     held: bool,
+    /// That's a size this machine's panel asked for itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    own: bool,
 }
 
 /// How long frames may still show a size we replaced (frames lag behind a resize).
@@ -846,8 +849,12 @@ impl Instance {
                 }
                 // A page taken out of the back/forward cache doesn't load again: its icon is read here.
                 let restored = event.params["type"].as_str() == Some("BackForwardCacheRestore");
+                let new_document = event.method == "Page.frameNavigated";
                 let instance = self.clone();
                 tauri::async_runtime::spawn(async move {
+                    if new_document && let Err(err) = instance.size_after_navigation(&target).await {
+                        log::warning!("[{}] sizing tab {} after it navigated: {err}", instance.workspace_id, short(&target));
+                    }
                     instance.refresh_history_state(&session, &target).await;
                     if restored {
                         instance.read_favicon(&session).await;
@@ -1023,7 +1030,10 @@ impl Instance {
                 self.agent_opened.lock().unwrap().insert(target.to_string());
                 return;
             }
-            proxy::Activity::Acted(target, step) => (target, step),
+            proxy::Activity::Acted(target, step) => {
+                self.agent_uses(target);
+                (target, step)
+            }
             // Not throttled: each navigation brings its tab on screen.
             proxy::Activity::Navigated(target) => {
                 let _ = crate::diagnostics::emit_logged(
@@ -1038,8 +1048,7 @@ impl Instance {
                 );
                 return;
             }
-            // The panel isn't told: a screencast's frames do that (`Sizing`), and a native view that
-            // is scaled to fit takes the agent's clicks at the wrong places.
+            // A screencast's frames tell the panel (`Sizing`); one with native views is told there.
             proxy::Activity::Resized(target, size) => return self.agent_sized(target, size),
             // Not throttled: the cursor follows every move and click.
             proxy::Activity::Pointer(target, pointer) => {
@@ -1105,6 +1114,7 @@ impl Instance {
                         width,
                         height,
                         held: false,
+                        own: false,
                     },
                 );
             }
@@ -2450,7 +2460,12 @@ impl Instance {
                 let metrics = json!({ "width": o.width, "height": o.height, "deviceScaleFactor": 0, "mobile": o.mobile, "scale": o.scale });
                 self.call_target(target_id, "Emulation.setDeviceMetricsOverride", metrics).await?;
             }
-            None => _ = self.call_target(target_id, "Emulation.clearDeviceMetricsOverride", json!({})).await?,
+            None => {
+                // A session can only clear what it set itself: without the first, an agent's size stays.
+                let none = json!({ "width": 0, "height": 0, "deviceScaleFactor": 0, "mobile": false });
+                self.call_target(target_id, "Emulation.setDeviceMetricsOverride", none).await?;
+                self.call_target(target_id, "Emulation.clearDeviceMetricsOverride", json!({})).await?;
+            }
         }
         self.call_target(target_id, "Emulation.setTouchEmulationEnabled", json!({ "enabled": own.is_some_and(|o| o.mobile) })).await?;
         // Set for pictures of it (`front`) and by those who type in it from another machine; the
@@ -2465,19 +2480,27 @@ pub struct OwnSize {
     pub width: u32,
     pub height: u32,
     pub scale: f64,
+    /// The screen's pixels per point, which the page is drawn with when it's held at this size.
+    pub density: f64,
     pub mobile: bool,
 }
 
-/// Sizes the page of a tab that is shown natively: `own`, or (None) as its view.
+impl OwnSize {
+    /// Smaller than it is: agents' clicks and pictures come out wrong on a view like that.
+    fn is_scaled(&self) -> bool {
+        self.scale < 0.99
+    }
+
+    fn viewport(&self) -> Viewport {
+        Viewport { width: self.width, height: self.height, device_scale_factor: self.density, mobile: self.mobile, keep: false }.sane()
+    }
+}
+
+/// Sizes the page of a tab that is shown natively: `own`, or (None) as its view. One that is scaled
+/// down is held at its size instead where agents use it, and the panel told to stream it.
 #[allow(dead_code)] // used by the native app
 pub async fn browser_size_page(app: &AppHandle, manager: &BrowserManager, workspace_id: &str, target_id: &str, own: Option<OwnSize>) -> Res<()> {
-    let instance = instance(app, manager, workspace_id).await?;
-    let _guard = instance.size_lock.lock().await;
-    // Another machine has its size meanwhile; the panel asks again once it's its own.
-    if instance.held_size(target_id).is_some() {
-        return Ok(());
-    }
-    instance.size_page(target_id, own).await
+    instance(app, manager, workspace_id).await?.size_for_panel(target_id, own).await
 }
 
 async fn attach_with_sink(

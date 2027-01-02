@@ -463,9 +463,9 @@ pub(crate) mod ops {
         browser::browser_resize(app.clone(), app.state::<BrowserManager>(), ws, tab, viewport).await
     }
 
-    /// This machine's panel takes back the size of a page that another machine watches.
-    pub async fn take_size_back(ws: String, tab: String) -> Res<()> {
-        browser::browser_take_size_back(app().state::<BrowserManager>().inner(), &ws, &tab).await
+    /// This machine's panel takes back the size of a page that another machine or an agent has.
+    pub async fn take_size_back(ws: String, tab: String, own: Option<browser::OwnSize>) -> Res<()> {
+        browser::browser_take_size_back(app().state::<BrowserManager>().inner(), &ws, &tab, own).await
     }
 
     /// Starts the tab's screencast; its frames go to `on_frame` (JPEG bytes).
@@ -1413,6 +1413,9 @@ struct Held {
     /// The panel's own size then. A page of another machine gets the panel's again once that
     /// changes: its user is resizing it. One of this machine keeps to those who watch it.
     room: Option<Size<Pixels>>,
+    /// It's the size this panel gave the page (`sizes`, or the phone's), held for the agents that
+    /// use it: this panel goes on deciding it.
+    own: bool,
 }
 
 /// Resizes of another machine's page: the first at once, then no more often than this.
@@ -1624,6 +1627,9 @@ impl BrowserPanel {
                 let size = ((w, h) != (0, 0)).then_some((w as u32, h as u32));
                 let remote = payload["workspaceId"].as_str().is_some_and(ops::is_remote);
                 self.size_told(tab, size, payload["held"] == true, remote);
+                if let Some(held) = self.held.get_mut(tab) {
+                    held.own = payload["own"] == true && !remote;
+                }
                 cx.notify();
             }
             "browser://picked" => {
@@ -2091,7 +2097,7 @@ impl BrowserPanel {
         if held || remote {
             let before = self.held.remove(tab);
             if let Some(size) = size.filter(|_| held) {
-                self.held.insert(tab.to_string(), Held { size, room: before.and_then(|h| h.room) });
+                self.held.insert(tab.to_string(), Held { size, room: before.and_then(|h| h.room), own: false });
             }
             // This machine's page changes between its own view and a stream.
             if !remote && native::active() && before.is_some() != self.held.contains_key(tab) {
@@ -2115,14 +2121,36 @@ impl BrowserPanel {
     /// of this machine's, the browser says when that's so (`size_told`).
     fn take_size_back(&mut self) {
         let Some((ws, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
-        if !self.held.contains_key(&tab) {
+        // One of its own it just changes.
+        if self.held.get(&tab).is_none_or(|h| h.own) {
             return;
         }
         if ops::is_remote(&ws) {
             self.held.remove(&tab);
         } else {
-            tauri::async_runtime::spawn(async move { _ = ops::take_size_back(ws, tab).await });
+            tauri::async_runtime::spawn(async move { _ = ops::take_size_back(ws, tab, None).await });
         }
+    }
+
+    /// The user drags the shown page to `size`.
+    fn drag_page_to(&mut self, size: (u32, u32), density: f64) {
+        let Some((ws, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        self.sizes.insert(tab.clone(), size);
+        if !native::active() || ops::is_remote(&ws) {
+            return self.take_size_back();
+        }
+        if let Some(held) = self.held.get_mut(&tab).filter(|h| !h.own) {
+            held.own = true;
+            let own = self.native_size(self.panel_bounds, density);
+            tauri::async_runtime::spawn(async move { _ = ops::take_size_back(ws, tab, own).await });
+        }
+    }
+
+    /// The page's own size (`own_size`) as its native view in `bounds` is to have it.
+    fn native_size(&self, bounds: Bounds<Pixels>, density: f64) -> Option<browser::OwnSize> {
+        let (width, height) = self.own_size()?;
+        let shown = page_rect(bounds, Some((width, height))).size.width.as_f32();
+        Some(browser::OwnSize { width, height, scale: (shown / width.max(1) as f32).into(), density, mobile: self.is_mobile() })
     }
 
     /// Whether this panel, with `room` for the page, may go on showing another machine's page at
@@ -2140,7 +2168,7 @@ impl BrowserPanel {
     /// phone's.
     fn own_size(&self) -> Option<(u32, u32)> {
         let (_, tab) = self.active()?;
-        if let Some(held) = self.held.get(&tab.id) {
+        if let Some(held) = self.held.get(&tab.id).filter(|h| !h.own) {
             return Some(held.size);
         }
         self.sizes.get(&tab.id).copied().or_else(|| self.is_mobile().then_some(MOBILE))
@@ -2528,6 +2556,7 @@ impl BrowserPanel {
         let settings = self.state.read(cx).browser_settings();
         self.panel_bounds = bounds;
         self.bounds = page_rect(bounds, own);
+        let density = scale;
         let (width, height) = own.unwrap_or(((bounds.size.width / px(1.0)).round() as u32, (bounds.size.height / px(1.0)).round() as u32));
         let scale = settings.effective_scale(scale, mobile);
         let (width, height, scale) = if own.is_none() { zoom::zoomed(width, height, scale, self.zoom(cx)) } else { (width, height, scale) };
@@ -2538,6 +2567,11 @@ impl BrowserPanel {
             self.detach();
             return;
         };
+        // Held at this panel's own size, which it goes on giving the page as its native view's.
+        let held_own = self.held.get(&tab).is_some_and(|h| h.own);
+        if held_own {
+            self.give_native_size(workspace.clone(), &tab, self.native_size(bounds, density), cx);
+        }
         let desired_quality = if ops::is_remote(&workspace) { settings.remote_quality } else { Some(settings.quality) };
         let desired_fps = settings.max_fps;
         match &self.attachment {
@@ -2550,7 +2584,7 @@ impl BrowserPanel {
                         (a.width, a.height, a.scale, a.mobile) = (width, height, scale, mobile);
                     }
                     // One shown natively has its size.
-                    if !self.is_native() {
+                    if !self.is_native() && !held_own {
                         let viewport = json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile });
                         self.pending_resize = Some((workspace.clone(), tab.clone(), PageSize::Stream(viewport)));
                         self.flush_resize(cx);
@@ -2571,8 +2605,20 @@ impl BrowserPanel {
         }
     }
 
+    /// Gives a page of this machine's the size `own`, or its view's, unless it was last.
+    fn give_native_size(&mut self, ws: String, tab: &str, own: Option<browser::OwnSize>, cx: &mut Context<Self>) {
+        let pending = self.pending_resize.as_ref().and_then(|(_, t, size)| match size {
+            PageSize::Native(own) if t == tab => Some(own),
+            _ => None,
+        });
+        if pending.or_else(|| self.page_sizes.get(tab)) != Some(&own) {
+            self.pending_resize = Some((ws, tab.to_string(), PageSize::Native(own)));
+            self.flush_resize(cx);
+        }
+    }
+
     /// Whether the shown page is a native view: this machine's, where the engine runs, unless
-    /// another machine has its size. It's streamed then: scaled natively it would be drawn into a
+    /// another machine or an agent has its size, or an agent uses it scaled. It's streamed then: scaled natively it would be drawn into a
     /// corner of its view, for pictures of it too, and take agents' clicks at the wrong places.
     fn is_native(&self) -> bool {
         native::active() && self.workspace.as_ref().is_some_and(|w| !ops::is_remote(w)) && !self.active().is_some_and(|(_, t)| self.held.contains_key(&t.id))
@@ -2612,15 +2658,8 @@ impl BrowserPanel {
             native::set_zoom(&tab, zoom.1);
             self.page_zooms.insert(tab.clone(), zoom);
         }
-        let own_size = own.map(|(width, height)| browser::OwnSize { width, height, scale: (w / width.max(1) as f32).into(), mobile: self.is_mobile() });
-        let pending = self.pending_resize.as_ref().and_then(|(_, t, size)| match size {
-            PageSize::Native(own) if *t == tab => Some(own),
-            _ => None,
-        });
-        if pending.or_else(|| self.page_sizes.get(&tab)) != Some(&own_size) {
-            self.pending_resize = Some((ws, tab.clone(), PageSize::Native(own_size)));
-            self.flush_resize(cx);
-        }
+        let own_size = self.native_size(bounds, scale.into()).map(|o| browser::OwnSize { scale: (w / o.width.max(1) as f32).into(), ..o });
+        self.give_native_size(ws, &tab, own_size, cx);
         let radius = if !self.undocked && own.is_none() { theme::R_LG } else { px(0.0) };
         // A page dialog is drawn by winfer over the page: the view leaves the window
         // until it is answered, as nothing can paint over a native view.
@@ -4417,17 +4456,13 @@ impl Render for BrowserPanel {
                     cx.stop_propagation();
                     this.history(1);
                 }))
-                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
                     if let Some(d) = this.size_drag {
                         let delta = e.position - d.start;
                         let (dx, dy) = (delta.x / px(1.0) / d.scale, delta.y / px(1.0) / d.scale);
                         let w = if d.x { (d.from.0 as f32 + dx).round().clamp(MIN_PAGE as f32, MAX_PAGE as f32) as u32 } else { d.from.0 };
                         let h = if d.y { (d.from.1 as f32 + dy).round().clamp(MIN_PAGE as f32, MAX_PAGE as f32) as u32 } else { d.from.1 };
-                        this.take_size_back();
-                        if let Some((_, tab)) = this.active() {
-                            let id = tab.id.clone();
-                            this.sizes.insert(id, (w, h));
-                        }
+                        this.drag_page_to((w, h), window.scale_factor().into());
                         cx.notify();
                         return;
                     }
